@@ -335,13 +335,14 @@ try {
     }
     $childOutput = [IO.File]::ReadAllLines($stdout)
     $childErrors = [IO.File]::ReadAllText($stderr)
+    $observedErrors = $childErrors -replace '\x1b\[[0-9;]*m', ''
     $passiveErrorPattern = ($passiveError.Split(' ') | ForEach-Object { [regex]::Escape($_) }) -join '\s+'
     if ($childExit -ne 1 -or $childOutput.Count -ne 1 -or
         $childOutput[0] -cne 'PASSIVE_PLAN_CONTINUE_STARTED' -or
-        $childErrors -cnotmatch $passiveErrorPattern -or
-        [regex]::Matches($childErrors, 'FullyQualifiedErrorId\s*:').Count -ne 1 -or
-        $childErrors -cnotmatch '(?m)^\+ FullyQualifiedErrorId[ \t]*:[ \t]*ArgumentException[ \t]*\r?$' -or
-        $childErrors -match 'UNEXPECTED_PASSIVE_PLAN|passive-plan fixture reached journal path resolution' -or
+        $observedErrors -cnotmatch $passiveErrorPattern -or
+        [regex]::Matches($observedErrors, 'FullyQualifiedErrorId\s*:').Count -ne 1 -or
+        $observedErrors -cnotmatch '(?m)^[ \t]*\+[ \t]+FullyQualifiedErrorId[ \t]*:[ \t]*ArgumentException[ \t]*\r?$' -or
+        $observedErrors -match 'UNEXPECTED_PASSIVE_PLAN|passive-plan fixture reached journal path resolution' -or
         ([IO.Directory]::GetFileSystemEntries($root)).Count -ne 3) {
         $failures.Add(
             "Unhandled Continue exited $childExit. Output: $($childOutput -join ' ') Errors: $childErrors"
