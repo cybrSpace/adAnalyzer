@@ -1460,10 +1460,9 @@ class ADAnalyzerAssessmentComparer {
                     $this.QualifyDirectoryPasswordExpirationResolution(
                         $key, $old, $new, $observation, $directoryEvidence, $projector
                     )
-                    $this.QualifyHostServiceTransition($key, $old, $new, $observation, $projector)
-                    $this.QualifyHostRegistryTransition($key, $old, $new, $observation, $projector)
-                    $this.QualifyGpoRuleTransition($key, $old, $new, $observation)
-                    $this.QualifyGpoVersionTransition($key, $oldMap, $newMap, $observation, $projector)
+                    $this.QualifyProjectedPolicyTransition(
+                        $key, $old, $new, $observation, $oldMap, $newMap, $projector
+                    )
                 }
 
                 $sample = $this.SelectSample($old, $new)
@@ -1942,6 +1941,23 @@ class ADAnalyzerAssessmentComparer {
             $Observation.Change = 'Resolved'
             $Observation.Reason = $null
         }
+    }
+
+    hidden [void] QualifyProjectedPolicyTransition(
+        [string]$Key,
+        [object[]]$Before,
+        [object[]]$After,
+        [hashtable]$Observation,
+        [hashtable]$ReferenceIndex,
+        [hashtable]$DifferenceIndex,
+        [ADAnalyzerEvidenceProjector]$Projector
+    ) {
+        $this.QualifyHostServiceTransition($Key, $Before, $After, $Observation, $Projector)
+        $this.QualifyHostRegistryTransition($Key, $Before, $After, $Observation, $Projector)
+
+        # A changed predicate takes precedence over version evidence for the same rule.
+        $this.QualifyGpoRuleTransition($Key, $Before, $After, $Observation)
+        $this.QualifyGpoVersionTransition($Key, $ReferenceIndex, $DifferenceIndex, $Observation, $Projector)
     }
 
     hidden [void] QualifyHostServiceTransition(
@@ -2784,10 +2800,9 @@ function Compare-ADAnalyzerAssessment {
                 $comparer.QualifyDirectoryPasswordExpirationResolution(
                     $key, $old, $new, $observation, $directoryEvidence, $projector
                 )
-                $comparer.QualifyHostServiceTransition($key, $old, $new, $observation, $projector)
-                $comparer.QualifyHostRegistryTransition($key, $old, $new, $observation, $projector)
-                $comparer.QualifyGpoRuleTransition($key, $old, $new, $observation)
-                $comparer.QualifyGpoVersionTransition($key, $maps[0], $maps[1], $observation, $projector)
+                $comparer.QualifyProjectedPolicyTransition(
+                    $key, $old, $new, $observation, $maps[0], $maps[1], $projector
+                )
             }
 
             $sample = $comparer.SelectSample($old, $new)
