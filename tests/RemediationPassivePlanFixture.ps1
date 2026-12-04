@@ -304,35 +304,45 @@ try {
     Write-Output "PASS passive plan numeric controls $numericCount"
 
     $engine = (Get-Process -Id $PID).Path
+    $stdout = Join-Path $root 'continue-stdout.txt'
     $stderr = Join-Path $root 'continue-stderr.txt'
-    $childArguments = @(
-        '-NoLogo'
-        '-NoProfile'
-        '-NonInteractive'
-        '-File'
-        $PSCommandPath
-        '-RepositoryRoot'
-        $RepositoryRoot
-        '-ContinueChild'
-        '-FixtureJournalPath'
-        $journal
-    )
-    $previousPreference = $ErrorActionPreference
+    $arguments = ('-NoLogo -NoProfile -NonInteractive -File "{0}" -RepositoryRoot "{1}" ' +
+        '-ContinueChild -FixtureJournalPath "{2}"') -f $PSCommandPath, $RepositoryRoot, $journal
+    $launch = @{
+        FilePath = $engine
+        ArgumentList = $arguments
+        PassThru = $true
+        RedirectStandardOutput = $stdout
+        RedirectStandardError = $stderr
+    }
+    # Direct file redirection keeps Windows PowerShell from wrapping the child's error.
+    $child = Start-Process @launch
     try {
-        $ErrorActionPreference = 'Continue'
-        $childOutput = @(& $engine @childArguments 2> $stderr)
-        $childExit = $LASTEXITCODE
+        # Windows PowerShell needs the process handle cached before exit to retain ExitCode.
+        $null = $child.Handle
+        if (-not $child.WaitForExit(60000)) {
+            throw 'The passive-plan Continue child timed out.'
+        }
+        $child.WaitForExit()
+        $childExit = $child.ExitCode
     }
     finally {
-        $ErrorActionPreference = $previousPreference
+        if (-not $child.HasExited) {
+            $child.Kill()
+            $child.WaitForExit()
+        }
+        $child.Dispose()
     }
+    $childOutput = [IO.File]::ReadAllLines($stdout)
     $childErrors = [IO.File]::ReadAllText($stderr)
+    $passiveErrorPattern = ($passiveError.Split(' ') | ForEach-Object { [regex]::Escape($_) }) -join '\s+'
     if ($childExit -ne 1 -or $childOutput.Count -ne 1 -or
         $childOutput[0] -cne 'PASSIVE_PLAN_CONTINUE_STARTED' -or
-        $childErrors -cnotmatch [regex]::Escape($passiveError) -or
+        $childErrors -cnotmatch $passiveErrorPattern -or
         [regex]::Matches($childErrors, 'FullyQualifiedErrorId\s*:').Count -ne 1 -or
+        $childErrors -cnotmatch '(?m)^\+ FullyQualifiedErrorId[ \t]*:[ \t]*ArgumentException[ \t]*\r?$' -or
         $childErrors -match 'UNEXPECTED_PASSIVE_PLAN|passive-plan fixture reached journal path resolution' -or
-        ([IO.Directory]::GetFileSystemEntries($root)).Count -ne 2) {
+        ([IO.Directory]::GetFileSystemEntries($root)).Count -ne 3) {
         $failures.Add(
             "Unhandled Continue exited $childExit. Output: $($childOutput -join ' ') Errors: $childErrors"
         )
