@@ -4796,6 +4796,25 @@ function Get-ADAnalyzerRemediationReservation {
     $inspector.Inspect($ObjectGuid)
 }
 
+function Copy-ADAnalyzerReviewedPlanInput {
+    param([AllowNull()][object]$Plan)
+
+    if ($null -eq $Plan -or $Plan -is [string]) {
+        return , $Plan
+    }
+    if (-not ('ADAnalyzer.ReviewedPlanInput' -as [type])) {
+        $compile = @{
+            Path = Join-Path $PSScriptRoot 'ADReviewedPlanInput.cs'
+            ErrorAction = 'Stop'
+        }
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            $compile.ReferencedAssemblies = @('System.Core.dll', 'System.Numerics.dll')
+        }
+        $null = Microsoft.PowerShell.Utility\Add-Type @compile
+    }
+    return , ([ADAnalyzer.ReviewedPlanInput]::Capture($Plan))
+}
+
 class ADAnalyzerRemediationExecutor {
     ADAnalyzerRemediationExecutor() {
     }
@@ -5308,7 +5327,8 @@ class ADAnalyzerRemediationExecutor {
         $reader = [ADAnalyzerOperationDocumentReader]::new()
         $projector = [ADAnalyzerEvidenceProjector]::new()
         $guard = [ADAnalyzerRemediationGuard]::new()
-        $reviewedPlan = $reader.Read($Plan, 'Plan')
+        $reviewedInput = Copy-ADAnalyzerReviewedPlanInput $Plan
+        $reviewedPlan = $reader.Read($reviewedInput, 'Plan')
         $guard.AssertApplyConsentTargets($reviewedPlan)
         $planObject = $projector.Project($reviewedPlan)
         $guard.AssertPlan($planObject)
@@ -5455,7 +5475,14 @@ function Invoke-ADAnalyzerRemediationPlan {
         [Parameter(Mandatory)][string]$JournalPath
 
     )
-    $planObject = Read-ADAnalyzerOperationDocument $Plan 'Plan'
+    # Capture the reviewed data before schema reads, even under ErrorAction Continue.
+    try {
+        $reviewedInput = Copy-ADAnalyzerReviewedPlanInput $Plan
+    }
+    catch {
+        throw
+    }
+    $planObject = Read-ADAnalyzerOperationDocument $reviewedInput 'Plan'
     Assert-ADAnalyzerOperationPlan $planObject
     $JournalPath = Resolve-ADAnalyzerOperationFilePath $JournalPath
     $connection = Get-ADAnalyzerOperationConnection $Server $Credential
