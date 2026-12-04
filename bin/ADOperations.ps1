@@ -825,7 +825,8 @@ class ADAnalyzerAssessmentReport {
         [string]$SourcePath,
         [string]$Path,
         [string]$Format,
-        [string[]]$Items
+        [string[]]$Items,
+        [bool]$CheckFileIdentity
     ) {
         if ([string]::IsNullOrEmpty($SourcePath)) {
             return $false
@@ -838,6 +839,10 @@ class ADAnalyzerAssessmentReport {
         foreach ($item in $Items) {
             $destination = $this.GetReportFileSystemPath($this.GetOutputPath($Path, $Format, $item))
             if ($SourcePath.Equals($destination, $comparison)) {
+                return $true
+            }
+            if ($CheckFileIdentity -and $SourcePath.Equals($destination, [StringComparison]::OrdinalIgnoreCase) -and
+                (Test-ADAnalyzerMacFileAlias -Source $SourcePath -Destination $destination)) {
                 return $true
             }
         }
@@ -1105,8 +1110,13 @@ class ADAnalyzerAssessmentReport {
         }
         if ($Assessment -is [string]) {
             $sourcePath = $this.GetReportFileSystemPath($Assessment)
-            if ($this.HasSavedSourceDestination($sourcePath, $Path, $Format, $formats)) {
-                throw 'A report destination matches the saved assessment source.'
+            try {
+                if ($this.HasSavedSourceDestination($sourcePath, $Path, $Format, $formats, -not $CreateOnly)) {
+                    throw 'A report destination matches the saved assessment source.'
+                }
+            }
+            catch {
+                throw
             }
         }
 
@@ -1330,11 +1340,21 @@ function Export-ADAnalyzerAssessment {
             else {
                 $formats
             }
-            if ($sourcePath -and $report.HasSavedSourceDestination($sourcePath, $Path, $Format, $itemsToCheck)) {
-                throw 'A report destination matches the saved assessment source.'
+            # A metadata error must end the export even in a caller using Continue.
+            try {
+                if ($sourcePath -and $report.HasSavedSourceDestination(
+                        $sourcePath, $Path, $Format, $itemsToCheck, -not $CreateOnly
+                    )) {
+                    throw 'A report destination matches the saved assessment source.'
+                }
+                if ($referencePath -and $report.HasSavedSourceDestination(
+                        $referencePath, $Path, $Format, $itemsToCheck, -not $CreateOnly
+                    )) {
+                    throw 'A report destination matches the saved comparison reference.'
+                }
             }
-            if ($referencePath -and $report.HasSavedSourceDestination($referencePath, $Path, $Format, $itemsToCheck)) {
-                throw 'A report destination matches the saved comparison reference.'
+            catch {
+                throw
             }
             $checkedOutputs = $true
         }
@@ -1440,10 +1460,9 @@ class ADAnalyzerAssessmentComparer {
                     $this.QualifyDirectoryPasswordExpirationResolution(
                         $key, $old, $new, $observation, $directoryEvidence, $projector
                     )
-                    $this.QualifyHostServiceTransition($key, $old, $new, $observation, $projector)
-                    $this.QualifyHostRegistryTransition($key, $old, $new, $observation, $projector)
-                    $this.QualifyGpoRuleTransition($key, $old, $new, $observation)
-                    $this.QualifyGpoVersionTransition($key, $oldMap, $newMap, $observation, $projector)
+                    $this.QualifyProjectedPolicyTransition(
+                        $key, $old, $new, $observation, $oldMap, $newMap, $projector
+                    )
                 }
 
                 $sample = $this.SelectSample($old, $new)
@@ -1922,6 +1941,23 @@ class ADAnalyzerAssessmentComparer {
             $Observation.Change = 'Resolved'
             $Observation.Reason = $null
         }
+    }
+
+    hidden [void] QualifyProjectedPolicyTransition(
+        [string]$Key,
+        [object[]]$Before,
+        [object[]]$After,
+        [hashtable]$Observation,
+        [hashtable]$ReferenceIndex,
+        [hashtable]$DifferenceIndex,
+        [ADAnalyzerEvidenceProjector]$Projector
+    ) {
+        $this.QualifyHostServiceTransition($Key, $Before, $After, $Observation, $Projector)
+        $this.QualifyHostRegistryTransition($Key, $Before, $After, $Observation, $Projector)
+
+        # A changed predicate takes precedence over version evidence for the same rule.
+        $this.QualifyGpoRuleTransition($Key, $Before, $After, $Observation)
+        $this.QualifyGpoVersionTransition($Key, $ReferenceIndex, $DifferenceIndex, $Observation, $Projector)
     }
 
     hidden [void] QualifyHostServiceTransition(
@@ -2764,10 +2800,9 @@ function Compare-ADAnalyzerAssessment {
                 $comparer.QualifyDirectoryPasswordExpirationResolution(
                     $key, $old, $new, $observation, $directoryEvidence, $projector
                 )
-                $comparer.QualifyHostServiceTransition($key, $old, $new, $observation, $projector)
-                $comparer.QualifyHostRegistryTransition($key, $old, $new, $observation, $projector)
-                $comparer.QualifyGpoRuleTransition($key, $old, $new, $observation)
-                $comparer.QualifyGpoVersionTransition($key, $maps[0], $maps[1], $observation, $projector)
+                $comparer.QualifyProjectedPolicyTransition(
+                    $key, $old, $new, $observation, $maps[0], $maps[1], $projector
+                )
             }
 
             $sample = $comparer.SelectSample($old, $new)
@@ -4776,6 +4811,25 @@ function Get-ADAnalyzerRemediationReservation {
     $inspector.Inspect($ObjectGuid)
 }
 
+function Copy-ADAnalyzerReviewedPlanInput {
+    param([AllowNull()][object]$Plan)
+
+    if ($null -eq $Plan -or $Plan -is [string]) {
+        return , $Plan
+    }
+    if (-not ('ADAnalyzer.ReviewedPlanInput' -as [type])) {
+        $compile = @{
+            Path = Join-Path $PSScriptRoot 'ADReviewedPlanInput.cs'
+            ErrorAction = 'Stop'
+        }
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            $compile.ReferencedAssemblies = @('System.Core.dll', 'System.Numerics.dll')
+        }
+        $null = Microsoft.PowerShell.Utility\Add-Type @compile
+    }
+    return , ([ADAnalyzer.ReviewedPlanInput]::Capture($Plan))
+}
+
 class ADAnalyzerRemediationExecutor {
     ADAnalyzerRemediationExecutor() {
     }
@@ -5288,7 +5342,8 @@ class ADAnalyzerRemediationExecutor {
         $reader = [ADAnalyzerOperationDocumentReader]::new()
         $projector = [ADAnalyzerEvidenceProjector]::new()
         $guard = [ADAnalyzerRemediationGuard]::new()
-        $reviewedPlan = $reader.Read($Plan, 'Plan')
+        $reviewedInput = Copy-ADAnalyzerReviewedPlanInput $Plan
+        $reviewedPlan = $reader.Read($reviewedInput, 'Plan')
         $guard.AssertApplyConsentTargets($reviewedPlan)
         $planObject = $projector.Project($reviewedPlan)
         $guard.AssertPlan($planObject)
@@ -5435,7 +5490,14 @@ function Invoke-ADAnalyzerRemediationPlan {
         [Parameter(Mandatory)][string]$JournalPath
 
     )
-    $planObject = Read-ADAnalyzerOperationDocument $Plan 'Plan'
+    # Capture the reviewed data before schema reads, even under ErrorAction Continue.
+    try {
+        $reviewedInput = Copy-ADAnalyzerReviewedPlanInput $Plan
+    }
+    catch {
+        throw
+    }
+    $planObject = Read-ADAnalyzerOperationDocument $reviewedInput 'Plan'
     Assert-ADAnalyzerOperationPlan $planObject
     $JournalPath = Resolve-ADAnalyzerOperationFilePath $JournalPath
     $connection = Get-ADAnalyzerOperationConnection $Server $Credential

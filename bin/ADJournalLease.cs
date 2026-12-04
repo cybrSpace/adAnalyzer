@@ -267,15 +267,32 @@ namespace ADAnalyzer
 
             // A record observed here can disappear or become unreadable before
             // the bounded read. Preserve Indeterminate in that case.
+            Guid attempt;
+            string operation;
+            DateTimeOffset created;
+            if (TryReadValidatedRecord(path, account, out attempt, out operation, out created))
+            {
+                observation["Status"] = "Held";
+                observation["AttemptId"] = attempt;
+                observation["Operation"] = operation;
+                observation["CreatedUtc"] = created;
+                observation["LastConfirmedStep"] = "AccountReserved";
+            }
+            return observation;
+        }
+
+        private static bool TryReadValidatedRecord(string path, Guid account, out Guid attempt,
+            out string operation, out DateTimeOffset created)
+        {
+            attempt = Guid.Empty;
+            operation = null;
+            created = default(DateTimeOffset);
             string record = ReadRecord(path);
             if (record == null)
             {
-                return observation;
+                return false;
             }
-
             string[] lines = record.Split('\n');
-            Guid attempt;
-            DateTimeOffset created;
             if (lines.Length == 7
                 && lines[0] == "Status=Uncertain"
                 && lines[1].StartsWith("AttemptId=", StringComparison.Ordinal)
@@ -290,13 +307,10 @@ namespace ADAnalyzer
                 && lines[5] == "LastConfirmedStep=AccountReserved"
                 && lines[6] == String.Empty)
             {
-                observation["Status"] = "Held";
-                observation["AttemptId"] = attempt;
-                observation["Operation"] = lines[3].Substring("Operation=".Length);
-                observation["CreatedUtc"] = created;
-                observation["LastConfirmedStep"] = "AccountReserved";
+                operation = lines[3].Substring("Operation=".Length);
+                return true;
             }
-            return observation;
+            return false;
         }
 
         private static bool IsFixedInspectionDirectory(string directory)
@@ -428,19 +442,13 @@ namespace ADAnalyzer
         {
             string message = "An earlier remediation attempt for account " + account.ToString("D")
                 + " is active or Uncertain. No directory write was attempted.";
-            string existing = ReadRecord(path);
-            if (existing != null)
+            Guid attempt;
+            string operation;
+            DateTimeOffset created;
+            // Occupancy blocks admission even when the record cannot support an attempt ID.
+            if (TryReadValidatedRecord(path, account, out attempt, out operation, out created))
             {
-                string[] lines = existing.Split('\n');
-                Guid attempt;
-                if (lines.Length == 7 && lines[0] == "Status=Uncertain"
-                    && lines[1].StartsWith("AttemptId=", StringComparison.Ordinal)
-                    && Guid.TryParseExact(lines[1].Substring("AttemptId=".Length), "D", out attempt)
-                    && lines[2] == "Account=" + account.ToString("D")
-                    && lines[5] == "LastConfirmedStep=AccountReserved")
-                {
-                    message += " Attempt " + attempt.ToString("D") + ". Last confirmed step: AccountReserved.";
-                }
+                message += " Attempt " + attempt.ToString("D") + ". Last confirmed step: AccountReserved.";
             }
             return message;
         }

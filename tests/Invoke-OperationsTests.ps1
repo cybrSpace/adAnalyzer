@@ -4003,6 +4003,44 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         }
     }
 
+    Invoke-Test 'Apply admits only passive reviewed plans' {
+        $engine = (Get-Process -Id $PID).Path
+        $arguments = @(
+            '-NoLogo'
+            '-NoProfile'
+            '-NonInteractive'
+            '-File'
+            (Join-Path $PSScriptRoot 'RemediationPassivePlanFixture.ps1')
+            '-RepositoryRoot'
+            $RepositoryRoot
+        )
+        $previousPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $output = @(& $engine @arguments 2>&1)
+            $fixtureExitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $previousPreference
+        }
+        if ($fixtureExitCode -ne 0) {
+            throw ("Passive-plan fixture exited with code {0}.{1}{2}" -f
+                $fixtureExitCode, [Environment]::NewLine, ($output -join [Environment]::NewLine))
+        }
+        $numericCount = 3
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            $numericCount = 12
+        }
+        $expected = @(
+            'PASS passive plan controls 24'
+            "PASS passive plan numeric controls $numericCount"
+            'PASS passive plan rejections 16 and fresh Continue'
+        )
+        foreach ($marker in $expected) {
+            Assert-Equal 1 @($output | Where-Object { $_ -is [string] -and $_ -ceq $marker }).Count
+        }
+    }
+
     $remediationApplyCases = [ordered]@{
         Native = 8
         Construction = 2
