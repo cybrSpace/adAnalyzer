@@ -74,6 +74,32 @@ function New-InspectionRecord([string]$Operation = 'Apply') {
     return "Status=Uncertain`nAttemptId=$($script:Attempt.ToString('D'))`nAccount=$($script:Account.ToString('D'))`nOperation=$Operation`nCreatedUtc=$($script:Created.ToString('o', [Globalization.CultureInfo]::InvariantCulture))`nLastConfirmedStep=AccountReserved`n"
 }
 
+function Get-OccupiedReservationMessage([string]$Path, [bool]$Undo = $false) {
+    Assert-Inspection ([IO.File]::Exists($Path)) 'The fixture did not provision an occupied reservation.'
+    $before = Get-InspectionSnapshot $temporary
+    $type = 'ADAnalyzer.AccountEffectReservation' -as [type]
+    $owner = $null
+    $failure = $null
+    try {
+        $owner = $type::Acquire($script:AuthorityDirectory, $script:Account, $Undo)
+    }
+    catch {
+        $failure = $_.Exception
+    }
+    Assert-Inspection ($null -eq $owner -and $null -ne $failure) 'An occupied reservation admitted an owner.'
+    while ($null -ne $failure -and $failure -isnot [InvalidOperationException]) {
+        $failure = $failure.InnerException
+    }
+    Assert-Inspection (
+        $null -ne $failure -and
+        ($failure.InnerException -is [IO.IOException] -or $failure.InnerException -is [UnauthorizedAccessException])
+    ) 'The occupied reservation lost its original storage exception.'
+    Assert-Inspection (
+        (Get-InspectionSnapshot $temporary) -ceq $before
+    ) 'Conflict reporting changed the occupied reservation or local file inventory.'
+    return $failure.Message
+}
+
 function Read-Inspection([guid]$Identity = $script:Account) {
     $direct = @($script:First.Inspect($Identity))
     $captured = @()
@@ -157,6 +183,8 @@ try {
     $script:AuthorityDirectory = Join-Path $temporary 'authority [literal]'
     $null = [IO.Directory]::CreateDirectory($script:AuthorityDirectory)
     $path = Join-Path $script:AuthorityDirectory ($script:Account.ToString('N') + '.hold')
+    $busy = 'An earlier remediation attempt for account ' + $script:Account.ToString('D') +
+        ' is active or Uncertain. No directory write was attempted.'
 
     Test-Inspection 'a missing local record is an observation without artifacts' {
         $before = Get-InspectionSnapshot $temporary
@@ -172,6 +200,9 @@ try {
             Assert-Inspection ($held.Status -ceq 'Held' -and $held.AttemptId -is [guid] -and $held.AttemptId -eq $script:Attempt) 'Held lost typed attempt evidence.'
             Assert-Inspection ($held.Operation -ceq $operation -and $held.CreatedUtc -is [datetimeoffset] -and $held.CreatedUtc -eq $script:Created -and $held.CreatedUtc.Offset -eq [timespan]::Zero) 'Held lost its operation or UTC time.'
             Assert-Inspection ($held.LastConfirmedStep -ceq 'AccountReserved') 'Held invented a later confirmed step.'
+            $expected = $busy + ' Attempt ' + $script:Attempt.ToString('D') + '. Last confirmed step: AccountReserved.'
+            $message = Get-OccupiedReservationMessage $path ($operation -eq 'Undo')
+            Assert-Inspection ($message -ceq $expected) 'A valid occupied record lost its validated attempt diagnostic.'
             foreach ($form in 'D', 'N', 'B') {
                 $alias = Get-ADAnalyzerRemediationReservation -ObjectGuid $script:Account.ToString($form).ToUpperInvariant()
                 Assert-Inspection ($alias.Status -ceq 'Held' -and $alias.AttemptId -eq $script:Attempt) 'A GUID representation selected another record.'
@@ -195,12 +226,21 @@ try {
             [pscustomobject]@{ Bytes = $script:Utf8.GetBytes($valid + 'Password=' + $script:Secret) }
             [pscustomobject]@{ Bytes = $script:Utf8.GetBytes($valid.TrimEnd([char]10)) }
         )
-        foreach ($record in $invalid) {
+        $diagnosticMismatches = [Collections.Generic.List[int]]::new()
+        for ($index = 0; $index -lt $invalid.Count; $index++) {
+            $record = $invalid[$index]
             [IO.File]::WriteAllBytes($path, $record.Bytes)
             $before = Get-InspectionSnapshot $temporary
             Assert-Inspection ((Read-Inspection).Status -ceq 'Indeterminate') 'An invalid record was treated as absent or trusted.'
+            if ((Get-OccupiedReservationMessage $path) -cne $busy) {
+                $diagnosticMismatches.Add($index + 1)
+            }
             Assert-Inspection ((Get-InspectionSnapshot $temporary) -ceq $before) 'Inspection modified malformed evidence.'
         }
+        Assert-Inspection ($diagnosticMismatches.Count -eq 0) (
+            'Malformed occupied records did not retain the exact generic busy diagnostic in cases ' +
+            ($diagnosticMismatches -join ', ') + '.'
+        )
     }
 
     Test-Inspection 'nonregular occupancy and active file sharing preserve evidence' {
