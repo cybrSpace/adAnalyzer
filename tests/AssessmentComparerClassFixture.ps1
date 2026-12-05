@@ -904,28 +904,85 @@ function Invoke-DirectComparisonFixtures {
 }
 
 if ($Case -eq 'NativeStrictContinue') {
-    $pair = New-ComparisonPair
-    $pair.Reference.Checks[0].Status = 'Fail'
-    $missingStatus = New-ComparisonFinding 'FIXTURE.CHECK' 'fixture subject' 'Pass' $null
-    $missingStatus.PSObject.Properties.Remove('Status')
-    $pair.Difference.Checks += @($missingStatus, $missingStatus)
-
     Set-StrictMode -Version Latest
     $ErrorActionPreference = 'Continue'
-    $captured = @()
-    $rows = @(Compare-ADAnalyzerAssessment @pair -ErrorAction Continue -ErrorVariable +captured 2>&1)
-    Assert-Fixture (
-        $rows.Count -eq 5 -and
-        $rows[4].ComparisonType -ceq 'ADAnalyzerAssessmentComparison' -and
-        $captured.Count -eq 4
-    ) 'Uncaught Continue must preserve the native comparison output and four status diagnostics.'
-    foreach ($entry in (@($rows[0..3]) + $captured)) {
+    $verdictFailures = [Collections.Generic.List[string]]::new()
+    foreach ($direction in 'resolution', 'discovery') {
+        $pair = New-ComparisonPair
+        $missingStatus = New-ComparisonFinding 'FIXTURE.CHECK' 'fixture subject' 'Pass' $null
+        $missingStatus.PSObject.Properties.Remove('Status')
+        if ($direction -eq 'resolution') {
+            $pair.Reference.Checks[0].Status = 'Fail'
+            $pair.Difference.Checks += @($missingStatus, $missingStatus)
+        }
+        else {
+            $pair.Difference.Checks[0].Status = 'Fail'
+            $pair.Reference.Checks += @($missingStatus, $missingStatus)
+        }
+
+        $pair.Reference.Checks += @(
+            New-ComparisonFinding 'FIXTURE.CONTROL.NEW' 'new control' 'Pass' $null
+            New-ComparisonFinding 'FIXTURE.CONTROL.RESOLVED' 'resolved control' 'Invalid' $null
+            New-ComparisonFinding 'FIXTURE.CONTROL.UNCHANGED' 'unchanged control' 'Pass' $null
+        )
+        $pair.Difference.Checks += @(
+            New-ComparisonFinding 'FIXTURE.CONTROL.NEW' 'new control' 'Fail' $null
+            New-ComparisonFinding 'FIXTURE.CONTROL.RESOLVED' 'resolved control' 'NotApplicable' $null
+            New-ComparisonFinding 'FIXTURE.CONTROL.UNCHANGED' 'unchanged control' 'Pass' $null
+        )
+
+        $captured = @()
+        $rows = @(Compare-ADAnalyzerAssessment @pair -ErrorAction Continue -ErrorVariable +captured 2>&1)
         Assert-Fixture (
-            $entry -is [Management.Automation.ErrorRecord] -and
-            $entry.FullyQualifiedErrorId -ceq 'PropertyNotFound,Microsoft.PowerShell.Commands.WhereObjectCommand' -and
-            $entry.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::InvalidArgument
-        ) 'Strict comparison changed a redirected or captured native status diagnostic.'
+            $rows.Count -eq 5 -and
+            $rows[4].ComparisonType -ceq 'ADAnalyzerAssessmentComparison' -and
+            $captured.Count -eq 4
+        ) ('Uncaught Continue must preserve the result and four native status diagnostics for ' + $direction + '.')
+        foreach ($entry in (@($rows[0..3]) + $captured)) {
+            Assert-Fixture (
+                $entry -is [Management.Automation.ErrorRecord] -and
+                $entry.FullyQualifiedErrorId -ceq 'PropertyNotFound,Microsoft.PowerShell.Commands.WhereObjectCommand' -and
+                $entry.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::InvalidArgument
+            ) ('Strict comparison changed a redirected or captured native status diagnostic for ' + $direction + '.')
+        }
+
+        $comparison = $rows[4]
+        Assert-Fixture (
+            $comparison.Changes.Count -eq 4 -and
+            ($comparison.Changes.RuleId -join ',') -ceq
+                'FIXTURE.CHECK,FIXTURE.CONTROL.NEW,FIXTURE.CONTROL.RESOLVED,FIXTURE.CONTROL.UNCHANGED' -and
+            ($comparison.Changes[1..3].Change -join ',') -ceq 'New,Resolved,Unchanged'
+        ) ('A strict status diagnostic changed an unaffected comparison cohort for ' + $direction + '.')
+
+        $summary = $comparison.Summary
+        $affectedChange = $comparison.Changes[0].Change
+        if ($affectedChange -cne 'Changed' -or
+            $summary.New -ne 1 -or $summary.Resolved -ne 1 -or
+            $summary.Changed -ne 1 -or $summary.Unchanged -ne 1) {
+            $verdictFailures.Add(
+                "$direction reported $affectedChange. Expected Changed and summary counts 1/1/1/1. " +
+                "Observed New/Resolved/Changed/Unchanged: $($summary.New)/$($summary.Resolved)/$($summary.Changed)/$($summary.Unchanged)."
+            )
+        }
+        else {
+            $reportInput = @{
+                SchemaVersion = 1
+                Checks = @()
+                Comparison = $comparison
+            }
+            $html = [ADAnalyzerAssessmentReport]::new().Render($reportInput, 'Html')
+            $reportedSummary = '<dt>New</dt><dd>1</dd><dt>Resolved</dt><dd>1</dd>' +
+                '<dt>Changed</dt><dd>1</dd><dt>Unchanged</dt><dd>1</dd>'
+            Assert-Fixture (
+                $html.Contains($reportedSummary) -and
+                $html.Contains('<td>FIXTURE.CHECK</td><td>fixture subject</td><td>Changed</td>')
+            ) ('The rendered comparison made a different claim for ' + $direction + '.')
+        }
     }
+
+    Assert-Fixture (
+        $verdictFailures.Count -eq 0
+    ) ('Native status diagnostics and complete cohorts passed. ' + ($verdictFailures -join ' '))
     Write-Output 'PASS assessment comparer uncaught native status diagnostics'
     return
 }

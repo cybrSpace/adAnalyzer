@@ -1666,8 +1666,9 @@ class ADAnalyzerAssessmentComparer {
         $adequateStatuses = $this.AdequateStatuses()
         $oldFail = @($Before | Where-Object Status -in $failureStatuses).Count -gt 0
         $newFail = @($After | Where-Object Status -in $failureStatuses).Count -gt 0
-        $oldGood = @($Before | Where-Object Status -notin $adequateStatuses).Count -eq 0
-        $newGood = @($After | Where-Object Status -notin $adequateStatuses).Count -eq 0
+        # Only rows with observed adequate statuses count as evidence for a transition.
+        $oldGood = @($Before | Where-Object Status -in $adequateStatuses).Count -eq $Before.Count
+        $newGood = @($After | Where-Object Status -in $adequateStatuses).Count -eq $After.Count
         return $this.ClassifyStatus($Changed, $oldFail, $newFail, $oldGood, $newGood)
     }
 
@@ -2801,8 +2802,8 @@ function Compare-ADAnalyzerAssessment {
                 # Inspect Status in command scope to retain native StrictMode error redirection.
                 $oldFail = @($old | Where-Object Status -in $failureStatuses).Count -gt 0
                 $newFail = @($new | Where-Object Status -in $failureStatuses).Count -gt 0
-                $oldGood = @($old | Where-Object Status -notin $adequateStatuses).Count -eq 0
-                $newGood = @($new | Where-Object Status -notin $adequateStatuses).Count -eq 0
+                $oldGood = @($old | Where-Object Status -in $adequateStatuses).Count -eq $old.Count
+                $newGood = @($new | Where-Object Status -in $adequateStatuses).Count -eq $new.Count
                 $observation.Change = $comparer.ClassifyStatus(($oldJson -cne $newJson), $oldFail, $newFail, $oldGood, $newGood)
                 $comparer.QualifyPasswordExpirationTransition($key, $old, $new, $observation, $projector)
                 $comparer.QualifyDirectoryPasswordExpirationResolution(
