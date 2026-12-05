@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Native', 'Construction', 'Standalone', 'Direct', 'Isolation')]
+    [ValidateSet('Native', 'Construction', 'Standalone', 'Direct', 'Isolation', 'NativeStrictContinue')]
     [string]$Case,
     [Parameter(Mandatory)][string]$RepositoryRoot
 )
@@ -73,6 +73,81 @@ function New-ComparisonPair {
         Reference = $reference
         Difference = $difference
     }
+}
+
+function New-MixedStatusComparisonPair {
+    $pair = New-ComparisonPair
+    $missingStatus = New-ComparisonFinding 'FIXTURE.04-MISSING-STATUS' 'subject' 'Pass' $null
+    $missingStatus.PSObject.Properties.Remove('Status')
+    $pair.Reference.Checks = @(
+        New-ComparisonFinding 'FIXTURE.07-STABLE' 'subject' 'Pass' $null
+        New-ComparisonFinding 'FIXTURE.05-PRIOR-MIXED' 'subject' 'Pass' $null
+        New-ComparisonFinding 'FIXTURE.05-PRIOR-MIXED' 'subject' 'Unknown' $null
+        New-ComparisonFinding 'FIXTURE.01-NEW' 'subject' 'Pass' $null
+        New-ComparisonFinding 'FIXTURE.01-NEW' 'subject' 'NotApplicable' $null
+        New-ComparisonFinding 'FIXTURE.09-STABLE' 'subject' 'Pass' $null
+        New-ComparisonFinding 'FIXTURE.02-RESOLVED' 'subject' 'Invalid' $null
+        New-ComparisonFinding 'FIXTURE.02-RESOLVED' 'subject' 'Unknown' $null
+        New-ComparisonFinding 'FIXTURE.04-MISSING-STATUS' 'subject' 'Fail' $null
+        New-ComparisonFinding 'FIXTURE.06-UNOBSERVED' 'subject' 'Fail' $null
+        New-ComparisonFinding 'FIXTURE.03-MIXED' 'subject' 'Fail' $null
+        New-ComparisonFinding 'FIXTURE.10-STABLE' 'subject' 'NotApplicable' $null
+        New-ComparisonFinding 'FIXTURE.08-RESOLVED' 'subject' 'Fail' $null
+    )
+    $pair.Difference.Checks = @(
+        New-ComparisonFinding 'FIXTURE.10-STABLE' 'subject' 'NotApplicable' $null
+        New-ComparisonFinding 'FIXTURE.02-RESOLVED' 'subject' 'Pass' $null
+        New-ComparisonFinding 'FIXTURE.02-RESOLVED' 'subject' 'NotApplicable' $null
+        New-ComparisonFinding 'FIXTURE.04-MISSING-STATUS' 'subject' 'Pass' $null
+        $missingStatus
+        New-ComparisonFinding 'FIXTURE.03-MIXED' 'subject' 'Pass' $null
+        New-ComparisonFinding 'FIXTURE.03-MIXED' 'subject' 'Unreadable' $null
+        New-ComparisonFinding 'FIXTURE.08-RESOLVED' 'subject' 'Pass' $null
+        New-ComparisonFinding 'FIXTURE.07-STABLE' 'subject' 'Pass' $null
+        New-ComparisonFinding 'FIXTURE.05-PRIOR-MIXED' 'subject' 'Fail' $null
+        New-ComparisonFinding 'FIXTURE.09-STABLE' 'subject' 'Pass' $null
+        New-ComparisonFinding 'FIXTURE.01-NEW' 'subject' 'Pass' $null
+        New-ComparisonFinding 'FIXTURE.01-NEW' 'subject' 'Invalid' $null
+    )
+    return $pair
+}
+
+function Assert-MixedStatusComparison([object]$Result) {
+    $expected = [ordered]@{
+        'FIXTURE.01-NEW' = 'New'
+        'FIXTURE.02-RESOLVED' = 'Resolved'
+        'FIXTURE.03-MIXED' = 'Changed'
+        'FIXTURE.04-MISSING-STATUS' = 'Changed'
+        'FIXTURE.05-PRIOR-MIXED' = 'Changed'
+        'FIXTURE.06-UNOBSERVED' = 'Changed'
+        'FIXTURE.07-STABLE' = 'Unchanged'
+        'FIXTURE.08-RESOLVED' = 'Resolved'
+        'FIXTURE.09-STABLE' = 'Unchanged'
+        'FIXTURE.10-STABLE' = 'Unchanged'
+    }
+    $summary = [ordered]@{
+        New = 1
+        Resolved = 2
+        Changed = 4
+        Unchanged = 3
+    }
+    Assert-Fixture (
+        $Result.ComparisonType -ceq 'ADAnalyzerAssessmentComparison' -and
+        $Result.Changes -is [object[]] -and
+        ($Result.Changes.RuleId -join ',') -ceq ($expected.Keys -join ',') -and
+        ($Result.Changes.Change -join ',') -ceq ($expected.Values -join ',')
+    ) 'Mixed status comparison changed the result type, ordered keys, or classifications.'
+    $summaryNames = @($Result.Summary.PSObject.Properties | ForEach-Object Name)
+    Assert-Fixture (($summaryNames -join ',') -ceq ($summary.Keys -join ',')) 'Mixed comparison summary changed its fields or order.'
+    foreach ($name in $summary.Keys) {
+        $count = $Result.Summary.$name
+        Assert-Fixture ($count -is [int] -and $count -eq $summary[$name]) ('Incorrect typed comparison count for ' + $name + '.')
+    }
+    Assert-Fixture (
+        $null -eq $Result.Changes[3].Difference[1].PSObject.Properties['Status'] -and
+        $Result.Changes[5].Reason -ceq 'NotObservedInDifference' -and
+        $Result.Changes[5].Difference.Count -eq 0
+    ) 'The comparison lost the missing status field or the unobserved-row coverage reason.'
 }
 
 function Assert-Fixture([bool]$Condition, [string]$Message) {
@@ -659,6 +734,11 @@ function Invoke-DirectComparisonFixtures {
         ) 'The direct route changed missing-observation semantics or duplicate row order.'
     }
 
+    Test-Fixture 'mixed statuses preserve independent drift decisions and summary counts' {
+        $pair = New-MixedStatusComparisonPair
+        Assert-MixedStatusComparison ($comparer.Compare($pair.Reference, $pair.Difference))
+    }
+
     Test-Fixture 'StrictMode retains empty records, multisets and ordered sequences' {
         Set-StrictMode -Version Latest
         $pair = New-ComparisonPair
@@ -823,6 +903,33 @@ function Invoke-DirectComparisonFixtures {
     }
 }
 
+if ($Case -eq 'NativeStrictContinue') {
+    $pair = New-ComparisonPair
+    $pair.Reference.Checks[0].Status = 'Fail'
+    $missingStatus = New-ComparisonFinding 'FIXTURE.CHECK' 'fixture subject' 'Pass' $null
+    $missingStatus.PSObject.Properties.Remove('Status')
+    $pair.Difference.Checks += @($missingStatus, $missingStatus)
+
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Continue'
+    $captured = @()
+    $rows = @(Compare-ADAnalyzerAssessment @pair -ErrorAction Continue -ErrorVariable +captured 2>&1)
+    Assert-Fixture (
+        $rows.Count -eq 5 -and
+        $rows[4].ComparisonType -ceq 'ADAnalyzerAssessmentComparison' -and
+        $captured.Count -eq 4
+    ) 'Uncaught Continue must preserve the native comparison output and four status diagnostics.'
+    foreach ($entry in (@($rows[0..3]) + $captured)) {
+        Assert-Fixture (
+            $entry -is [Management.Automation.ErrorRecord] -and
+            $entry.FullyQualifiedErrorId -ceq 'PropertyNotFound,Microsoft.PowerShell.Commands.WhereObjectCommand' -and
+            $entry.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::InvalidArgument
+        ) 'Strict comparison changed a redirected or captured native status diagnostic.'
+    }
+    Write-Output 'PASS assessment comparer uncaught native status diagnostics'
+    return
+}
+
 $fixtureDirectory = $null
 if ($Case -ne 'Construction') {
     $fixtureDirectory = Join-Path ([IO.Path]::GetTempPath()) ('comparer-fixture-' + [guid]::NewGuid().ToString('N'))
@@ -849,6 +956,31 @@ try {
                     }
                 }
             }
+            Test-Fixture 'mixed statuses preserve independent drift decisions and summary counts' {
+                $pair = New-MixedStatusComparisonPair
+                Assert-MixedStatusComparison (Compare-ADAnalyzerAssessment @pair)
+            }
+
+            Test-Fixture 'strict uncaught Continue keeps native status errors on the redirected stream' {
+                $engine = (Get-Process -Id $PID).Path
+                $arguments = @(
+                    '-NoLogo'
+                    '-NoProfile'
+                    '-NonInteractive'
+                    '-File'
+                    $PSCommandPath
+                    '-Case'
+                    'NativeStrictContinue'
+                    '-RepositoryRoot'
+                    $RepositoryRoot
+                )
+                $child = @(& $engine @arguments 2>&1)
+                Assert-Fixture (
+                    $LASTEXITCODE -eq 0 -and $child.Count -eq 1 -and
+                    $child[0] -ceq 'PASS assessment comparer uncaught native status diagnostics'
+                ) ('The strict native child did not reach its expected result and diagnostics. ' + ($child -join ' '))
+            }
+
             foreach ($scenario in 'NormalizerBinding', 'LazyGetters') {
                 Test-Fixture $scenario {
                     Assert-FixtureNativeComparison $scenario 'Stop'
@@ -887,6 +1019,35 @@ try {
                     $actual.ComparisonType -ceq 'ADAnalyzerAssessmentComparison' -and
                     $actual.Summary.Unchanged -eq 1
                 ) 'The standalone operations file requires the full loader for an ordinary comparison.'
+            }
+
+            Test-Fixture 'saved mixed statuses preserve decisions, report summary and source bytes' {
+                $pair = New-MixedStatusComparisonPair
+                $reference = Join-Path $fixtureDirectory 'mixed [reference].json'
+                $difference = Join-Path $fixtureDirectory 'mixed [difference].json'
+                $encoding = [Text.UTF8Encoding]::new($true)
+                [IO.File]::WriteAllText($reference, (ConvertTo-Json -InputObject $pair.Reference -Depth 12), $encoding)
+                [IO.File]::WriteAllText($difference, (ConvertTo-Json -InputObject $pair.Difference -Depth 12), $encoding)
+                $referenceBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($reference))
+                $differenceBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($difference))
+
+                $native = Compare-ADAnalyzerAssessment -Reference $reference -Difference $difference
+                $direct = [ADAnalyzerAssessmentComparer]::new().Compare($reference, $difference)
+                Assert-MixedStatusComparison $native
+                Assert-MixedStatusComparison $direct
+                Assert-Fixture (
+                    [Convert]::ToBase64String([IO.File]::ReadAllBytes($reference)) -ceq $referenceBytes -and
+                    [Convert]::ToBase64String([IO.File]::ReadAllBytes($difference)) -ceq $differenceBytes
+                ) 'The standalone comparison changed its saved inputs.'
+
+                $pair.Difference | Add-Member -NotePropertyName Comparison -NotePropertyValue $native
+                $html = [ADAnalyzerAssessmentReport]::new().Render($pair.Difference, 'Html')
+                $summary = '<dt>New</dt><dd>1</dd><dt>Resolved</dt><dd>2</dd>' +
+                    '<dt>Changed</dt><dd>4</dd><dt>Unchanged</dt><dd>3</dd>'
+                Assert-Fixture (
+                    $html.Contains($summary) -and
+                    $html.Contains('NotObservedInDifference Check coverage and collect fresh evidence for this rule and target.')
+                ) 'The standalone report changed the comparison summary or coverage explanation.'
             }
 
             Test-Fixture 'standalone operations qualify saved named host registry requirements' {

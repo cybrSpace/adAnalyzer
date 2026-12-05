@@ -3719,10 +3719,10 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
 
 
     $assessmentComparerCases = [ordered]@{
-        Native = 22
+        Native = 24
         Construction = 2
-        Standalone = 2
-        Direct = 7
+        Standalone = 3
+        Direct = 8
         Isolation = 2
     }
     foreach ($case in $assessmentComparerCases.Keys) {

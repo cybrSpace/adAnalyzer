@@ -1442,11 +1442,7 @@ class ADAnalyzerAssessmentComparer {
                     $newComparable = $this.GetComparableChecks($key, $new, $projector)
                     $oldJson = ConvertTo-Json -InputObject ($this.NormalizeValue($oldComparable, '')) -Depth 100 -Compress
                     $newJson = ConvertTo-Json -InputObject ($this.NormalizeValue($newComparable, '')) -Depth 100 -Compress
-                    $oldFail = @($old | Where-Object Status -in 'Fail', 'Invalid').Count -gt 0
-                    $newFail = @($new | Where-Object Status -in 'Fail', 'Invalid').Count -gt 0
-                    $oldGood = @($old | Where-Object Status -notin 'Pass', 'NotApplicable').Count -eq 0
-                    $newGood = @($new | Where-Object Status -notin 'Pass', 'NotApplicable').Count -eq 0
-                    $observation.Change = $this.ClassifyStatus(($oldJson -cne $newJson), $oldFail, $newFail, $oldGood, $newGood)
+                    $observation.Change = $this.ClassifyMatchedChecks($old, $new, ($oldJson -cne $newJson))
                     $this.QualifyPasswordExpirationTransition($key, $old, $new, $observation, $projector)
                     $this.QualifyDirectoryPasswordExpirationResolution(
                         $key, $old, $new, $observation, $directoryEvidence, $projector
@@ -1655,6 +1651,24 @@ class ADAnalyzerAssessmentComparer {
             Change = 'Unchanged'
             Reason = $null
         }
+    }
+
+    hidden [string[]] FailureStatuses() {
+        return @('Fail', 'Invalid')
+    }
+
+    hidden [string[]] AdequateStatuses() {
+        return @('Pass', 'NotApplicable')
+    }
+
+    hidden [string] ClassifyMatchedChecks([object[]]$Before, [object[]]$After, [bool]$Changed) {
+        $failureStatuses = $this.FailureStatuses()
+        $adequateStatuses = $this.AdequateStatuses()
+        $oldFail = @($Before | Where-Object Status -in $failureStatuses).Count -gt 0
+        $newFail = @($After | Where-Object Status -in $failureStatuses).Count -gt 0
+        $oldGood = @($Before | Where-Object Status -notin $adequateStatuses).Count -eq 0
+        $newGood = @($After | Where-Object Status -notin $adequateStatuses).Count -eq 0
+        return $this.ClassifyStatus($Changed, $oldFail, $newFail, $oldGood, $newGood)
     }
 
     hidden [string] ClassifyStatus([bool]$Changed, [bool]$OldFail, [bool]$NewFail, [bool]$OldGood, [bool]$NewGood) {
@@ -2764,6 +2778,8 @@ function Compare-ADAnalyzerAssessment {
         ReferenceDomainSid = $referenceSid
         DifferenceDomainSid = $differenceSid
     }
+    $failureStatuses = $comparer.FailureStatuses()
+    $adequateStatuses = $comparer.AdequateStatuses()
     $changes = @(
         foreach ($key in @(@($maps[0].Keys) + @($maps[1].Keys) | Sort-Object -Unique)) {
             $old = @(
@@ -2782,10 +2798,11 @@ function Compare-ADAnalyzerAssessment {
                 $newComparable = $comparer.GetComparableChecks($key, $new, $projector)
                 $oldJson = ConvertTo-Json -InputObject (ConvertTo-ADAnalyzerComparableValue $oldComparable) -Depth 100 -Compress
                 $newJson = ConvertTo-Json -InputObject (ConvertTo-ADAnalyzerComparableValue $newComparable) -Depth 100 -Compress
-                $oldFail = @($old | Where-Object Status -in 'Fail', 'Invalid').Count -gt 0
-                $newFail = @($new | Where-Object Status -in 'Fail', 'Invalid').Count -gt 0
-                $oldGood = @($old | Where-Object Status -notin 'Pass', 'NotApplicable').Count -eq 0
-                $newGood = @($new | Where-Object Status -notin 'Pass', 'NotApplicable').Count -eq 0
+                # Inspect Status in command scope to retain native StrictMode error redirection.
+                $oldFail = @($old | Where-Object Status -in $failureStatuses).Count -gt 0
+                $newFail = @($new | Where-Object Status -in $failureStatuses).Count -gt 0
+                $oldGood = @($old | Where-Object Status -notin $adequateStatuses).Count -eq 0
+                $newGood = @($new | Where-Object Status -notin $adequateStatuses).Count -eq 0
                 $observation.Change = $comparer.ClassifyStatus(($oldJson -cne $newJson), $oldFail, $newFail, $oldGood, $newGood)
                 $comparer.QualifyPasswordExpirationTransition($key, $old, $new, $observation, $projector)
                 $comparer.QualifyDirectoryPasswordExpirationResolution(
@@ -2807,13 +2824,9 @@ function Compare-ADAnalyzerAssessment {
     $referenceRunId = $projector.ProjectIdentityMetadata($referenceRunId)
     $differenceRunId = $projector.ProjectIdentityMetadata($differenceRunId)
     $timestamp = $comparer.CreateTimestamp()
-    $counts = @{
-        New = @($changes | Where-Object Change -eq 'New').Count
-        Resolved = @($changes | Where-Object Change -eq 'Resolved').Count
-        Changed = @($changes | Where-Object Change -eq 'Changed').Count
-        Unchanged = @($changes | Where-Object Change -eq 'Unchanged').Count
-    }
-    return $comparer.BuildResult($referenceRunId, $differenceRunId, $timestamp, $changes, $counts)
+    return $comparer.BuildResult(
+        $referenceRunId, $differenceRunId, $timestamp, $changes, $comparer.CountChanges($changes)
+    )
 }
 
 function ConvertTo-ADAnalyzerOperationGuid {
