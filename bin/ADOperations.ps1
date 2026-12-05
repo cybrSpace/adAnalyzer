@@ -630,18 +630,14 @@ class ADAnalyzerOperationDocumentReader {
 
     [object] Read([object]$InputObject, [string]$Kind) {
         $ErrorActionPreference = 'Stop'
+        $admission = New-ADAnalyzerDocumentAdmission
         if ($InputObject -is [string]) {
             if (-not (Test-Path -LiteralPath $InputObject -PathType Leaf)) {
                 throw "$Kind file does not exist"
             }
 
-            $jsonParameters = @{
-                ErrorAction = 'Stop'
-            }
             $runtime = Get-Variable -Name PSVersionTable -ValueOnly -ErrorAction Stop
-            if ($runtime.PSVersion.Major -ge 7) {
-                $jsonParameters.NoEnumerate = $true
-            }
+            $jsonParameters = $admission.GetJsonParserParameters($runtime.PSVersion.Major)
             $readParameters = Get-ADAnalyzerJsonReadParameters $InputObject
             $PSDefaultParameterValues = Get-ADAnalyzerJsonReadDefaults
             $InputObject = Microsoft.PowerShell.Management\Get-Content @readParameters |
@@ -652,22 +648,22 @@ class ADAnalyzerOperationDocumentReader {
         $document = @{
             Value = $InputObject
         }
-        if (-not $this.PrepareRecord($document)) {
+        if (-not $admission.PrepareRecord($document)) {
             throw "$Kind must be a structured object or JSON file"
         }
         $version = Get-ADAnalyzerOperationValue $document.Value @('SchemaVersion')
-        if ($null -ne $version -and -not $this.IsSupportedVersion([string]$version)) {
+        if ($null -ne $version -and -not $admission.IsSupportedVersion([string]$version)) {
             throw "Unsupported $Kind SchemaVersion"
         }
         return $document.Value
     }
 
     hidden [bool] PrepareRecord([hashtable]$Document) {
-        return Test-ADAnalyzerDocumentRecord $Document
+        return (New-ADAnalyzerDocumentAdmission).PrepareRecord($Document)
     }
 
     hidden [bool] IsSupportedVersion([string]$Version) {
-        return Test-ADAnalyzerDocumentSchemaVersion $Version
+        return (New-ADAnalyzerDocumentAdmission).IsSupportedVersion($Version)
     }
 }
 
@@ -677,33 +673,28 @@ function Read-ADAnalyzerOperationDocument {
         [string]$Kind = 'Assessment'
 
     )
+    $admission = New-ADAnalyzerDocumentAdmission
     if ($InputObject -is [string]) {
         if (-not (Test-Path -LiteralPath $InputObject -PathType Leaf)) {
             throw "$Kind file does not exist"
         }
-        $jsonParameters = @{
-            ErrorAction = 'Stop'
-        }
-        if ($PSVersionTable.PSVersion.Major -ge 7) {
-            # Windows PowerShell already passes a decoded array as one object.
-            $jsonParameters.NoEnumerate = $true
-        }
+
+        $jsonParameters = $admission.GetJsonParserParameters($PSVersionTable.PSVersion.Major)
         $readParameters = Get-ADAnalyzerJsonReadParameters $InputObject
         $PSDefaultParameterValues = Get-ADAnalyzerJsonReadDefaults
         $InputObject = Microsoft.PowerShell.Management\Get-Content @readParameters |
             ConvertTo-ADAnalyzerJsonText |
             ConvertFrom-Json @jsonParameters
     }
-    $reader = [ADAnalyzerOperationDocumentReader]::new()
     $document = @{
         Value = $InputObject
     }
-    if (-not $reader.PrepareRecord($document)) {
+    if (-not $admission.PrepareRecord($document)) {
         throw "$Kind must be a structured object or JSON file"
     }
     $InputObject = $document.Value
     $version = Get-ADAnalyzerOperationValue $InputObject @('SchemaVersion')
-    if ($null -ne $version -and -not $reader.IsSupportedVersion([string]$version)) {
+    if ($null -ne $version -and -not $admission.IsSupportedVersion([string]$version)) {
         throw "Unsupported $Kind SchemaVersion"
     }
     return $InputObject
