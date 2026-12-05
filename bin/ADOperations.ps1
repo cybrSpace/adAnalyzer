@@ -3003,56 +3003,101 @@ class ADAnalyzerRemediationGuard {
 
     [void] AssertPlan([object]$Plan) {
         $ErrorActionPreference = 'Stop'
-        if (-not $this.IsReviewPlanType($Plan.PlanType) -or -not (ConvertTo-ADAnalyzerOperationGuid $Plan.PlanId)) {
-            throw 'Only an explicit ADAnalyzer remediation plan may be executed'
+        $issue = $this.PlanHeaderIssue($Plan)
+        if ($issue) {
+            throw $issue
         }
-        if ($Plan.Remediation.AllowDisable -isnot [bool] -or -not $Plan.Remediation.AllowDisable) {
-            throw 'The plan does not enable account disabling'
-        }
+
         foreach ($name in $this.PlanBooleanNames()) {
-            if ($Plan.Remediation.$name -isnot [bool]) {
-                throw "Invalid plan boolean setting: $name"
+            $issue = $this.PlanBooleanIssue($Plan, $name)
+            if ($issue) {
+                throw $issue
             }
         }
-        $limit = 0
-        if (-not [int]::TryParse([string]$Plan.Remediation.MaximumActions,
-                [ref]$limit) -or
-            -not $this.IsActionLimitInRange($limit) -or
-            @($Plan.Actions).Count -gt $limit) {
-            throw 'Invalid remediation action limit'
+
+        $issue = $this.PlanLimitIssue($Plan)
+        if ($issue) {
+            throw $issue
         }
-        $approved = @(foreach ($value in @($Plan.Remediation.ApprovedObjectGuids)) {
-                ConvertTo-ADAnalyzerOperationGuid $value
-            })
+
+        $approved = $this.ReadPlanApprovedObjectGuids($Plan)
         $seen = @{}
         $seenActionIds = @{}
         foreach ($action in @($Plan.Actions)) {
             if ($null -eq $action) {
                 continue
             }
-            $guid = ConvertTo-ADAnalyzerOperationGuid $action.ObjectGuid
-            $actionId = $null
-            if (-not $this.IsSupportedAction($action.Action) -or
-                -not $guid -or
-                $guid -notin $approved -or
-                $action.Preconditions.ObjectGuid -ne $guid -or
-                -not ($actionId = ConvertTo-ADAnalyzerOperationGuid $action.ActionId)) {
-                throw 'Plan includes an unsupported, unapproved, or unbound action'
-            }
-            if (($this.IsUserInactivityRule($action.RuleId) -and -not $this.ClassMatches($action.ObjectClass, 'User')) -or
-                ($this.IsComputerInactivityRule($action.RuleId) -and -not $this.ClassMatches($action.ObjectClass, 'Computer')) -or
-                -not $this.IsSupportedInactivityRule($action.RuleId)) {
-                throw 'Plan rule and object class do not match'
-            }
-            $days = 0L
-            if (-not [long]::TryParse([string]$action.InactivityDays, [ref]$days) -or -not $this.IsInactivityThresholdValid($days)) {
-                throw 'Plan action is missing its reviewed inactivity threshold'
-            }
-            $duplicate = $this.RegisterActionIdentity($seen, $seenActionIds, $guid, $actionId)
-            if ($duplicate) {
-                throw $duplicate
+
+            $issue = $this.PlanActionIssue($action, $approved, $seen, $seenActionIds)
+            if ($issue) {
+                throw $issue
             }
         }
+    }
+
+    hidden [string] PlanHeaderIssue([object]$Plan) {
+        if (-not $this.IsReviewPlanType($Plan.PlanType) -or
+            -not (ConvertTo-ADAnalyzerOperationGuid $Plan.PlanId)) {
+            return 'Only an explicit ADAnalyzer remediation plan may be executed'
+        }
+        if ($Plan.Remediation.AllowDisable -isnot [bool] -or -not $Plan.Remediation.AllowDisable) {
+            return 'The plan does not enable account disabling'
+        }
+        return ''
+    }
+
+    hidden [string] PlanBooleanIssue([object]$Plan, [string]$Name) {
+        if ($Plan.Remediation.$Name -isnot [bool]) {
+            return "Invalid plan boolean setting: $Name"
+        }
+        return ''
+    }
+
+    hidden [string] PlanLimitIssue([object]$Plan) {
+        $limit = 0
+        if (-not [int]::TryParse([string]$Plan.Remediation.MaximumActions, [ref]$limit) -or
+            -not $this.IsActionLimitInRange($limit) -or
+            @($Plan.Actions).Count -gt $limit) {
+            return 'Invalid remediation action limit'
+        }
+        return ''
+    }
+
+    hidden [object[]] ReadPlanApprovedObjectGuids([object]$Plan) {
+        return @(foreach ($value in @($Plan.Remediation.ApprovedObjectGuids)) {
+                ConvertTo-ADAnalyzerOperationGuid $value
+            })
+    }
+
+    hidden [string] PlanActionIssue(
+        [object]$Action,
+        [object[]]$Approved,
+        [hashtable]$SeenObjects,
+        [hashtable]$SeenActionIds
+    ) {
+        $guid = ConvertTo-ADAnalyzerOperationGuid $Action.ObjectGuid
+        $actionId = $null
+        if (-not $this.IsSupportedAction($Action.Action) -or
+            -not $guid -or
+            $guid -notin $Approved -or
+            $Action.Preconditions.ObjectGuid -ne $guid -or
+            -not ($actionId = ConvertTo-ADAnalyzerOperationGuid $Action.ActionId)) {
+            return 'Plan includes an unsupported, unapproved, or unbound action'
+        }
+
+        if (($this.IsUserInactivityRule($Action.RuleId) -and -not $this.ClassMatches($Action.ObjectClass, 'User')) -or
+            ($this.IsComputerInactivityRule($Action.RuleId) -and -not $this.ClassMatches($Action.ObjectClass, 'Computer')) -or
+            -not $this.IsSupportedInactivityRule($Action.RuleId)) {
+            return 'Plan rule and object class do not match'
+        }
+
+        $days = 0L
+        if (-not [long]::TryParse([string]$Action.InactivityDays, [ref]$days) -or
+            -not $this.IsInactivityThresholdValid($days)) {
+            return 'Plan action is missing its reviewed inactivity threshold'
+        }
+
+        return $this.RegisterActionIdentity($SeenObjects, $SeenActionIds, $guid, $actionId)
     }
 
     [void] AssertPrivilege([object]$Object, [object]$Action, [object]$Plan, [string]$Server) {
@@ -4679,54 +4724,36 @@ function Save-ADAnalyzerOperationJournal {
 function Assert-ADAnalyzerOperationPlan {
     param($Plan)
 
+    # Native throws stay in their original scopes for PowerShell error-stream consumers.
     $guard = [ADAnalyzerRemediationGuard]::new()
-    if (-not $guard.IsReviewPlanType($Plan.PlanType) -or -not (ConvertTo-ADAnalyzerOperationGuid $Plan.PlanId)) {
-        throw 'Only an explicit ADAnalyzer remediation plan may be executed'
+    $issue = $guard.PlanHeaderIssue($Plan)
+    if ($issue) {
+        throw $issue
     }
-    if ($Plan.Remediation.AllowDisable -isnot [bool] -or -not $Plan.Remediation.AllowDisable) {
-        throw 'The plan does not enable account disabling'
-    }
+
     foreach ($name in $guard.PlanBooleanNames()) {
-        if ($Plan.Remediation.$name -isnot [bool]) {
-            throw "Invalid plan boolean setting: $name"
+        $issue = $guard.PlanBooleanIssue($Plan, $name)
+        if ($issue) {
+            throw $issue
         }
     }
-    $limit = 0
-    if (-not [int]::TryParse([string]$Plan.Remediation.MaximumActions,
-            [ref]$limit) -or
-        -not $guard.IsActionLimitInRange($limit) -or
-        @($Plan.Actions).Count -gt $limit) {
-        throw 'Invalid remediation action limit'
+
+    $issue = $guard.PlanLimitIssue($Plan)
+    if ($issue) {
+        throw $issue
     }
-    $approved = @(foreach ($value in @($Plan.Remediation.ApprovedObjectGuids)) {
-            ConvertTo-ADAnalyzerOperationGuid $value
-        })
+
+    $approved = $guard.ReadPlanApprovedObjectGuids($Plan)
     $seen = @{}
     $seenActionIds = @{}
     foreach ($action in @($Plan.Actions)) {
         if ($null -eq $action) {
             continue
         }
-        $guid = ConvertTo-ADAnalyzerOperationGuid $action.ObjectGuid
-        if (-not $guard.IsSupportedAction($action.Action) -or
-            -not $guid -or
-            $guid -notin $approved -or
-            $action.Preconditions.ObjectGuid -ne $guid -or
-            -not ($actionId = ConvertTo-ADAnalyzerOperationGuid $action.ActionId)) {
-            throw 'Plan includes an unsupported, unapproved, or unbound action'
-        }
-        if (($guard.IsUserInactivityRule($action.RuleId) -and -not $guard.ClassMatches($action.ObjectClass, 'User')) -or
-            ($guard.IsComputerInactivityRule($action.RuleId) -and -not $guard.ClassMatches($action.ObjectClass, 'Computer')) -or
-            -not $guard.IsSupportedInactivityRule($action.RuleId)) {
-            throw 'Plan rule and object class do not match'
-        }
-        $days = 0L
-        if (-not [long]::TryParse([string]$action.InactivityDays, [ref]$days) -or -not $guard.IsInactivityThresholdValid($days)) {
-            throw 'Plan action is missing its reviewed inactivity threshold'
-        }
-        $duplicate = $guard.RegisterActionIdentity($seen, $seenActionIds, $guid, $actionId)
-        if ($duplicate) {
-            throw $duplicate
+
+        $issue = $guard.PlanActionIssue($action, $approved, $seen, $seenActionIds)
+        if ($issue) {
+            throw $issue
         }
     }
 }
