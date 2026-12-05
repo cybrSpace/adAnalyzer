@@ -9,37 +9,39 @@ if (-not ('ADAnalyzer.ConfigurationState' -as [type])) {
 
 function ConvertTo-ADAnalyzerHashtable {
     param([AllowNull()]$InputObject)
-    if ($null -eq $InputObject) {
-        return $null
+
+    # Keep recursive reads and pipeline emission in command scope for native error capture.
+    $definition = [ADAnalyzerProfileDefinition]::new()
+    $conversion = $definition.BeginConversion($InputObject)
+    if ($conversion.Kind -eq 'Scalar') {
+        return $conversion.Output
     }
-    # Pipeline commands can wrap scalars in PSObject. Test their actual scalar
-    # and collection contracts before PSCustomObject to avoid turning strings
-    # into a dictionary containing their Length property.
-    if ($InputObject -is [string]) {
-        return [string]$InputObject
-    }
-    if ($InputObject -is [ValueType]) {
-        return $InputObject
-    }
-    if ($InputObject -is [Collections.IDictionary]) {
-        $result = @{}
+    if ($conversion.Kind -eq 'Dictionary') {
         foreach ($key in ([Collections.IDictionary].GetProperty('Keys')).GetValue($InputObject, $null)) {
-            $result[[string]$key] = ConvertTo-ADAnalyzerHashtable $InputObject[$key]
+            # Convert before coercing the key so a failed read skips the field under Continue.
+            $definition.SetConvertedField(
+                $conversion,
+                (ConvertTo-ADAnalyzerHashtable $InputObject[$key]),
+                [string]$key
+            )
         }
-        return $result
+        return $conversion.Output
     }
-    if ($InputObject -is [array] -or $InputObject -is [Collections.IList]) {
+    if ($conversion.Kind -eq 'Sequence') {
         $items = @(foreach ($item in $InputObject) {
                 ConvertTo-ADAnalyzerHashtable $item
             })
         return , $items
     }
-    if ($InputObject -is [pscustomobject]) {
-        $result = @{}
+    if ($conversion.Kind -eq 'Properties') {
         foreach ($property in $InputObject.PSObject.Properties) {
-            $result[$property.Name] = ConvertTo-ADAnalyzerHashtable $property.Value
+            $definition.SetConvertedField(
+                $conversion,
+                (ConvertTo-ADAnalyzerHashtable $property.Value),
+                $property.Name
+            )
         }
-        return $result
+        return $conversion.Output
     }
     return $InputObject
 }
@@ -48,6 +50,52 @@ function ConvertTo-ADAnalyzerHashtable {
 # PowerShell runspace cannot rebind its default and merge operations.
 class ADAnalyzerProfileDefinition {
     ADAnalyzerProfileDefinition() {
+    }
+
+    hidden [hashtable] BeginConversion([object]$Value) {
+        # Pipeline wrappers can present scalars as objects with properties.
+        if ($null -eq $Value) {
+            return @{
+                Kind = 'Scalar'
+                Output = $null
+            }
+        }
+        if ($Value -is [string]) {
+            return @{
+                Kind = 'Scalar'
+                Output = [string]$Value
+            }
+        }
+        if ($Value -is [ValueType]) {
+            return @{
+                Kind = 'Scalar'
+                Output = $Value
+            }
+        }
+        if ($Value -is [Collections.IDictionary]) {
+            return @{
+                Kind = 'Dictionary'
+                Output = @{}
+            }
+        }
+        if ($Value -is [array] -or $Value -is [Collections.IList]) {
+            return @{
+                Kind = 'Sequence'
+            }
+        }
+        if ($Value -is [pscustomobject]) {
+            return @{
+                Kind = 'Properties'
+                Output = @{}
+            }
+        }
+        return @{
+            Kind = 'Opaque'
+        }
+    }
+
+    hidden [void] SetConvertedField([hashtable]$Conversion, [object]$Value, [string]$Name) {
+        $Conversion.Output[$Name] = $Value
     }
 
     [hashtable] CreateSnapshot() {
