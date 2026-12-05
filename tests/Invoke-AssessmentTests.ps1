@@ -3879,6 +3879,10 @@ foreach ($case in @(
         if ($case -eq 'NativeValues') {
             Assert-True (($output -join ' ') -like '*PASS native hash scenarios 256*') 'Fresh process did not execute every native hash scenario.'
         }
+        if ($case -eq 'ProfileOnly') {
+            Assert-True ($output -ccontains 'PASS profile native recursive captures 2') 'Cold profile test did not execute both native error preferences.'
+            Assert-True ($output -ccontains 'PASS profile uncaught native indexer continuation') 'Cold profile test did not execute the uncaught indexer failure.'
+        }
     }
 }
 

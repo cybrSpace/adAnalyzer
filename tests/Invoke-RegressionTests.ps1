@@ -764,6 +764,28 @@ if($counts.Help -ne 1 -or $counts.Directory -ne 0){throw 'Help did not remain lo
             Assert-True ($failures.Count -eq 0) ($failures -join [Environment]::NewLine)
         }
     }
+    Invoke-Test 'early saved comparison references preserve native admission' {
+        $engine = (Get-Process -Id $PID).Path
+        $arguments = @(
+            '-NoLogo'
+            '-NoProfile'
+            '-NonInteractive'
+            '-File'
+            (Join-Path $PSScriptRoot 'EarlySavedReferenceFixture.ps1')
+            '-RepositoryRoot'
+            $RepositoryRoot
+        )
+        $output = @(& $engine @arguments)
+        if ($LASTEXITCODE -ne 0) {
+            throw ('Early saved reference fixture failed: ' + ($output -join [Environment]::NewLine))
+        }
+
+        Assert-Equal 1 $output.Count
+        Assert-True (
+            $output[0] -ceq 'PASS early saved reference 14'
+        ) 'Expected the cold saved-reference process to execute all 14 scenarios.'
+    }
+
     Invoke-Test 'credential is forwarded by reference and collectors remain opt-in' {
         $credential = [pscredential]::new('fixture', (ConvertTo-SecureString 'fixture-only' -AsPlainText -Force))
         $null = Start-ADAnalyzer -Credential $credential -IncludeAcl -IncludeHostChecks -SkipGpo

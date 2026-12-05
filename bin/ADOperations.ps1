@@ -630,18 +630,14 @@ class ADAnalyzerOperationDocumentReader {
 
     [object] Read([object]$InputObject, [string]$Kind) {
         $ErrorActionPreference = 'Stop'
+        $admission = New-ADAnalyzerDocumentAdmission
         if ($InputObject -is [string]) {
             if (-not (Test-Path -LiteralPath $InputObject -PathType Leaf)) {
                 throw "$Kind file does not exist"
             }
 
-            $jsonParameters = @{
-                ErrorAction = 'Stop'
-            }
             $runtime = Get-Variable -Name PSVersionTable -ValueOnly -ErrorAction Stop
-            if ($runtime.PSVersion.Major -ge 7) {
-                $jsonParameters.NoEnumerate = $true
-            }
+            $jsonParameters = $admission.GetJsonParserParameters($runtime.PSVersion.Major)
             $readParameters = Get-ADAnalyzerJsonReadParameters $InputObject
             $PSDefaultParameterValues = Get-ADAnalyzerJsonReadDefaults
             $InputObject = Microsoft.PowerShell.Management\Get-Content @readParameters |
@@ -652,22 +648,22 @@ class ADAnalyzerOperationDocumentReader {
         $document = @{
             Value = $InputObject
         }
-        if (-not $this.PrepareRecord($document)) {
+        if (-not $admission.PrepareRecord($document)) {
             throw "$Kind must be a structured object or JSON file"
         }
         $version = Get-ADAnalyzerOperationValue $document.Value @('SchemaVersion')
-        if ($null -ne $version -and -not $this.IsSupportedVersion([string]$version)) {
+        if ($null -ne $version -and -not $admission.IsSupportedVersion([string]$version)) {
             throw "Unsupported $Kind SchemaVersion"
         }
         return $document.Value
     }
 
     hidden [bool] PrepareRecord([hashtable]$Document) {
-        return Test-ADAnalyzerDocumentRecord $Document
+        return (New-ADAnalyzerDocumentAdmission).PrepareRecord($Document)
     }
 
     hidden [bool] IsSupportedVersion([string]$Version) {
-        return Test-ADAnalyzerDocumentSchemaVersion $Version
+        return (New-ADAnalyzerDocumentAdmission).IsSupportedVersion($Version)
     }
 }
 
@@ -677,33 +673,28 @@ function Read-ADAnalyzerOperationDocument {
         [string]$Kind = 'Assessment'
 
     )
+    $admission = New-ADAnalyzerDocumentAdmission
     if ($InputObject -is [string]) {
         if (-not (Test-Path -LiteralPath $InputObject -PathType Leaf)) {
             throw "$Kind file does not exist"
         }
-        $jsonParameters = @{
-            ErrorAction = 'Stop'
-        }
-        if ($PSVersionTable.PSVersion.Major -ge 7) {
-            # Windows PowerShell already passes a decoded array as one object.
-            $jsonParameters.NoEnumerate = $true
-        }
+
+        $jsonParameters = $admission.GetJsonParserParameters($PSVersionTable.PSVersion.Major)
         $readParameters = Get-ADAnalyzerJsonReadParameters $InputObject
         $PSDefaultParameterValues = Get-ADAnalyzerJsonReadDefaults
         $InputObject = Microsoft.PowerShell.Management\Get-Content @readParameters |
             ConvertTo-ADAnalyzerJsonText |
             ConvertFrom-Json @jsonParameters
     }
-    $reader = [ADAnalyzerOperationDocumentReader]::new()
     $document = @{
         Value = $InputObject
     }
-    if (-not $reader.PrepareRecord($document)) {
+    if (-not $admission.PrepareRecord($document)) {
         throw "$Kind must be a structured object or JSON file"
     }
     $InputObject = $document.Value
     $version = Get-ADAnalyzerOperationValue $InputObject @('SchemaVersion')
-    if ($null -ne $version -and -not $reader.IsSupportedVersion([string]$version)) {
+    if ($null -ne $version -and -not $admission.IsSupportedVersion([string]$version)) {
         throw "Unsupported $Kind SchemaVersion"
     }
     return $InputObject
@@ -1451,11 +1442,7 @@ class ADAnalyzerAssessmentComparer {
                     $newComparable = $this.GetComparableChecks($key, $new, $projector)
                     $oldJson = ConvertTo-Json -InputObject ($this.NormalizeValue($oldComparable, '')) -Depth 100 -Compress
                     $newJson = ConvertTo-Json -InputObject ($this.NormalizeValue($newComparable, '')) -Depth 100 -Compress
-                    $oldFail = @($old | Where-Object Status -in 'Fail', 'Invalid').Count -gt 0
-                    $newFail = @($new | Where-Object Status -in 'Fail', 'Invalid').Count -gt 0
-                    $oldGood = @($old | Where-Object Status -notin 'Pass', 'NotApplicable').Count -eq 0
-                    $newGood = @($new | Where-Object Status -notin 'Pass', 'NotApplicable').Count -eq 0
-                    $observation.Change = $this.ClassifyStatus(($oldJson -cne $newJson), $oldFail, $newFail, $oldGood, $newGood)
+                    $observation.Change = $this.ClassifyMatchedChecks($old, $new, ($oldJson -cne $newJson))
                     $this.QualifyPasswordExpirationTransition($key, $old, $new, $observation, $projector)
                     $this.QualifyDirectoryPasswordExpirationResolution(
                         $key, $old, $new, $observation, $directoryEvidence, $projector
@@ -1664,6 +1651,25 @@ class ADAnalyzerAssessmentComparer {
             Change = 'Unchanged'
             Reason = $null
         }
+    }
+
+    hidden [string[]] FailureStatuses() {
+        return @('Fail', 'Invalid')
+    }
+
+    hidden [string[]] AdequateStatuses() {
+        return @('Pass', 'NotApplicable')
+    }
+
+    hidden [string] ClassifyMatchedChecks([object[]]$Before, [object[]]$After, [bool]$Changed) {
+        $failureStatuses = $this.FailureStatuses()
+        $adequateStatuses = $this.AdequateStatuses()
+        $oldFail = @($Before | Where-Object Status -in $failureStatuses).Count -gt 0
+        $newFail = @($After | Where-Object Status -in $failureStatuses).Count -gt 0
+        # Only rows with observed adequate statuses count as evidence for a transition.
+        $oldGood = @($Before | Where-Object Status -in $adequateStatuses).Count -eq $Before.Count
+        $newGood = @($After | Where-Object Status -in $adequateStatuses).Count -eq $After.Count
+        return $this.ClassifyStatus($Changed, $oldFail, $newFail, $oldGood, $newGood)
     }
 
     hidden [string] ClassifyStatus([bool]$Changed, [bool]$OldFail, [bool]$NewFail, [bool]$OldGood, [bool]$NewGood) {
@@ -2773,6 +2779,8 @@ function Compare-ADAnalyzerAssessment {
         ReferenceDomainSid = $referenceSid
         DifferenceDomainSid = $differenceSid
     }
+    $failureStatuses = $comparer.FailureStatuses()
+    $adequateStatuses = $comparer.AdequateStatuses()
     $changes = @(
         foreach ($key in @(@($maps[0].Keys) + @($maps[1].Keys) | Sort-Object -Unique)) {
             $old = @(
@@ -2791,10 +2799,11 @@ function Compare-ADAnalyzerAssessment {
                 $newComparable = $comparer.GetComparableChecks($key, $new, $projector)
                 $oldJson = ConvertTo-Json -InputObject (ConvertTo-ADAnalyzerComparableValue $oldComparable) -Depth 100 -Compress
                 $newJson = ConvertTo-Json -InputObject (ConvertTo-ADAnalyzerComparableValue $newComparable) -Depth 100 -Compress
-                $oldFail = @($old | Where-Object Status -in 'Fail', 'Invalid').Count -gt 0
-                $newFail = @($new | Where-Object Status -in 'Fail', 'Invalid').Count -gt 0
-                $oldGood = @($old | Where-Object Status -notin 'Pass', 'NotApplicable').Count -eq 0
-                $newGood = @($new | Where-Object Status -notin 'Pass', 'NotApplicable').Count -eq 0
+                # Inspect Status in command scope to retain native StrictMode error redirection.
+                $oldFail = @($old | Where-Object Status -in $failureStatuses).Count -gt 0
+                $newFail = @($new | Where-Object Status -in $failureStatuses).Count -gt 0
+                $oldGood = @($old | Where-Object Status -in $adequateStatuses).Count -eq $old.Count
+                $newGood = @($new | Where-Object Status -in $adequateStatuses).Count -eq $new.Count
                 $observation.Change = $comparer.ClassifyStatus(($oldJson -cne $newJson), $oldFail, $newFail, $oldGood, $newGood)
                 $comparer.QualifyPasswordExpirationTransition($key, $old, $new, $observation, $projector)
                 $comparer.QualifyDirectoryPasswordExpirationResolution(
@@ -2816,13 +2825,9 @@ function Compare-ADAnalyzerAssessment {
     $referenceRunId = $projector.ProjectIdentityMetadata($referenceRunId)
     $differenceRunId = $projector.ProjectIdentityMetadata($differenceRunId)
     $timestamp = $comparer.CreateTimestamp()
-    $counts = @{
-        New = @($changes | Where-Object Change -eq 'New').Count
-        Resolved = @($changes | Where-Object Change -eq 'Resolved').Count
-        Changed = @($changes | Where-Object Change -eq 'Changed').Count
-        Unchanged = @($changes | Where-Object Change -eq 'Unchanged').Count
-    }
-    return $comparer.BuildResult($referenceRunId, $differenceRunId, $timestamp, $changes, $counts)
+    return $comparer.BuildResult(
+        $referenceRunId, $differenceRunId, $timestamp, $changes, $comparer.CountChanges($changes)
+    )
 }
 
 function ConvertTo-ADAnalyzerOperationGuid {
@@ -3012,56 +3017,101 @@ class ADAnalyzerRemediationGuard {
 
     [void] AssertPlan([object]$Plan) {
         $ErrorActionPreference = 'Stop'
-        if (-not $this.IsReviewPlanType($Plan.PlanType) -or -not (ConvertTo-ADAnalyzerOperationGuid $Plan.PlanId)) {
-            throw 'Only an explicit ADAnalyzer remediation plan may be executed'
+        $issue = $this.PlanHeaderIssue($Plan)
+        if ($issue) {
+            throw $issue
         }
-        if ($Plan.Remediation.AllowDisable -isnot [bool] -or -not $Plan.Remediation.AllowDisable) {
-            throw 'The plan does not enable account disabling'
-        }
+
         foreach ($name in $this.PlanBooleanNames()) {
-            if ($Plan.Remediation.$name -isnot [bool]) {
-                throw "Invalid plan boolean setting: $name"
+            $issue = $this.PlanBooleanIssue($Plan, $name)
+            if ($issue) {
+                throw $issue
             }
         }
-        $limit = 0
-        if (-not [int]::TryParse([string]$Plan.Remediation.MaximumActions,
-                [ref]$limit) -or
-            -not $this.IsActionLimitInRange($limit) -or
-            @($Plan.Actions).Count -gt $limit) {
-            throw 'Invalid remediation action limit'
+
+        $issue = $this.PlanLimitIssue($Plan)
+        if ($issue) {
+            throw $issue
         }
-        $approved = @(foreach ($value in @($Plan.Remediation.ApprovedObjectGuids)) {
-                ConvertTo-ADAnalyzerOperationGuid $value
-            })
+
+        $approved = $this.ReadPlanApprovedObjectGuids($Plan)
         $seen = @{}
         $seenActionIds = @{}
         foreach ($action in @($Plan.Actions)) {
             if ($null -eq $action) {
                 continue
             }
-            $guid = ConvertTo-ADAnalyzerOperationGuid $action.ObjectGuid
-            $actionId = $null
-            if (-not $this.IsSupportedAction($action.Action) -or
-                -not $guid -or
-                $guid -notin $approved -or
-                $action.Preconditions.ObjectGuid -ne $guid -or
-                -not ($actionId = ConvertTo-ADAnalyzerOperationGuid $action.ActionId)) {
-                throw 'Plan includes an unsupported, unapproved, or unbound action'
-            }
-            if (($this.IsUserInactivityRule($action.RuleId) -and -not $this.ClassMatches($action.ObjectClass, 'User')) -or
-                ($this.IsComputerInactivityRule($action.RuleId) -and -not $this.ClassMatches($action.ObjectClass, 'Computer')) -or
-                -not $this.IsSupportedInactivityRule($action.RuleId)) {
-                throw 'Plan rule and object class do not match'
-            }
-            $days = 0L
-            if (-not [long]::TryParse([string]$action.InactivityDays, [ref]$days) -or -not $this.IsInactivityThresholdValid($days)) {
-                throw 'Plan action is missing its reviewed inactivity threshold'
-            }
-            $duplicate = $this.RegisterActionIdentity($seen, $seenActionIds, $guid, $actionId)
-            if ($duplicate) {
-                throw $duplicate
+
+            $issue = $this.PlanActionIssue($action, $approved, $seen, $seenActionIds)
+            if ($issue) {
+                throw $issue
             }
         }
+    }
+
+    hidden [string] PlanHeaderIssue([object]$Plan) {
+        if (-not $this.IsReviewPlanType($Plan.PlanType) -or
+            -not (ConvertTo-ADAnalyzerOperationGuid $Plan.PlanId)) {
+            return 'Only an explicit ADAnalyzer remediation plan may be executed'
+        }
+        if ($Plan.Remediation.AllowDisable -isnot [bool] -or -not $Plan.Remediation.AllowDisable) {
+            return 'The plan does not enable account disabling'
+        }
+        return ''
+    }
+
+    hidden [string] PlanBooleanIssue([object]$Plan, [string]$Name) {
+        if ($Plan.Remediation.$Name -isnot [bool]) {
+            return "Invalid plan boolean setting: $Name"
+        }
+        return ''
+    }
+
+    hidden [string] PlanLimitIssue([object]$Plan) {
+        $limit = 0
+        if (-not [int]::TryParse([string]$Plan.Remediation.MaximumActions, [ref]$limit) -or
+            -not $this.IsActionLimitInRange($limit) -or
+            @($Plan.Actions).Count -gt $limit) {
+            return 'Invalid remediation action limit'
+        }
+        return ''
+    }
+
+    hidden [object[]] ReadPlanApprovedObjectGuids([object]$Plan) {
+        return @(foreach ($value in @($Plan.Remediation.ApprovedObjectGuids)) {
+                ConvertTo-ADAnalyzerOperationGuid $value
+            })
+    }
+
+    hidden [string] PlanActionIssue(
+        [object]$Action,
+        [object[]]$Approved,
+        [hashtable]$SeenObjects,
+        [hashtable]$SeenActionIds
+    ) {
+        $guid = ConvertTo-ADAnalyzerOperationGuid $Action.ObjectGuid
+        $actionId = $null
+        if (-not $this.IsSupportedAction($Action.Action) -or
+            -not $guid -or
+            $guid -notin $Approved -or
+            $Action.Preconditions.ObjectGuid -ne $guid -or
+            -not ($actionId = ConvertTo-ADAnalyzerOperationGuid $Action.ActionId)) {
+            return 'Plan includes an unsupported, unapproved, or unbound action'
+        }
+
+        if (($this.IsUserInactivityRule($Action.RuleId) -and -not $this.ClassMatches($Action.ObjectClass, 'User')) -or
+            ($this.IsComputerInactivityRule($Action.RuleId) -and -not $this.ClassMatches($Action.ObjectClass, 'Computer')) -or
+            -not $this.IsSupportedInactivityRule($Action.RuleId)) {
+            return 'Plan rule and object class do not match'
+        }
+
+        $days = 0L
+        if (-not [long]::TryParse([string]$Action.InactivityDays, [ref]$days) -or
+            -not $this.IsInactivityThresholdValid($days)) {
+            return 'Plan action is missing its reviewed inactivity threshold'
+        }
+
+        return $this.RegisterActionIdentity($SeenObjects, $SeenActionIds, $guid, $actionId)
     }
 
     [void] AssertPrivilege([object]$Object, [object]$Action, [object]$Plan, [string]$Server) {
@@ -4688,54 +4738,36 @@ function Save-ADAnalyzerOperationJournal {
 function Assert-ADAnalyzerOperationPlan {
     param($Plan)
 
+    # Native throws stay in their original scopes for PowerShell error-stream consumers.
     $guard = [ADAnalyzerRemediationGuard]::new()
-    if (-not $guard.IsReviewPlanType($Plan.PlanType) -or -not (ConvertTo-ADAnalyzerOperationGuid $Plan.PlanId)) {
-        throw 'Only an explicit ADAnalyzer remediation plan may be executed'
+    $issue = $guard.PlanHeaderIssue($Plan)
+    if ($issue) {
+        throw $issue
     }
-    if ($Plan.Remediation.AllowDisable -isnot [bool] -or -not $Plan.Remediation.AllowDisable) {
-        throw 'The plan does not enable account disabling'
-    }
+
     foreach ($name in $guard.PlanBooleanNames()) {
-        if ($Plan.Remediation.$name -isnot [bool]) {
-            throw "Invalid plan boolean setting: $name"
+        $issue = $guard.PlanBooleanIssue($Plan, $name)
+        if ($issue) {
+            throw $issue
         }
     }
-    $limit = 0
-    if (-not [int]::TryParse([string]$Plan.Remediation.MaximumActions,
-            [ref]$limit) -or
-        -not $guard.IsActionLimitInRange($limit) -or
-        @($Plan.Actions).Count -gt $limit) {
-        throw 'Invalid remediation action limit'
+
+    $issue = $guard.PlanLimitIssue($Plan)
+    if ($issue) {
+        throw $issue
     }
-    $approved = @(foreach ($value in @($Plan.Remediation.ApprovedObjectGuids)) {
-            ConvertTo-ADAnalyzerOperationGuid $value
-        })
+
+    $approved = $guard.ReadPlanApprovedObjectGuids($Plan)
     $seen = @{}
     $seenActionIds = @{}
     foreach ($action in @($Plan.Actions)) {
         if ($null -eq $action) {
             continue
         }
-        $guid = ConvertTo-ADAnalyzerOperationGuid $action.ObjectGuid
-        if (-not $guard.IsSupportedAction($action.Action) -or
-            -not $guid -or
-            $guid -notin $approved -or
-            $action.Preconditions.ObjectGuid -ne $guid -or
-            -not ($actionId = ConvertTo-ADAnalyzerOperationGuid $action.ActionId)) {
-            throw 'Plan includes an unsupported, unapproved, or unbound action'
-        }
-        if (($guard.IsUserInactivityRule($action.RuleId) -and -not $guard.ClassMatches($action.ObjectClass, 'User')) -or
-            ($guard.IsComputerInactivityRule($action.RuleId) -and -not $guard.ClassMatches($action.ObjectClass, 'Computer')) -or
-            -not $guard.IsSupportedInactivityRule($action.RuleId)) {
-            throw 'Plan rule and object class do not match'
-        }
-        $days = 0L
-        if (-not [long]::TryParse([string]$action.InactivityDays, [ref]$days) -or -not $guard.IsInactivityThresholdValid($days)) {
-            throw 'Plan action is missing its reviewed inactivity threshold'
-        }
-        $duplicate = $guard.RegisterActionIdentity($seen, $seenActionIds, $guid, $actionId)
-        if ($duplicate) {
-            throw $duplicate
+
+        $issue = $guard.PlanActionIssue($action, $approved, $seen, $seenActionIds)
+        if ($issue) {
+            throw $issue
         }
     }
 }

@@ -743,6 +743,196 @@ switch ($Case) {
 
     'ProfileOnly' {
         Assert-Profile (-not ('ADAnalyzerAssessmentEngine' -as [type])) 'Profile-only route loaded an unrelated engine.'
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections;
+
+public sealed class ADAnalyzerProfileFixtureFaultingSequence : IEnumerable
+{
+    public IEnumerator GetEnumerator()
+    {
+        return Values().GetEnumerator();
+    }
+
+    private IEnumerable Values()
+    {
+        yield return "fixture first";
+        throw new InvalidOperationException("Synthetic profile enumeration failure.");
+    }
+}
+
+public sealed class ADAnalyzerProfileFixtureFaultingDictionary : Hashtable
+{
+    private readonly System.Collections.Generic.List<string> readOrder =
+        new System.Collections.Generic.List<string>();
+
+    public override ICollection Keys
+    {
+        get { return new[] { "First", "Fault", "Last" }; }
+    }
+
+    public override object this[object key]
+    {
+        get
+        {
+            string name = (string)key;
+            readOrder.Add(name);
+            if (name == "Fault")
+            {
+                throw new InvalidOperationException("Synthetic profile indexer failure.");
+            }
+            return name + " fixture";
+        }
+        set { throw new InvalidOperationException("Unexpected profile fixture mutation."); }
+    }
+
+    public string[] GetReadOrder()
+    {
+        return readOrder.ToArray();
+    }
+}
+'@
+
+        function Invoke-ProfileRecursiveCaptureControl {
+            param([AllowNull()]$Value)
+
+            # Keep the accepted recursive write/return scopes as this runtime's diagnostic control.
+            if ($Value -is [Collections.IDictionary]) {
+                $result = @{}
+                foreach ($key in ([Collections.IDictionary].GetProperty('Keys')).GetValue($Value, $null)) {
+                    $result[[string]$key] = Invoke-ProfileRecursiveCaptureControl $Value[$key]
+                }
+                return $result
+            }
+            return $Value
+        }
+
+        function Invoke-ProfileNativeCaptureRoute {
+            [CmdletBinding()]
+            param([switch]$Control)
+
+            $leaf = [ADAnalyzerProfileFixtureFaultingSequence]::new()
+            if ($Control) {
+                Invoke-ProfileRecursiveCaptureControl @{ Value = @{ Value = $leaf } }
+            }
+            else {
+                ConvertTo-ADAnalyzerHashtable @{ Value = @{ Value = $leaf } }
+            }
+        }
+
+        $captureCases = 0
+        foreach ($preference in 'Continue', 'Stop') {
+            $observations = @(
+                foreach ($control in $true, $false) {
+                    $captured = @()
+                    $caught = $null
+                    $output = [Collections.Generic.List[object]]::new()
+                    $Error.Clear()
+                    try {
+                        Invoke-ProfileNativeCaptureRoute -Control:$control -ErrorAction $preference -ErrorVariable +captured *>&1 |
+                            ForEach-Object { $output.Add($_) }
+                    }
+                    catch {
+                        $caught = $_
+                    }
+                    $historyCount = $Error.Count
+                    Assert-Profile (
+                        $null -ne $caught -and $output.Count -eq 0 -and $historyCount -gt 0 -and
+                        $caught.Exception.GetBaseException() -is [InvalidOperationException] -and
+                        $caught.Exception.GetBaseException().Message -ceq 'Synthetic profile enumeration failure.'
+                    ) ('Recursive capture lost its terminating cause or emitted partial output under ' + $preference + '.')
+                    [pscustomobject]@{
+                        ErrorId = $caught.FullyQualifiedErrorId
+                        CaptureTypes = (@($captured | ForEach-Object { $_.GetType().FullName }) -join '|')
+                        Count = $captured.Count
+                        HistoryCount = $historyCount
+                    }
+                }
+            )
+            Assert-Profile (
+                $observations[0].Count -gt 0 -and
+                $observations[1].Count -eq $observations[0].Count -and
+                $observations[1].HistoryCount -eq $observations[0].HistoryCount -and
+                $observations[1].ErrorId -ceq $observations[0].ErrorId -and
+                $observations[1].CaptureTypes -ceq $observations[0].CaptureTypes
+            ) ('Native profile conversion changed recursive ErrorVariable behavior under ' + $preference + '.')
+            $captureCases++
+        }
+
+        function Invoke-ProfileIndexerCapture {
+            [CmdletBinding()]
+            param([object]$Map)
+
+            ConvertTo-ADAnalyzerHashtable $Map
+        }
+
+        & {
+            Set-StrictMode -Version Latest
+            $ErrorActionPreference = 'Continue'
+            $captured = @()
+            $map = [ADAnalyzerProfileFixtureFaultingDictionary]::new()
+            # Leave Continue uncaught so a failed field cannot reuse the previous converted value.
+            $output = @(Invoke-ProfileIndexerCapture -Map $map -ErrorAction Continue -ErrorVariable +captured 2>&1)
+            Assert-Profile (
+                ($map.GetReadOrder() -join ',') -ceq 'First,Fault,Last' -and
+                $output.Count -eq 2 -and $output[0] -is [Management.Automation.ErrorRecord] -and
+                $captured.Count -eq 1 -and $captured[0] -is [Management.Automation.ErrorRecord] -and
+                $captured[0].Exception.GetBaseException().Message -ceq 'Synthetic profile indexer failure.' -and
+                $output[1] -is [hashtable] -and $output[1].Count -eq 2 -and
+                $output[1]['First'] -ceq 'First fixture' -and $output[1]['Last'] -ceq 'Last fixture' -and
+                -not $output[1].ContainsKey('Fault')
+            ) 'A failed native dictionary read changed the error stream or added an incorrect field.'
+        }
+        Write-Output 'PASS profile uncaught native indexer continuation'
+
+        $one = [Collections.Queue]::new()
+        $one.Enqueue('one')
+        $many = [Collections.Queue]::new()
+        $many.Enqueue('first')
+        $many.Enqueue('second')
+        $queues = ConvertTo-ADAnalyzerHashtable @{
+            Empty = [Collections.Queue]::new()
+            One = $one
+            Many = $many
+        }
+        Assert-Profile (
+            $null -eq $queues.Empty -and $queues.One -is [string] -and $queues.One -ceq 'one' -and
+            $queues.Many -is [object[]] -and ($queues.Many -join ',') -ceq 'first,second'
+        ) 'Native conversion changed empty, singleton or multiple opaque collection emissions.'
+
+        $leaf = [pscustomobject]@{ Label = 'cold fixture' }
+        $inner = [ordered]@{
+            Keys = 'literal key'
+            Leaf = $leaf
+        }
+        $values = [object[]]::new(3)
+        $values[1] = [object[]]@()
+        $values[2] = [object[]]@($inner)
+        $overrides = @{
+            RegistryRules = @(@{
+                    Hive = 'HKLM'
+                    Key = 'Software\Fixture'
+                    ValueName = 'Shape'
+                    Expected = $values
+                })
+        }
+        $cold = [ADAnalyzerProfile]::new($overrides)
+        $first = $cold.ToHashtable().RegistryRules[0].Expected
+        Assert-Profile (
+            $first -is [object[]] -and $first.Count -eq 3 -and
+            $null -eq $first[0] -and $first[1] -is [object[]] -and $first[1].Count -eq 0 -and
+            $first[2] -is [object[]] -and $first[2].Count -eq 1 -and
+            $first[2][0] -is [hashtable] -and $first[2][0]['Keys'] -ceq 'literal key' -and
+            $first[2][0].Leaf -is [hashtable]
+        ) 'The profile-only class changed nested array cardinality or literal dictionary keys.'
+        $leaf.Label = 'caller mutation'
+        $first[2][0].Leaf.Label = 'returned snapshot mutation'
+        $fresh = $cold.ToHashtable().RegistryRules[0].Expected
+        Assert-Profile (
+            $fresh[2][0].Leaf.Label -ceq 'cold fixture'
+        ) 'A nested input or returned snapshot remained aliased to stored profile data.'
+        Write-Output ('PASS profile native recursive captures ' + $captureCases)
+
         $configuration = [ADAnalyzerProfile]::new()
         Assert-Profile ((Get-TypeRowsJson ($configuration.ToHashtable())) -ceq $baseline.NormalizedNull) 'Profile-only bootstrap cannot construct valid profiles.'
     }

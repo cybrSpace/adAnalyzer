@@ -98,6 +98,19 @@ function New-GuardPlan {
     }
 }
 
+function New-GuardTracedLimitPlan {
+    $plan = New-GuardPlan
+    $plan.Remediation | Add-Member -MemberType ScriptProperty -Name MaximumActions -Force -Value {
+        $script:guardTrace.Add('Read MaximumActions')
+        return 'invalid fixture limit'
+    }
+    $plan | Add-Member -MemberType ScriptProperty -Name Actions -Force -Value {
+        $script:guardTrace.Add('Unexpected Actions read')
+        return @()
+    }
+    return $plan
+}
+
 function Assert-Fixture([bool]$Condition, [string]$Message) {
     if (-not $Condition) {
         throw $Message
@@ -473,6 +486,9 @@ function Invoke-GuardNativeRoute {
             $plan.Remediation.IncludeServiceAccounts = 'false'
             Assert-ADAnalyzerOperationPlan $plan
         }
+        'BadPlanLimit' {
+            Assert-ADAnalyzerOperationPlan (New-GuardTracedLimitPlan)
+        }
         'BadPlanStructure' {
             $plan = New-GuardPlan
             $plan.Actions[0].Preconditions.ObjectGuid = '99999999-9999-9999-9999-999999999999'
@@ -570,6 +586,7 @@ function Assert-GuardNativeParity([string]$Scenario, [string]$Action) {
         BadUac = 'InvalidCastFromStringToInteger'
         PreconditionPriority = 'Remediation precondition failed: SID'
         BadPlanBool = 'Invalid plan boolean setting: IncludeServiceAccounts'
+        BadPlanLimit = 'Invalid remediation action limit'
         BadPlanStructure = 'Plan includes an unsupported, unapproved, or unbound action'
         DuplicateAction = 'Plan contains duplicate action IDs'
     }
@@ -592,6 +609,12 @@ function Assert-GuardNativeParity([string]$Scenario, [string]$Action) {
         )
     }
     elseif ($faults.ContainsKey($Scenario)) {
+        if ($Scenario -eq 'BadPlanLimit') {
+            $witness = ConvertFrom-Json -InputObject $expected
+            Assert-Fixture (
+                -not $witness.Completed -and ($witness.Trace -join ',') -ceq 'Read MaximumActions'
+            ) 'The archived limit check did not stop after its first failing field.'
+        }
         if ($Action -ne 'Ignore') {
             Assert-Fixture ($expected.Contains($faults[$Scenario])) ('The archived helper did not reach ' + $Scenario + '.')
         }
@@ -812,6 +835,15 @@ function Invoke-GuardDirectFixtures {
         Assert-Fixture (@($guard.AssertPlan($plan)).Count -eq 0) 'The empty bounded plan changed its accepted validation contract.'
     }
 
+    Test-Fixture 'the direct action-limit check stops at the first failing field' {
+        $script:guardTrace = [Collections.Generic.List[string]]::new()
+        $plan = New-GuardTracedLimitPlan
+        Assert-GuardFailure { $guard.AssertPlan($plan) } 'Invalid remediation action limit'
+        Assert-Fixture (
+            ($script:guardTrace -join ',') -ceq 'Read MaximumActions'
+        ) 'The direct action-limit check evaluated more than its first failing field.'
+    }
+
     Test-Fixture 'plan structure and direct settings require real boolean evidence' {
         $malformed = [ordered]@{
             String = 'false'
@@ -873,7 +905,7 @@ switch ($Case) {
         }
         $faults = @(
             'BadUac', 'BadExclusionEvidence', 'PreconditionPriority',
-            'BadPlanBool', 'BadPlanStructure', 'DuplicateAction'
+            'BadPlanBool', 'BadPlanLimit', 'BadPlanStructure', 'DuplicateAction'
         )
         foreach ($scenario in $faults) {
             foreach ($action in 'Continue', 'Stop') {
