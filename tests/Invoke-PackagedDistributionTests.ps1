@@ -111,9 +111,17 @@ try {
             }
 
             $childOutput | Write-Host
-            $marker = 'PASS unpacked package offline report and plan via ' + $case
-            if ($childExit -ne 0 -or @($childOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
-                throw ('The unpacked ' + $case + ' smoke process did not pass.')
+            if ($childExit -ne 0) {
+                throw ('The unpacked ' + $case + ' smoke process failed.')
+            }
+            $markers = @(
+                ('PASS unpacked package deferred host coverage via ' + $case)
+                ('PASS unpacked package offline report and plan via ' + $case)
+            )
+            foreach ($marker in $markers) {
+                if (@($childOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw ('The unpacked ' + $case + ' smoke process did not report: ' + $marker)
+                }
             }
             if ((Get-VerifiedPackageInventory -PackageRoot $package) -cne $inventory) {
                 throw ('The unpacked ' + $case + ' smoke process changed package bytes.')
