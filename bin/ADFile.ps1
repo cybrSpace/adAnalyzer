@@ -17,6 +17,46 @@ function Test-ADAnalyzerMacFileAlias {
     return [ADAnalyzer.MacFileIdentity]::IsSameEntry($Source, $Destination)
 }
 
+function Test-ADAnalyzerSavedReportParentAlias {
+    param(
+        [string]$Source,
+        [string]$Destination
+    )
+
+    $windows = [IO.Path]::DirectorySeparatorChar -eq [char]92
+    if (-not $windows -and -not $IsMacOS) {
+        return $false
+    }
+
+    try {
+        $name = [IO.Path]::GetFileName($Source)
+        if (-not $name -or -not $name.Equals([IO.Path]::GetFileName($Destination), [StringComparison]::Ordinal)) {
+            return $false
+        }
+        $sourceParent = [IO.Path]::GetDirectoryName($Source)
+        $destinationParent = [IO.Path]::GetDirectoryName($Destination)
+    }
+    catch [ArgumentException], [NotSupportedException], [IO.PathTooLongException] {
+        # The normal writer owns invalid destination diagnostics.
+        return $false
+    }
+    if (-not $sourceParent -or -not $destinationParent -or
+        $sourceParent.Equals($destinationParent, [StringComparison]::Ordinal)) {
+        return $false
+    }
+
+    # A shared parent and literal leaf identify the entry that publication replaces.
+    if (-not ('ADAnalyzer.WindowsDirectoryIdentity' -as [type])) {
+        $null = Microsoft.PowerShell.Utility\Add-Type -Path (
+            Join-Path $PSScriptRoot 'ADFileIdentity.cs'
+        ) -ErrorAction Stop
+    }
+    if ($windows) {
+        return [ADAnalyzer.WindowsDirectoryIdentity]::IsSameDirectory($sourceParent, $destinationParent)
+    }
+    return [ADAnalyzer.MacFileIdentity]::IsSameDirectory($sourceParent, $destinationParent)
+}
+
 function Get-ADAnalyzerJsonReadParameters {
     param([string]$Path)
 
@@ -80,18 +120,49 @@ function ConvertTo-ADAnalyzerJsonText {
     }
 }
 
+class ADAnalyzerDocumentAdmission {
+    [hashtable] GetJsonParserParameters([int]$RuntimeMajor) {
+        $parameters = @{
+            ErrorAction = 'Stop'
+        }
+
+        # Windows PowerShell already passes a decoded array as one object.
+        if ($RuntimeMajor -ge 7) {
+            $parameters.NoEnumerate = $true
+        }
+
+        return $parameters
+    }
+
+    [bool] PrepareRecord([hashtable]$Document) {
+        $value = $Document.Value
+        if ($value -is [array] -and $value.Rank -eq 1 -and $value.Length -eq 1) {
+            $value = $value.GetValue($value.GetLowerBound(0))
+            $Document.Value = $value
+        }
+
+        return -not (
+            $null -eq $value -or
+            $value -is [ValueType] -or
+            $value -is [string] -or
+            ($value -is [Collections.IEnumerable] -and $value -isnot [Collections.IDictionary])
+        )
+    }
+
+    [bool] IsSupportedVersion([string]$Version) {
+        return ($Version -match '^1(?:\.|$)')
+    }
+}
+
+function New-ADAnalyzerDocumentAdmission {
+    # Resolve the type here so classes in separately parsed scripts can use it.
+    return [ADAnalyzerDocumentAdmission]::new()
+}
+
 function Test-ADAnalyzerDocumentRecord {
     param([hashtable]$Document)
 
-    $value = $Document.Value
-    if ($value -is [array] -and $value.Rank -eq 1 -and $value.Length -eq 1) {
-        $value = $value.GetValue($value.GetLowerBound(0))
-        $Document.Value = $value
-    }
-    return -not ($null -eq $value -or
-        $value -is [ValueType] -or
-        $value -is [string] -or
-        ($value -is [Collections.IEnumerable] -and $value -isnot [Collections.IDictionary]))
+    return (New-ADAnalyzerDocumentAdmission).PrepareRecord($Document)
 }
 
 function Get-ADAnalyzerDocumentSchemaVersion {
@@ -113,7 +184,7 @@ function Get-ADAnalyzerDocumentSchemaVersion {
 function Test-ADAnalyzerDocumentSchemaVersion {
     param([string]$Version)
 
-    return ($Version -match '^1(?:\.|$)')
+    return (New-ADAnalyzerDocumentAdmission).IsSupportedVersion($Version)
 }
 
 function Read-ADAnalyzerSavedComparisonReference {
@@ -123,12 +194,8 @@ function Read-ADAnalyzerSavedComparisonReference {
     if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
         throw 'Assessment file does not exist'
     }
-    $jsonParameters = @{
-        ErrorAction = 'Stop'
-    }
-    if ($PSVersionTable.PSVersion.Major -ge 7) {
-        $jsonParameters.NoEnumerate = $true
-    }
+    $admission = New-ADAnalyzerDocumentAdmission
+    $jsonParameters = $admission.GetJsonParserParameters($PSVersionTable.PSVersion.Major)
     $readParameters = Get-ADAnalyzerJsonReadParameters $fullPath
     $PSDefaultParameterValues = Get-ADAnalyzerJsonReadDefaults
     $value = Microsoft.PowerShell.Management\Get-Content @readParameters |
@@ -138,12 +205,12 @@ function Read-ADAnalyzerSavedComparisonReference {
     $document = @{
         Value = $value
     }
-    if (-not (Test-ADAnalyzerDocumentRecord $document)) {
+    if (-not $admission.PrepareRecord($document)) {
         throw 'Assessment must be a structured object or JSON file'
     }
 
     $version = Get-ADAnalyzerDocumentSchemaVersion $document.Value
-    if ($null -ne $version -and -not (Test-ADAnalyzerDocumentSchemaVersion ([string]$version))) {
+    if ($null -ne $version -and -not $admission.IsSupportedVersion([string]$version)) {
         throw 'Unsupported Assessment SchemaVersion'
     }
     return [pscustomobject]@{

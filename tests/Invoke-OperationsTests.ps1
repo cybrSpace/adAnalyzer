@@ -3719,10 +3719,10 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
 
 
     $assessmentComparerCases = [ordered]@{
-        Native = 22
+        Native = 24
         Construction = 2
-        Standalone = 2
-        Direct = 7
+        Standalone = 3
+        Direct = 8
         Isolation = 2
     }
     foreach ($case in $assessmentComparerCases.Keys) {
@@ -3760,10 +3760,10 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
 
 
     $remediationGuardCases = [ordered]@{
-        Native = 20
+        Native = 22
         Construction = 2
         Standalone = 1
-        Direct = 7
+        Direct = 8
         Isolation = 2
     }
     foreach ($case in $remediationGuardCases.Keys) {
@@ -4034,6 +4034,8 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         $expected = @(
             'PASS passive plan controls 24'
             "PASS passive plan numeric controls $numericCount"
+            'PASS passive plan uncaught Continue at capture'
+            'PASS passive plan uncaught Continue at structure'
             'PASS passive plan rejections 16 and fresh Continue'
         )
         foreach ($marker in $expected) {
