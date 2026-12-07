@@ -836,6 +836,10 @@ class ADAnalyzerAssessmentReport {
                 (Test-ADAnalyzerMacFileAlias -Source $SourcePath -Destination $destination)) {
                 return $true
             }
+            if ($CheckFileIdentity -and $destination -and
+                (Test-ADAnalyzerSavedReportParentAlias -Source $SourcePath -Destination $destination)) {
+                return $true
+            }
         }
         return $false
     }

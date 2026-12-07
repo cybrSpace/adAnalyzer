@@ -17,6 +17,46 @@ function Test-ADAnalyzerMacFileAlias {
     return [ADAnalyzer.MacFileIdentity]::IsSameEntry($Source, $Destination)
 }
 
+function Test-ADAnalyzerSavedReportParentAlias {
+    param(
+        [string]$Source,
+        [string]$Destination
+    )
+
+    $windows = [IO.Path]::DirectorySeparatorChar -eq [char]92
+    if (-not $windows -and -not $IsMacOS) {
+        return $false
+    }
+
+    try {
+        $name = [IO.Path]::GetFileName($Source)
+        if (-not $name -or -not $name.Equals([IO.Path]::GetFileName($Destination), [StringComparison]::Ordinal)) {
+            return $false
+        }
+        $sourceParent = [IO.Path]::GetDirectoryName($Source)
+        $destinationParent = [IO.Path]::GetDirectoryName($Destination)
+    }
+    catch [ArgumentException], [NotSupportedException], [IO.PathTooLongException] {
+        # The normal writer owns invalid destination diagnostics.
+        return $false
+    }
+    if (-not $sourceParent -or -not $destinationParent -or
+        $sourceParent.Equals($destinationParent, [StringComparison]::Ordinal)) {
+        return $false
+    }
+
+    # A shared parent and literal leaf identify the entry that publication replaces.
+    if (-not ('ADAnalyzer.WindowsDirectoryIdentity' -as [type])) {
+        $null = Microsoft.PowerShell.Utility\Add-Type -Path (
+            Join-Path $PSScriptRoot 'ADFileIdentity.cs'
+        ) -ErrorAction Stop
+    }
+    if ($windows) {
+        return [ADAnalyzer.WindowsDirectoryIdentity]::IsSameDirectory($sourceParent, $destinationParent)
+    }
+    return [ADAnalyzer.MacFileIdentity]::IsSameDirectory($sourceParent, $destinationParent)
+}
+
 function Get-ADAnalyzerJsonReadParameters {
     param([string]$Path)
 

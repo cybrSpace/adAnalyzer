@@ -2226,6 +2226,33 @@ try {
         }
     }
 
+    if ([IO.Path]::DirectorySeparatorChar -eq [char]92 -or
+        [Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+            [Runtime.InteropServices.OSPlatform]::OSX
+        )) {
+        Test-Assessment 'saved reports and comparison references survive parent directory aliases' {
+            $executable = (Get-Process -Id $PID).Path
+            $fixture = Join-Path $PSScriptRoot 'SavedReportDirectoryAliasFixture.ps1'
+            $arguments = @(
+                '-NoLogo'
+                '-NoProfile'
+                '-NonInteractive'
+                '-File'
+                $fixture
+                '-RepositoryRoot'
+                $RepositoryRoot
+            )
+            $output = @(& $executable @arguments)
+            if ($LASTEXITCODE -ne 0) {
+                throw ('Saved report parent-alias fixture failed.' +
+                    [Environment]::NewLine + ($output -join [Environment]::NewLine))
+            }
+            $marker = 'PASS saved report directory alias protection 5'
+            Assert-Equal 1 @($output | Where-Object { $_ -ceq $marker }).Count
+            Write-Host $marker
+        }
+    }
+
     Test-Assessment 'create-only JSON export preserves existing bytes and honors preview' {
         $directory = Join-Path $temp 'create-only JSON'
         $null = [IO.Directory]::CreateDirectory($directory)
