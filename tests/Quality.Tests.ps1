@@ -66,6 +66,7 @@ Describe 'RSAT-free assessment invariants' {
             'ADGpo',
             'ADPolicyAnalysis',
             'ADDirectoryAnalysis',
+            'ADHostCollection',
             'ADOperations',
             'ADAssessment') | ForEach-Object { Get-Content `
                 -LiteralPath (Join-Path $repository ('bin/' + $_.ToString() + '.ps1')) `
