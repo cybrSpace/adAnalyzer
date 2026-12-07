@@ -69,6 +69,7 @@ Describe 'RSAT-free assessment invariants' {
             'ADHostCollection',
             'ADAssessmentReport',
             'ADAssessmentComparison',
+            'ADPrerequisites',
             'ADOperations',
             'ADAssessment') | ForEach-Object { Get-Content `
                 -LiteralPath (Join-Path $repository ('bin/' + $_.ToString() + '.ps1')) `

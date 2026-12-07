@@ -595,7 +595,7 @@ $ErrorActionPreference = 'Stop'
         $script:fixtureObservationFactory = (Get-Command Get-ADAnalyzerPrerequisiteObservation -CommandType Function).ScriptBlock
         $script:platformAnchor = '[Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT'
         $script:socketAnchor = '[Net.Sockets.TcpClient]::new()'
-        $sourcePath = Join-Path $RepositoryRoot 'bin/ADProfile.ps1'
+        $sourcePath = Join-Path $RepositoryRoot 'bin/ADPrerequisites.ps1'
         $source = Get-Content -LiteralPath $sourcePath -Raw
         Assert-Inspector (
             [regex]::Matches($source, [regex]::Escape($script:socketAnchor)).Count -eq 1 -and
