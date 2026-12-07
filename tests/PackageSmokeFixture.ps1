@@ -124,6 +124,38 @@ else {
     . (Join-Path $package 'bin/ADAnalyzer.ps1')
 }
 
+# A nonempty host observation exercises the collector lookup after the loader runs.
+$hostFirstUse = {
+    $hostRecord = [pscustomobject]@{
+        Status = 'Observed'
+        Registry = @(
+            [pscustomobject]@{
+                Status = 'Unknown'
+                ReturnValue = [uint32]2
+            }
+        )
+    }
+    $directory = [ADAnalyzerDirectoryCollector]::new()
+    $coverage = [ordered]@{}
+    $directory.CompleteHostCoverage($coverage, @($hostRecord), $true)
+    if ($coverage.Hosts -cne 'Collected') {
+        throw 'First host coverage did not recognize the typed missing-value return code.'
+    }
+
+    $hostRecord.Registry[0].ReturnValue = '2'
+    $directory.CompleteHostCoverage($coverage, @($hostRecord), $true)
+    if ($coverage.Hosts -cne 'Partial') {
+        throw 'Host coverage accepted a string as the typed missing-value return code.'
+    }
+}
+if ($null -ne $commandScope) {
+    & $commandScope $hostFirstUse
+}
+else {
+    & $hostFirstUse
+}
+Write-Host ('PASS unpacked package deferred host coverage via ' + $Case)
+
 $domain = 'package-smoke.example.invalid'
 $inputDirectory = [pscustomobject]@{
     Domain = [pscustomobject]@{
