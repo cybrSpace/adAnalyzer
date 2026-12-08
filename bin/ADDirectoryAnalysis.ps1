@@ -1601,6 +1601,7 @@ class ADAnalyzerDirectoryCollector {
     hidden [void] CompleteAclCoverage([Collections.IDictionary]$Coverage, [pscustomobject]$Plan) {
         $Coverage['Acl'] = if ($Plan.Enabled) {
             if ($Coverage['AclOUs'] -eq 'Unreadable' -or
+                $Coverage['AclGPOs'] -eq 'Unreadable' -or
                 @($Plan.Observations | Where-Object Status -ne 'Collected').Count) {
                 'Partial'
             }
