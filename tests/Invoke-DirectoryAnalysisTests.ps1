@@ -2828,7 +2828,7 @@ $directoryCollectorCases = [ordered]@{
     Direct = 8
     Isolation = 2
     UsersCoverage = 15
-    AclCoverage = 6
+    AclCoverage = 8
     ResultantPolicyCoverage = 6
     AccountOverlap = 4
 }

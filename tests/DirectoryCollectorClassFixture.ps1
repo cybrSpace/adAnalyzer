@@ -383,6 +383,16 @@ function Invoke-FixtureProvider([string]$Command, [Collections.IDictionary]$Boun
                 [pscustomobject]@{ lDAPDisplayName = 'msDS-ResultantPSO' }
                 [pscustomobject]@{ lDAPDisplayName = 'msLAPS-PasswordExpirationTime' }
             }
+            elseif ($Bound['LDAPFilter'] -ceq '(objectClass=groupPolicyContainer)' -and
+                $script:Fault -ceq 'AclGpoDenied') {
+                $denial = @{
+                    Exception = [UnauthorizedAccessException]::new('Fixture GPO ACL discovery denied.')
+                    ErrorId = 'Fixture.AclGpoDenied'
+                    Category = 'PermissionDenied'
+                    ErrorAction = 'Stop'
+                }
+                Write-Error @denial
+            }
         }
     }
 }
@@ -951,6 +961,7 @@ function Assert-FixtureDirectTrace([string]$Server, [bool]$Drive, [bool]$Credent
 
 function Assert-FixtureAclCoverage($Snapshot, [string]$Scenario) {
     $expectedOuStatus = 'Collected'
+    $expectedGpoStatus = 'Collected'
     $expectedAggregate = 'Collected'
     $expectedCount = 0
     if ($Scenario -ceq 'Denied') {
@@ -958,17 +969,35 @@ function Assert-FixtureAclCoverage($Snapshot, [string]$Scenario) {
         $expectedAggregate = 'Partial'
         $expectedCount = 1
     }
+    elseif ($Scenario -ceq 'GpoDenied') {
+        $expectedGpoStatus = 'Unreadable'
+        $expectedAggregate = 'Partial'
+        $expectedCount = 1
+    }
     $ouErrors = @($Snapshot.Errors | Where-Object Collector -CEQ 'AclOUs')
     Assert-DirectoryCollector ($Snapshot.Coverage.AclOUs -ceq $expectedOuStatus -and
-        $ouErrors.Count -eq $expectedCount) 'The scoped OU observation or its diagnostic changed.'
+        $ouErrors.Count -eq [int]($Scenario -ceq 'Denied')) 'The scoped OU observation or its diagnostic changed.'
     if ($Scenario -ceq 'Denied') {
         Assert-DirectoryCollector ($ouErrors[0].Target -ceq $script:SelectedServer -and
             $ouErrors[0].Status -ceq 'Unreadable' -and
             $ouErrors[0].Message -ceq 'Fixture OU ACL discovery denied.') 'Missing or altered OU denial diagnostic.'
     }
+    $gpoErrors = @($Snapshot.Errors | Where-Object Collector -CEQ 'AclGPOs')
+    Assert-DirectoryCollector (
+        $Snapshot.Coverage.AclGPOs -ceq $expectedGpoStatus -and
+        $gpoErrors.Count -eq [int]($Scenario -ceq 'GpoDenied')
+    ) 'The GPO target discovery did not distinguish a denied and a successfully empty lookup.'
+    if ($Scenario -ceq 'GpoDenied') {
+        Assert-DirectoryCollector (
+            $gpoErrors[0].Target -ceq $script:SelectedServer -and
+            $gpoErrors[0].Status -ceq 'Unreadable' -and
+            $gpoErrors[0].Message -ceq 'Fixture GPO ACL discovery denied.' -and
+            $gpoErrors[0].ExceptionType -ceq 'System.UnauthorizedAccessException'
+        ) 'Missing or altered GPO target discovery diagnostic.'
+    }
 
     $expectedTargets = @($script:DomainDn, ('CN=AdminSDHolder,CN=System,' + $script:DomainDn))
-    if ($Scenario -ceq 'Observed') {
+    if ($Scenario -cin 'Observed', 'GpoDenied') {
         $expectedTargets += $script:SearchBase
     }
     Assert-DirectoryCollector (($Snapshot.Acl.Targets.Target -join '|') -ceq ($expectedTargets -join '|') -and
@@ -1002,7 +1031,7 @@ function Assert-FixtureAclCoverage($Snapshot, [string]$Scenario) {
 function Invoke-FixtureAclCoverage($Collector) {
     $failures = [Collections.Generic.List[string]]::new()
     foreach ($transport in 'PSDrive', 'Direct') {
-        foreach ($scenario in 'Denied', 'Empty', 'Observed') {
+        foreach ($scenario in 'Denied', 'Empty', 'Observed', 'GpoDenied') {
             $previousFailures = $failures.Count
             foreach ($route in 'Native', 'Class') {
                 Clear-FixtureObservations
@@ -1020,6 +1049,11 @@ function Invoke-FixtureAclCoverage($Collector) {
                                 Where-Object Id -like 'Fixture.AclOuDenied*')
                             Assert-DirectoryCollector ($diagnostics.Count -gt 0) 'Native collection lost its original OU error ID.'
                         }
+                        if ($scenario -ceq 'GpoDenied') {
+                            $diagnostics = @(Get-FixtureCapturedError $native.Errors |
+                                Where-Object Id -like 'Fixture.AclGpoDenied*')
+                            Assert-DirectoryCollector ($diagnostics.Count -gt 0) 'Native collection lost its original GPO discovery error ID.'
+                        }
                         $snapshot = $native.Rows[0]
                     }
                     else {
@@ -1032,6 +1066,15 @@ function Invoke-FixtureAclCoverage($Collector) {
                     Assert-DirectoryCollector ($lookup.Count -eq 1 -and $lookup[0].Base -ceq $script:SearchBase -and
                         $lookup[0].Server -ceq $script:SelectedServer -and $lookup[0].SameCredential -and
                         $lookup[0].Owned -eq ($transport -ceq 'PSDrive')) 'Scoped OU lookup binding changed.'
+                    $gpoLookup = @($script:Trace | Where-Object {
+                            $_.Step -ceq 'Get-ADObject' -and $_.LdapFilter -ceq '(objectClass=groupPolicyContainer)'
+                        })
+                    Assert-DirectoryCollector (
+                        $gpoLookup.Count -eq 1 -and
+                        $gpoLookup[0].Base -ceq ('CN=Policies,CN=System,' + $script:DomainDn) -and
+                        $gpoLookup[0].Server -ceq $script:SelectedServer -and $gpoLookup[0].SameCredential -and
+                        $gpoLookup[0].Owned -eq ($transport -ceq 'PSDrive')
+                    ) 'GPO target discovery used a different directory scope or connection.'
                     if ($transport -ceq 'PSDrive') {
                         Assert-DirectoryCollector ($script:Trace[-2].Step -ceq 'Restore' -and
                             $script:Trace[-1].Step -ceq 'Remove') 'The owned drive was not cleaned up.'
@@ -1054,7 +1097,7 @@ function Invoke-FixtureAclCoverage($Collector) {
         }
     }
     if ($failures.Count) {
-        throw ('AclCoverage failed {0} of 12 route checks.' -f $failures.Count)
+        throw ('AclCoverage failed {0} of 16 route checks.' -f $failures.Count)
     }
 }
 
