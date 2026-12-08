@@ -136,9 +136,12 @@ else {
 
 if ($Stage -cne 'Smoke') {
     $linkedReports = [ordered]@{
+        Earlier = 'earlier [observed].json'
         Before = 'original [observed].json'
         After = 'follow-up [observed].json'
         Incomparable = 'follow-up [different controller].json'
+        Missing = 'follow-up [no visible account].json'
+        Unreadable = 'follow-up [denied].json'
     }
     if ($Stage -ceq 'CollectLinked') {
         . (Join-Path $PSScriptRoot 'PackageLinkedAssessmentCollect.ps1')
@@ -163,6 +166,9 @@ if ($Stage -cne 'Smoke') {
         throw 'The portable linked assessment loaded the AD provider assembly.'
     }
     Write-Host ('PASS unpacked package linked assessment {0} via {1}' -f $phase, $Case)
+    if ($Stage -ceq 'CompareLinked') {
+        Write-Host ('PASS unpacked package linked assessment evidence boundaries via ' + $Case)
+    }
     return
 }
 

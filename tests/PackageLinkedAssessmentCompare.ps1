@@ -8,11 +8,11 @@ else {
     [StringComparer]::Ordinal
 }
 $reportPaths = [Collections.Generic.HashSet[string]]::new($pathComparer)
-if ([IO.Directory]::GetFileSystemEntries($output).Length -ne 3) {
-    throw 'The linked assessment comparison requires exactly three saved reports.'
+if ([IO.Directory]::GetFileSystemEntries($output).Length -ne $linkedReports.Count) {
+    throw 'The linked assessment comparison requires exactly the selected saved reports.'
 }
 
-foreach ($name in 'Before', 'After', 'Incomparable') {
+foreach ($name in $linkedReports.Keys) {
     $path = [string]$linkedReports[$name]
     if ([string]::IsNullOrWhiteSpace($path)) {
         throw ('The writer did not select a saved report for ' + $name)
@@ -47,9 +47,17 @@ if ($Case -ceq 'Class') {
     $comparer = [ADAnalyzerAssessmentComparer]::new()
 }
 
+$expectedReasons = [ordered]@{
+    Earlier = 'DirectoryObservationNotNewer'
+    After = $null
+    Incomparable = 'DirectoryEvidenceInsufficient'
+    Missing = 'NotObservedInDifference'
+    Unreadable = 'NotObservedInDifference'
+}
+
 # Verify that the actual comparisons accept just file paths, without a warm product reader.
 $results = @{}
-foreach ($name in 'After', 'Incomparable') {
+foreach ($name in $expectedReasons.Keys) {
     $arguments = @{
         Reference = $reports.Before.Path
         Difference = $reports[$name].Path
@@ -77,6 +85,53 @@ foreach ($name in $reports.Keys) {
         throw ('Expected a distinct saved assessment run: ' + $name)
     }
     $rows = @($document.Checks | Where-Object RuleId -CEQ $rule)
+    $directory = $document.Data.Directory
+    $observation = $directory.UsersObservation
+    $denied = $name -ceq 'Unreadable'
+    $hasAccount = $name -cnotin 'Missing', 'Unreadable'
+    $coverage = if ($denied) { 'Unreadable' } else { 'Collected' }
+    $observationStatus = if ($denied) { 'Unreadable' } else { 'Completed' }
+    $connectionStatus = if ($observation.Mode -ceq 'PSDrive') { 'Connected' } else { 'Direct' }
+    $observedAt = $observation.ObservedAt
+    if ($observedAt -is [string]) {
+        $observedAt = [datetime]::ParseExact(
+            $observedAt, 'o', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind
+        )
+    }
+    if ($observation.Version -ne 1 -or $observation.Status -cne $observationStatus -or
+        $directory.Coverage.Users -cne $coverage -or
+        $observation.Mode -cnotin 'PSDrive', 'Direct' -or $directory.DirectoryConnection.Mode -cne $observation.Mode -or
+        $directory.DirectoryConnection.Status -cne $connectionStatus -or
+        [string]::IsNullOrWhiteSpace($observation.SearchBase) -or
+        $observation.RequestedSearchBase -cne $observation.SearchBase -or
+        [string]::IsNullOrWhiteSpace($observation.Server) -or $observation.Server -ine $directory.Server -or
+        $observation.Server -ine $directory.DirectoryConnection.Server -or
+        [string]::IsNullOrWhiteSpace($directory.Domain.SID)) {
+        throw ('The saved report lost scoped Users evidence: ' + $name)
+    }
+    if ($denied) {
+        $userErrors = @($directory.Errors | Where-Object Collector -CEQ 'Users')
+        $coverageRows = @($document.Checks | Where-Object RuleId -CEQ 'COLLECTION.USERS')
+        if ($null -ne $observedAt -or $userErrors.Count -ne 1 -or
+            $coverageRows.Count -ne 1 -or $coverageRows[0].Status -cne 'Unreadable') {
+            throw 'The saved report did not retain the denied observation as unreadable.'
+        }
+    }
+    elseif ($observedAt -isnot [datetime] -or $observedAt.Kind -ne [DateTimeKind]::Utc) {
+        throw ('The saved report lost the completed observation time: ' + $name)
+    }
+    $report.RunId = $document.RunId
+    $report.DomainSid = $directory.Domain.SID
+    $report.Observation = $observation
+    $report.ObservedAt = $observedAt
+    $report.HasAccount = $hasAccount
+    if (-not $hasAccount) {
+        if ($rows.Count -ne 0 -or @($directory.Users).Count -ne 0) {
+            throw ('Missing account evidence produced an account verdict: ' + $name)
+        }
+        continue
+    }
+
     $flag = $name -ceq 'Before'
     $status = if ($flag) { 'Fail' } else { 'Pass' }
     $control = if ($flag) { 66048 } else { 512 }
@@ -87,7 +142,6 @@ foreach ($name in $reports.Keys) {
     }
     $row = $rows[0]
     $subjectGuid = [guid]::Empty
-    $directory = $document.Data.Directory
     $users = @($directory.Users | Where-Object ObjectGuid -EQ $row.ObjectGuid)
     if (-not [guid]::TryParse([string]$row.ObjectGuid, [ref]$subjectGuid) -or
         $subjectGuid -eq [guid]::Empty -or $users.Count -ne 1 -or
@@ -98,44 +152,28 @@ foreach ($name in $reports.Keys) {
         $users[0].UserAccountControl -ne $control) {
         throw ('The saved assessment does not corroborate its account identity and flag: ' + $name)
     }
-
-    $observation = $directory.UsersObservation
-    $connectionStatus = if ($observation.Mode -ceq 'PSDrive') { 'Connected' } else { 'Direct' }
-    $observedAt = $observation.ObservedAt
-    if ($observedAt -is [string]) {
-        $observedAt = [datetime]::ParseExact(
-            $observedAt, 'o', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind
-        )
-    }
-    if ($observation.Version -ne 1 -or $observation.Status -cne 'Completed' -or
-        $directory.Coverage.Users -cne 'Collected' -or
-        $observation.Mode -cnotin 'PSDrive', 'Direct' -or $directory.DirectoryConnection.Mode -cne $observation.Mode -or
-        $directory.DirectoryConnection.Status -cne $connectionStatus -or
-        [string]::IsNullOrWhiteSpace($observation.SearchBase) -or
-        $observation.RequestedSearchBase -cne $observation.SearchBase -or
-        [string]::IsNullOrWhiteSpace($observation.Server) -or $observation.Server -ine $directory.Server -or
-        $observation.Server -ine $directory.DirectoryConnection.Server -or
-        [string]::IsNullOrWhiteSpace($directory.Domain.SID) -or
-        $observedAt -isnot [datetime] -or $observedAt.Kind -ne [DateTimeKind]::Utc) {
-        throw ('The saved report lost scoped and time-qualified Users evidence: ' + $name)
-    }
-    $report.RunId = $document.RunId
     $report.Row = $row
     $report.SubjectGuid = $subjectGuid
-    $report.DomainSid = $directory.Domain.SID
-    $report.Observation = $observation
-    $report.ObservedAt = $observedAt
 }
 
 $before = $reports.Before
-foreach ($name in 'After', 'Incomparable') {
+foreach ($name in $expectedReasons.Keys) {
     $difference = $reports[$name]
     $sameController = $difference.Observation.Server -ieq $before.Observation.Server
-    if ($difference.SubjectGuid -ne $before.SubjectGuid -or $difference.Row.Target -cne $before.Row.Target -or
-        $difference.DomainSid -cne $before.DomainSid -or $difference.Observation.Mode -cne $before.Observation.Mode -or
+    if ($difference.DomainSid -cne $before.DomainSid -or $difference.Observation.Mode -cne $before.Observation.Mode -or
         $difference.Observation.SearchBase -cne $before.Observation.SearchBase -or
-        $difference.ObservedAt -le $before.ObservedAt -or $sameController -ne ($name -ceq 'After')) {
+        $sameController -ne ($name -cne 'Incomparable') -or
+        ($difference.HasAccount -and ($difference.SubjectGuid -ne $before.SubjectGuid -or
+                $difference.Row.Target -cne $before.Row.Target))) {
         throw ('The saved follow-up lost its intended comparability boundary: ' + $name)
+    }
+    if ($name -ceq 'Earlier') {
+        if ($difference.ObservedAt -ge $before.ObservedAt) {
+            throw 'The earlier clear observation does not precede the original finding.'
+        }
+    }
+    elseif ($name -cne 'Unreadable' -and $difference.ObservedAt -le $before.ObservedAt) {
+        throw ('The follow-up observation did not occur after the original finding: ' + $name)
     }
 
     $result = $results[$name]
@@ -146,19 +184,23 @@ foreach ($name in 'After', 'Incomparable') {
         throw ('Comparison lost the saved run or recorded subject identity: ' + $name)
     }
     $change = $changes[0]
-    if (@($change.Reference).Count -ne 1 -or @($change.Difference).Count -ne 1 -or
+    if (@($change.Reference).Count -ne 1 -or
         $change.Reference[0].ObjectGuid -cne $before.Row.ObjectGuid -or
-        $change.Difference[0].ObjectGuid -cne $difference.Row.ObjectGuid -or
-        $change.Reference[0].Status -cne 'Fail' -or $change.Difference[0].Status -cne 'Pass') {
-        throw ('Comparison lost the independently recorded verdicts: ' + $name)
+        $change.Reference[0].Status -cne 'Fail') {
+        throw ('Comparison lost the original finding: ' + $name)
     }
-    if ($name -ceq 'After') {
-        if ($change.Change -cne 'Resolved' -or $null -ne $change.Reason) {
-            throw 'Later comparable evidence for the same account did not resolve the finding.'
+    if ($difference.HasAccount) {
+        if (@($change.Difference).Count -ne 1 -or $change.Difference[0].ObjectGuid -cne $difference.Row.ObjectGuid -or
+            $change.Difference[0].Status -cne 'Pass') {
+            throw ('Comparison lost the independently recorded follow-up verdict: ' + $name)
         }
     }
-    elseif ($change.Change -cne 'Changed' -or $change.Reason -cne 'DirectoryEvidenceInsufficient') {
-        throw 'A later clear observation from another controller incorrectly resolved the finding.'
+    elseif (@($change.Difference).Count -ne 0) {
+        throw ('Comparison invented a verdict for an unobserved account: ' + $name)
+    }
+    $expectedChange = if ($name -ceq 'After') { 'Resolved' } else { 'Changed' }
+    if ($change.Change -cne $expectedChange -or $change.Reason -cne $expectedReasons[$name]) {
+        throw ('Comparison returned the wrong clearance outcome: ' + $name)
     }
 }
 

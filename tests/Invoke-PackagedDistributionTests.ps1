@@ -96,7 +96,10 @@ try {
                     ('PASS unpacked package offline report and plan via ' + $case)
                 )
                 CollectLinked = @('PASS unpacked package linked assessment collection via ' + $case)
-                CompareLinked = @('PASS unpacked package linked assessment comparison via ' + $case)
+                CompareLinked = @(
+                    ('PASS unpacked package linked assessment comparison via ' + $case)
+                    ('PASS unpacked package linked assessment evidence boundaries via ' + $case)
+                )
             }
             Push-Location -LiteralPath $temporaryRoot
             try {

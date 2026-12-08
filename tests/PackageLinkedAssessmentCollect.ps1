@@ -11,6 +11,7 @@ $collectLinkedAssessment = {
         Capabilities = @{}
         Imports = 0
         Collecting = $false
+        DeniedMessage = 'Fixture Users query access denied.'
     }
     $state.Scope = 'OU=Selected,' + $state.DomainDn
     $state.SubjectDn = 'CN=Linked User,' + $state.Scope
@@ -57,6 +58,12 @@ $collectLinkedAssessment = {
                     Stop-PackageLinkedProviderCall ($Name + ' scope or attributes')
                 }
                 $state.UsersQueryStarted = [datetime]::UtcNow
+                if ($state.Scenario -ceq 'Missing') {
+                    return
+                }
+                if ($state.Scenario -ceq 'Unreadable') {
+                    throw [UnauthorizedAccessException]::new($state.DeniedMessage)
+                }
                 [pscustomobject]@{
                     Name = 'Linked User'
                     SamAccountName = 'linked-user'
@@ -170,28 +177,54 @@ Invoke-PackageLinkedDirectoryQuery 'LINKED_FIXTURE_QUERY' $PSBoundParameters
         $directory = $Assessment.Data.Directory
         $observation = $directory.UsersObservation
         $rows = @($Assessment.Checks | Where-Object RuleId -CEQ 'ACCOUNT.PASSWORD_NEVER_EXPIRES')
+        $containsUser = $Scenario -cnotin 'Missing', 'Unreadable'
+        $userCount = [int]$containsUser
+        $coverage = 'Collected'
+        $observationStatus = 'Completed'
+        $errorCount = 0
+        if ($Scenario -ceq 'Unreadable') {
+            $coverage = 'Unreadable'
+            $observationStatus = 'Unreadable'
+            $errorCount = 1
+        }
         if ($Assessment.Target -cne $State.Domain -or $Assessment.Context.SearchBase -cne $State.Scope -or
             $Assessment.Context.Server -cne $State.Controller -or $directory.Server -cne $State.Controller -or
-            $directory.Domain.SID -cne $State.DomainSid -or $directory.Coverage.Users -cne 'Collected' -or
-            $directory.Errors.Count -ne 0 -or $directory.DirectoryConnection.Server -cne $State.Controller -or
+            $directory.Domain.SID -cne $State.DomainSid -or $directory.Coverage.Users -cne $coverage -or
+            $directory.Errors.Count -ne $errorCount -or $directory.DirectoryConnection.Server -cne $State.Controller -or
             $directory.DirectoryConnection.Mode -cne 'Direct' -or $directory.DirectoryConnection.Status -cne 'Direct' -or
-            $observation.Version -ne 1 -or $observation.Status -cne 'Completed' -or $observation.Mode -cne 'Direct' -or
+            $observation.Version -ne 1 -or $observation.Status -cne $observationStatus -or $observation.Mode -cne 'Direct' -or
             $observation.Server -cne $State.Controller -or $observation.SearchBase -cne $State.Scope -or
-            $observation.RequestedSearchBase -cne $State.Scope -or $directory.Users.Count -ne 1 -or $rows.Count -ne 1) {
+            $observation.RequestedSearchBase -cne $State.Scope -or $directory.Users.Count -ne $userCount -or
+            $rows.Count -ne $userCount -or $State.UsersQueryStarted -isnot [datetime]) {
             throw ('Missing scoped collection evidence in the linked ' + $Scenario + ' assessment.')
         }
-        $user = $directory.Users[0]
-        $row = $rows[0]
-        if ($user.ObjectClass -cne 'User' -or [guid]$user.ObjectGuid -ne $State.SubjectGuid -or
-            $user.DistinguishedName -cne $State.SubjectDn -or $user.SID -cne $State.SubjectSid -or
-            $user.Enabled -isnot [bool] -or -not $user.Enabled -or
-            $user.PasswordNeverExpires -isnot [bool] -or $user.PasswordNeverExpires -ne $State.Flag -or
-            ($user.UserAccountControl -isnot [int] -and $user.UserAccountControl -isnot [long]) -or
-            $user.UserAccountControl -ne $State.Uac -or $row.Status -cne $Status -or
-            [guid]$row.ObjectGuid -ne $State.SubjectGuid -or $row.Target -cne $State.SubjectDn -or
-            $row.Observed -isnot [bool] -or $row.Observed -ne $State.Flag -or
-            $row.Expected -isnot [bool] -or $row.Expected) {
-            throw ('The linked ' + $Scenario + ' assessment lost the observed account identity or flag.')
+        if ($containsUser) {
+            $user = $directory.Users[0]
+            $row = $rows[0]
+            if ($user.ObjectClass -cne 'User' -or [guid]$user.ObjectGuid -ne $State.SubjectGuid -or
+                $user.DistinguishedName -cne $State.SubjectDn -or $user.SID -cne $State.SubjectSid -or
+                $user.Enabled -isnot [bool] -or -not $user.Enabled -or
+                $user.PasswordNeverExpires -isnot [bool] -or $user.PasswordNeverExpires -ne $State.Flag -or
+                ($user.UserAccountControl -isnot [int] -and $user.UserAccountControl -isnot [long]) -or
+                $user.UserAccountControl -ne $State.Uac -or $row.Status -cne $Status -or
+                [guid]$row.ObjectGuid -ne $State.SubjectGuid -or $row.Target -cne $State.SubjectDn -or
+                $row.Observed -isnot [bool] -or $row.Observed -ne $State.Flag -or
+                $row.Expected -isnot [bool] -or $row.Expected) {
+                throw ('The linked ' + $Scenario + ' assessment lost the observed account identity or flag.')
+            }
+        }
+        elseif (@($Assessment.Checks | Where-Object RuleId -CLike 'ACCOUNT.*').Count -ne 0) {
+            throw ('The linked ' + $Scenario + ' assessment emitted an account check without a collected user.')
+        }
+        if ($Scenario -ceq 'Unreadable') {
+            $failure = $directory.Errors[0]
+            if ($null -eq $observation.PSObject.Properties['ObservedAt'] -or $null -ne $observation.ObservedAt -or
+                $failure.Collector -cne 'Users' -or $failure.Status -cne 'Unreadable' -or
+                $failure.Target -cne $State.Controller -or $failure.Message -cne $State.DeniedMessage -or
+                $failure.ExceptionType -cne 'System.UnauthorizedAccessException') {
+                throw 'The linked Unreadable assessment lost the recorded Users denial or supplied an observation time.'
+            }
+            return
         }
 
         $time = $observation.ObservedAt
@@ -211,11 +244,13 @@ Invoke-PackageLinkedDirectoryQuery 'LINKED_FIXTURE_QUERY' $PSBoundParameters
     }
 
     $previousTime = [datetime]::MinValue
+    $runIds = [Collections.Generic.HashSet[guid]]::new()
     $expectedImports = 0
     if ($Route -ceq 'Class') {
         $expectedImports = 2
     }
-    foreach ($scenario in 'Before', 'After', 'Incomparable') {
+    foreach ($scenario in 'Earlier', 'Before', 'After', 'Incomparable', 'Missing', 'Unreadable') {
+        $state.Scenario = $scenario
         $state.Controller = 'dc1.' + $state.Domain
         if ($scenario -ceq 'Incomparable') {
             $state.Controller = 'dc2.' + $state.Domain
@@ -239,6 +274,7 @@ Invoke-PackageLinkedDirectoryQuery 'LINKED_FIXTURE_QUERY' $PSBoundParameters
         }
         $state.Calls.Clear()
         $state.Imports = 0
+        $state.UsersQueryStarted = $null
         $state.Collecting = $true
         try {
             if ($Route -ceq 'Class') {
@@ -259,11 +295,17 @@ Invoke-PackageLinkedDirectoryQuery 'LINKED_FIXTURE_QUERY' $PSBoundParameters
             throw ('Unexpected linked {0} collection. Rows: {1}. Imports: {2}. Queries: {3}. Guarded calls: {4}.' -f
                 $scenario, $rows.Count, $state.Imports, ($state.Calls -join ', '), ($script:PackageEffectAttempts -join ', '))
         }
-        $time = Assert-PackageLinkedReport $rows[0] $state $status $scenario
-        if ($time -le $previousTime) {
-            throw 'Linked assessments did not record strictly increasing Users observation times.'
+        $runId = [guid]$rows[0].RunId
+        if ($runId -eq [guid]::Empty -or -not $runIds.Add($runId)) {
+            throw ('The linked ' + $scenario + ' assessment did not have a distinct run ID.')
         }
-        $previousTime = $time
+        $time = Assert-PackageLinkedReport $rows[0] $state $status $scenario
+        if ($null -ne $time) {
+            if ($time -le $previousTime) {
+                throw 'Linked assessments did not record strictly increasing Users observation times.'
+            }
+            $previousTime = $time
+        }
 
         $path = Join-Path $OutputRoot $Reports[$scenario]
         if ($Route -ceq 'Class') {
@@ -277,11 +319,11 @@ Invoke-PackageLinkedDirectoryQuery 'LINKED_FIXTURE_QUERY' $PSBoundParameters
         }
         $saved = Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
         $savedTime = Assert-PackageLinkedReport $saved $state $status $scenario
-        if ($saved.RunId -cne $rows[0].RunId -or $savedTime -ne $time) {
+        if ($saved.RunId -cne $rows[0].RunId -or $time -ne $savedTime) {
             throw ('The linked ' + $scenario + ' export changed the assessment identity or observation time.')
         }
     }
-    if ([IO.Directory]::GetFileSystemEntries($OutputRoot).Length -ne 3 -or $script:PackageEffectAttempts.Count -ne 0) {
+    if ([IO.Directory]::GetFileSystemEntries($OutputRoot).Length -ne 6 -or $script:PackageEffectAttempts.Count -ne 0) {
         throw 'The linked assessment producer left unexpected files or attempted a forbidden operation.'
     }
 }
