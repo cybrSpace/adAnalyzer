@@ -52,7 +52,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $output = Join-Path $env:RUNNER_TEMP 'suite-pilot'
           $null = New-Item -Path $output -ItemType Directory -Force
-          $python = (Get-Command python -CommandType Application -ErrorAction Stop).Source
+          # An image may expose both the tool-cache executable and a Store alias.
+          $python = (Get-Command python -CommandType Application -ErrorAction Stop |
+              Select-Object -First 1).Source
           $details = & $python -c 'import platform, sys; print(sys.executable); print(platform.python_version()); assert sys.version_info >= (3, 10)'
           if ($LASTEXITCODE -ne 0) {
               throw 'Python preflight failed'
