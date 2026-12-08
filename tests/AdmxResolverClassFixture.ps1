@@ -478,6 +478,53 @@ function New-AdmxTemplates([string]$Directory) {
     }
 }
 
+function Assert-AdmxCatalogueDefinitions($Resolver, [string]$Directory) {
+    $root = Join-Path $Directory 'catalogue [bounds]'
+    $null = [IO.Directory]::CreateDirectory($root)
+    $empty = $Resolver.BuildCatalogue($root, 'en-US', $false, @())
+    Assert-Admx ($empty.Definitions -is [array] -and $empty.Definitions.GetType() -eq [object[]] -and
+        $empty.Definitions.Count -eq 0 -and $empty.Errors.Count -eq 0) 'The empty ADMX catalogue changed type or count.'
+
+    $template = @'
+<policyDefinitions xmlns="urn:fixture:admx">
+  <policies>
+    <policy name="POLICY_NAME" class="Machine" key="Software\Fixture\Resolver" valueName="Flag">
+      POLICY_DETAIL
+    </policy>
+  </policies>
+</policyDefinitions>
+'@
+    $details = @'
+<elements><boolean id="Toggle" valueName="Toggle" /></elements>
+<enabledList><item valueName="Item"><value><decimal value="1" /></value></item></enabledList>
+'@
+    $firstPath = Join-Path $root 'first.admx'
+    $lastPath = Join-Path $root 'last.admx'
+    $brokenPath = Join-Path $root 'broken.admx'
+    [IO.File]::WriteAllText($firstPath, $template.Replace('POLICY_NAME', 'First').Replace('POLICY_DETAIL', ''))
+    [IO.File]::WriteAllText($lastPath, $template.Replace('POLICY_NAME', 'Last').Replace('POLICY_DETAIL', $details))
+    [IO.File]::WriteAllText($brokenPath, '<policyDefinitions><policies>')
+
+    $first = Get-Item -LiteralPath $firstPath
+    $single = $Resolver.BuildCatalogue($root, 'en-US', $false, @($first))
+    Assert-Admx ($single.Definitions -is [array] -and $single.Definitions.GetType() -eq [object[]] -and
+        $single.Definitions.Count -eq 1 -and $single.Definitions[0].Common.PolicyId -ceq 'First' -and
+        $single.Definitions[0].ValueName -ceq 'Flag' -and $single.Errors.Count -eq 0) 'The singleton ADMX catalogue changed.'
+
+    $broken = Get-Item -LiteralPath $brokenPath
+    $last = Get-Item -LiteralPath $lastPath
+    $many = $Resolver.BuildCatalogue($root, 'en-US', $false, @($first, $broken, $last))
+    $identities = @(foreach ($definition in $many.Definitions) {
+            '{0}/{1}/{2}' -f $definition.Common.PolicyId, $definition.Kind, $definition.ValueName
+        })
+    Assert-Admx ($many.Definitions -is [array] -and $many.Definitions.GetType() -eq [object[]] -and
+        ($identities -join ',') -ceq 'First/Policy/Flag,Last/Policy/Flag,Last/boolean/Toggle,Last/PolicyValueList/Item' -and
+        $many.Definitions[0].Key -ceq $many.Definitions[1].Key -and
+        $many.Errors -is [array] -and $many.Errors.GetType() -eq [object[]] -and $many.Errors.Count -eq 1 -and
+        $many.Errors[0] -ceq 'broken.admx') 'A malformed template changed the adjacent definitions, duplicate order, or error.'
+}
+
+
 function New-AdmxRow([string]$Name, $Value, [string]$Hive = 'HKLM') {
     [pscustomobject][ordered]@{
         Scope = 'Computer'
@@ -769,6 +816,9 @@ switch ($Case) {
                 $count++
             }
             if ($Case -eq 'Direct') {
+                Assert-AdmxCatalogueDefinitions $resolver $temporary
+                $count += 3
+
                 $row = New-AdmxRow FLAG 17
                 $first = $resolver.Resolve(@($row), $script:Templates.Valid)
                 $first[0].DisplayName = 'caller change'

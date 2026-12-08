@@ -1199,6 +1199,80 @@ if (@($checks | Where-Object RuleId -NotLike 'PACKAGE.*').Count) {
         Assert-Equal target.example.invalid $result.Observed
         Assert-Equal $true $result.Online
     }
+    foreach ($case in @(
+            @{
+                Status = 'Pass'
+                Code = 0
+                Message = 'Probe observation is available.'
+            },
+            @{
+                Status = 'Fail'
+                Code = 2
+                Message = 'Probe requires operator action.'
+            },
+            @{
+                Status = 'Unreadable'
+                Code = 2
+                Message = 'Probe result was withheld.'
+            }
+        )) {
+        foreach ($mode in @('Display', 'PassThru')) {
+            Invoke-Test ('prerequisite CLI ' + $mode + ' for ' + $case.Status) {
+                $engine = (Get-Process -Id $PID).Path
+                $arguments = @(
+                    '-NoLogo'
+                    '-NoProfile'
+                    '-NonInteractive'
+                    '-File'
+                    (Join-Path $PSScriptRoot 'PrerequisiteCliDisplayFixture.ps1')
+                    '-RepositoryRoot'
+                    $RepositoryRoot
+                    '-Status'
+                    $case.Status
+                )
+                if ($mode -ceq 'PassThru') {
+                    $arguments += '-PassThru'
+                }
+
+                $previous = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = 'Continue'
+                    $output = @(& $engine @arguments 2>&1)
+                    $actual = $LASTEXITCODE
+                }
+                finally {
+                    $ErrorActionPreference = $previous
+                }
+                $text = $output -join [Environment]::NewLine
+                Assert-True ($actual -eq $case.Code) ("Expected exit $($case.Code), received $actual. $text")
+                Assert-Equal 0 @($output | Where-Object { $_ -is [Management.Automation.ErrorRecord] }).Count
+
+                if ($mode -ceq 'PassThru') {
+                    Assert-Equal 'PASS typed prerequisite CLI rows' $text.Trim()
+                    return
+                }
+
+                # Windows hosts may color the labels and reset styling immediately before a value.
+                $plain = [regex]::Replace($text, '\x1b\[[0-9;]*m', '')
+                $display = ($plain -split '\s+' | Where-Object { $_ }) -join ' '
+                $expected = @(
+                    'FIXTURE.PREREQUISITE'
+                    $case.Status
+                    'requested.fixture.invalid'
+                    $case.Message
+                    'FIXTURE.METADATA'
+                    'NotApplicable'
+                    'metadata.fixture.invalid'
+                    'Additional local metadata.'
+                )
+                foreach ($value in $expected) {
+                    $pattern = '(?<!\w)' + [regex]::Escape($value) + '(?!\w)'
+                    Assert-True ($display -cmatch $pattern) ("Prerequisite output omitted [$value]. $text")
+                }
+            }
+        }
+    }
+
     $harness = Join-Path $temporary 'cli-harness.ps1'
     $harnessSource = @'
 param([string]$State)

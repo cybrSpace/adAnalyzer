@@ -213,6 +213,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         if ($CliPassThru) {
             $result
         }
+        elseif ($CliOperation -eq 'prerequisites') {
+            # Prerequisites return individual checks, so show what each check observed.
+            $result | Format-List -Property RuleId, Target, Status, Observed, Expected, Message | Out-Host
+        }
         else {
             $result | Select-Object RunId, Target, State, Coverage, Summary | Format-List | Out-Host
         }
