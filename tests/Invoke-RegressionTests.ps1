@@ -1252,7 +1252,9 @@ if (@($checks | Where-Object RuleId -NotLike 'PACKAGE.*').Count) {
                     return
                 }
 
-                $display = ($text -split '\s+' | Where-Object { $_ }) -join ' '
+                # Windows hosts may color the labels and reset styling immediately before a value.
+                $plain = [regex]::Replace($text, '\x1b\[[0-9;]*m', '')
+                $display = ($plain -split '\s+' | Where-Object { $_ }) -join ' '
                 $expected = @(
                     'FIXTURE.PREREQUISITE'
                     $case.Status
