@@ -2,9 +2,17 @@
 param(
     [string]$RepositoryRoot,
     [string]$ExpectedVersion,
-    [ValidateSet('Regression', 'Quality', 'All')][string]$Mode = 'Regression'
+    [ValidateSet('Regression', 'Quality', 'All')][string]$Mode = 'Regression',
+    [ValidateSet('All', 'OpsGpoAuxiliary', 'Remaining')][string]$SuiteGroup = 'All',
+    [switch]$ReportSuiteEvidence
 )
 $ErrorActionPreference = 'Stop'
+if ($Mode -ne 'All' -and $SuiteGroup -ne 'All') {
+    throw 'Suite grouping requires Mode All.'
+}
+if ($Mode -eq 'Regression' -and $ReportSuiteEvidence) {
+    throw 'Suite evidence requires Mode All or Quality.'
+}
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent $PSScriptRoot
 }
@@ -19,6 +27,10 @@ else {
     'CLR ' + [Environment]::Version
 }
 Write-Host ('Runtime: ' + $runtime)
+if ($ReportSuiteEvidence) {
+    Write-Host ('PILOT_CULTURE=' + [Globalization.CultureInfo]::CurrentCulture.Name)
+    Write-Host ('PILOT_UI_CULTURE=' + [Globalization.CultureInfo]::CurrentUICulture.Name)
+}
 if ($ExpectedVersion) {
     if ($ExpectedVersion -eq '5.1') {
         if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1 -or $PSVersionTable.PSEdition -ne 'Desktop') {
@@ -51,16 +63,36 @@ if ($Mode -in 'Regression', 'All') {
     if ($Mode -eq 'All') {
         # Package verification uses the committed tree from this Git checkout.
         $suites = @('Invoke-PackagedDistributionTests.ps1') + $suites
+        if ($SuiteGroup -ne 'All') {
+            $opsGpoAuxiliary = @(
+                'Invoke-GpoReaderTests.ps1'
+                'Invoke-OperationsTests.ps1'
+                'Invoke-AuxiliaryTests.ps1'
+            )
+            if ($SuiteGroup -eq 'OpsGpoAuxiliary') {
+                $suites = @($suites | Where-Object { $_ -in $opsGpoAuxiliary })
+            }
+            else {
+                $suites = @($suites | Where-Object { $_ -notin $opsGpoAuxiliary })
+            }
+        }
     }
     foreach ($suite in $suites) {
         Write-Host ('Running ' + $suite)
+        if ($ReportSuiteEvidence) {
+            Write-Host ('PILOT_SUITE_BEGIN ' + $suite)
+        }
         & $engine -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot $suite) -RepositoryRoot $RepositoryRoot
-        if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
+        $suiteExit = $LASTEXITCODE
+        if ($ReportSuiteEvidence) {
+            Write-Host ('PILOT_SUITE_END {0} {1}' -f $suite, $suiteExit)
+        }
+        if ($suiteExit -ne 0) {
+            exit $suiteExit
         }
     }
 }
-if ($Mode -eq 'All') {
+if ($Mode -eq 'All' -and $SuiteGroup -ne 'OpsGpoAuxiliary') {
     # Pester and the module import also start with a fresh process.
     $arguments = @('-NoLogo',
         '-NoProfile',
@@ -75,8 +107,16 @@ if ($Mode -eq 'All') {
     if ($ExpectedVersion) {
         $arguments += @('-ExpectedVersion', $ExpectedVersion)
     }
+    if ($ReportSuiteEvidence) {
+        $arguments += '-ReportSuiteEvidence'
+        Write-Host 'PILOT_SUITE_BEGIN Quality'
+    }
     & $engine @arguments
-    exit $LASTEXITCODE
+    $suiteExit = $LASTEXITCODE
+    if ($ReportSuiteEvidence) {
+        Write-Host ('PILOT_SUITE_END Quality {0}' -f $suiteExit)
+    }
+    exit $suiteExit
 }
 if ($Mode -eq 'Quality') {
     $dependencies = Import-PowerShellDataFile -LiteralPath (Join-Path $RepositoryRoot 'etc/DevelopmentDependencies.psd1')
@@ -88,6 +128,23 @@ if ($Mode -eq 'Quality') {
     $result = Invoke-Pester -Path (Join-Path $PSScriptRoot 'Quality.Tests.ps1') -PassThru
     if ($result.FailedCount -or $result.FailedBlocksCount -or $result.PassedCount -lt 1) {
         exit 1
+    }
+    if ($ReportSuiteEvidence) {
+        $tests = $result.Tests
+        if ($result.FailedContainersCount -or $null -eq $tests -or -not $tests.Count -or
+            $tests.Count -ne $result.TotalCount -or $tests.Count -ne $result.PassedCount) {
+            throw 'The pilot requires every discovered Pester case to pass.'
+        }
+
+        $testNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($test in $tests) {
+            $name = $test.Name
+            if ($test.Result -cne 'Passed' -or $name -isnot [string] -or
+                [string]::IsNullOrWhiteSpace($name) -or $name -match '[\r\n]' -or -not $testNames.Add($name)) {
+                throw 'The pilot requires a unique nonempty name for each passing Pester case.'
+            }
+            Write-Host ('PILOT_PESTER_CASE ' + $name)
+        }
     }
 
     # Resolve dependencies between project classes in the analyzer's scope.
