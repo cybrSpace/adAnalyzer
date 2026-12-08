@@ -671,6 +671,8 @@ The online directory check reports `Pass` when one authenticated RootDSE respons
 
 The standalone prerequisites path uses an already-loaded prerequisite command or loads the local implementation. Cold offline startup reads package metadata. Network checks require explicit `-Online`.
 
+The standalone prerequisites command displays each check's rule ID, target, status, observed and expected values, and diagnostic message. Use `-PassThru` to receive the check objects in automation.
+
 Assessment state describes evidence completeness. Invalid stored values or observations produce `Partial`, as do unknown evidence and collection errors. A fully evaluated failed check can still belong to a `Complete` assessment; `Complete` does not mean compliant.
 
 ## Validation
