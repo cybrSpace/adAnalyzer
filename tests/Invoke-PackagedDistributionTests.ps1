@@ -87,44 +87,56 @@ try {
 
         if ($case -in $cases) {
             $output = Join-Path $temporaryRoot ($case + ' output')
+            $linkedOutput = Join-Path $temporaryRoot ($case + ' linked output')
             [void][IO.Directory]::CreateDirectory($output)
-            $childArguments = @(
-                '-NoLogo'
-                '-NoProfile'
-                '-NonInteractive'
-                '-File'
-                $fixture
-                '-PackageRoot'
-                $package
-                '-OutputRoot'
-                $output
-                '-Case'
-                $case
-            )
+            [void][IO.Directory]::CreateDirectory($linkedOutput)
+            $stages = [ordered]@{
+                Smoke = @(
+                    ('PASS unpacked package deferred host coverage via ' + $case)
+                    ('PASS unpacked package offline report and plan via ' + $case)
+                )
+                CollectLinked = @('PASS unpacked package linked assessment collection via ' + $case)
+                CompareLinked = @('PASS unpacked package linked assessment comparison via ' + $case)
+            }
             Push-Location -LiteralPath $temporaryRoot
             try {
-                $childOutput = @(& $engine @childArguments)
-                $childExit = $LASTEXITCODE
+                # Comparison starts in a fresh process with only the saved reports.
+                foreach ($stage in $stages.Keys) {
+                    $stageOutput = if ($stage -ceq 'Smoke') { $output } else { $linkedOutput }
+                    $childArguments = @(
+                        '-NoLogo'
+                        '-NoProfile'
+                        '-NonInteractive'
+                        '-File'
+                        $fixture
+                        '-PackageRoot'
+                        $package
+                        '-OutputRoot'
+                        $stageOutput
+                        '-Case'
+                        $case
+                        '-Stage'
+                        $stage
+                    )
+                    $childOutput = @(& $engine @childArguments)
+                    $childExit = $LASTEXITCODE
+                    $childOutput | Write-Host
+                    if ($childExit -ne 0) {
+                        throw ('The unpacked {0} {1} process failed.' -f $case, $stage)
+                    }
+                    foreach ($marker in $stages[$stage]) {
+                        if (@($childOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                            throw ('The unpacked {0} {1} process did not report {2}' -f $case, $stage, $marker)
+                        }
+                    }
+                }
             }
             finally {
                 Pop-Location
             }
 
-            $childOutput | Write-Host
-            if ($childExit -ne 0) {
-                throw ('The unpacked ' + $case + ' smoke process failed.')
-            }
-            $markers = @(
-                ('PASS unpacked package deferred host coverage via ' + $case)
-                ('PASS unpacked package offline report and plan via ' + $case)
-            )
-            foreach ($marker in $markers) {
-                if (@($childOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
-                    throw ('The unpacked ' + $case + ' smoke process did not report: ' + $marker)
-                }
-            }
             if ((Get-VerifiedPackageInventory -PackageRoot $package) -cne $inventory) {
-                throw ('The unpacked ' + $case + ' smoke process changed package bytes.')
+                throw ('The unpacked ' + $case + ' test changed package bytes.')
             }
         }
     }

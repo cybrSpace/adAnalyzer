@@ -6,7 +6,9 @@ param(
     [string]$OutputRoot,
     [Parameter(Mandatory)]
     [ValidateSet('Command', 'Class')]
-    [string]$Case
+    [string]$Case,
+    [ValidateSet('Smoke', 'CollectLinked', 'CompareLinked')]
+    [string]$Stage = 'Smoke'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,9 +22,11 @@ else {
 $package = (Resolve-Path -LiteralPath $PackageRoot).ProviderPath
 $output = (Resolve-Path -LiteralPath $OutputRoot).ProviderPath
 $prefix = $package.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-if ($output.Equals($package, $comparison) -or $output.StartsWith($prefix, $comparison) -or
-    [IO.Directory]::GetFileSystemEntries($output).Length) {
-    throw 'The output directory must be empty and outside the unpacked package.'
+if ($output.Equals($package, $comparison) -or $output.StartsWith($prefix, $comparison)) {
+    throw 'The output directory must be outside the unpacked package.'
+}
+if ($Stage -cne 'CompareLinked' -and [IO.Directory]::GetFileSystemEntries($output).Length) {
+    throw 'The output directory must be empty before writing reports.'
 }
 foreach ($directory in '.git', '.github', 'tests', 'tools') {
     if (Test-Path -LiteralPath (Join-Path $package $directory)) {
@@ -83,6 +87,12 @@ $forbidden = @(
     'Enter-ADAnalyzerJournalLease'
     'Get-ADAnalyzerRemediationAuthorityDirectory'
 )
+if ($Stage -ceq 'CollectLinked') {
+    $forbidden = @($forbidden | Where-Object { $_ -cne 'Get-ADAnalyzerDirectoryData' })
+}
+elseif ($Stage -ceq 'CompareLinked') {
+    $forbidden += 'Get-ADAnalyzerAssessment', 'Invoke-ADAnalyzerAssessment', 'Export-ADAnalyzerAssessment'
+}
 $installGuards = {
     param([string[]]$Names)
 
@@ -122,6 +132,38 @@ if ($null -ne $commandScope) {
 else {
     . $installGuards $forbidden
     . (Join-Path $package 'bin/ADAnalyzer.ps1')
+}
+
+if ($Stage -cne 'Smoke') {
+    $linkedReports = [ordered]@{
+        Before = 'original [observed].json'
+        After = 'follow-up [observed].json'
+        Incomparable = 'follow-up [different controller].json'
+    }
+    if ($Stage -ceq 'CollectLinked') {
+        . (Join-Path $PSScriptRoot 'PackageLinkedAssessmentCollect.ps1')
+        $phase = 'collection'
+    }
+    else {
+        . (Join-Path $PSScriptRoot 'PackageLinkedAssessmentCompare.ps1')
+        $phase = 'comparison'
+    }
+    $effects = if ($null -ne $commandScope) {
+        & $commandScope { $script:PackageEffectAttempts.Count }
+    }
+    else {
+        $script:PackageEffectAttempts.Count
+    }
+    if ($effects -ne 0) {
+        throw 'A linked assessment phase attempted a guarded effect.'
+    }
+    if ($Case -ceq 'Class' -and @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object {
+                $_.GetName().Name -eq 'Microsoft.ActiveDirectory.Management'
+            }).Count) {
+        throw 'The portable linked assessment loaded the AD provider assembly.'
+    }
+    Write-Host ('PASS unpacked package linked assessment {0} via {1}' -f $phase, $Case)
+    return
 }
 
 # A nonempty host observation exercises the collector lookup after the loader runs.
