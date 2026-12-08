@@ -1984,7 +1984,7 @@ $admxResolverCases = [ordered]@{
     Records = 16
     Stream = 2
     Faults = 8
-    Direct = 18
+    Direct = 21
 }
 foreach ($case in $admxResolverCases.Keys) {
     Test-Policy ('ADMX resolver API: ' + $case) {

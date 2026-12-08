@@ -133,7 +133,8 @@ class ADAnalyzerAdmxResolver {
         [bool]$TemplateMissing,
         [object[]]$Files
     ) {
-        $definitions = @()
+        # Build in template order and materialize the array once for catalogue consumers.
+        $definitions = [Collections.Generic.List[object]]::new()
         $errors = @()
         $unresolvedDefinition = @{
             Common = @{
@@ -186,37 +187,37 @@ class ADAnalyzerAdmxResolver {
                             Resources = $resources
                         }
                         if ($valueName) {
-                            $definitions += [pscustomobject]@{
-                                Common = $common
-                                Kind = 'Policy'
-                                Key = $key
-                                ValueName = $valueName
-                                ElementId = $null
-                                Node = $policy
-                            }
+                            $definitions.Add([pscustomobject]@{
+                                    Common = $common
+                                    Kind = 'Policy'
+                                    Key = $key
+                                    ValueName = $valueName
+                                    ElementId = $null
+                                    Node = $policy
+                                })
                         }
                         foreach ($element in @($policy.SelectNodes('./*[local-name()="elements"]/*'))) {
                             $elementKey = Get-ADAnalyzerXmlAttribute $element key $key
                             $elementName = Get-ADAnalyzerXmlAttribute $element valueName
-                            $definitions += [pscustomobject]@{
-                                Common = $common
-                                Kind = $element.PSBase.LocalName
-                                Key = $elementKey
-                                ValueName = $elementName
-                                ElementId = (Get-ADAnalyzerXmlAttribute $element id)
-                                Node = $element
-                            }
+                            $definitions.Add([pscustomobject]@{
+                                    Common = $common
+                                    Kind = $element.PSBase.LocalName
+                                    Key = $elementKey
+                                    ValueName = $elementName
+                                    ElementId = (Get-ADAnalyzerXmlAttribute $element id)
+                                    Node = $element
+                                })
                         }
                         foreach ($list in @($policy.SelectNodes('./*[local-name()="enabledList" or local-name()="disabledList"]'))) {
                             foreach ($item in @($list.SelectNodes('./*[local-name()="item"]'))) {
-                                $definitions += [pscustomobject]@{
-                                    Common = $common
-                                    Kind = 'PolicyValueList'
-                                    Key = (Get-ADAnalyzerXmlAttribute $item key $key)
-                                    ValueName = (Get-ADAnalyzerXmlAttribute $item valueName)
-                                    ElementId = $null
-                                    Node = $item
-                                }
+                                $definitions.Add([pscustomobject]@{
+                                        Common = $common
+                                        Kind = 'PolicyValueList'
+                                        Key = (Get-ADAnalyzerXmlAttribute $item key $key)
+                                        ValueName = (Get-ADAnalyzerXmlAttribute $item valueName)
+                                        ElementId = $null
+                                        Node = $item
+                                    })
                             }
                         }
                     }
@@ -227,7 +228,7 @@ class ADAnalyzerAdmxResolver {
             }
         }
         return @{
-            Definitions = $definitions
+            Definitions = $definitions.ToArray()
             Errors = $errors
             TemplateMissing = $TemplateMissing
             UnresolvedDefinition = $unresolvedDefinition
