@@ -1277,12 +1277,32 @@ class ADAnalyzerDirectoryCollector {
                 else {
                     $_.DistinguishedName
                 } })
-        $computers = @($computers | Where-Object { $(if ($_.SID) {
+        # Index string identities with PowerShell's invariant comparison, retaining coercion for other values.
+        $serviceIdIndex = $null
+        if ($serviceIds.Count -gt 0) {
+            $serviceIdIndex = [Collections.Generic.HashSet[string]]::new([StringComparer]::InvariantCultureIgnoreCase)
+            foreach ($serviceId in $serviceIds) {
+                if ($serviceId -isnot [string]) {
+                    $serviceIdIndex = $null
+                    break
+                }
+                [void]$serviceIdIndex.Add($serviceId)
+            }
+        }
+        $computers = @($computers | Where-Object {
+                $computerId = $(if ($_.SID) {
                         $_.SID
                     }
                     else {
                         $_.DistinguishedName
-                    }) -notin $serviceIds })
+                    })
+                if ($null -ne $serviceIdIndex -and $computerId -is [string]) {
+                    -not $serviceIdIndex.Contains($computerId)
+                }
+                else {
+                    $computerId -notin $serviceIds
+                }
+            })
         $policy = Get-ADAnalyzerDirectoryField $Profile 'Policy' @{}
         $privilegedSids = @(Get-ADAnalyzerPrivilegedSids -DomainSid $domainSid -RootDomainSid $rootDomainSid -Profile $Profile)
         foreach ($sid in @(Get-ADAnalyzerDirectoryField $policy 'PrivilegedSids' @())) {

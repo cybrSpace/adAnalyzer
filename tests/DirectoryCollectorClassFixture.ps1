@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Native', 'Construction', 'Direct', 'Isolation', 'UsersCoverage', 'AclCoverage', 'ResultantPolicyCoverage')]
+    [ValidateSet('Native', 'Construction', 'Direct', 'Isolation', 'UsersCoverage', 'AclCoverage', 'ResultantPolicyCoverage', 'AccountOverlap')]
     [string]$Case,
     [Parameter(Mandatory)][string]$RepositoryRoot
 )
@@ -44,6 +44,8 @@ $script:RootDomainDn = $script:DomainDn
 $script:UsersScenario = ''
 $script:UsersQueryStart = $null
 $script:UsersNextQuery = $null
+$script:OverlapComputers = @()
+$script:OverlapServices = @()
 $script:UsersGuids = @(
     [guid]'50000000-0000-4000-8000-000000000001'
     [guid]'50000000-0000-4000-8000-000000000002'
@@ -302,6 +304,8 @@ function Invoke-FixtureProvider([string]$Command, [Collections.IDictionary]$Boun
             New-FixtureUser 'Cached' $script:PsoDn
             New-FixtureUser 'Fallback' ''
         }
+        'Get-ADComputer' { $script:OverlapComputers }
+        'Get-ADServiceAccount' { $script:OverlapServices }
         'Get-ADGroup' {
             [pscustomobject][ordered]@{
                 SID = 'S-1-5-21-1-2-3-513'
@@ -1185,6 +1189,110 @@ function Invoke-FixtureResultantPolicyCoverage($Collector) {
     }
 }
 
+function New-FixtureOverlapAccount([string]$Name, $Sid, $Dn, [string]$ObjectClass = 'computer') {
+    [pscustomobject]@{
+        SamAccountName = $Name
+        SID = $Sid
+        DistinguishedName = $Dn
+        ObjectClass = $ObjectClass
+        PrimaryGroupID = 513
+        UserAccountControl = 4096
+        ProtectedFromAccidentalDeletion = $false
+    }
+}
+
+function Invoke-FixtureAccountOverlap($Collector) {
+    $sid = 'S-1-5-21-1-2-3-3001'
+    $priorityDn = 'CN=Priority,' + $script:DomainDn
+    $composed = 'CN=ICaf' + [char]0x00E9 + ',' + $script:DomainDn
+    $decomposed = 'cn=iCAFE' + [char]0x0301 + ',' + $script:DomainDn
+    $serviceSid = New-FixtureOverlapAccount 'service-sid' ([pscustomobject]@{ Value = $sid }) $priorityDn 'msDS-GroupManagedServiceAccount'
+    $serviceDn = New-FixtureOverlapAccount 'service-dn' $null $composed 'msDS-GroupManagedServiceAccount'
+    $serviceEmpty = New-FixtureOverlapAccount 'service-empty' $null '' 'msDS-GroupManagedServiceAccount'
+    $serviceNumber = New-FixtureOverlapAccount 'service-number' $null 17 'msDS-GroupManagedServiceAccount'
+    $serviceNull = New-FixtureOverlapAccount 'service-null' $null $null 'msDS-GroupManagedServiceAccount'
+    $duplicate = New-FixtureOverlapAccount 'duplicate' ($sid + '0') $decomposed
+    $dnOnly = New-FixtureOverlapAccount 'dn-only' $null $priorityDn
+    $nullDn = New-FixtureOverlapAccount 'null-dn' $null $null
+    $emptyDn = New-FixtureOverlapAccount 'empty-dn' $null ''
+    $numberDn = New-FixtureOverlapAccount 'number-dn' $null 19
+
+    $priorCulture = [Threading.Thread]::CurrentThread.CurrentCulture
+    $culture = [Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+    [Threading.Thread]::CurrentThread.CurrentCulture = $culture
+    try {
+        foreach ($transport in 'PSDrive', 'Direct') {
+            foreach ($scenario in 'Strings', 'Mixed') {
+                if ($scenario -ceq 'Strings') {
+                    $script:OverlapServices = @($serviceSid, $serviceDn, $serviceDn, $serviceEmpty)
+                    $script:OverlapComputers = @(
+                        (New-FixtureOverlapAccount 'sid-match' ($sid.ToLowerInvariant()) 'CN=Unrelated')
+                        $duplicate
+                        (New-FixtureOverlapAccount 'dn-match' '' $decomposed)
+                        $dnOnly
+                        $duplicate
+                        $nullDn
+                        $emptyDn
+                        $numberDn
+                    )
+                    $expectedComputers = @($duplicate, $dnOnly, $duplicate, $nullDn, $numberDn)
+                }
+                else {
+                    $script:OverlapServices = @($serviceNumber, $serviceNull)
+                    $script:OverlapComputers = @(
+                        (New-FixtureOverlapAccount 'number-match' $null '017')
+                        $emptyDn
+                        $nullDn
+                        $numberDn
+                    )
+                    $expectedComputers = @($emptyDn, $numberDn)
+                }
+
+                Test-DirectoryCollector ($transport + ' overlap ' + $scenario) {
+                    $context = New-FixtureContext
+                    $profile = New-FixtureProfile $transport
+                    Clear-FixtureObservations
+                    $native = Invoke-FixtureNative $context $profile
+                    Assert-DirectoryCollector ($native.Rows.Count -eq 1 -and $native.Restored -and
+                        $null -eq $native.Failure -and $script:Imports.Count -eq 0) 'Native overlap collection did not complete.'
+                    Clear-FixtureObservations
+                    $direct = @(Invoke-FixtureDirect $Collector $context $profile)
+                    Assert-DirectoryCollector ($direct.Count -eq 1) 'The class did not return one overlap snapshot.'
+                    Assert-FixtureDirectTrace $script:SelectedServer ($transport -ceq 'PSDrive')
+
+                    foreach ($snapshot in @($native.Rows[0], $direct[0])) {
+                        Assert-DirectoryCollector ($snapshot.Computers -is [array] -and
+                            $snapshot.Computers.Count -eq $expectedComputers.Count -and
+                            $snapshot.Coverage.Computers -ceq 'Collected' -and
+                            $snapshot.Coverage.ServiceAccounts -ceq 'Collected') 'Computer overlap changed cardinality or coverage.'
+                        for ($index = 0; $index -lt $expectedComputers.Count; $index++) {
+                            $expected = $expectedComputers[$index]
+                            $actual = $snapshot.Computers[$index]
+                            $expectedDn = $expected.DistinguishedName
+                            $actualDn = $actual.DistinguishedName
+                            $sameDn = [object]::Equals($expectedDn, $actualDn)
+                            Assert-DirectoryCollector ($sameDn -and [object]::Equals($expected.SID, $actual.SID) -and
+                                $actual.SamAccountName -ceq $expected.SamAccountName -and $actual.ObjectClass -ceq 'Computer' -and
+                                $null -ne $actual.AccountClassification) 'Retained computer identity, type, classification or order changed.'
+                        }
+                        Assert-DirectoryCollector ($snapshot.ServiceAccounts -is [array] -and
+                            ($snapshot.ServiceAccounts.SamAccountName -join '|') -ceq ($script:OverlapServices.SamAccountName -join '|') -and
+                            $snapshot.ServiceAccounts.Count -eq $script:OverlapServices.Count) 'Overlap changed service-account rows.'
+                        if ($scenario -ceq 'Strings') {
+                            Assert-DirectoryCollector ([object]::Equals($sid, $snapshot.ServiceAccounts[0].SID)) 'The provider SID did not project to a string.'
+                        }
+                    }
+                }
+            }
+        }
+    }
+    finally {
+        [Threading.Thread]::CurrentThread.CurrentCulture = $priorCulture
+        $script:OverlapComputers = @()
+        $script:OverlapServices = @()
+    }
+}
+
 $collector = [ADAnalyzerDirectoryCollector]::new()
 Assert-DirectoryCollector ($script:Imports.Count -eq 0 -and $script:Ambient.Count -eq 0 -and $script:Trace.Count -eq 0) `
     'Loading or construction performed integration calls.'
@@ -1199,6 +1307,10 @@ if ($Case -eq 'AclCoverage') {
 
 if ($Case -eq 'ResultantPolicyCoverage') {
     Invoke-FixtureResultantPolicyCoverage $collector
+}
+
+if ($Case -eq 'AccountOverlap') {
+    Invoke-FixtureAccountOverlap $collector
 }
 
 if ($Case -eq 'Construction') {

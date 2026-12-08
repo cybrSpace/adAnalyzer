@@ -2830,6 +2830,7 @@ $directoryCollectorCases = [ordered]@{
     UsersCoverage = 15
     AclCoverage = 6
     ResultantPolicyCoverage = 6
+    AccountOverlap = 4
 }
 foreach ($case in $directoryCollectorCases.Keys) {
     Invoke-DirectoryTest ('directory collector: ' + $case) {
