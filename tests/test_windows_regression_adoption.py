@@ -249,9 +249,10 @@ class RawReplayTests(unittest.TestCase):
             self.assertTrue(out.getvalue().endswith("::" + token + "::\n"))
             self.assertEqual(out.getvalue().count("::stop-commands::" + token), 1)
             self.assertIn("::error::literal child text", out.getvalue())
-            self.assertEqual(err.getvalue().count("stderr exception detail"), 2)
-            self.assertIn("::warning::literal child text", err.getvalue())
-            self.assertIn("\ufffd", err.getvalue())
+            self.assertEqual(err.getvalue(), "")
+            self.assertEqual(out.getvalue().count("stderr | stderr exception detail"), 2)
+            self.assertIn("stderr | ::warning::literal child text", out.getvalue())
+            self.assertIn("stderr | invalid byte \ufffd", out.getvalue())
 
 
 if __name__ == "__main__":

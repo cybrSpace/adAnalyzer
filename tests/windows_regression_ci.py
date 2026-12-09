@@ -90,13 +90,15 @@ def replay_transcripts(output):
     try:
         for group in GROUPS:
             print(f"Suite group {group}", flush=True)
-            for stream, name in ((sys.stdout, "stdout.log"), (sys.stderr, "stderr.log")):
+            for name in ("stdout.log", "stderr.log"):
                 transcript = output / group / name
-                if transcript.is_file():
-                    text = transcript.read_text(encoding="utf-8-sig", errors="replace")
-                    if text:
-                        stream.write(text if text.endswith("\n") else text + "\n")
-                        stream.flush()
+                if not transcript.is_file():
+                    continue
+                text = transcript.read_text(encoding="utf-8-sig", errors="replace")
+                if name == "stderr.log":
+                    text = "".join(f"stderr | {line}\n" for line in text.splitlines())
+                if text:
+                    print(text, end="" if text.endswith("\n") else "\n", flush=True)
     finally:
         if hosted:
             print(f"::{token}::", flush=True)
@@ -141,6 +143,9 @@ def run(args):
 
 
 def main():
+    # Match the runner shell's decoding independently of the Windows ANSI code page.
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, required=True)
     parser.add_argument("--version", choices=evidence.RUNTIMES, required=True)

@@ -108,6 +108,7 @@ jobs:
       - name: Log runtime and run all tests in the selected engine
         shell: powershell
         run: |
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
           & $env:ADANALYZER_TEST_PYTHON -B ./tests/windows_regression_ci.py `
               --engine $env:ADANALYZER_TEST_POWERSHELL `
               --version '${{ matrix.version }}' `
