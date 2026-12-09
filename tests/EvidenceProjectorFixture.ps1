@@ -168,14 +168,8 @@ function New-EvidenceScenario(
     }
 }
 
-function Initialize-EvidenceNativeTypes {
-    if (-not ('System.Numerics.BigInteger' -as [type])) {
-        Add-Type -AssemblyName System.Numerics
-    }
-    if ('ADAnalyzer.EvidenceFixture081.EnumerableProbe' -as [type]) {
-        return
-    }
-    Add-Type -TypeDefinition @'
+function Get-EvidenceNativeTypeSource {
+    @'
 using System;
 using System.Collections;
 namespace ADAnalyzer.EvidenceFixture081
@@ -285,6 +279,25 @@ namespace ADAnalyzer.EvidenceFixture081
     }
 }
 '@
+}
+
+function Initialize-EvidenceNativeTypes([string]$AssemblyPath) {
+    if (-not ('System.Numerics.BigInteger' -as [type])) {
+        Add-Type -AssemblyName System.Numerics
+    }
+    if ('ADAnalyzer.EvidenceFixture081.EnumerableProbe' -as [type]) {
+        return
+    }
+    if ($AssemblyPath) {
+        $ErrorActionPreference = 'Stop'
+        $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($AssemblyPath))
+        if ($null -eq $assembly.GetType('ADAnalyzer.EvidenceFixture081.EnumerableProbe') -or
+            $null -eq $assembly.GetType('ADAnalyzer.EvidenceFixture081.CountProbe')) {
+            throw 'The compiled fixture assembly is missing its probe types.'
+        }
+        return
+    }
+    Add-Type -TypeDefinition (Get-EvidenceNativeTypeSource)
 }
 
 function Get-EvidenceCapabilities {
@@ -1318,7 +1331,27 @@ function Invoke-EvidenceChild([string]$Text) {
     }
 }
 
-function Invoke-EvidenceUncaught([string]$ScenarioName, [string]$Action, [bool]$Oracle) {
+function New-EvidenceNativeAssembly([string]$Directory) {
+    $sourcePath = Join-Path $Directory 'EvidenceProjectorProbe.cs'
+    $assemblyPath = Join-Path $Directory 'EvidenceProjectorProbe.dll'
+    [IO.File]::WriteAllText($sourcePath, (Get-EvidenceNativeTypeSource), [Text.UTF8Encoding]::new($false))
+
+    # A separate compiler process releases any file handles before the fixture loads the DLL.
+    $command = @'
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition ([IO.File]::ReadAllText('FIXTURE_SOURCE_PATH')) -OutputAssembly 'FIXTURE_ASSEMBLY_PATH'
+'@
+    $command = $command.Replace('FIXTURE_SOURCE_PATH', $sourcePath.Replace("'", "''")).Replace(
+        'FIXTURE_ASSEMBLY_PATH', $assemblyPath.Replace("'", "''")
+    )
+    $result = Invoke-EvidenceChild $command
+    if ($result.Exit -ne 0 -or -not [IO.File]::Exists($assemblyPath)) {
+        throw ('Fixture probe compilation failed. ' + ($result.Lines -join [Environment]::NewLine))
+    }
+    return $assemblyPath
+}
+
+function Invoke-EvidenceUncaught([string]$ScenarioName, [string]$Action, [bool]$Oracle, [string]$AssemblyPath) {
     $fixturePath = $PSCommandPath.Replace("'", "''")
     $repository = $repositoryRoot.Replace("'", "''")
     $header = @'
@@ -1340,7 +1373,7 @@ $helperText = $helperText.Replace('$baselinePath = Join-Path $PSScriptRoot ''Evi
     }
     $body = @'
 $ErrorActionPreference = 'Continue'
-Initialize-EvidenceNativeTypes
+Initialize-EvidenceNativeTypes 'FIXTURE_ASSEMBLY_PATH'
 $script:EvidenceTrace.Clear()
 $Error.Clear()
 $commandErrors = @('error-seed')
@@ -1439,6 +1472,7 @@ Write-Output ('EVIDENCE_SUMMARY ' + (ConvertTo-EvidenceJson $summary))
         '$parameters.ErrorAction = ''' + $Action + ''''
     }
     $body = $body.Replace('ACTION', $actionText).Replace('SCENARIO', $ScenarioName)
+    $body = $body.Replace('FIXTURE_ASSEMBLY_PATH', $AssemblyPath.Replace("'", "''"))
     $result = Invoke-EvidenceChild ($header + [Environment]::NewLine + $body)
     $summaryLine = @($result.Lines | Where-Object { $_ -like 'EVIDENCE_SUMMARY *' })
     $summary = if ($summaryLine.Count) {
@@ -1469,8 +1503,20 @@ function Assert-EvidenceFailure([scriptblock]$Body, [string]$Cause) {
     Assert-Evidence ($caught.Exception.GetBaseException().GetType().FullName -ceq $Cause) 'A direct method lost its meaningful cause.'
 }
 
+$ownedAssemblyDirectory = $null
+$fixtureFailed = $false
 try {
-    Initialize-EvidenceNativeTypes
+    $assemblyPath = $null
+    if ($Case -eq 'Uncaught') {
+        $directory = Join-Path ([IO.Path]::GetTempPath()) ('ad-evidence-probe-' + [guid]::NewGuid().ToString('N'))
+        if ([IO.Directory]::Exists($directory)) {
+            throw 'The fixture probe directory already exists.'
+        }
+        $null = [IO.Directory]::CreateDirectory($directory)
+        $ownedAssemblyDirectory = $directory
+        $assemblyPath = New-EvidenceNativeAssembly $ownedAssemblyDirectory
+    }
+    Initialize-EvidenceNativeTypes $assemblyPath
     $sourceBefore = Get-EvidenceHash $sourcePath
     $capabilities = @(Get-EvidenceCapabilities)
     $scenarios = @(Get-EvidenceScenarios)
@@ -2006,8 +2052,8 @@ try {
                     'EnumerableCurrent',
                     'NativeCount')) {
                 foreach ($action in @('Ambient', 'Continue', 'Stop')) {
-                    $expected = Invoke-EvidenceUncaught $scenarioName $action $true
-                    $actual = Invoke-EvidenceUncaught $scenarioName $action $false
+                    $expected = Invoke-EvidenceUncaught $scenarioName $action $true $assemblyPath
+                    $actual = Invoke-EvidenceUncaught $scenarioName $action $false $assemblyPath
                     Assert-Evidence ($expected.Began -and $actual.Began) 'A fresh uncaught child did not start.'
                     if ((ConvertTo-EvidenceJson $actual) -cne (ConvertTo-EvidenceJson $expected)) {
                         Write-Host ('Expected uncaught: ' + (ConvertTo-EvidenceJson $expected))
@@ -2139,12 +2185,32 @@ $module = Get-Module ADEnvironment
     Write-Host ('PASS evidence characterization ' + $Case + ' ' + $script:EvidenceExecuted)
 }
 catch {
+    $fixtureFailed = $true
     Write-Host ('FAIL evidence characterization ' + $Case + ' after ' + $script:EvidenceExecuted)
     Write-Host $_.ScriptStackTrace
     throw
 }
 finally {
-    foreach ($value in $script:EvidenceOwned) {
-        $value.Dispose()
+    try {
+        foreach ($value in $script:EvidenceOwned) {
+            $value.Dispose()
+        }
+    }
+    catch {
+        $fixtureFailed = $true
+        throw
+    }
+    finally {
+        if ($ownedAssemblyDirectory) {
+            try {
+                [IO.Directory]::Delete($ownedAssemblyDirectory, $true)
+            }
+            catch {
+                if (-not $fixtureFailed) {
+                    throw
+                }
+                Write-Warning -Message ('Fixture probe directory cleanup failed: ' + $_.Exception.Message) -WarningAction Continue
+            }
+        }
     }
 }

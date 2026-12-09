@@ -2020,6 +2020,8 @@ try {
             @('Before', 'ChangedPredicate', 'Computer', 'Fail', 'Pass', 'Changed', 'RulePredicateChanged')
         )
         foreach ($documents in @($snapshots, $paths)) {
+            # Results belong to this input mode; preserve directed pair and API boundaries.
+            $comparisonResults = [ordered]@{}
             foreach ($case in $cases) {
                 $before, $after, $side, $beforeStatus, $afterStatus, $expectedChange, $expectedReason = $case
                 $ruleId = 'GPO.Expected.Fixture' + $side + 'Version'
@@ -2030,8 +2032,17 @@ try {
                 Assert-Equal $reference.CheckId $difference.CheckId
                 Assert-Equal $beforeStatus $reference.Status
                 Assert-Equal $afterStatus $difference.Status
-                $command = Compare-ADAnalyzerAssessment -Reference $documents[$before] -Difference $documents[$after]
-                $direct = $comparer.Compare($documents[$before], $documents[$after])
+                $comparisonKey = $before + '|' + $after
+                if (-not $comparisonResults.Contains($comparisonKey)) {
+                    $command = Compare-ADAnalyzerAssessment -Reference $documents[$before] -Difference $documents[$after]
+                    $direct = $comparer.Compare($documents[$before], $documents[$after])
+                    $comparisonResults[$comparisonKey] = [ordered]@{
+                        Command = $command
+                        Direct = $direct
+                    }
+                }
+                $command = $comparisonResults[$comparisonKey].Command
+                $direct = $comparisonResults[$comparisonKey].Direct
                 foreach ($result in @($command, $direct)) {
                     $changes = @($result.Changes | Where-Object {
                             $_.RuleId -eq $ruleId -and $_.Target -eq $reference.Target
