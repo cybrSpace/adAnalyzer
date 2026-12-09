@@ -99,7 +99,8 @@ function Get-ADAnalyzerDirectoryTarget {
 
 function Test-ADAnalyzerClassificationAttribute {
     param([string]$Name)
-    $Name -match '^[A-Za-z][A-Za-z0-9-]*$' -and -not (Test-ADAnalyzerSecretName $Name)
+    $Name -match '^[A-Za-z][A-Za-z0-9-]*$' -and
+        -not ([ADAnalyzerSecretIndicator]::new().IsSecretName($Name))
 }
 
 class ADAnalyzerMembershipIndexBuilder {
