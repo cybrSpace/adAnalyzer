@@ -141,7 +141,17 @@ function New-ComparisonSnapshot([string]$Name, [string]$ObservedAt, [bool]$Viola
 }
 
 $cases = @(
-    @{ Name = 'ObservedNegative'; Change = 'Resolved' }
+    @{
+        Name = 'ObservedNegative'
+        Change = 'Resolved'
+        ChangeInputs = {
+            param($Old, $New)
+            $New.Data.Directory.Users += @(
+                (New-UserRecord ([guid]::Empty.ToString()) $script:Subject $true)
+                (New-UserRecord 'invalid-guid' $script:Subject $true)
+            )
+        }
+    }
     @{
         Name = 'DirectObservedNegative'; Change = 'Resolved'
         ChangeInputs = {
@@ -362,8 +372,10 @@ $cases = @(
         Name = 'AmbiguousSubject'; Change = 'Changed'
         ChangeInputs = {
             param($Old, $New)
-            $again = New-UserRecord $script:SubjectGuid $script:Subject $true
-            $New.Data.Directory.Users = @($New.Data.Directory.Users) + @($again)
+            $New.Data.Directory.Users += @(
+                (New-UserRecord $script:SubjectGuid $script:Subject $true)
+                (New-UserRecord $script:SubjectGuid $script:Subject $false)
+            )
         }
     }
     @{

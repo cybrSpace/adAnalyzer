@@ -30,17 +30,46 @@ function Get-ADAnalyzerAccountControlObservation {
     }
 }
 
+class ADAnalyzerScopedAccountIndex {
+    hidden [Collections.Generic.Dictionary[guid, object]]$Rows = [Collections.Generic.Dictionary[guid, object]]::new()
+
+    hidden static [guid] ReadIdentity([object]$Value) {
+        if ($Value -is [guid]) {
+            return $Value
+        }
+
+        $identity = [guid]::Empty
+        if ($Value -is [string] -and [guid]::TryParseExact($Value, 'D', [ref]$identity)) {
+            return $identity
+        }
+
+        return [guid]::Empty
+    }
+
+    hidden [void] Add([object]$Value, [object]$Row) {
+        $identity = [ADAnalyzerScopedAccountIndex]::ReadIdentity($Value)
+        if ($identity -eq [guid]::Empty) {
+            return
+        }
+
+        if ($this.Rows.ContainsKey($identity)) {
+            # Keep ambiguous identities present so later rows cannot restore them.
+            $this.Rows[$identity] = $null
+            return
+        }
+
+        $this.Rows.Add($identity, $Row)
+    }
+}
+
+function New-ADAnalyzerScopedAccountIndex {
+    return [ADAnalyzerScopedAccountIndex]::new()
+}
+
 function ConvertTo-ADAnalyzerDirectorySubjectGuid {
     param([object]$Value)
 
-    if ($Value -is [guid]) {
-        return $Value
-    }
-    $identity = [guid]::Empty
-    if ($Value -is [string] -and [guid]::TryParseExact($Value, 'D', [ref]$identity)) {
-        return $identity
-    }
-    return [guid]::Empty
+    return [ADAnalyzerScopedAccountIndex]::ReadIdentity($Value)
 }
 
 function Test-ADAnalyzerDirectorySubjectInScope {

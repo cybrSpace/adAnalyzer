@@ -2590,22 +2590,15 @@ class ADAnalyzerDirectoryPolicyEvaluator {
             return @{ ControllerCorroborated = $false }
         }
 
-        $index = [Collections.Generic.Dictionary[guid, object]]::new()
+        $index = New-ADAnalyzerScopedAccountIndex
         foreach ($user in $users) {
-            $identity = ConvertTo-ADAnalyzerDirectorySubjectGuid (Get-ADAnalyzerDirectoryObservationField $user 'ObjectGuid')
-            if ($identity -eq [guid]::Empty) {
-                continue
-            }
-            if ($index.ContainsKey($identity)) {
-                $index[$identity] = $null
-                continue
-            }
+            $identity = Get-ADAnalyzerDirectoryObservationField $user 'ObjectGuid'
             $index.Add($identity, $user)
         }
         return @{
             ControllerCorroborated = $true
             Scope = $scope
-            Users = $index
+            Users = $index.Rows
         }
     }
 

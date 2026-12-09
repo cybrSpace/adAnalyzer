@@ -896,7 +896,10 @@ try {
                 $directory.Users = @()
             }
             if ($Options.DuplicateScopedSubject) {
-                $directory.Users += $directory.Users[0].PSObject.Copy()
+                $directory.Users += @(
+                    $directory.Users[0].PSObject.Copy()
+                    $directory.Users[0].PSObject.Copy()
+                )
             }
             if ($Options.ConflictingObjectsRow) {
                 $directory.Objects[0].PasswordNeverExpires = $false
