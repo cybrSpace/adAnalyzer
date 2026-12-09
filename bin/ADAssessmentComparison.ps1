@@ -433,18 +433,10 @@ class ADAnalyzerAssessmentComparer {
             return $invalid
         }
 
-        $index = [Collections.Generic.Dictionary[guid, object]]::new()
+        $index = New-ADAnalyzerScopedAccountIndex
         foreach ($user in $users) {
-            $guid = ConvertTo-ADAnalyzerDirectorySubjectGuid ($Projector.GetValue($user, @('ObjectGuid')))
-            if ($guid -eq [guid]::Empty) {
-                continue
-            }
-            if ($index.ContainsKey($guid)) {
-                $index[$guid] = $null
-            }
-            else {
-                $index[$guid] = $user
-            }
+            $identity = $Projector.GetValue($user, @('ObjectGuid'))
+            $index.Add($identity, $user)
         }
         return @{
             Present = $true
@@ -452,7 +444,7 @@ class ADAnalyzerAssessmentComparer {
             Server = $server
             Mode = $mode
             Time = $time
-            Users = $index
+            Users = $index.Rows
         }
     }
 
