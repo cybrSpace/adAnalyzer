@@ -229,15 +229,105 @@ $inputDirectory = [pscustomobject]@{
 }
 $profileFile = Join-Path $package 'profiles/default.psd1'
 $reportFile = Join-Path $output 'assessment.json'
-if ($Case -ceq 'Command') {
-    $profile = Import-ADAnalyzerProfile -Path $profileFile
-    $assessment = Invoke-ADAnalyzerAssessment -DirectoryData $inputDirectory -Target $domain -Profile $profile
-    $receipt = @(Export-ADAnalyzerAssessment -Assessment $assessment -Path $reportFile -Format Json -CreateOnly)
+
+function New-PackageRegistryRecord([string]$Name, [uint32]$Value) {
+    [pscustomobject]@{
+        Scope = 'Computer'
+        Hive = 'HKLM'
+        Key = 'software\packagefixture\policy'
+        ValueName = $Name
+        Type = 4
+        Value = $Value
+        RawData = [BitConverter]::GetBytes($Value)
+        Source = 'Machine/Registry.pol'
+        KeyOnly = $false
+    }
 }
-else {
-    $profile = [ADAnalyzerProfile]::Load($profileFile).ToHashtable()
-    $assessment = [ADAnalyzerAssessmentEngine]::new($profile).Evaluate($inputDirectory, @(), $domain)
-    $receipt = @([ADAnalyzerAssessmentReport]::new().WriteNew($assessment, $reportFile))
+
+$registryRows = @(
+    New-PackageRegistryRecord 'Flag1' 0
+    foreach ($index in 1..8) {
+        New-PackageRegistryRecord ('Flag' + $index) 1
+    }
+    New-PackageRegistryRecord 'Choice1' 1
+    New-PackageRegistryRecord 'Choice2' 1
+    New-PackageRegistryRecord 'Unmatched' 1
+)
+$gpoData = @([pscustomobject]@{
+        Gpo = [pscustomobject]@{
+            Id = [guid]'11111111-2222-4333-8444-555555555555'
+            Version = 1
+            Flags = 0
+            Links = @()
+        }
+        Policy = [pscustomobject]@{
+            SysvolVersion = 1
+            RegistrySettings = $registryRows
+            SecuritySettings = @()
+            IniSettings = @()
+            XmlFiles = @()
+            Files = @()
+            UnparsedFiles = @()
+        }
+        Error = $null
+    })
+
+$readReplayOrder = {
+    param([object[]]$Rows, [string]$ResolverPath, [StringComparison]$PathComparison)
+
+    $resolver = Get-Command -Name Resolve-ADAnalyzerRegistryPolicy -CommandType Function -ErrorAction Stop
+    if (-not $ResolverPath.Equals($resolver.ScriptBlock.File, $PathComparison)) {
+        throw 'The ADMX resolver was not loaded from the unpacked package.'
+    }
+    # Replay uses a hashtable, so its order is observed within this process.
+    Get-ADAnalyzerEffectiveRegistryRecords $Rows | ForEach-Object { $_.ValueName }
+}
+$resolverPath = [IO.Path]::GetFullPath((Join-Path $package 'bin/ADAdmxResolver.ps1'))
+$replayOrder = @(if ($null -ne $commandScope) {
+        & $commandScope $readReplayOrder $registryRows $resolverPath $comparison
+    }
+    else {
+        & $readReplayOrder $registryRows $resolverPath $comparison
+    })
+
+$templateRoot = Join-Path $output ('admx templates ' + [guid]::NewGuid().ToString('N'))
+try {
+    $resourceRoot = Join-Path $templateRoot 'en-US'
+    $null = [IO.Directory]::CreateDirectory($resourceRoot)
+    $definitions = @(
+        foreach ($index in 1..128) {
+            '<policy name="Unused{0}" class="Machine" key="Software\Unused\{0}" valueName="Flag" />' -f $index
+        }
+        foreach ($index in 1..8) {
+            ('<policy name="Flag{0}" class="Both" key="Software\PackageFixture\Policy" valueName="Flag{0}" ' +
+                'displayName="$(string.PackageTitle)"><enabledValue><decimal value="1" /></enabledValue></policy>') -f $index
+        }
+        '<policy name="ExactChoice" class="Machine" key="Software\PackageFixture\Policy" valueName="Choice1" />'
+        ('<policy name="ListChoices" class="Machine" key="Software\PackageFixture\Policy" ' +
+            'displayName="$(string.PackageTitle)"><elements><list id="Choices" valuePrefix="Choice" /></elements></policy>')
+    )
+    $template = '<policyDefinitions><policies>' + ($definitions -join '') + '</policies></policyDefinitions>'
+    $resources = '<policyDefinitionResources><resources><stringTable><string id="PackageTitle">Package ADMX title</string></stringTable></resources></policyDefinitionResources>'
+    [IO.File]::WriteAllText((Join-Path $templateRoot 'fixture.admx'), $template)
+    [IO.File]::WriteAllText((Join-Path $resourceRoot 'fixture.adml'), $resources)
+
+    if ($Case -ceq 'Command') {
+        $profile = Import-ADAnalyzerProfile -Path $profileFile
+        $profile.Analysis.TemplatePath = $templateRoot
+        $assessment = Invoke-ADAnalyzerAssessment -DirectoryData $inputDirectory -GpoData $gpoData -Target $domain -Profile $profile
+        $receipt = @(Export-ADAnalyzerAssessment -Assessment $assessment -Path $reportFile -Format Json -CreateOnly)
+    }
+    else {
+        $profile = [ADAnalyzerProfile]::Load($profileFile).ToHashtable()
+        $profile.Analysis.TemplatePath = $templateRoot
+        $assessment = [ADAnalyzerAssessmentEngine]::new($profile).Evaluate($inputDirectory, $gpoData, $domain)
+        $receipt = @([ADAnalyzerAssessmentReport]::new().WriteNew($assessment, $reportFile))
+    }
+}
+finally {
+    if ([IO.Directory]::Exists($templateRoot)) {
+        [IO.Directory]::Delete($templateRoot, $true)
+    }
 }
 $loaded = Get-Content -LiteralPath $reportFile -Raw | ConvertFrom-Json
 $quota = @($loaded.Checks | Where-Object RuleId -CEQ 'DOMAIN.MACHINE_ACCOUNT_QUOTA')
@@ -245,6 +335,34 @@ if ($receipt.Count -ne 1 -or -not $reportFile.Equals($receipt[0], $comparison) -
     $quota.Count -ne 1 -or $quota[0].Status -cne 'Pass' -or
     $loaded.Target -cne $domain -or $loaded.RunId -cne $assessment.RunId) {
     throw 'The unpacked package did not generate the expected synthetic report and receipt.'
+}
+$metadata = @($loaded.Checks | Where-Object RuleId -CEQ 'GPO.TEMPLATE_METADATA')
+$metadataOrder = @($metadata | ForEach-Object { $_.Observed.ValueName })
+if ($metadata.Count -ne 11 -or ($metadataOrder -join ',') -cne ($replayOrder -join ',')) {
+    throw 'The unpacked assessment did not retain each effective record in replay order.'
+}
+$metadataByName = @{}
+foreach ($check in $metadata) {
+    $metadataByName.Add($check.Observed.ValueName, $check)
+}
+foreach ($index in 1..8) {
+    $name = 'Flag' + $index
+    $check = $metadataByName[$name]
+    if ($check.Status -cne 'Pass' -or $check.Observed.MetadataStatus -cne 'Resolved' -or
+        $check.Observed.State -cne 'Enabled' -or $check.Observed.PolicyId -cne $name -or
+        $check.Observed.DisplayName -cne 'Package ADMX title' -or $check.Observed.Value -ne 1) {
+        throw ('The unpacked assessment did not select the localized effective policy for ' + $name)
+    }
+}
+$ambiguous = $metadataByName['Choice1']
+$listOnly = $metadataByName['Choice2']
+$unmatched = $metadataByName['Unmatched']
+if ($ambiguous.Status -cne 'Unknown' -or $ambiguous.Observed.MetadataStatus -cne 'Ambiguous' -or
+    $null -ne $ambiguous.Observed.PolicyId -or $listOnly.Status -cne 'Pass' -or
+    $listOnly.Observed.MetadataStatus -cne 'Resolved' -or $listOnly.Observed.State -cne 'Configured' -or
+    $listOnly.Observed.PolicyId -cne 'ListChoices' -or $listOnly.Observed.DisplayName -cne 'Package ADMX title' -or
+    $unmatched.Status -cne 'Unknown' -or $unmatched.Observed.MetadataStatus -cne 'NoMatch') {
+    throw 'The unpacked assessment changed exact and list-prefix metadata selection.'
 }
 $snapshotHash = (Get-FileHash -LiteralPath $reportFile -Algorithm SHA256).Hash
 if ($Case -ceq 'Command') {

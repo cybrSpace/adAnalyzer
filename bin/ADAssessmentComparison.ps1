@@ -1257,7 +1257,12 @@ function ConvertTo-ADAnalyzerComparableValue {
     if ($kind -eq 'Collection') {
         $items = @(
             foreach ($item in $Value) {
-                ConvertTo-ADAnalyzerComparableValue $item $Field
+                if ($item -is [string]) {
+                    $item
+                }
+                else {
+                    ConvertTo-ADAnalyzerComparableValue $item $Field
+                }
             }
         )
         if ($comparer.IsMultiset($Field)) {
@@ -1291,7 +1296,13 @@ function ConvertTo-ADAnalyzerComparableValue {
         else {
             $child = $Value.PSObject.Properties[$name].Value
         }
-        $output[[string]$name] = ConvertTo-ADAnalyzerComparableValue -Value $child -Field ([string]$name)
+        # String leaves need no normalization. Keep the existing key conversions for other names.
+        if ($name -is [string] -and $child -is [string]) {
+            $output[[string]$name] = $child
+        }
+        else {
+            $output[[string]$name] = ConvertTo-ADAnalyzerComparableValue -Value $child -Field ([string]$name)
+        }
     }
     return [pscustomobject]$output
 }

@@ -497,7 +497,7 @@ function New-NativeComparisonCase([string]$Scenario) {
                 throw [InvalidOperationException]::new('fixture evidence getter')
             }
         }
-        'BucketSerializer' {
+        { $_ -in 'BucketSerializer', 'RecordSerializer' } {
             $pair.Reference.Checks[0].Evidence.Data = 'compare-serialize-reference'
             $pair.Difference.Checks[0].Evidence.Data = 'compare-serialize-difference'
         }
@@ -536,14 +536,28 @@ function Invoke-FixtureNativeComparison([string]$Scenario, [string]$Action) {
         [CmdletBinding()]
         param([Parameter(Mandatory)][AllowNull()]$InputObject, [int]$Depth, [switch]$Compress)
 
+        $serialized = $null
         if ($Scenario -eq 'BucketSerializer' -and $InputObject -is [array] -and
             $InputObject.Count -eq 1 -and $InputObject[0] -is [string]) {
-            if ($InputObject[0].Contains('compare-serialize-reference')) {
+            $serialized = $InputObject[0]
+        }
+        elseif ($Scenario -eq 'RecordSerializer' -and $InputObject -is [pscustomobject]) {
+            $evidence = $InputObject.PSObject.Properties['Evidence']
+            if ($null -ne $evidence -and $null -ne $evidence.Value) {
+                $data = $evidence.Value.PSObject.Properties['Data']
+                if ($null -ne $data) {
+                    $serialized = $data.Value
+                }
+            }
+        }
+
+        if ($serialized -is [string]) {
+            if ($serialized.Contains('compare-serialize-reference')) {
                 $script:comparisonTrace.Add('Serialize.ReferenceBucket')
                 Write-Error -Message 'fixture reference bucket write failure' -ErrorId 'Fixture.CompareSerialize'
                 return
             }
-            if ($InputObject[0].Contains('compare-serialize-difference')) {
+            if ($serialized.Contains('compare-serialize-difference')) {
                 $script:comparisonTrace.Add('Serialize.DifferenceBucket')
             }
         }
@@ -569,7 +583,19 @@ function Invoke-FixtureNativeComparison([string]$Scenario, [string]$Action) {
                 }
                 @{
                     Field = 'PolicySequence'
-                    Value = @('later', 'first', 'later')
+                    Value = @(
+                        'later'
+                        ''
+                        $null
+                        [pscustomobject][ordered]@{
+                            Text = 'kept'
+                            Number = [long]7
+                            Empty = ''
+                            Absent = $null
+                        }
+                        'first'
+                        'later'
+                    )
                 }
                 @{
                     Field = 'Members'
@@ -663,10 +689,10 @@ function Assert-FixtureNativeComparison([string]$Scenario, [string]$Action) {
     }
 
     $actual = Invoke-FixtureNativeComparison $Scenario $Action
-    if ($Scenario -eq 'BucketSerializer' -and $Action -ne 'Ignore') {
+    if ($Scenario -in 'BucketSerializer', 'RecordSerializer' -and $Action -ne 'Ignore') {
         Assert-Fixture (
             $expected.Contains('Fixture.CompareSerialize')
-        ) 'The accepted comparison did not reach the native bucket serializer fault.'
+        ) 'The accepted comparison did not reach the native serializer fault.'
     }
     if ($Scenario -eq 'ThrowingGetter' -and $Action -ne 'Ignore') {
         Assert-Fixture (
@@ -997,7 +1023,7 @@ try {
         'Native' {
             $faults = @(
                 'BadReference', 'BadDifference', 'TargetMismatch', 'SearchBaseMismatch',
-                'MissingRule', 'ThrowingGetter', 'BucketSerializer'
+                'MissingRule', 'ThrowingGetter', 'BucketSerializer', 'RecordSerializer'
             )
             foreach ($scenario in $faults) {
                 foreach ($action in 'Continue', 'Stop') {
@@ -1006,7 +1032,7 @@ try {
                     }
                 }
             }
-            foreach ($scenario in 'BadReference', 'ThrowingGetter', 'BucketSerializer') {
+            foreach ($scenario in 'BadReference', 'ThrowingGetter', 'BucketSerializer', 'RecordSerializer') {
                 foreach ($action in 'SilentlyContinue', 'Ignore') {
                     Test-Fixture ($scenario + ' ' + $action) {
                         Assert-FixtureNativeComparison $scenario $action

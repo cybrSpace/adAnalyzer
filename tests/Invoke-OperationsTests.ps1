@@ -3719,7 +3719,7 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
 
 
     $assessmentComparerCases = [ordered]@{
-        Native = 24
+        Native = 28
         Construction = 2
         Standalone = 3
         Direct = 8

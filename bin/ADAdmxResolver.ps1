@@ -71,10 +71,12 @@ class ADAnalyzerAdmxResolver {
         }
 
         $catalogue = $this.LoadCatalogue($TemplatePath, $Language)
+        $keyLookup = $this.NewKeyLookup($RegistrySettings.Length, $catalogue)
         $results = [Collections.Generic.List[object]]::new()
         foreach ($row in $RegistrySettings) {
             $selection = $this.SelectResolution(@{
                     Record = $row
+                    KeyLookup = $keyLookup
                 }, $catalogue)
             if ($null -ne $selection.PresenceRecord) {
                 $results.Add($selection.PresenceRecord)
@@ -235,6 +237,74 @@ class ADAnalyzerAdmxResolver {
         }
     }
 
+    hidden [hashtable] NewKeyLookup([int]$RecordCount, [hashtable]$Catalogue) {
+        # A small batch does less work by scanning directly.
+        if ($RecordCount -ge 8 -and $null -ne $Catalogue -and
+            $Catalogue['Definitions'] -is [object[]] -and $Catalogue['Definitions'].Length -ge 128) {
+            return @{}
+        }
+        return $null
+    }
+
+    hidden [object] BuildKeyIndex([object[]]$Definitions) {
+        $index = [Collections.Generic.Dictionary[string, Collections.Generic.List[object]]]::new(
+            [StringComparer]::InvariantCultureIgnoreCase
+        )
+        foreach ($definition in $Definitions) {
+            if ($definition -isnot [System.Management.Automation.PSCustomObject]) {
+                return $null
+            }
+            $fields = $definition.PSObject.Properties
+            $key = $fields['Key']
+            $common = $fields['Common']
+            if ($key -isnot [System.Management.Automation.PSNoteProperty] -or $key.Value -isnot [string] -or
+                $common -isnot [System.Management.Automation.PSNoteProperty] -or $common.Value -isnot [hashtable] -or
+                $common.Value['Class'] -isnot [string]) {
+                return $null
+            }
+
+            $bucket = $null
+            if (-not $index.TryGetValue($key.Value, [ref]$bucket)) {
+                $bucket = [Collections.Generic.List[object]]::new()
+                $index.Add($key.Value, $bucket)
+            }
+            $bucket.Add($definition)
+        }
+        return $index
+    }
+
+    hidden [object] GetKeyCandidates([object]$Row, [object[]]$Definitions, [hashtable]$Lookup) {
+        if ($Row -isnot [System.Management.Automation.PSCustomObject]) {
+            return $Definitions
+        }
+
+        # Inspect metadata before reading a value. A getter can mutate another
+        # field between comparisons, so dynamic or adapted rows still scan.
+        $fields = $Row.PSObject.Properties
+        $key = $fields['Key']
+        $name = $fields['ValueName']
+        $hive = $fields['Hive']
+        if ($key -isnot [System.Management.Automation.PSNoteProperty] -or $key.Value -isnot [string] -or
+            $name -isnot [System.Management.Automation.PSNoteProperty] -or $name.Value -isnot [string] -or
+            $hive -isnot [System.Management.Automation.PSNoteProperty] -or $hive.Value -isnot [string]) {
+            return $Definitions
+        }
+
+        if (-not $Lookup.ContainsKey('ByKey')) {
+            $Lookup['ByKey'] = $this.BuildKeyIndex($Definitions)
+        }
+        $index = $Lookup['ByKey']
+        if ($null -eq $index) {
+            return $Definitions
+        }
+
+        $bucket = $null
+        if ($index.TryGetValue($key.Value, [ref]$bucket)) {
+            return $bucket
+        }
+        return @()
+    }
+
     hidden [hashtable] SelectResolution([hashtable]$InputFrame, [hashtable]$Catalogue) {
         $row = $InputFrame.Record
         $definitions = $Catalogue.Definitions
@@ -255,6 +325,10 @@ class ADAnalyzerAdmxResolver {
         }
         else {
             'Machine'
+        }
+        $keyLookup = $InputFrame['KeyLookup']
+        if ($null -ne $keyLookup) {
+            $definitions = $this.GetKeyCandidates($row, $definitions, $keyLookup)
         }
         $matches = @($definitions | Where-Object { $_.Common.Class -in $class,
                 'Both' -and
@@ -434,10 +508,12 @@ function Resolve-ADAnalyzerRegistryPolicy {
         return
     }
 
+    $keyLookup = $resolver.NewKeyLookup($RegistrySettings.Length, $catalogue)
     foreach ($row in @($RegistrySettings)) {
         $selection = $null
         $selection = $resolver.SelectResolution(@{
                 Record = $row
+                KeyLookup = $keyLookup
             }, $catalogue)
         if ($null -eq $selection) {
             continue

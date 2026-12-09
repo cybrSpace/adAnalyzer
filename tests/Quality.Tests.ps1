@@ -66,6 +66,7 @@ Describe 'RSAT-free assessment invariants' {
             'ADGpo',
             'ADPolicyAnalysis',
             'ADDirectoryAnalysis',
+            'ADDirectoryPolicyEvaluation',
             'ADHostCollection',
             'ADAssessmentReport',
             'ADAssessmentComparison',
