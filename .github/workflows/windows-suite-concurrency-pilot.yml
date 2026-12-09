@@ -1,4 +1,4 @@
-name: Isolated Windows suite concurrency pilot
+name: Same-runner Windows suite concurrency pilot
 
 on:
   pull_request:
@@ -8,8 +8,12 @@ on:
       - 'tests/Invoke-TestSuite.ps1'
       - 'tests/windows_suite_pilot.py'
       - 'tests/test_windows_suite_pilot.py'
+      - 'tests/windows_same_runner_pilot.py'
+      - 'tests/windows_pilot_job.py'
+      - 'tests/test_windows_same_runner_pilot.py'
+      - 'tests/test_windows_pilot_job.py'
 
-# This pilot also runs on draft PRs. It never uses pull_request_target,
+# This measured experiment is scoped to draft PR #10. It never uses pull_request_target,
 # repository secrets, persisted checkout credentials, or a deployment environment.
 # The separate PowerShell regression workflow remains authoritative and unchanged.
 permissions:
@@ -17,16 +21,15 @@ permissions:
 
 jobs:
   pilot:
-    name: Pilot (${{ matrix.version }}, ${{ matrix.pair }}, ${{ matrix.group }})
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository && github.event.pull_request.base.ref == 'main.v2'
+    name: Pilot (${{ matrix.version }}, ${{ matrix.pair }}, SameRunner)
+    if: github.event.number == 10 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository && github.event.pull_request.base.ref == 'main.v2'
     runs-on: windows-2025
-    timeout-minutes: 65
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
         version: ['5.1', '7.6.10', '7.7.0']
         pair: [1, 2]
-        group: [All, OpsGpoAuxiliary, Remaining]
         include:
           - version: '5.1'
             sha256: ''
@@ -37,13 +40,12 @@ jobs:
     env:
       PILOT_VERSION: ${{ matrix.version }}
       PILOT_PAIR: ${{ matrix.pair }}
-      PILOT_GROUP: ${{ matrix.group }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: checkout
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Preflight Python and initialize evidence
@@ -121,15 +123,23 @@ jobs:
         shell: pwsh
         run: ./etc/Install-DevelopmentTools.ps1 -Confirm:$false
 
+      - name: Verify Windows process containment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:ADANALYZER_PILOT_PYTHON -B ./tests/test_windows_pilot_job.py --verify-windows
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+
       - name: Collect suite evidence
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          & $env:ADANALYZER_PILOT_PYTHON ./tests/windows_suite_pilot.py collect `
+          & $env:ADANALYZER_PILOT_PYTHON ./tests/windows_same_runner_pilot.py collect `
               --engine $env:ADANALYZER_TEST_POWERSHELL `
               --version $env:PILOT_VERSION `
               --pair $env:PILOT_PAIR `
-              --group $env:PILOT_GROUP `
               --output (Join-Path $env:RUNNER_TEMP 'suite-pilot')
           if ($LASTEXITCODE -ne 0) {
               exit $LASTEXITCODE
@@ -154,15 +164,15 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: suite-pilot-${{ github.run_attempt }}-${{ matrix.version }}-${{ matrix.pair }}-${{ matrix.group }}
+          name: suite-pilot-${{ github.run_attempt }}-${{ matrix.version }}-${{ matrix.pair }}-SameRunner
           path: ${{ runner.temp }}/suite-pilot/
           if-no-files-found: error
           retention-days: 7
           include-hidden-files: false
 
   aggregate:
-    name: Compare isolated Windows suite pilot
-    if: always() && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository && github.event.pull_request.base.ref == 'main.v2'
+    name: Compare same-runner Windows suite pilot
+    if: always() && github.event.number == 10 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository && github.event.pull_request.base.ref == 'main.v2'
     needs: pilot
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -173,7 +183,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Preflight comparison Python
@@ -183,6 +193,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/suite-pilot-report"
           python3 -c 'import platform, sys; print(sys.executable); print(platform.python_version()); assert sys.version_info >= (3, 10), "Python 3.10 or newer is required"'
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_windows_suite_pilot.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_windows_same_runner_pilot.py
 
       - name: Download current-attempt suite evidence
         if: always()
@@ -210,7 +221,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 tests/windows_suite_pilot.py compare \
+          python3 tests/windows_same_runner_pilot.py compare \
             --input "$RUNNER_TEMP/suite-pilot-input" \
             --output "$RUNNER_TEMP/suite-pilot-report/comparison.json" \
             --job-timing "$RUNNER_TEMP/suite-pilot-report/jobs.json" \

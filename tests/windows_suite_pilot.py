@@ -122,8 +122,8 @@ def artifact_name(context, version, pair, group):
     return f"suite-pilot-{context['attempt']}-{version}-{pair}-{group}"
 
 
-def find_tool_digest():
-    root = Path("tools/modules")
+def find_tool_digest(repository_root=Path(".")):
+    root = repository_root / "tools" / "modules"
     digest = hashlib.sha256()
     for package, version in (("Pester", "6.2.0"), ("PSScriptAnalyzer", "1.25.0")):
         directory = root / package / version
@@ -301,7 +301,7 @@ def timestamp(value):
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
 
 
-def load_job_timings(path, context, receipts):
+def load_job_timings(path, context, receipts, required_steps=()):
     raw = read_json(path)
     pages = [raw] if isinstance(raw, dict) else raw
     jobs = [job for page in pages for job in page["jobs"]]
@@ -322,6 +322,10 @@ def load_job_timings(path, context, receipts):
         require(len(guarded) == len(collected) == 1 and
                 all(s["status"] == "completed" and s["conclusion"] == "success" for s in guarded + collected),
                 "hosted job lacks successful checkout, RSAT, or suite evidence steps")
+        for name in required_steps:
+            witnesses = [step for step in steps if step["name"] == name]
+            require(len(witnesses) == 1 and witnesses[0]["status"] == "completed" and
+                    witnesses[0]["conclusion"] == "success", f"hosted job lacks successful {name} step")
         sample = collected[0]
         row = {
             "job": job["id"], "runner": job["runner_id"],
