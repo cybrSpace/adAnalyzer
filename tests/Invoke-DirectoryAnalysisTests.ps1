@@ -2766,7 +2766,7 @@ foreach ($case in @(
 $projectorCases = [ordered]@{
     FullLoader = 2
     Standalone = 2
-    Objects = 6
+    Objects = 7
     Aces = 5
     Native = 4
 }

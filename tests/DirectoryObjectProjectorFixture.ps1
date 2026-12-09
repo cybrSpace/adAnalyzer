@@ -179,6 +179,95 @@ if ($Case -eq 'Objects') {
             ($projected.SIDHistory -join '|') -ceq "$otherSid|$sid" -and
             $projected.AllowedToDelegateTo.Count -eq 1) 'Resultant policy or list cardinality changed.'
     }
+
+    Test-Projection {
+        $additional = @(
+            'Department', 'dEPARTMENT', 'objectCLASS', 'sId', 'UserAccountControl',
+            'Password', 'apiKey', 'Department Name'
+        )
+        $expected = @(
+            'ObjectGuid', 'DistinguishedName', 'SamAccountName', 'Name', 'Enabled',
+            'AdminCount', 'PrimaryGroupID', 'IsCriticalSystemObject',
+            'ProtectedFromAccidentalDeletion', 'ServicePrincipalNames', 'MemberOf',
+            'Members', 'ManagedBy', 'DNSHostName', 'OperatingSystem',
+            'OperatingSystemVersion', 'UserAccountControl', 'TrustedForDelegation',
+            'PrincipalsAllowedToDelegateToAccount', 'PrincipalsAllowedToRetrieveManagedPassword',
+            'ManagedPasswordIntervalInDays', 'Description', 'SID', 'BuildNumber',
+            'EsuStatus', 'EsuValidUntil', 'Department', 'Department', 'ObjectClass', 'SID',
+            'UserAccountControl', 'ObjectClass', 'WhenChanged', 'WhenCreated',
+            'LastLogonDate', 'PasswordLastSet', 'PasswordNeverExpires', 'SIDHistory',
+            'msDS-ResultantPSO', 'msDS-AllowedToDelegateTo', 'msDS-SupportedEncryptionTypes',
+            'msDS-AllowedToActOnBehalfOfOtherIdentity', 'msLAPS-PasswordExpirationTime',
+            'ms-Mcs-AdmPwdExpirationTime'
+        )
+        $attributes = @($expected + $additional | Select-Object -Unique)
+        foreach ($route in 'Command', 'CollectorProjection', 'Class') {
+            $reads = [Collections.Generic.List[string]]::new()
+            $record = [pscustomobject]@{}
+            $rawSid = [pscustomobject]@{ Value = $sid }
+            $rawUac = [long[]]@(512)
+            $values = @{
+                SID = $rawSid
+                ObjectClass = 'user-source'
+                UserAccountControl = $rawUac
+                PasswordNeverExpires = [bool[]]@($false)
+                WhenCreated = $utc
+            }
+            # Keep one property per case-insensitive directory attribute.
+            foreach ($name in $attributes) {
+                if ($null -ne $record.PSObject.Properties[$name]) {
+                    continue
+                }
+                $getter = {
+                    $reads.Add($name)
+                    if ($name -ceq 'Department') {
+                        return $reads.Count
+                    }
+                    return , $values[$name]
+                }.GetNewClosure()
+                $record | Add-Member -MemberType ScriptProperty -Name $name -Value $getter
+            }
+
+            $actual = switch ($route) {
+                'Command' {
+                    ConvertTo-ADAnalyzerDirectoryObject $record 'User' $additional
+                }
+                'CollectorProjection' {
+                    ConvertTo-ADAnalyzerDirectoryObject $record 'User' $additional -PreserveClassificationInput
+                }
+                'Class' {
+                    $projector.Project($record, 'User', $additional)
+                }
+            }
+            Assert-Projection (($reads -join '|') -ceq ($expected -join '|')) (
+                '{0} changed raw attribute reads: {1}' -f $route, ($reads -join '|')
+            )
+            Assert-Projection ($actual.Department -eq 28 -and
+                $actual.PSObject.Properties['Department'].Name -ceq 'dEPARTMENT' -and
+                $null -eq $actual.PSObject.Properties['Password'] -and
+                $null -eq $actual.PSObject.Properties['apiKey'] -and
+                $null -eq $actual.PSObject.Properties['Department Name']) (
+                $route + ' changed duplicate or excluded attribute behavior.'
+            )
+            Assert-Projection ($actual.ObjectClass -ceq 'User' -and
+                $actual.DirectoryObjectClass -ceq 'user-source' -and $actual.SID -ceq $sid -and
+                [object]::ReferenceEquals($rawUac, $actual.UserAccountControl) -and
+                $actual.PasswordNeverExpires -is [bool[]] -and
+                $actual.PasswordNeverExpires.Count -eq 1 -and -not $actual.PasswordNeverExpires[0]) (
+                $route + ' changed identity or raw observations.'
+            )
+            if ($route -ceq 'CollectorProjection') {
+                $raw = $actual._ClassificationAttributes
+                Assert-Projection ($raw.Count -eq 2 -and $raw['ObjectClass'] -ceq 'user-source' -and
+                    [object]::ReferenceEquals($rawSid, $raw['SID'])) 'The collector projection lost raw selectors.'
+            }
+            else {
+                Assert-Projection ($null -eq $actual.PSObject.Properties['_ClassificationAttributes']) (
+                    $route + ' emitted raw selectors.'
+                )
+            }
+        }
+    }
 }
 
 if ($Case -eq 'Aces') {
