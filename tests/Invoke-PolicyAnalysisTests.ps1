@@ -1612,6 +1612,82 @@ try {
         Assert-Policy ($resolved[2].Options[0].Label -eq 'Option two' -and
             $resolved[3].DefinitionType -eq 'list') 'Enum resource or list definition was not resolved'
     }
+    Test-Policy 'ADMX key selection retains comparer, getter, and catalogue freshness semantics' {
+        $indexPath = Join-Path $taskTemp 'key-selection'
+        $localePath = Join-Path $indexPath 'en-US'
+        $null = [IO.Directory]::CreateDirectory($localePath)
+        $accent = [string][char]0x00e9
+        $decomposed = 'e' + [char]0x0301
+        $definitions = @(
+            foreach ($number in 1..128) {
+                '<policy name="Other{0}" class="Machine" key="Other\{0}" valueName="Flag"/>' -f $number
+            }
+            '<policy name="Exact" class="Machine" key="Overlap" valueName="Entry1"/>'
+            '<policy name="Prefix" class="Both" key="Overlap"><elements><list id="Entries" valuePrefix="Entry"/></elements></policy>'
+            '<policy name="Self" class="Machine" key="Self"><elements><list id="Self" valueName="Item1" valuePrefix="Item"/></elements></policy>'
+            '<policy name="Open" class="Machine" key="Open"><elements><list id="Open"/></elements></policy>'
+            ('<policy name="Unicode" class="Machine" key="Caf{0}" valueName="Flag" displayName="$(string.Title)"/>' -f $accent)
+            ('<policy name="Ordinal" class="Machine" key="Ordinal"><elements><list id="Ordinal" valuePrefix="{0}"/></elements></policy>' -f $accent)
+            '<policy name="User" class="User" key="User" valueName="Flag"/>'
+            '<policy name="Empty" class="Machine" valueName="Flag"/>'
+        )
+        $admx = Join-Path $indexPath 'good.admx'
+        $template = '<policyDefinitions><policies>' + ($definitions -join '') + '</policies></policyDefinitions>'
+        [IO.File]::WriteAllText((Join-Path $indexPath 'broken.admx'), '<policyDefinitions>')
+        $adml = Join-Path $localePath 'good.adml'
+        $resources = '<policyDefinitionResources><resources><stringTable><string id="Title">{0}</string></stringTable></resources></policyDefinitionResources>'
+        $keyReads = [Collections.Generic.List[string]]::new()
+        $observed = New-RegistryFixture Open Observed 1
+        $getKey = {
+            $keyReads.Add('Key')
+            'Open'
+        }.GetNewClosure()
+        $observed | Add-Member ScriptProperty Key $getKey -Force
+        $user = New-RegistryFixture user Flag 1
+        $user.Hive = 'HKCU'
+        $rows = @(
+            New-RegistryFixture overlap Entry1 1
+            New-RegistryFixture Overlap entry2 1
+            New-RegistryFixture Self Item1 1
+            New-RegistryFixture Open Arbitrary 1
+            New-RegistryFixture ('cAF' + $decomposed) flag 1
+            New-RegistryFixture Ordinal ($decomposed + '1') 1
+            $user
+            New-RegistryFixture '' Flag 1
+            New-RegistryFixture Open Password 'synthetic-presence-marker' 1
+            $observed
+        )
+        $resolver = [ADAnalyzerAdmxResolver]::new()
+        $expectedStatuses = 'Ambiguous,Resolved,Resolved,Resolved,Resolved,InvalidTemplate,Resolved,Resolved,PresenceOnly,Resolved'
+        $priorCulture = [Globalization.CultureInfo]::CurrentCulture
+        try {
+            [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+            foreach ($route in 'Command', 'Class') {
+                foreach ($title in 'First title', 'Edited title') {
+                    $policyId = if ($title -ceq 'First title') { 'Unicode' } else { 'UnicodeEdited' }
+                    $expectedPolicies = ',Prefix,Self,Open,' + $policyId + ',,User,Empty,,Open'
+                    [IO.File]::WriteAllText($admx, $template.Replace('name="Unicode"', ('name="' + $policyId + '"')))
+                    [IO.File]::WriteAllText($adml, ($resources -f $title))
+                    $keyReads.Clear()
+                    $records = if ($route -ceq 'Command') {
+                        @(Resolve-ADAnalyzerRegistryPolicy -RegistrySettings $rows -TemplatePath $indexPath)
+                    }
+                    else {
+                        $resolver.Resolve($rows, $indexPath)
+                    }
+                    Assert-Policy ($records.Count -eq 10 -and ($records.MetadataStatus -join ',') -ceq $expectedStatuses -and
+                        (($records | ForEach-Object { [string]$_.PolicyId }) -join ',') -ceq $expectedPolicies -and
+                        $records[4].DisplayName -ceq $title -and $records[5].TemplateErrors.Count -eq 1 -and
+                        $records[5].TemplateErrors[0] -ceq 'broken.admx') 'ADMX selection changed ordered matches or ignored updated localized resources.'
+                    Assert-Policy ($keyReads.Count -eq 136) 'ADMX selection changed reads of a dynamic key in a mixed batch.'
+                    Assert-Policy ((ConvertTo-Json -InputObject $records[8] -Compress) -cnotmatch 'synthetic-presence-marker') 'ADMX selection exposed a secret value.'
+                }
+            }
+        }
+        finally {
+            [Globalization.CultureInfo]::CurrentCulture = $priorCulture
+        }
+    }
     Test-Policy 'missing template metadata remains explicit and preserves raw data' {
         $row = New-RegistryFixture 'Software\Unknown' Unmapped 99
         $missing = Resolve-ADAnalyzerRegistryPolicy -RegistrySettings @($row) -TemplatePath (Join-Path $taskTemp missing)
