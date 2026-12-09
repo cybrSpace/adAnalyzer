@@ -175,19 +175,30 @@ def runtime_facts(transcript, version, engine):
     return facts
 
 
-def check_positive_evidence(suite, evidence, tree):
+def check_positive_evidence(suite, evidence, tree, *, minimum_counts=False):
     def once(marker):
         require(evidence.count(marker) == 1, f"{suite}: missing or repeated marker {marker}")
 
     if suite in COUNTS:
-        once(COUNTS[suite])
-        require(sum(line.startswith("PASS ") for line in evidence) >= int(COUNTS[suite].split()[0]),
+        baseline, label = COUNTS[suite].split(" ", 1)
+        if minimum_counts:
+            summaries = [line.removesuffix(" " + label) for line in evidence if line.endswith(" " + label)]
+            require(len(summaries) == 1 and re.fullmatch(r"[0-9]+", summaries[0]) and
+                    int(summaries[0]) >= int(baseline), f"{suite}: missing, repeated, or reduced regression count")
+            baseline = summaries[0]
+        else:
+            once(COUNTS[suite])
+        require(sum(line.startswith("PASS ") for line in evidence) >= int(baseline),
                 f"{suite}: too few executed scenarios")
     for marker in POSITIVE.get(suite, ()):
         once(marker)
     if suite == "Invoke-PackagedDistributionTests.ps1":
-        once(f"PACKAGE_TREE={tree}")
-        once("PACKAGE_FILES=36")
+        require(prefixed(evidence, "PACKAGE_TREE=") == [tree], "missing or conflicting package checkout")
+        if minimum_counts:
+            count = prefixed(evidence, "PACKAGE_FILES=")
+            require(len(count) == 1 and re.fullmatch(r"[1-9][0-9]*", count[0]), "missing package file count")
+        else:
+            once("PACKAGE_FILES=36")
         inventory = prefixed(evidence, "PACKAGE_INVENTORY_SHA256=")
         require(len(inventory) == 1 and HEX64.fullmatch(inventory[0]), "missing package inventory proof")
         once("PASS unpacked package inventory matches tracked Git bytes")
@@ -195,15 +206,24 @@ def check_positive_evidence(suite, evidence, tree):
             for status in PACKAGE_SUFFIXES:
                 once(f"PASS unpacked package {status} via {route}")
     if suite == "Quality":
-        once("Tests Passed: 8, Failed: 0, Skipped: 0, Inconclusive: 0, NotRun: 0")
+        label = ", Failed: 0, Skipped: 0, Inconclusive: 0, NotRun: 0"
+        if minimum_counts:
+            summaries = prefixed(evidence, "Tests Passed: ")
+            match = re.fullmatch(r"([0-9]+)" + re.escape(label), summaries[0]) if len(summaries) == 1 else None
+            require(match is not None and int(match[1]) >= 8,
+                    "missing, repeated, or reduced passing Pester count")
+            count = int(match[1])
+        else:
+            once("Tests Passed: 8" + label)
+            count = 8
         once("Static security diagnostics: 0")
         names = prefixed(evidence, "PILOT_PESTER_CASE ")
-        require(len(names) == len(set(names)) == 8 and all(names), "missing or duplicate Pester case")
+        require(len(names) == len(set(names)) == count and all(names), "missing or duplicate Pester case")
     if suite == "Invoke-DirectoryAnalysisTests.ps1":
         once("PASS directory collector: AclCoverage")
 
 
-def results(stdout, stderr, group, tree):
+def results(stdout, stderr, group, tree, *, minimum_counts=False):
     require(not any(re.match(r"^(?:FAIL|SKIP)\b", s) for s in [*stdout, *stderr]),
             "child transcript contains a failed or skipped scenario")
     suites = {}
@@ -218,7 +238,7 @@ def results(stdout, stderr, group, tree):
         elif line.startswith("PILOT_SUITE_END "):
             require(current is not None and line == f"PILOT_SUITE_END {current} 0",
                     f"suite did not finish successfully: {line}")
-            check_positive_evidence(current, suites[current], tree)
+            check_positive_evidence(current, suites[current], tree, minimum_counts=minimum_counts)
             current = None
         elif current and (line.startswith(("PASS ", "PACKAGE_", "Tests Passed:",
                                             "Static security diagnostics:", "PILOT_PESTER_CASE "))

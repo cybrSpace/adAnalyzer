@@ -9,13 +9,14 @@ on:
       - 'tests/windows_suite_pilot.py'
       - 'tests/test_windows_suite_pilot.py'
       - 'tests/windows_same_runner_pilot.py'
+      - 'tests/windows_suite_runner.py'
       - 'tests/windows_pilot_job.py'
       - 'tests/test_windows_same_runner_pilot.py'
       - 'tests/test_windows_pilot_job.py'
 
 # This measured experiment is scoped to draft PR #10. It never uses pull_request_target,
 # repository secrets, persisted checkout credentials, or a deployment environment.
-# The separate PowerShell regression workflow remains authoritative and unchanged.
+# The PowerShell regression workflow is authoritative for routine verification.
 permissions:
   contents: read
 

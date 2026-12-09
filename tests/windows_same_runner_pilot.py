@@ -4,17 +4,14 @@ import argparse
 import json
 import os
 import platform
-import shutil
 import statistics
 import subprocess
 import sys
-import tempfile
 import time
-from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import windows_suite_pilot as pilot
-from windows_pilot_job import PreparedJob
+import windows_suite_runner as runner
 
 REFERENCE = "bdc42cf7edf9addda6d3a782e1bc047a7d56d62b"
 REFERENCE_TREE = "ebf05c2b082a96d475a676415a9dba077b097c64"
@@ -25,9 +22,6 @@ GROUPS = {
     "split": ("OpsGpoAuxiliary", "Remaining"),
 }
 ROLE = "SameRunner"
-PHASE_TIMEOUT = 55 * 60
-PROCESS_GRACE = 5
-GIT_TIMEOUT = 60
 PACKAGE_DIGEST = "A8691097AFA4D1D550E2B45D263D5965A1BC6CD5DD0B73A85C6FABAB11101605"
 
 
@@ -35,167 +29,19 @@ def order(pair):
     return PHASES if pair == 1 else PHASES[::-1]
 
 
-def git_at(root, *args):
-    return subprocess.check_output(
-        ["git", "-C", str(root), *args], encoding="utf-8", errors="surrogateescape",
-        timeout=GIT_TIMEOUT,
-    ).strip()
-
-
-def assert_checkout(root, revision, tree):
-    actual = git_at(root, "rev-parse", "HEAD", "HEAD^{tree}").splitlines()
-    pilot.require(actual == [revision, tree], "private checkout differs from pinned source")
-    pilot.require(not git_at(root, "status", "--porcelain=v1", "--untracked-files=no"),
-                  "private checkout has tracked changes")
-
-
 def verify_reference(root, context):
-    pilot.require(git_at(root, "rev-parse", f"{REFERENCE}^{{tree}}") == REFERENCE_TREE,
+    pilot.require(runner.git_at(root, "rev-parse", f"{REFERENCE}^{{tree}}") == REFERENCE_TREE,
                   "reference source tree differs")
     subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", REFERENCE, context["head"]],
-                   check=True, timeout=GIT_TIMEOUT)
-
-
-def prepare_directory(origin, path, revision, tree, tools_sha):
-    subprocess.run(["git", "clone", "--quiet", "--no-hardlinks", "--no-checkout", str(origin), str(path)],
-                   check=True, timeout=GIT_TIMEOUT)
-    subprocess.run(["git", "-C", str(path), "checkout", "--quiet", "--detach", revision],
-                   check=True, timeout=GIT_TIMEOUT)
-    shutil.copytree(origin / "tools" / "modules", path / "tools" / "modules")
-    assert_checkout(path, revision, tree)
-    pilot.require(pilot.find_tool_digest(path) == tools_sha, "private pinned tools differ")
-
-
-def wait_for_jobs(jobs, clock, deadline):
-    records = dict()
-    pending = dict(jobs)
-    root_exits = {}
-    while pending:
-        for group, job in list(pending.items()):
-            pilot.require(clock() < deadline, "suite execution exceeded its deadline")
-            result = job.poll()
-            if result is None:
-                continue
-            pilot.require(result == 0, f"{group} PowerShell suite process exited with {result}")
-            observed = clock()
-            pilot.require(observed < deadline, "suite execution exceeded its deadline")
-            root_exit = root_exits.setdefault(group, observed)
-            accounting = job.accounting()
-            finished = clock()
-            pilot.require(finished < deadline, "suite execution exceeded its deadline")
-            pilot.require(accounting["terminatedForLimits"] == 0, f"{group} hit its process limit")
-            if accounting["activeProcesses"] != 0:
-                pilot.require(finished - root_exit < PROCESS_GRACE * 1_000_000_000,
-                              f"{group} did not settle after its root exited")
-                continue
-            records[group] = {"rootExited": root_exit, "finished": finished, "exitCode": result,
-                              "jobAccounting": accounting}
-            del pending[group]
-        if pending:
-            remaining = (deadline - clock()) / 1_000_000_000
-            if remaining > 0:
-                time.sleep(min(0.2, remaining))
-    return records
-
-
-def stop_failed_jobs(jobs):
-    for group, job in jobs.items():
-        try:
-            if not job.stop(PROCESS_GRACE):
-                print(f"{group}: bounded termination could not verify settlement", file=sys.stderr)
-        except (OSError, RuntimeError) as error:
-            print(f"{group}: termination failed: {error}", file=sys.stderr)
-
-
-@contextmanager
-def private_work_directory():
-    temporary = tempfile.TemporaryDirectory(prefix="same-runner-", dir=os.environ["RUNNER_TEMP"])
-    try:
-        yield Path(temporary.name)
-    except BaseException:
-        try:
-            temporary.cleanup()
-        except OSError as cleanup:
-            print(f"Could not clean the failed experiment's private directory: {cleanup}", file=sys.stderr)
-        raise
-    else:
-        temporary.cleanup()
-
-
-def suite_environment(root, temp):
-    # Each group keeps its own writable paths and module-discovery cache.
-    private = {
-        "GITHUB_WORKSPACE": str(root),
-        "RUNNER_TEMP": str(temp),
-        "TEMP": str(temp),
-        "TMP": str(temp),
-        "TMPDIR": str(temp),
-        "PSModuleAnalysisCachePath": str(temp / "ModuleAnalysisCache"),
-    }
-    command_files = {"GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY"}
-    credentials = {"ACTIONS_RUNTIME_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"}
-    replaced = {name.upper() for name in private} | command_files | credentials
-    environment = {name: value for name, value in os.environ.items() if name.upper() not in replaced}
-    return {**environment, **private}
+                   check=True, timeout=runner.GIT_TIMEOUT)
 
 
 def run_phase(args, phase, context, engine, tools_sha, origin, clock):
     revision, tree = ((REFERENCE, REFERENCE_TREE) if phase == "reference" else
                       (context["commit"], context["tree"]))
-    phase_start = clock()
-    jobs, roots, transcripts, startup, limits = {}, {}, {}, {}, {}
-    overlap_witness = None
-    with private_work_directory() as folder:
-        with ExitStack() as stack:
-            try:
-                for number, group in enumerate(GROUPS[phase]):
-                    root = folder / str(number)
-                    temp = folder / f"temp{number}"
-                    temp.mkdir()
-                    prepare_directory(origin, root, revision, tree, tools_sha)
-                    roots[group] = root
-                    evidence = args.output / phase / group
-                    evidence.mkdir(parents=True, exist_ok=False)
-                    out, err = evidence / "stdout.log", evidence / "stderr.log"
-                    transcripts[group] = out, err
-                    env = suite_environment(root, temp)
-                    command = [engine, "-NoLogo", "-NoProfile", "-NonInteractive", "-File",
-                               str(root / "tests" / "Invoke-TestSuite.ps1"), "-ExpectedVersion", args.version,
-                               "-Mode", "All", "-SuiteGroup", group, "-ReportSuiteEvidence"]
-                    jobs[group] = stack.enter_context(PreparedJob(command, root, env, out, err))
-                    limits[group] = jobs[group].limit_configuration()
-                deadline = clock() + PHASE_TIMEOUT * 1_000_000_000
-                for group, job in jobs.items():
-                    startup[group] = clock()
-                    job.resume()
-                if phase == "split":
-                    first, second = jobs.values()
-                    pilot.require(first.poll() is None, "first split group ended before measured overlap")
-                    overlap_witness = clock()
-                    pilot.require(second.poll() is None and first.poll() is None,
-                                  "both split groups must be alive after startup")
-                records = wait_for_jobs(jobs, clock, deadline)
-            except BaseException:
-                stop_failed_jobs(jobs)
-                raise
-        samples = []
-        for group in GROUPS[phase]:
-            root = roots[group]
-            assert_checkout(root, revision, tree)
-            pilot.require(pilot.find_tool_digest(root) == tools_sha, "private pinned tools changed during tests")
-            out, err = transcripts[group]
-            stdout = pilot.lines(out)
-            suites = pilot.results(stdout, pilot.lines(err), group, tree)
-            facts = pilot.runtime_facts(stdout, args.version, engine)
-            samples.append({
-                "group": group, "started": startup[group], **records[group], "limits": limits[group],
-                "runtime": facts, "suiteIds": list(suites), "stdoutSha256": pilot.hash_file(out),
-                "stderrSha256": pilot.hash_file(err),
-            })
-    phase_end = clock()
-    return {"phase": phase, "commit": revision, "tree": tree,
-            "started": phase_start, "finished": phase_end, "overlapWitness": overlap_witness,
-            "samples": samples}
+    result = runner.run_groups(args.output / phase, GROUPS[phase], args.version, revision, tree,
+                               engine, tools_sha, origin, clock)
+    return {"phase": phase, **result}
 
 
 def collect(args):

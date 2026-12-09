@@ -10,6 +10,7 @@ from test_windows_suite_pilot import CONTEXT, ENGINE, transcript
 
 import windows_same_runner_pilot as same
 import windows_suite_pilot as pilot
+import windows_suite_runner as runner
 
 
 class SameRunnerReceiptTests(unittest.TestCase):
@@ -114,7 +115,7 @@ class SameRunnerReceiptTests(unittest.TestCase):
         job.accounting.return_value = {"activeProcesses": 0, "terminatedForLimits": 0}
         clock = Mock(side_effect=(1, 20))
         with self.assertRaisesRegex(pilot.EvidenceError, "deadline"):
-            same.wait_for_jobs({"All": job}, clock, 15)
+            runner.wait_for_jobs({"All": job}, clock, 15)
 
     def test_root_exit_does_not_end_measurement_before_settlement(self):
         job = Mock()
@@ -124,8 +125,8 @@ class SameRunnerReceiptTests(unittest.TestCase):
             {"activeProcesses": 0, "terminatedForLimits": 0},
         ]
         clock = Mock(side_effect=range(1, 15))
-        with patch.object(same.time, "sleep"):
-            observed = same.wait_for_jobs({"All": job}, clock, 15)["All"]
+        with patch.object(runner.time, "sleep"):
+            observed = runner.wait_for_jobs({"All": job}, clock, 15)["All"]
         self.assertEqual(job.accounting.call_count, 2)
         self.assertLess(observed["rootExited"], observed["finished"])
 
@@ -157,8 +158,8 @@ class SameRunnerReceiptTests(unittest.TestCase):
                      "GITHUB_OUTPUT": "host-command-file", "GH_TOKEN": "fixture-token",
                      "RUNNER_TRACKING_ID": "runner-owned-tracking"}
         root, left, right = self.root / "checkout", self.root / "left", self.root / "right"
-        with patch.dict(same.os.environ, inherited, clear=True):
-            first, second = (same.suite_environment(root, temp) for temp in (left, right))
+        with patch.dict(runner.os.environ, inherited, clear=True):
+            first, second = (runner.suite_environment(root, temp) for temp in (left, right))
         first = {k.upper(): v for k, v in first.items()}
         second = {k.upper(): v for k, v in second.items()}
         self.assertEqual(first["TEMP"], str(left))

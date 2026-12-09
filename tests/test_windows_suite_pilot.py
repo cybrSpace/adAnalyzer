@@ -145,6 +145,21 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(pilot.EvidenceError, "missing or duplicate Pester"):
             self.accepted()
 
+    def test_standard_route_accepts_added_cases_without_lowering_coverage(self):
+        output = transcript("5.1", "All")
+        operation_summary = "279 operations tests passed; 0 failed"
+        i = output.index(operation_summary)
+        output[i:i + 1] = ["PASS additional operations case", "280 operations tests passed; 0 failed"]
+        pester_summary = "Tests Passed: 8, Failed: 0, Skipped: 0, Inconclusive: 0, NotRun: 0"
+        i = output.index(pester_summary)
+        output[i:i + 1] = [pester_summary.replace("8", "9"), "PILOT_PESTER_CASE additional case"]
+        output[output.index("PACKAGE_FILES=36")] = "PACKAGE_FILES=37"
+        self.assertEqual(tuple(pilot.results(output, [], "All", CONTEXT["tree"], minimum_counts=True)),
+                         pilot.SERIAL)
+        output[output.index("280 operations tests passed; 0 failed")] = "278 operations tests passed; 0 failed"
+        with self.assertRaisesRegex(pilot.EvidenceError, "reduced regression count"):
+            pilot.results(output, [], "All", CONTEXT["tree"], minimum_counts=True)
+
     def test_positive_counts_cannot_mask_different_scenarios(self):
         receipts = self.accepted()
         control = copy.deepcopy(receipts)

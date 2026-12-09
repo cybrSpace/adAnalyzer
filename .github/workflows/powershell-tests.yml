@@ -86,19 +86,44 @@ jobs:
         # in the selected engine, including Pester/PSScriptAnalyzer on 5.1.
         shell: pwsh
         run: ./etc/Install-DevelopmentTools.ps1 -Confirm:$false
-      - name: Log runtime and run all tests in the selected engine
+      - name: Select Python and verify Windows process containment
         shell: powershell
         run: |
-          & $env:ADANALYZER_TEST_POWERSHELL `
-              -NoLogo `
-              -NoProfile `
-              -NonInteractive `
-              -File ./tests/Invoke-TestSuite.ps1 `
-              -ExpectedVersion '${{ matrix.version }}' `
-              -Mode All
+          $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python -CommandType Application -ErrorAction Stop |
+              Select-Object -First 1).Source
+          & $python -B -c 'import platform, sys; print(sys.executable); print(platform.python_version()); assert sys.version_info >= (3, 10)'
           if ($LASTEXITCODE -ne 0) {
               exit $LASTEXITCODE
           }
+          & $python -B ./tests/test_windows_regression_adoption.py
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+          & $python -B ./tests/test_windows_pilot_job.py --verify-windows
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+          'ADANALYZER_TEST_PYTHON=' + $python | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Log runtime and run all tests in the selected engine
+        shell: powershell
+        run: |
+          & $env:ADANALYZER_TEST_PYTHON -B ./tests/windows_regression_ci.py `
+              --engine $env:ADANALYZER_TEST_POWERSHELL `
+              --version '${{ matrix.version }}' `
+              --output (Join-Path $env:RUNNER_TEMP 'windows-regression')
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+
+      - name: Retain regression suite streams and receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-regression-${{ github.run_attempt }}-${{ matrix.version }}
+          path: ${{ runner.temp }}/windows-regression/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Recheck the checkout after tests
         shell: powershell
