@@ -1985,6 +1985,132 @@ try {
                     -1) -eq 1) 'Failure changed a later call or bounded negative-depth behavior.'
             Assert-EvidenceFailure { $service.Project('ordinary', 'invalid-depth') } 'System.FormatException'
             $script:EvidenceExecuted++
+
+            # Label lookup has its own fixed order before reading the source properties.
+            $labelOrder = @('Name', 'Attribute', 'AttributeName', 'PropertyName', 'ValueName')
+            $sourceOrder = @('Value', 'ValueName', 'PropertyName', 'AttributeName', 'Attribute', 'Name', 'Tail')
+            $expectedTrace = ($labelOrder + $sourceOrder) -join '|'
+            foreach ($route in 'Native', 'Direct') {
+                $trace = [Collections.Generic.List[string]]::new()
+                $values = @{
+                    Name = $null
+                    Attribute = ''
+                    AttributeName = 'Password'
+                    PropertyName = 'ordinary property label'
+                    ValueName = 'ordinary value label'
+                    Value = $script:EvidenceMarker
+                    Tail = 'retained detail'
+                }
+                $record = [pscustomobject]@{}
+                foreach ($field in $sourceOrder) {
+                    $value = $values[$field]
+                    $getter = {
+                        $trace.Add($field)
+                        return $value
+                    }.GetNewClosure()
+                    $record | Add-Member -MemberType ScriptProperty -Name $field -Value $getter
+                }
+
+                $projected = if ($route -ceq 'Native') {
+                    ConvertTo-ADAnalyzerSafeData -InputObject $record
+                }
+                else {
+                    $service.Project($record)
+                }
+                Assert-Evidence (($trace -join '|') -ceq $expectedTrace) (
+                    $route + ' changed the number or order of label and source property reads.'
+                )
+                Assert-Evidence (
+                    $null -ne $projected.PSObject.Properties['Name'] -and $null -eq $projected.Name -and
+                    $projected.Attribute -ceq '' -and $projected.AttributeName -ceq 'Password' -and
+                    $projected.PropertyName -ceq 'ordinary property label' -and
+                    $projected.ValueName -ceq 'ordinary value label' -and $projected.Tail -ceq 'retained detail'
+                ) ($route + ' changed null, empty or ordinary metadata.')
+                Assert-Evidence (
+                    $projected.SecretPresent -is [bool] -and $projected.SecretPresent -and
+                    $null -eq $projected.PSObject.Properties['Value'] -and
+                    -not (ConvertTo-EvidenceJson $projected).Contains($script:EvidenceMarker)
+                ) ($route + ' did not preserve Boolean-only secret presence.')
+
+
+                $lateTrace = [Collections.Generic.List[string]]::new()
+                $lateRecord = [pscustomobject]@{}
+                $value = $script:EvidenceMarker
+                $valueGetter = {
+                    $lateTrace.Add('Value')
+                    return $value
+                }.GetNewClosure()
+                $settingGetter = {
+                    $lateTrace.Add('SettingName')
+                    return 'Password'
+                }.GetNewClosure()
+                $nameGetter = {
+                    $lateTrace.Add('Name')
+                    if ($null -eq $this.PSObject.Properties['SettingName']) {
+                        $this | Add-Member -MemberType ScriptProperty -Name SettingName -Value $settingGetter
+                    }
+                    return ''
+                }.GetNewClosure()
+                $lateRecord | Add-Member -MemberType ScriptProperty -Name Value -Value $valueGetter
+                $lateRecord | Add-Member -MemberType ScriptProperty -Name Name -Value $nameGetter
+                $lateProjection = if ($route -ceq 'Native') {
+                    ConvertTo-ADAnalyzerSafeData -InputObject $lateRecord
+                }
+                else {
+                    $service.Project($lateRecord)
+                }
+                Assert-Evidence (($lateTrace -join '|') -ceq 'Name|SettingName|Value|Name') (
+                    $route + ' did not observe a later label installed by an earlier getter.'
+                )
+                Assert-Evidence (
+                    $lateProjection.SecretPresent -is [bool] -and $lateProjection.SecretPresent -and
+                    $null -eq $lateProjection.PSObject.Properties['Value'] -and
+                    $null -eq $lateProjection.PSObject.Properties['SettingName']
+                ) ($route + ' changed the output for a dynamically introduced label.')
+            }
+            $script:EvidenceExecuted++
+
+
+            $customProjector = & ([scriptblock]::Create(@'
+class ADAnalyzerEvidenceFixtureCustomLookup : ADAnalyzerEvidenceProjector {
+    hidden [object] GetValueFrame([hashtable]$Frame) {
+        if ($Frame.Names[0] -ceq 'SettingName') {
+            return 'Password'
+        }
+        return $null
+    }
+}
+[ADAnalyzerEvidenceFixtureCustomLookup]::new()
+'@))
+            $decoratedValue = [ADAnalyzerEvidenceProjector]::new()
+            $decoratedValue | Add-Member -MemberType ScriptMethod -Name GetValueFrame -Value {
+                param($Frame)
+
+                if ($Frame.Names[0] -ceq 'SettingName') {
+                    return 'Password'
+                }
+            } -Force
+            $decoratedRead = [ADAnalyzerEvidenceProjector]::new()
+            $decoratedRead | Add-Member -MemberType ScriptMethod -Name ReadValueFrame -Value {
+                param($Frame)
+
+                $labelValue = $null
+                if ($Frame.Names[0] -ceq 'SettingName') {
+                    $labelValue = 'Password'
+                }
+                return @{ Value = $labelValue }
+            } -Force
+
+            foreach ($reader in $customProjector, $decoratedValue, $decoratedRead) {
+                $source = [pscustomobject]@{ Value = $script:EvidenceMarker }
+                $projected = $reader.Project($source)
+                Assert-Evidence (
+                    $projected.SecretPresent -is [bool] -and $projected.SecretPresent -and
+                    $null -eq $projected.PSObject.Properties['Value']
+                ) 'A custom lookup could no longer supply a label absent from the source.'
+            }
+            $script:EvidenceExecuted++
+
         }
         Serialization {
             $control = [ADAnalyzerEvidenceFixtureEmpty]::new()
@@ -2176,7 +2302,7 @@ $module = Get-Module ADEnvironment
         Direct = 116
         Binding = 10
         Ownership = 123
-        Isolation = 4
+        Isolation = 6
         Serialization = 7
         Loading = 5
         Uncaught = 24

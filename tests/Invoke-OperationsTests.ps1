@@ -3450,7 +3450,7 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
 
     $secretIndicatorCases = [ordered]@{
         Construction = 6
-        Parity = 110
+        Parity = 111
         Presence = 44
         Baselines = 28
         Records = 21
@@ -3555,7 +3555,7 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         Direct = 116
         Binding = 10
         Ownership = 123
-        Isolation = 4
+        Isolation = 6
         Serialization = 7
         Loading = 5
         Uncaught = 24

@@ -1077,6 +1077,36 @@ try {
                     (Test-ADAnalyzerSecretName $name)) 'A captured secret-name alternative was lost.'
                 $script:ExecutedScenarios++
             }
+            # Pattern dispatch remains observable even when the final component is empty.
+            $derived = & ([scriptblock]::Create(@'
+class ADAnalyzerSecretFixtureCustomPattern : ADAnalyzerSecretIndicator {
+    [int]$PatternCalls
+
+    [string] GetNamePattern() {
+        $this.PatternCalls++
+        return 'fixture-label|'
+    }
+}
+[ADAnalyzerSecretFixtureCustomPattern]::new()
+'@))
+            Assert-Secret ($derived.IsSecretName('') -and $derived.IsSecretName($null) -and
+                $derived.IsSecretName('fixture/path\fixture-label') -and
+                -not $derived.IsSecretName('ordinary') -and $derived.PatternCalls -eq 4) (
+                'Derived name matching changed empty values, path components, or pattern dispatch.'
+            )
+
+            $decorated = [ADAnalyzerSecretIndicator]::new()
+            $patternCalls = [Collections.Generic.List[string]]::new()
+            $pattern = {
+                $patternCalls.Add('pattern')
+                return 'fixture-label|'
+            }.GetNewClosure()
+            $decorated | Add-Member -MemberType ScriptMethod -Name GetNamePattern -Value $pattern -Force
+            Assert-Secret ($decorated.IsSecretName('') -and $patternCalls.Count -eq 1) (
+                'An instance-supplied policy stopped observing the empty value.'
+            )
+            $script:ExecutedScenarios++
+
         }
         'Presence' {
             Assert-SecretOperation Presence $scenarios $baseline $service
@@ -2027,7 +2057,7 @@ if ($profile.RegistryRules.Count -ne 1 -or $profile.RegistryRules[0].ValueName -
     }
     $expectedCounts = @{
         Construction = 6
-        Parity = 110
+        Parity = 111
         Presence = 44
         Baselines = 28
         Records = 21
