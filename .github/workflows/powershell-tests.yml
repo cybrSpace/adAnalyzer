@@ -96,9 +96,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
               exit $LASTEXITCODE
           }
-          & $python -B ./tests/test_windows_regression_adoption.py
-          if ($LASTEXITCODE -ne 0) {
-              exit $LASTEXITCODE
+          $evidenceTests = @(
+              'test_windows_regression_adoption.py'
+              'test_windows_suite_pilot.py'
+              'test_windows_same_runner_pilot.py'
+          )
+          foreach ($fixture in $evidenceTests) {
+              & $python -B (Join-Path './tests' $fixture)
+              if ($LASTEXITCODE -ne 0) {
+                  exit $LASTEXITCODE
+              }
           }
           & $python -B ./tests/test_windows_pilot_job.py --verify-windows
           if ($LASTEXITCODE -ne 0) {
