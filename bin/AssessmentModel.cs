@@ -1,0 +1,413 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Text;
+
+namespace ADAnalyzer.Assessment
+{
+    public sealed class Profile
+    {
+        public string ProfileId { get; private set; }
+        public string CheckId { get; private set; }
+        public string RuleId { get { return AccountRule.RuleId; } }
+        public string DirectoryAuthority { get; private set; }
+        public string NamingContext { get; private set; }
+        public string SourceId { get; private set; }
+        public string Server { get; private set; }
+        public string ReaderViewId { get; private set; }
+        public string ReaderIdentity { get; private set; }
+        public string ScopeId { get; private set; }
+        public string SearchBase { get; private set; }
+        public bool AllowPasswordNeverExpires { get; private set; }
+
+        internal AccountRule AccountRule { get; private set; }
+        internal Guid? SubjectGuid { get; private set; }
+
+        public Profile(IDictionary definition)
+        {
+            if (definition == null)
+                throw new ArgumentNullException("definition");
+
+            var fields = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            foreach (DictionaryEntry entry in definition)
+            {
+                var name = entry.Key as string;
+                if (name == null || fields.ContainsKey(name))
+                    throw new ArgumentException("The scoped profile contains an invalid or duplicate field.");
+                fields.Add(name, entry.Value);
+            }
+
+            ProfileId = TakeText(fields, "ProfileId");
+            CheckId = TakeText(fields, "CheckId");
+            DirectoryAuthority = TakeText(fields, "DirectoryAuthority");
+            NamingContext = TakeText(fields, "NamingContext");
+            SourceId = TakeText(fields, "SourceId");
+            Server = TakeText(fields, "Server");
+            ReaderViewId = TakeText(fields, "ReaderViewId");
+            ReaderIdentity = TakeText(fields, "ReaderIdentity");
+            ScopeId = TakeText(fields, "ScopeId");
+            SearchBase = TakeText(fields, "SearchBase");
+
+            object ruleId;
+            AccountRule = fields.TryGetValue("RuleId", out ruleId)
+                ? AccountRule.Select(ruleId as string)
+                : AccountRule.PasswordNeverExpires;
+            fields.Remove("RuleId");
+
+            object subjectGuid;
+            bool hasSubjectGuid = fields.TryGetValue("SubjectGuid", out subjectGuid);
+            if (AccountRule.RequiresSubjectGuid)
+            {
+                SubjectGuid = ReadSubjectGuid(subjectGuid, AccountRule);
+                fields.Remove("SubjectGuid");
+            }
+            else if (hasSubjectGuid)
+                throw new ArgumentException("SubjectGuid applies only to a supported named-user rule.", "SubjectGuid");
+
+            object allowed;
+            if (fields.TryGetValue("AllowPasswordNeverExpires", out allowed))
+            {
+                if (!AccountRule.IsPasswordNeverExpires)
+                    throw new ArgumentException("AllowPasswordNeverExpires applies only to the Password never expires rule.",
+                        "AllowPasswordNeverExpires");
+                if (!(allowed is bool))
+                    throw new ArgumentException("AllowPasswordNeverExpires must be Boolean.");
+                AllowPasswordNeverExpires = (bool)allowed;
+                fields.Remove("AllowPasswordNeverExpires");
+            }
+            if (fields.Count != 0)
+                throw new ArgumentException("The scoped profile contains unsupported fields.");
+            if (Uri.CheckHostName(Server) != UriHostNameType.Dns || Server.IndexOf('.') < 0)
+                throw new ArgumentException("Server must identify an explicit directory host by DNS name.");
+            if (!DirectoryName.IsOuInContext(SearchBase, NamingContext))
+                throw new ArgumentException("SearchBase must be a bounded OU in the named directory context.");
+        }
+
+        private static Guid ReadSubjectGuid(object value, AccountRule rule)
+        {
+            Guid guid;
+            if (value is Guid)
+                guid = (Guid)value;
+            else
+            {
+                var text = value as string;
+                if (text == null || text.Length != 36 || !Guid.TryParseExact(text, "D", out guid))
+                    guid = Guid.Empty;
+            }
+            if (guid == Guid.Empty)
+            {
+                string ruleDescription = rule.IsDisabledState ? "The named disabled-state rule" : "The nondelegable-required rule";
+                throw new ArgumentException(ruleDescription + " requires a nonempty SubjectGuid.", "SubjectGuid");
+            }
+            return guid;
+        }
+
+        private static string TakeText(IDictionary<string, object> fields, string name)
+        {
+            object value;
+            if (!fields.TryGetValue(name, out value))
+                throw new ArgumentException("The scoped profile requires " + name + ".");
+            var text = value as string;
+            if (string.IsNullOrWhiteSpace(text) || text != text.Trim())
+                throw new ArgumentException(name + " must be nonempty text without surrounding whitespace.");
+            foreach (char character in text)
+            {
+                if (char.IsControl(character))
+                    throw new ArgumentException(name + " must be text without control characters.");
+            }
+            fields.Remove(name);
+            return text;
+        }
+    }
+
+    public sealed class Plan
+    {
+        public Profile Profile { get; private set; }
+        public DirectoryRequest IdentityRequest { get; private set; }
+        public DirectoryRequest UserRequest { get; private set; }
+        public string EvidenceBoundary { get; private set; }
+
+        internal object Owner { get; private set; }
+
+        internal Plan(Profile profile, object owner)
+        {
+            Profile = profile;
+            Owner = owner;
+            IdentityRequest = new DirectoryRequest(profile, false);
+            UserRequest = new DirectoryRequest(profile, true);
+            EvidenceBoundary = "One selected source and reader, one OU level, one bounded user page. ";
+            if (profile.SubjectGuid.HasValue)
+                EvidenceBoundary += "The selected subject is " + profile.SubjectGuid.Value.ToString("D") + ". ";
+            EvidenceBoundary += "The observed account setting does not establish resultant policy or directory-wide visibility.";
+        }
+    }
+
+    public sealed class DirectoryRequest
+    {
+        public string Operation { get; private set; }
+        public string DirectoryAuthority { get; private set; }
+        public string SourceId { get; private set; }
+        public string Server { get; private set; }
+        public string ReaderViewId { get; private set; }
+        public string ReaderIdentity { get; private set; }
+        public string ScopeId { get; private set; }
+        public string SearchBase { get; private set; }
+        public string SearchScope { get; private set; }
+        public string PopulationFilter { get; private set; }
+        public ReadOnlyCollection<string> Properties { get; private set; }
+        public int PageSize { get; private set; }
+        public string ContinuationToken { get { return null; } }
+
+        internal DirectoryRequest(Profile profile, bool users)
+        {
+            DirectoryAuthority = profile.DirectoryAuthority;
+            SourceId = profile.SourceId;
+            Server = profile.Server;
+            ReaderViewId = profile.ReaderViewId;
+            ReaderIdentity = profile.ReaderIdentity;
+            if (users)
+            {
+                Operation = "ReadScopedUserPage";
+                ScopeId = profile.ScopeId;
+                SearchBase = profile.SearchBase;
+                SearchScope = "OneLevel";
+                const string userClauses = "(objectClass=user)(objectCategory=person)";
+                var guidClause = profile.SubjectGuid.HasValue ? FormatGuidClause(profile.SubjectGuid.Value) : string.Empty;
+                PopulationFilter = "(&" + userClauses + guidClause + ")";
+                Properties = Array.AsReadOnly(new[] {
+                    "objectGUID", "userAccountControl", "objectClass", "objectCategory", "distinguishedName"
+                });
+                PageSize = 4;
+            }
+            else
+            {
+                Operation = "ReadBoundDirectoryIdentity";
+                Properties = Array.AsReadOnly(new[] { "dnsHostName", "defaultNamingContext" });
+            }
+        }
+
+        private static string FormatGuidClause(Guid guid)
+        {
+            // LDAP compares the directory GUID as escaped octets in its binary order.
+            var clause = new StringBuilder("(objectGUID=");
+            foreach (byte part in guid.ToByteArray())
+                clause.Append('\\').Append(part.ToString("X2", CultureInfo.InvariantCulture));
+            return clause.Append(')').ToString();
+        }
+    }
+
+    public sealed class DirectoryIdentity
+    {
+        public string Server { get; private set; }
+        public string NamingContext { get; private set; }
+        public bool Available { get; private set; }
+
+        public DirectoryIdentity(string server, string namingContext, bool available)
+        {
+            Server = server;
+            NamingContext = namingContext;
+            Available = available;
+        }
+    }
+
+    public sealed class UserRecord
+    {
+        public Guid? ObjectGuid { get; private set; }
+        public string DistinguishedName { get; private set; }
+        public ReadOnlyCollection<string> ObjectClasses { get; private set; }
+        public string ObjectCategory { get; private set; }
+        public uint? UserAccountControl { get; private set; }
+        internal bool HasAccountControl { get; private set; }
+
+        public UserRecord(object guid, string dn, string[] classes, string category, object uac)
+        {
+            Guid identity;
+            if (guid is Guid)
+                identity = (Guid)guid;
+            else if (!Guid.TryParse(guid as string, out identity))
+                identity = Guid.Empty;
+            if (identity != Guid.Empty)
+                ObjectGuid = identity;
+            DistinguishedName = dn;
+            ObjectClasses = Array.AsReadOnly(classes == null ? new string[0] : (string[])classes.Clone());
+            ObjectCategory = category;
+            HasAccountControl = uac != null;
+
+            if (uac is uint)
+                UserAccountControl = (uint)uac;
+            else if (uac is int && (int)uac >= 0)
+                UserAccountControl = (uint)(int)uac;
+            else if (uac is long && (long)uac >= 0 && (long)uac <= uint.MaxValue)
+                UserAccountControl = (uint)(long)uac;
+        }
+    }
+
+    public sealed class UserPage
+    {
+        public ReadOnlyCollection<UserRecord> Rows { get; private set; }
+        public bool Available { get; private set; }
+        public bool Terminal { get; private set; }
+        public bool ReaderViewVerified { get; private set; }
+        public bool Denied { get; private set; }
+        public DateTimeOffset ObservedAt { get; private set; }
+
+        public UserPage(UserRecord[] rows, bool available, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt)
+            : this(rows, available, terminal, readerViewVerified, observedAt, null)
+        {
+        }
+
+        public UserPage(UserRecord[] rows, bool available, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, string reason)
+        {
+            Rows = Array.AsReadOnly(rows == null ? new UserRecord[0] : (UserRecord[])rows.Clone());
+            Available = available;
+            Denied = !available && reason == "DirectoryReadDenied";
+            Terminal = terminal;
+            ReaderViewVerified = readerViewVerified;
+            ObservedAt = observedAt;
+        }
+    }
+
+    public sealed class AccountResult
+    {
+        public string Outcome { get; private set; }
+        public string Reason { get; private set; }
+        public Guid? ObjectGuid { get; private set; }
+        public bool? Enabled { get; private set; }
+        public bool? PasswordNeverExpires { get; private set; }
+
+        internal AccountResult(string outcome, string reason, Guid? guid = null,
+            bool? enabled = null, bool? neverExpires = null)
+        {
+            Outcome = outcome;
+            Reason = reason;
+            ObjectGuid = guid;
+            Enabled = enabled;
+            PasswordNeverExpires = neverExpires;
+        }
+    }
+
+    public sealed class ScanResult
+    {
+        public Plan Plan { get; private set; }
+        public string Status { get; private set; }
+        public ReadOnlyCollection<AccountResult> Results { get; private set; }
+        public DateTimeOffset? ObservedAt { get; private set; }
+
+        internal ScanResult(Plan plan, string status,
+            IList<AccountResult> results, DateTimeOffset? observedAt)
+        {
+            Plan = plan;
+            Status = status;
+            Results = new List<AccountResult>(results).AsReadOnly();
+            ObservedAt = observedAt;
+        }
+    }
+
+    internal static class DirectoryName
+    {
+        internal static bool IsOuInContext(string ou, string namingContext)
+        {
+            var scope = Split(ou);
+            var context = Split(namingContext);
+            if (scope == null || context == null || scope.Count <= context.Count)
+                return false;
+            for (int i = 0; i < context.Count; i++)
+            {
+                if (!context[i].StartsWith("DC=", StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            for (int i = 0; i < scope.Count - context.Count; i++)
+            {
+                if (!scope[i].StartsWith("OU=", StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            return EndsWith(scope, context);
+        }
+
+        internal static bool IsImmediateChild(string dn, string scope)
+        {
+            var child = Split(dn);
+            var parent = Split(scope);
+            return child != null && parent != null && child.Count == parent.Count + 1 &&
+                child[0].StartsWith("CN=", StringComparison.OrdinalIgnoreCase) &&
+                EndsWith(child, parent);
+        }
+
+        internal static bool IsPersonCategory(string category)
+        {
+            if (StringComparer.OrdinalIgnoreCase.Equals(category, "person"))
+                return true;
+            var name = Split(category);
+            if (name == null || name.Count < 4 ||
+                !StringComparer.OrdinalIgnoreCase.Equals(name[0], "CN=Person") ||
+                !StringComparer.OrdinalIgnoreCase.Equals(name[1], "CN=Schema") ||
+                !StringComparer.OrdinalIgnoreCase.Equals(name[2], "CN=Configuration"))
+                return false;
+            for (int i = 3; i < name.Count; i++)
+            {
+                if (!name[i].StartsWith("DC=", StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool EndsWith(IList<string> name, IList<string> suffix)
+        {
+            int offset = name.Count - suffix.Count;
+            for (int i = 0; i < suffix.Count; i++)
+            {
+                if (!StringComparer.OrdinalIgnoreCase.Equals(name[offset + i], suffix[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        private static List<string> Split(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return null;
+
+            var parts = new List<string>();
+            int start = 0;
+            bool escaped = false;
+            for (int i = 0; i < name.Length; i++)
+            {
+                char c = name[i];
+                if (char.IsControl(c))
+                    return null;
+                if (escaped)
+                {
+                    escaped = false;
+                    continue;
+                }
+                if (c == '\\')
+                {
+                    escaped = true;
+                    continue;
+                }
+                if (c == '"' || c == '+')
+                    return null;
+                if (c == ',')
+                {
+                    if (!AddRdn(parts, name.Substring(start, i - start)))
+                        return null;
+                    start = i + 1;
+                }
+            }
+            return !escaped && AddRdn(parts, name.Substring(start)) ? parts : null;
+        }
+
+        private static bool AddRdn(ICollection<string> parts, string rdn)
+        {
+            int equals = rdn.IndexOf('=');
+            if (equals <= 0 || equals == rdn.Length - 1 || rdn != rdn.Trim())
+                return false;
+            parts.Add(rdn);
+            return true;
+        }
+    }
+}
