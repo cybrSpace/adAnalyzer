@@ -1404,6 +1404,9 @@ if ($Case -eq 'Direct') {
         $native[$transport] = @{
             Snapshot = ConvertTo-FixtureSnapshotComparisonJson $reference.Rows[0]
             Queries = ConvertTo-FixtureJson ($script:Trace.ToArray())
+            CapturedErrors = ConvertTo-FixtureJson $reference.Errors
+            CapturedErrorCount = $reference.Errors.Count
+            SnapshotErrors = ConvertTo-FixtureJson $reference.Rows[0].Errors
         }
 
         $profile = New-FixtureProfile $transport
@@ -1446,9 +1449,18 @@ if ($Case -eq 'Direct') {
             Clear-FixtureObservations
             $actual = Invoke-FixtureDirect $collector (New-FixtureContext) $wideProfiles[$transport]
             $reference = $nativeWide[$transport].Result
-            Assert-DirectoryCollector ($reference.Rows.Count -eq 1 -and $reference.Errors.Count -eq 0 -and
+            Assert-DirectoryCollector ($reference.Rows.Count -eq 1 -and
                 $reference.WarningStream.Count -eq 0 -and $null -eq $reference.Failure -and $reference.Restored
-            ) 'The native privilege fixture did not complete normally.'
+            ) ('The native privilege fixture did not complete normally: rows={0}, warnings={1}, restored={2}, terminal error ID={3}.' -f
+                $reference.Rows.Count, $reference.WarningStream.Count, $reference.Restored, $reference.Failure.Id)
+            # Windows PowerShell can include handled diagnostics in -ErrorVariable on a successful command.
+            Assert-DirectoryCollector (
+                (ConvertTo-FixtureJson $reference.Errors) -ceq $native[$transport].CapturedErrors -and
+                (ConvertTo-FixtureJson $reference.Rows[0].Errors) -ceq $native[$transport].SnapshotErrors
+            ) ('The wide privilege policy changed captured or reported directory errors: captured control={0}, wide={1}.' -f
+                $native[$transport].CapturedErrorCount, $reference.Errors.Count)
+            Write-Host ('DIRECTORY WIDE CAPTURE {0}: errors={1}/{2}' -f
+                $transport, $native[$transport].CapturedErrorCount, $reference.Errors.Count)
             foreach ($snapshot in @($reference.Rows[0], $actual)) {
                 Assert-DirectoryCollector ($snapshot.Users.Count -eq 2 -and $snapshot.Domain.PrivilegedSids.Count -ge 40) 'The full collection did not use the wide privilege policy.'
                 foreach ($account in $snapshot.Users) {

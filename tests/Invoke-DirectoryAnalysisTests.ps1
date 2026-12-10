@@ -2855,6 +2855,13 @@ foreach ($case in $directoryCollectorCases.Keys) {
         $expected = 'PASS directory collector {0} {1}' -f $case, $directoryCollectorCases[$case]
         $sentinels = @($process.Lines | Where-Object { [string]$_ -clike 'PASS directory collector *' })
         Assert-DirectoryTrue ($sentinels.Count -eq 1 -and [string]$sentinels[0] -ceq $expected) 'Fresh process did not execute every selected directory collector check.'
+        if ($case -ceq 'Direct') {
+            $captures = @($process.Lines | Where-Object { [string]$_ -clike 'DIRECTORY WIDE CAPTURE *' })
+            Assert-DirectoryEqual 2 $captures.Count
+            foreach ($capture in $captures) {
+                Write-Host $capture
+            }
+        }
     }
 }
 
