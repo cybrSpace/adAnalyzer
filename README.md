@@ -306,6 +306,18 @@ Use the nondelegable rule for a user designated by the operator. An explicit cle
 
 The shipped Windows adapter returns Limited for native scans. It supplies bounded rows and raw observations, while verified reader visibility and terminal-page evidence still require separate qualification. The standalone object loader, both packaged loaders, and the evaluator are exercised with synthetic I/O. Launch a fresh process when switching package versions so the runtime compiles the shipped C# sources for that version.
 
+### Prepare cold evidence from an issued evaluation
+
+From the typed Scan result or a result of Collect followed by Evaluate, select one unambiguous observed account for Password never expires. Prepare a bounded in-memory copy of the normalized facts and issued decision for a cold consumer:
+
+```powershell
+$content = [ADAnalyzer.Assessment.Documents]::Prepare($scan, $selectedSubjectGuid, $artifactId, $artifactVersion)
+$content.Sha256
+$bytes = $content.GetBytes()
+```
+
+The content binds the selected source, scope, reader view, original observation time and issued evaluation. It preserves unverified coverage and missing facts. The capture reference identifies a local collection and confers no provider or access authority. Preparation performs no new evaluation, directory read or file publication. The caller independently approves exact bytes and any local input handle before admission. This projection omits the reader principal and the restricted provenance needed for a fresh recheck.
+
 ### Read an approved local account-evidence file
 
 Use the portable Class loader in a fresh PowerShell process for cold account evidence. The caller independently approves the local file handle, its exact absolute path, byte SHA-256, artifact ID, and artifact version. The eligible handle is a concrete, read-only, seekable `FileStream` at position zero. The package accepts up to 64 KiB of UTF-8 JSON from that handle. An optional UTF-8 BOM remains part of the approved bytes and digest. It borrows the handle, advances its position, and leaves it open for the caller to dispose.

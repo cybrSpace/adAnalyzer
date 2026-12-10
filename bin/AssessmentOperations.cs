@@ -117,13 +117,13 @@ namespace ADAnalyzer.Assessment
             bool isContact = ContainsClass(row, "contact");
             // Computer records can include the inherited user class. A partial class list proves neither kind.
             if ((isComputer && !isPerson && !isContact) || (isContact && !isUser && !isComputer))
-                return new AccountResult("NotApplicable", "SubjectIsNotUser", guid);
+                return new AccountResult("NotApplicable", "SubjectIsNotUser", guid, eligible: false);
             if (!isUser || !isPerson || isComputer || isContact)
                 return new AccountResult("Unknown", "SubjectKindUnverified", guid);
             if (!row.UserAccountControl.HasValue)
             {
                 var reason = row.HasAccountControl ? "UserAccountControlInvalid" : "UserAccountControlMissing";
-                return new AccountResult("Unknown", reason, guid);
+                return new AccountResult("Unknown", reason, guid, eligible: true);
             }
 
             uint control = row.UserAccountControl.Value;
@@ -138,18 +138,18 @@ namespace ADAnalyzer.Assessment
             var rule = profile.AccountRule;
             bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
             if (!readerViewVerified)
-                return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires);
+                return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires, eligible: true);
             if (!rule.AppliesTo(enabled))
-                return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires);
+                return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires, eligible: true);
             bool isFinding = rule.IsFinding(flagSet);
             var observedReason = flagSet ? rule.SetReason : rule.ClearReason;
             bool allowedByProfile = rule.IsPasswordNeverExpires && profile.AllowPasswordNeverExpires;
             if (isFinding && !allowedByProfile)
-                return new AccountResult("Finding", observedReason, guid, enabled, neverExpires);
+                return new AccountResult("Finding", observedReason, guid, enabled, neverExpires, eligible: true);
             if (!terminalPage)
-                return new AccountResult("Unknown", "PageIncomplete", guid, enabled, neverExpires);
+                return new AccountResult("Unknown", "PageIncomplete", guid, enabled, neverExpires, eligible: true);
             return new AccountResult("ScopedNonfinding",
-                isFinding ? "AllowedByProfile" : observedReason, guid, enabled, neverExpires);
+                isFinding ? "AllowedByProfile" : observedReason, guid, enabled, neverExpires, eligible: true);
         }
 
         private static bool ContainsClass(UserRecord row, string name)
@@ -365,7 +365,7 @@ namespace ADAnalyzer.Assessment
                 limited = limited || result.Outcome == "Unknown";
                 results.Add(result);
             }
-            return new ScanResult(plan, limited ? "Limited" : "Complete", results, page.ObservedAt);
+            return new ScanResult(plan, limited ? "Limited" : "Complete", results, page.ObservedAt, evidence);
         }
 
         private static ScanResult Limited(Plan plan, string reason, DateTimeOffset? observedAt)

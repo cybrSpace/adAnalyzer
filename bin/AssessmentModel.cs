@@ -291,6 +291,7 @@ namespace ADAnalyzer.Assessment
         internal bool SourceMatches { get; private set; }
         internal bool PageLimitExceeded { get; private set; }
         internal UserPage Page { get; private set; }
+        internal Guid CaptureId { get; private set; }
 
         public DateTimeOffset? ObservedAt
         {
@@ -319,6 +320,9 @@ namespace ADAnalyzer.Assessment
                 ? new UserPage(null, page.Available, page.Terminal, page.ReaderViewVerified, page.ObservedAt,
                     page.Denied ? "DirectoryReadDenied" : null)
                 : page;
+            // A local reference identifies this capture, independently of any provider receipt.
+            if (SourceMatches && !PageLimitExceeded && Page != null && Page.Available && ObservedAt.HasValue)
+                CaptureId = Guid.NewGuid();
         }
 
         internal bool Matches(Plan plan)
@@ -342,15 +346,17 @@ namespace ADAnalyzer.Assessment
         public Guid? ObjectGuid { get; private set; }
         public bool? Enabled { get; private set; }
         public bool? PasswordNeverExpires { get; private set; }
+        internal bool? Eligible { get; private set; }
 
         internal AccountResult(string outcome, string reason, Guid? guid = null,
-            bool? enabled = null, bool? neverExpires = null)
+            bool? enabled = null, bool? neverExpires = null, bool? eligible = null)
         {
             Outcome = outcome;
             Reason = reason;
             ObjectGuid = guid;
             Enabled = enabled;
             PasswordNeverExpires = neverExpires;
+            Eligible = eligible;
         }
     }
 
@@ -361,13 +367,25 @@ namespace ADAnalyzer.Assessment
         public ReadOnlyCollection<AccountResult> Results { get; private set; }
         public DateTimeOffset? ObservedAt { get; private set; }
 
+        internal Guid CaptureId { get; private set; }
+        internal Guid EvaluationId { get; private set; }
+        internal bool ReaderViewVerified { get; private set; }
+        internal bool TerminalPage { get; private set; }
+
         internal ScanResult(Plan plan, string status,
-            IList<AccountResult> results, DateTimeOffset? observedAt)
+            IList<AccountResult> results, DateTimeOffset? observedAt, DirectoryEvidence evidence = null)
         {
             Plan = plan;
             Status = status;
             Results = new List<AccountResult>(results).AsReadOnly();
             ObservedAt = observedAt;
+            if (evidence != null)
+            {
+                CaptureId = evidence.CaptureId;
+                EvaluationId = Guid.NewGuid();
+                ReaderViewVerified = evidence.ReaderViewVerified;
+                TerminalPage = evidence.TerminalPage;
+            }
         }
     }
 

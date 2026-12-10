@@ -13,6 +13,77 @@ namespace ADAnalyzer.Assessment
     {
         private const int MaximumBytes = 64 * 1024;
 
+        public static PreparedAccountEvidence Prepare(ScanResult scan, Guid subject,
+            string artifactId, string artifactVersion)
+        {
+            if (scan == null)
+                throw new ArgumentNullException("scan");
+            if (subject == Guid.Empty)
+                throw new ArgumentException("Select a nonempty observed subject GUID.", "subject");
+            if (!SavedFields.IsText(artifactId) || !SavedFields.IsText(artifactVersion))
+                throw new ArgumentException("Select an artifact ID and version.");
+
+            var profile = scan.Plan.Profile;
+            if (!profile.AccountRule.IsPasswordNeverExpires || scan.CaptureId == Guid.Empty ||
+                scan.EvaluationId == Guid.Empty || !scan.ObservedAt.HasValue)
+                throw new ArgumentException("Select an issued Password never expires evaluation with a bound observation.", "scan");
+
+            AccountResult selected = null;
+            foreach (var account in scan.Results)
+            {
+                if (account.ObjectGuid != subject)
+                    continue;
+                if (account.Eligible != true || selected != null)
+                    throw new ArgumentException("Select one unambiguous in-scope observed account.", "subject");
+                selected = account;
+            }
+            if (selected == null)
+                throw new ArgumentException("The selected account was not observed in this evaluation.", "subject");
+
+            byte[] bytes;
+            using (var output = new MemoryStream())
+            {
+                using (var writer = JsonReaderWriterFactory.CreateJsonWriter(output, new UTF8Encoding(false, true), false))
+                {
+                    writer.WriteStartElement("root");
+                    writer.WriteAttributeString("type", "object");
+                    WriteField(writer, "schemaVersion", "number", "1");
+                    WriteText(writer, "artifactId", artifactId);
+                    WriteText(writer, "artifactVersion", artifactVersion);
+                    WriteText(writer, "ruleId", profile.RuleId);
+                    WriteText(writer, "ruleVersion", SavedAccountEvidence.PasswordExpiryRuleVersion);
+                    WriteText(writer, "profileId", profile.ProfileId);
+                    WriteText(writer, "checkId", profile.CheckId);
+                    WriteText(writer, "directoryAuthority", profile.DirectoryAuthority);
+                    WriteText(writer, "sourceId", profile.SourceId);
+                    WriteText(writer, "server", profile.Server);
+                    WriteText(writer, "namingContext", profile.NamingContext);
+                    WriteText(writer, "readerViewId", profile.ReaderViewId);
+                    WriteText(writer, "scopeId", profile.ScopeId);
+                    WriteText(writer, "searchBase", profile.SearchBase);
+                    WriteBoolean(writer, "allowPasswordNeverExpires", profile.AllowPasswordNeverExpires);
+                    WriteText(writer, "subjectGuid", subject.ToString("D"));
+                    WriteText(writer, "observedAt", scan.ObservedAt.Value.ToString("o", CultureInfo.InvariantCulture));
+                    WriteBoolean(writer, "eligible", selected.Eligible);
+                    WriteBoolean(writer, "enabled", selected.Enabled);
+                    WriteBoolean(writer, "flagSet", selected.PasswordNeverExpires);
+                    WriteBoolean(writer, "readerViewVerified", scan.ReaderViewVerified);
+                    WriteBoolean(writer, "terminalCoverageVerified", scan.TerminalPage);
+                    WriteText(writer, "provenanceIdentifier", "capture:" + scan.CaptureId.ToString("D"));
+                    WriteText(writer, "recordedEvaluationId", scan.EvaluationId.ToString("D"));
+                    WriteText(writer, "recordedOutcome", selected.Outcome);
+                    WriteText(writer, "recordedCoverage", scan.Status);
+                    WriteText(writer, "recordedReason", selected.Reason);
+                    writer.WriteEndElement();
+                }
+                if (output.Length > MaximumBytes)
+                    throw new InvalidDataException("The selected account evidence has an unsupported byte length.");
+                bytes = output.ToArray();
+            }
+
+            return new PreparedAccountEvidence(artifactId, artifactVersion, ComputeSha256(bytes, bytes.Length), bytes);
+        }
+
         public static SavedAccountEvidence Read(FileStream input, string sourcePath, string sha256,
             string artifactId, string artifactVersion)
         {
@@ -31,13 +102,8 @@ namespace ADAnalyzer.Assessment
             if (count == 0 || count > MaximumBytes)
                 throw new InvalidDataException("The selected account evidence has an unsupported byte length.");
 
-            using (var hash = SHA256.Create())
-            {
-                var observedHash = BitConverter.ToString(hash.ComputeHash(buffer, 0, count))
-                    .Replace("-", string.Empty);
-                if (!StringComparer.OrdinalIgnoreCase.Equals(observedHash, sha256))
-                    throw new InvalidDataException("The selected account evidence does not match the approved bytes.");
-            }
+            if (!StringComparer.OrdinalIgnoreCase.Equals(ComputeSha256(buffer, count), sha256))
+                throw new InvalidDataException("The selected account evidence does not match the approved bytes.");
 
             var bytes = new byte[count];
             Buffer.BlockCopy(buffer, 0, bytes, 0, count);
@@ -76,6 +142,36 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("An independently approved artifact ID and version are required.");
             if (!input.CanRead || !input.CanSeek || input.CanWrite || input.Position != 0)
                 throw new ArgumentException("The approved handle must be read-only, seekable, and at position zero.", "input");
+        }
+
+        private static void WriteText(XmlDictionaryWriter writer, string name, string value)
+        {
+            if (!SavedFields.IsText(value))
+                throw new InvalidDataException("The selected account evidence contains unsupported text.");
+            WriteField(writer, name, "string", value);
+        }
+
+        private static void WriteBoolean(XmlDictionaryWriter writer, string name, bool? value)
+        {
+            if (value.HasValue)
+                WriteField(writer, name, "boolean", value.Value ? "true" : "false");
+            else
+                WriteField(writer, name, "null", null);
+        }
+
+        private static void WriteField(XmlDictionaryWriter writer, string name, string type, string value)
+        {
+            writer.WriteStartElement(name);
+            writer.WriteAttributeString("type", type);
+            if (value != null)
+                writer.WriteString(value);
+            writer.WriteEndElement();
+        }
+
+        private static string ComputeSha256(byte[] bytes, int count)
+        {
+            using (var hash = SHA256.Create())
+                return BitConverter.ToString(hash.ComputeHash(bytes, 0, count)).Replace("-", string.Empty).ToLowerInvariant();
         }
 
         private static bool IsExactLocalPathShape(string value)
@@ -133,7 +229,7 @@ namespace ADAnalyzer.Assessment
     public sealed class SavedAccountEvidence
     {
         private const string PasswordExpiryRule = "ACCOUNT.PASSWORD_NEVER_EXPIRES";
-        private const string PasswordExpiryRuleVersion = "1";
+        internal const string PasswordExpiryRuleVersion = "1";
 
         private readonly byte[] original;
         private readonly string recordedFindingId;
@@ -364,6 +460,28 @@ namespace ADAnalyzer.Assessment
         public string Outcome { get; private set; }
         public string Reason { get; private set; }
         public string Coverage { get; private set; }
+    }
+
+    public sealed class PreparedAccountEvidence
+    {
+        private readonly byte[] bytes;
+
+        internal PreparedAccountEvidence(string artifactId, string artifactVersion, string sha256, byte[] bytes)
+        {
+            ArtifactId = artifactId;
+            ArtifactVersion = artifactVersion;
+            Sha256 = sha256;
+            this.bytes = bytes;
+        }
+
+        public string ArtifactId { get; private set; }
+        public string ArtifactVersion { get; private set; }
+        public string Sha256 { get; private set; }
+
+        public byte[] GetBytes()
+        {
+            return (byte[])bytes.Clone();
+        }
     }
 
     internal sealed class SavedFields
