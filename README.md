@@ -245,6 +245,37 @@ Credential-exposure and template-metadata check identities preserve their compon
 
 Zero-byte ordinary DWORD, big-endian DWORD, and QWORD records remain in the reader inventory as `KeyOnly` records; they do not establish an effective numeric value or satisfy a value baseline. Valid numeric zero still requires 4, 4, or 8 payload bytes respectively. Empty binary values and deletion directives retain their existing behavior. This follows the documented [zero-field key-creation interpretation](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/policy/registry-policy-file-format) without discarding the original policy record.
 
+## Scoped account-setting assessment
+
+In a fresh Windows PowerShell process, load the shipped manifest and select one directory server, reader, and OU. The profile supplies scope and evidence identifiers. Pass the credential explicitly to Scan.
+
+```powershell
+$env:ADPS_LoadDefaultDrive = '0'
+Import-Module .\ADEnvironment.psd1
+$reader = 'reader@example.com'
+$analyzer = New-ADAnalyzer -DirectoryProfile @{
+    ProfileId = 'scoped-user-assessment/v1'
+    CheckId = 'accounts-expiration'
+    DirectoryAuthority = 'example.com'
+    NamingContext = 'DC=example,DC=com'
+    SourceId = 'dc1.example.com'
+    Server = 'dc1.example.com'
+    ReaderViewId = 'account-review'
+    ReaderIdentity = $reader
+    ScopeId = 'reviewed-users'
+    SearchBase = 'OU=Reviewed Users,DC=example,DC=com'
+}
+$plan = $analyzer.Assessment.Plan()
+$plan
+$credential = Get-Credential -UserName $reader -Message 'Use the selected directory reader'
+$scan = $analyzer.Assessment.Scan($plan, $credential)
+$scan.Results
+```
+
+Plan displays the Password never expires check and its exact request scope without directory I/O. Scan corroborates the selected server and naming context, then requests at most four users from one level of the OU. The shipped C# evaluator reads the enabled and expiration bits from the same account-control observation. A scoped nonfinding requires an explicit clear setting from sufficient evidence. Incomplete or denied evidence stays Unknown.
+
+The existing Windows provider supplies bounded rows but lacks a verified reader-visibility and terminal-page receipt. Its scan reports Limited when that proof is unavailable. The standalone object loader, both packaged loaders, and the evaluator are exercised with synthetic I/O. Launch a fresh process when switching package versions so the runtime compiles the shipped C# sources for that version.
+
 ## Constructor API
 
 Dot source the portable object entrypoint in a fresh PowerShell process to construct the assessment engine directly:

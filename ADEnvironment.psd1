@@ -73,7 +73,7 @@
     'Get-ADAnalyzerGpoReport', 'Read-ADAnalyzerGpo',
     'Get-ADAnalyzerDefaultProfile', 'Import-ADAnalyzerProfile',
     'Get-ADAnalyzerPrerequisite', 'Get-ADAnalyzerAssessment',
-    'Invoke-ADAnalyzerAssessment', 'Import-ADAnalyzerBaseline',
+    'Invoke-ADAnalyzerAssessment', 'Import-ADAnalyzerBaseline', 'New-ADAnalyzer',
     'Test-ADAnalyzerGpoPolicy', 'Test-ADAnalyzerDirectoryPolicy',
     'Resolve-ADAnalyzerRegistryPolicy', 'Test-ADAnalyzerHostPolicy',
     'Get-ADAnalyzerAuditPolicy', 'Get-ADAnalyzerTlsCertificate',

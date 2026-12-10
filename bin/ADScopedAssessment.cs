@@ -1,0 +1,160 @@
+using System;
+using System.Collections.Generic;
+
+namespace ADAnalyzer.Assessment
+{
+    public sealed class AccountSettingEvaluator
+    {
+        private const uint AccountDisabled = 0x00000002;
+        private const uint PasswordDoesNotExpire = 0x00010000;
+
+        public ScopedAccountResult Evaluate(ScopedAssessmentPlan plan, ScopedUserRecord row,
+            bool readerViewVerified, bool terminalPage)
+        {
+            if (plan == null)
+                throw new ArgumentNullException("plan");
+            if (row == null || !row.ObjectGuid.HasValue)
+                return new ScopedAccountResult("Unknown", "SubjectIdentityUnverified");
+
+            var guid = row.ObjectGuid;
+            if (!ScopedDirectoryName.IsImmediateChild(row.DistinguishedName, plan.Profile.SearchBase))
+                return new ScopedAccountResult("Unknown", "SubjectOutOfScope", guid);
+            if (row.ObjectClasses.Count == 0 || string.IsNullOrWhiteSpace(row.ObjectCategory))
+                return new ScopedAccountResult("Unknown", "SubjectKindUnverified", guid);
+            if (!ContainsClass(row, "user") || ContainsClass(row, "computer"))
+                return new ScopedAccountResult("NotApplicable", "SubjectIsNotUser", guid);
+            if (!ScopedDirectoryName.IsPersonCategory(row.ObjectCategory))
+                return new ScopedAccountResult("Unknown", "SubjectKindUnverified", guid);
+            if (!row.UserAccountControl.HasValue)
+            {
+                var reason = row.HasAccountControl ? "UserAccountControlInvalid" : "UserAccountControlMissing";
+                return new ScopedAccountResult("Unknown", reason, guid);
+            }
+
+            uint control = row.UserAccountControl.Value;
+            bool enabled = (control & AccountDisabled) == 0;
+            bool neverExpires = (control & PasswordDoesNotExpire) != 0;
+            if (!readerViewVerified)
+                return new ScopedAccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires);
+            if (!enabled)
+                return new ScopedAccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires);
+            if (neverExpires && !plan.Profile.AllowPasswordNeverExpires)
+                return new ScopedAccountResult("Finding", "PasswordNeverExpiresSet", guid, enabled, neverExpires);
+            if (!terminalPage)
+                return new ScopedAccountResult("Unknown", "PageIncomplete", guid, enabled, neverExpires);
+            return new ScopedAccountResult("ScopedNonfinding",
+                neverExpires ? "AllowedByProfile" : "PasswordNeverExpiresClear", guid, enabled, neverExpires);
+        }
+
+        private static bool ContainsClass(ScopedUserRecord row, string name)
+        {
+            foreach (string objectClass in row.ObjectClasses)
+            {
+                if (StringComparer.OrdinalIgnoreCase.Equals(objectClass, name))
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    public sealed class Analyzer
+    {
+        public ScopedAssessment Assessment { get; private set; }
+
+        public Analyzer(ScopedAssessmentProfile profile, Func<object, string> readerIdentity,
+            Func<ScopedDirectoryRequest, object, ScopedDirectoryIdentity> readIdentity,
+            Func<ScopedDirectoryRequest, object, ScopedUserPage> readUsers)
+        {
+            Assessment = new ScopedAssessment(profile, readerIdentity, readIdentity, readUsers);
+        }
+    }
+
+    public sealed class ScopedAssessment
+    {
+        private readonly ScopedAssessmentProfile profile;
+        private readonly Func<object, string> readerIdentity;
+        private readonly Func<ScopedDirectoryRequest, object, ScopedDirectoryIdentity> readIdentity;
+        private readonly Func<ScopedDirectoryRequest, object, ScopedUserPage> readUsers;
+        private readonly object owner = new object();
+        private readonly AccountSettingEvaluator evaluator = new AccountSettingEvaluator();
+
+        internal ScopedAssessment(ScopedAssessmentProfile profile, Func<object, string> readerIdentity,
+            Func<ScopedDirectoryRequest, object, ScopedDirectoryIdentity> readIdentity,
+            Func<ScopedDirectoryRequest, object, ScopedUserPage> readUsers)
+        {
+            if (profile == null)
+                throw new ArgumentNullException("profile");
+            if (readerIdentity == null)
+                throw new ArgumentNullException("readerIdentity");
+            if (readIdentity == null)
+                throw new ArgumentNullException("readIdentity");
+            if (readUsers == null)
+                throw new ArgumentNullException("readUsers");
+            this.profile = profile;
+            this.readerIdentity = readerIdentity;
+            this.readIdentity = readIdentity;
+            this.readUsers = readUsers;
+        }
+
+        public ScopedAssessmentPlan Plan()
+        {
+            return new ScopedAssessmentPlan(profile, owner);
+        }
+
+        public ScopedScanResult Scan(ScopedAssessmentPlan plan, object credential)
+        {
+            if (plan == null || !ReferenceEquals(plan.Owner, owner))
+                throw new ArgumentException("Scan requires a plan issued by this assessment.", "plan");
+            if (credential == null ||
+                !StringComparer.OrdinalIgnoreCase.Equals(profile.ReaderIdentity, readerIdentity(credential)))
+                throw new ArgumentException("Scan requires the explicit credential selected by the plan.", "credential");
+
+            var identity = readIdentity(plan.IdentityRequest, credential);
+            if (identity == null || !identity.Available)
+                return Limited(plan, "DirectoryIdentityUnavailable", null);
+            if (!StringComparer.OrdinalIgnoreCase.Equals(identity.Server, profile.Server) ||
+                !StringComparer.OrdinalIgnoreCase.Equals(identity.NamingContext, profile.NamingContext))
+                return Limited(plan, "DirectoryIdentityMismatch", null);
+
+            var page = readUsers(plan.UserRequest, credential);
+            if (page == null || !page.Available)
+                return Limited(plan, page != null && page.Denied ? "DirectoryReadDenied" :
+                    "DirectoryReadUnavailable", page == null ? null : (DateTimeOffset?)page.ObservedAt);
+            if (page.ObservedAt == DateTimeOffset.MinValue)
+                return Limited(plan, "ObservationTimeUnverified", null);
+            if (page.Rows.Count > plan.UserRequest.PageSize)
+                return Limited(plan, "PageLimitExceeded", page.ObservedAt);
+            if (page.Rows.Count == 0)
+                return Limited(plan, "NoSubjectsObserved", page.ObservedAt);
+
+            var counts = new Dictionary<Guid, int>();
+            foreach (var row in page.Rows)
+            {
+                if (row == null || !row.ObjectGuid.HasValue)
+                    continue;
+                var guid = row.ObjectGuid.Value;
+                int count;
+                counts.TryGetValue(guid, out count);
+                counts[guid] = count + 1;
+            }
+
+            var results = new List<ScopedAccountResult>(page.Rows.Count);
+            bool limited = !page.ReaderViewVerified || !page.Terminal;
+            foreach (var row in page.Rows)
+            {
+                var result = row != null && row.ObjectGuid.HasValue && counts[row.ObjectGuid.Value] > 1
+                    ? new ScopedAccountResult("Unknown", "SubjectIdentityAmbiguous", row.ObjectGuid)
+                    : evaluator.Evaluate(plan, row, page.ReaderViewVerified, page.Terminal);
+                limited = limited || result.Outcome == "Unknown";
+                results.Add(result);
+            }
+            return new ScopedScanResult(plan, limited ? "Limited" : "Complete", results, page.ObservedAt);
+        }
+
+        private static ScopedScanResult Limited(ScopedAssessmentPlan plan, string reason, DateTimeOffset? observedAt)
+        {
+            return new ScopedScanResult(plan, "Limited",
+                new[] { new ScopedAccountResult("Unknown", reason) }, observedAt);
+        }
+    }
+}

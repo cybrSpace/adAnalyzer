@@ -12,3 +12,4 @@ if ($MyInvocation.InvocationName -ne '.') {
 . (Join-Path $PSScriptRoot 'ADHostAnalysis.ps1')
 . (Join-Path $PSScriptRoot 'ADOperations.ps1')
 . (Join-Path $PSScriptRoot 'ADAssessment.ps1')
+. (Join-Path $PSScriptRoot 'ADScopedAssessment.ps1')

@@ -15,7 +15,10 @@ $module = Import-Module (Join-Path $RepositoryRoot 'ADEnvironment.psd1') -Force 
 $expected = [IO.Path]::GetFullPath((Join-Path $RepositoryRoot 'lib/Microsoft.ActiveDirectory.Management.dll'))
 # List the parameter combinations from the directory collector, including scans without a search base.
 $directoryRequests = [ordered]@{
-    'Get-ADRootDSE' = , @()
+    'Get-ADRootDSE' = @(
+        @(),
+        @('Properties')
+    )
     'Get-ADDomain' = , @('Identity')
     'Get-ADForest' = , @()
     'Get-ADObject' = @(
@@ -24,7 +27,8 @@ $directoryRequests = [ordered]@{
     )
     'Get-ADUser' = @(
         @('Filter', 'Properties', 'SearchBase'),
-        @('Filter', 'Properties')
+        @('Filter', 'Properties'),
+        @('LDAPFilter', 'SearchBase', 'SearchScope', 'Properties', 'ResultPageSize', 'ResultSetSize')
     )
     'Get-ADComputer' = @(
         @('Filter', 'Properties', 'SearchBase'),
@@ -305,6 +309,9 @@ foreach ($name in @('Get-ADAnalyzerGpo', 'Get-ADAnalyzerGpoReport', 'Read-ADAnal
     if (-not $module.ExportedFunctions.ContainsKey($name)) {
         throw "Missing package GPO command: $name"
     }
+}
+if (-not $module.ExportedFunctions.ContainsKey('New-ADAnalyzer')) {
+    throw 'Missing the packaged scoped assessment factory.'
 }
 $reader = Get-Content -LiteralPath (Join-Path $RepositoryRoot 'bin/ADGpo.ps1') -Raw
 if ($reader -match '(?i)\bGet-GPO(?:Report)?\b|\bNew-Object\s+-ComObject\b|Import-Module\s+GroupPolicy') {

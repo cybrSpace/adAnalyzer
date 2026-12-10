@@ -12,6 +12,7 @@ $RepositoryRoot = (Resolve-Path -LiteralPath $RepositoryRoot).ProviderPath
 $git = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $engine = (Get-Process -Id $PID).Path
 $fixture = Join-Path $PSScriptRoot 'PackageSmokeFixture.ps1'
+$scopedFixture = Join-Path $PSScriptRoot 'D38ScopedAssessmentFixture.ps1'
 $packageRoots = @('ADEnvironment.psd1', 'README.md', 'bin', 'lib', 'profiles')
 
 function Invoke-PackageGit {
@@ -136,6 +137,34 @@ try {
             }
             finally {
                 Pop-Location
+            }
+
+            $scopedCases = [ordered]@{
+                Packaged = 'PASS unpacked package D38 scoped Plan and Scan 5'
+                Direct = 'PASS unpacked package D38 direct C# evaluator 7'
+            }
+            foreach ($scopeCase in $scopedCases.Keys) {
+                $childArguments = @(
+                    '-NoLogo'
+                    '-NoProfile'
+                    '-NonInteractive'
+                    '-File'
+                    $scopedFixture
+                    '-RepositoryRoot'
+                    $package
+                    '-Loader'
+                    $case
+                    '-Case'
+                    $scopeCase
+                )
+                $childOutput = @(& $engine @childArguments)
+                $childExit = $LASTEXITCODE
+                $childOutput | Write-Host
+                $matched = @($childOutput | Where-Object { $_ -ceq $scopedCases[$scopeCase] })
+                if ($childExit -ne 0 -or $matched.Count -ne 1) {
+                    throw ('The unpacked D38 {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
+                }
+                Write-Host ('PASS unpacked D38 {0} via {1}' -f $scopeCase, $case)
             }
 
             if ((Get-VerifiedPackageInventory -PackageRoot $package) -cne $inventory) {
