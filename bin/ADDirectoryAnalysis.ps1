@@ -1778,6 +1778,20 @@ class ADAnalyzerDirectoryCollector {
         }
     }
 
+    hidden [object] ReadMachineAccountQuota([object[]]$Settings, [string]$DomainDn) {
+        if ($null -eq $Settings -or $Settings.Count -ne 1 -or $null -eq $Settings[0]) {
+            return $null
+        }
+
+        $root = Get-ADAnalyzerDirectoryObservationField $Settings[0] 'DistinguishedName'
+        $values = @(Get-ADAnalyzerDirectoryField $Settings[0] 'ms-DS-MachineAccountQuota')
+        if ($values.Count -ne 1) {
+            return $null
+        }
+        $settingsType = 'ADAnalyzer.Directory.DomainSettings' -as [type]
+        return $settingsType::BindMachineAccountQuota($DomainDn, $root, $values[0])
+    }
+
     hidden [object] CreateSnapshot([hashtable]$Observations) {
         $connectionStatus = $Observations.ConnectionStatus
         if ($Observations.ConnectionMode -eq 'PSDrive' -and $Observations.Coverage['DirectoryConnection'] -ne 'Collected') {
@@ -1792,7 +1806,7 @@ class ADAnalyzerDirectoryCollector {
                 RootDomainSID = $Observations.RootDomainSid
                 DomainMode = Get-ADAnalyzerDirectoryField $Observations.Domain 'DomainMode'
                 ForestMode = Get-ADAnalyzerDirectoryField $Observations.Forest 'ForestMode'
-                MachineAccountQuota = Get-ADAnalyzerDirectoryField $Observations.Settings 'ms-DS-MachineAccountQuota'
+                MachineAccountQuota = $this.ReadMachineAccountQuota($Observations.Settings, $Observations.DomainDn)
                 OptionalFeatures = $Observations.OptionalFeatures
                 FeatureSchema = $Observations.FeatureSchema
                 PrivilegedSids = @($Observations.PrivilegedSids | Select-Object -Unique)
@@ -1906,7 +1920,7 @@ function Get-ADAnalyzerDirectoryObservation {
             $resultant = [System.Collections.Generic.List[object]]::new()
             $policyPlan = $collector.DomainPolicyPlan($domainDn, $coverage)
             if ($null -ne $policyPlan) {
-                $settings = @(& $query 'Get-ADObject' $policyPlan.SettingsArguments 'DomainSettings') | Select-Object -First 1
+                $settings = @(& $query 'Get-ADObject' $policyPlan.SettingsArguments 'DomainSettings')
                 $defaultPolicy = @(& $query 'Get-ADDefaultDomainPasswordPolicy' $policyPlan.DefaultArguments 'DefaultPasswordPolicy') |
                     Select-Object -First 1
                 if ($null -eq $defaultPolicy -and $coverage['DefaultPasswordPolicy'] -eq 'Collected') {

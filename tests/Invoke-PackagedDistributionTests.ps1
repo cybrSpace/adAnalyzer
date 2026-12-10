@@ -96,7 +96,10 @@ try {
                     ('PASS unpacked package deferred host coverage via ' + $case)
                     ('PASS unpacked package offline report and plan via ' + $case)
                 )
-                CollectLinked = @('PASS unpacked package linked assessment collection via ' + $case)
+                CollectLinked = @(
+                    ('PASS unpacked package linked assessment collection via ' + $case)
+                    ('PASS unpacked package configured machine-account quota via ' + $case)
+                )
                 CompareLinked = @(
                     ('PASS unpacked package linked assessment comparison via ' + $case)
                     ('PASS unpacked package linked assessment evidence boundaries via ' + $case)

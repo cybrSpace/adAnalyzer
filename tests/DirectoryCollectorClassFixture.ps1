@@ -377,7 +377,10 @@ function Invoke-FixtureProvider([string]$Command, [Collections.IDictionary]$Boun
                 }
             }
             elseif ('ms-DS-MachineAccountQuota' -in $Bound['Properties']) {
-                [pscustomobject]@{ 'ms-DS-MachineAccountQuota' = 5 }
+                [pscustomobject]@{
+                    DistinguishedName = $Bound['Identity']
+                    'ms-DS-MachineAccountQuota' = 5
+                }
             }
             elseif ($Bound['LDAPFilter'] -like '*lDAPDisplayName=*') {
                 [pscustomobject]@{ lDAPDisplayName = 'msDS-ResultantPSO' }
