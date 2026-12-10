@@ -278,12 +278,12 @@ Set the optional `RuleId` profile field to select one read-only check. `CheckId`
 
 | Rule ID | Account flag |
 | --- | --- |
-| `A82.ACCOUNT.PASSWORD_NOT_REQUIRED` | Password not required |
-| `A82.ACCOUNT.REVERSIBLE_STORAGE_FLAG` | Reversible password storage account flag |
-| `A82.KERBEROS.DES_ONLY` | Kerberos DES-only restriction |
-| `A82.KERBEROS.PREAUTH_NOT_REQUIRED` | Kerberos preauthentication omitted |
+| `ACCOUNT.PASSWORD_NOT_REQUIRED` | Password not required |
+| `ACCOUNT.REVERSIBLE_STORAGE_FLAG` | Reversible password storage account flag |
+| `KERBEROS.DES_ONLY` | Kerberos DES-only restriction |
+| `KERBEROS.PREAUTH_NOT_REQUIRED` | Kerberos preauthentication omitted |
 
-Rule IDs are case-sensitive. `ACCOUNT.PASSWORD_NEVER_EXPIRES` is also accepted explicitly. Omit `AllowPasswordNeverExpires` when selecting an A82 rule. The result's `PasswordNeverExpires` field is null for each A82 rule, and the selected rule is visible on the plan. Results describe the configured account flag. Effective policy, stored credential material, current authentication behavior, and broader directory visibility require separate evidence.
+Rule IDs are case-sensitive. `ACCOUNT.PASSWORD_NEVER_EXPIRES` is also accepted explicitly. Use `AllowPasswordNeverExpires` only with `ACCOUNT.PASSWORD_NEVER_EXPIRES`. For other rules, the result's `PasswordNeverExpires` field is null. The plan shows the selected rule. Results describe the configured account flag. Effective policy, stored credential material, current authentication behavior, and broader directory visibility require separate evidence.
 
 The shipped Windows adapter returns Limited for native scans. It supplies bounded rows and raw observations, while verified reader visibility and terminal-page evidence still require separate qualification. The standalone object loader, both packaged loaders, and the evaluator are exercised with synthetic I/O. Launch a fresh process when switching package versions so the runtime compiles the shipped C# sources for that version.
 

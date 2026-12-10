@@ -3,8 +3,13 @@ param(
     [Parameter(Mandatory)]
     [string]$RepositoryRoot,
 
-    [ValidateSet('Packaged', 'Direct', 'A82Packaged', 'A82Direct')]
-    [string]$Case = 'Packaged',
+    [ValidateSet(
+        'PasswordExpiryPackaged',
+        'PasswordExpiryDirect',
+        'AccountFlagsPackaged',
+        'AccountFlagsDirect'
+    )]
+    [string]$Case = 'PasswordExpiryPackaged',
 
     [ValidateSet('Class', 'Command')]
     [string]$Loader = 'Class'
@@ -12,19 +17,19 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-function Assert-D38([bool]$Condition, [string]$Message) {
+function Assert-AccountFixture([bool]$Condition, [string]$Message) {
     if (-not $Condition) {
         throw $Message
     }
 }
 
-$script:D38State = @{
+$script:AssessmentFixtureState = @{
     Authority = 'directory-fixture-a'
     NamingContext = 'DC=fixture,DC=invalid'
     Server = 'dc1.fixture.invalid'
     Scope = 'scope-fixture-users'
     SearchBase = 'OU=Fixture Users,DC=fixture,DC=invalid'
-    UserDn = 'CN=D38 Fixture User,OU=Fixture Users,DC=fixture,DC=invalid'
+    UserDn = 'CN=Password Expiry Fixture User,OU=Fixture Users,DC=fixture,DC=invalid'
     UserId = [guid]'11111111-1111-4111-8111-111111111111'
     ObjectClasses = @('top', 'person', 'organizationalPerson', 'user')
     Credential = [pscredential]::new('reader-fixture-a@fixture.invalid', [Security.SecureString]::new())
@@ -33,8 +38,8 @@ $script:D38State = @{
     ResponseCount = 0
 }
 
-function Stop-D38AmbientProvider {
-    $script:D38State.AmbientAttempts.Add([string]$MyInvocation.InvocationName)
+function Stop-AssessmentFixtureAmbientProvider {
+    $script:AssessmentFixtureState.AmbientAttempts.Add([string]$MyInvocation.InvocationName)
     throw 'The scoped fixture attempted a provider operation outside the substituted leaf.'
 }
 
@@ -48,8 +53,8 @@ $forbidden = @(
 )
 $commandScope = $null
 if ($Loader -ceq 'Command') {
-    Assert-D38 ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) 'The real package manifest test requires Windows.'
-    Assert-D38 (@(Get-Module -ListAvailable -Name ActiveDirectory, GroupPolicy).Count -eq 0) (
+    Assert-AccountFixture ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) 'The real package manifest test requires Windows.'
+    Assert-AccountFixture (@(Get-Module -ListAvailable -Name ActiveDirectory, GroupPolicy).Count -eq 0) (
         'An installed RSAT module invalidates the package fixture.'
     )
     $env:PSModulePath = Join-Path $PSHOME 'Modules'
@@ -58,7 +63,7 @@ if ($Loader -ceq 'Command') {
     $commandScope = Import-Module -Name $manifest -PassThru -ErrorAction Stop -WarningAction SilentlyContinue
     $factory = Get-Command -Name New-ADAnalyzer -CommandType Function -ErrorAction Stop
     $source = [IO.Path]::GetFullPath((Join-Path $RepositoryRoot 'bin/AssessmentHost.ps1'))
-    Assert-D38 ($commandScope.ExportedFunctions.ContainsKey('New-ADAnalyzer') -and
+    Assert-AccountFixture ($commandScope.ExportedFunctions.ContainsKey('New-ADAnalyzer') -and
         [string]::Equals($source, $factory.ScriptBlock.File, [StringComparison]::OrdinalIgnoreCase) -and
         $null -eq (Get-PSDrive -Name AD -ErrorAction SilentlyContinue)) (
         'The exported factory did not resolve to the real package or an ambient AD drive was created.'
@@ -66,14 +71,14 @@ if ($Loader -ceq 'Command') {
 }
 else {
     foreach ($name in $forbidden) {
-        Set-Alias -Name $name -Value Stop-D38AmbientProvider -Scope Script -Force
+        Set-Alias -Name $name -Value Stop-AssessmentFixtureAmbientProvider -Scope Script -Force
     }
     . (Join-Path $RepositoryRoot 'bin/ADAnalyzer.ps1')
 }
 
 # D38-source-independent-fixtures.json, SHA-256 b8145e7b2c49d7224a8a6b6d391710f99449c619dba370f1ea2368906d488a68.
 # The controlled-d38-scoped-provider-io observer owns these expectations, independently of the plan and dispatch.
-$script:D38State.Allowed = @(
+$script:AssessmentFixtureState.Allowed = @(
     [pscustomobject][ordered]@{
         Operation = 'ReadBoundDirectoryIdentity'
         DirectoryAuthority = 'directory-fixture-a'
@@ -99,10 +104,10 @@ $script:D38State.Allowed = @(
     }
 )
 
-function New-D38Profile {
+function New-AccountFixtureProfile {
     @{
         ProfileId = 'profile-fixture-a/v1'
-        CheckId = 'check-d38-fixture'
+        CheckId = 'check-account-fixture'
         DirectoryAuthority = 'directory-fixture-a'
         NamingContext = 'DC=fixture,DC=invalid'
         SourceId = 'source-fixture-a'
@@ -115,12 +120,12 @@ function New-D38Profile {
     }
 }
 
-function Reset-D38Observer {
-    $script:D38State.Trace.Clear()
-    $script:D38State.ResponseCount = 0
+function Reset-AssessmentFixtureObserver {
+    $script:AssessmentFixtureState.Trace.Clear()
+    $script:AssessmentFixtureState.ResponseCount = 0
 }
 
-function Read-D38FixtureResponse([string]$Dispatched, $Request, [pscredential]$Credential, [hashtable]$Fixture) {
+function Read-AssessmentFixtureResponse([string]$Dispatched, $Request, [pscredential]$Credential, [hashtable]$Fixture) {
     $attempt = [pscustomobject][ordered]@{
         Dispatched = $Dispatched
         Request = $Request
@@ -130,12 +135,12 @@ function Read-D38FixtureResponse([string]$Dispatched, $Request, [pscredential]$C
     $Fixture.Trace.Add($attempt)
 
     if ($Fixture.ResponseCount -ge $Fixture.Allowed.Count) {
-        throw 'D38 fixture refused provider attempt: no more responses are allowed.'
+        throw 'Assessment fixture refused provider attempt: no more responses are allowed.'
     }
     $expected = $Fixture.Allowed[$Fixture.ResponseCount]
     if ($Dispatched -cne $expected.Operation -or
         -not [object]::ReferenceEquals($Credential, $Fixture.Credential)) {
-        throw 'D38 fixture refused provider attempt: operation order or credential.'
+        throw 'Assessment fixture refused provider attempt: operation order or credential.'
     }
     foreach ($field in $expected.PSObject.Properties.Name) {
         $actualValue = $Request.$field
@@ -143,16 +148,16 @@ function Read-D38FixtureResponse([string]$Dispatched, $Request, [pscredential]$C
         if ($field -ceq 'Properties') {
             if ($null -eq $actualValue -or
                 (@($actualValue) -join '|') -cne ($expectedValue -join '|')) {
-                throw 'D38 fixture refused provider attempt: Properties.'
+                throw 'Assessment fixture refused provider attempt: Properties.'
             }
         }
         elseif ($null -eq $expectedValue) {
             if ($null -ne $actualValue) {
-                throw "D38 fixture refused provider attempt: $field must be absent."
+                throw "Assessment fixture refused provider attempt: $field must be absent."
             }
         }
         elseif ($null -eq $actualValue -or $actualValue -cne $expectedValue) {
-            throw "D38 fixture refused provider attempt: $field."
+            throw "Assessment fixture refused provider attempt: $field."
         }
     }
 
@@ -169,8 +174,8 @@ function Read-D38FixtureResponse([string]$Dispatched, $Request, [pscredential]$C
         )
     }
 
-    if ($Fixture.Response -ceq 'A82Fixture') {
-        return $Fixture.A82Page
+    if ($Fixture.Response -ceq 'SelectedFixture') {
+        return $Fixture.SelectedPage
     }
 
     $rows = [ADAnalyzer.Assessment.UserRecord[]]@()
@@ -219,31 +224,31 @@ $installFixture = {
         [string[]]$ForbiddenNames
     )
 
-    $script:D38State = $Fixture
-    $script:D38LeafObserver = $Observer
-    Set-Item -LiteralPath 'Function:script:Stop-D38AmbientProvider' -Value $Reject
+    $script:AssessmentFixtureState = $Fixture
+    $script:AssessmentFixtureLeafObserver = $Observer
+    Set-Item -LiteralPath 'Function:script:Stop-AssessmentFixtureAmbientProvider' -Value $Reject
     foreach ($name in $ForbiddenNames) {
-        Set-Alias -Name $name -Value Stop-D38AmbientProvider -Scope Script -Force
+        Set-Alias -Name $name -Value Stop-AssessmentFixtureAmbientProvider -Scope Script -Force
     }
     function script:Read-ADAnalyzerDirectoryIdentity {
         [CmdletBinding()]
         param($Request, [pscredential]$Credential)
-        & $script:D38LeafObserver 'ReadBoundDirectoryIdentity' $Request $Credential $script:D38State
+        & $script:AssessmentFixtureLeafObserver 'ReadBoundDirectoryIdentity' $Request $Credential $script:AssessmentFixtureState
     }
     function script:Read-ADAnalyzerUserPage {
         [CmdletBinding()]
         param($Request, [pscredential]$Credential)
-        & $script:D38LeafObserver 'ReadScopedUserPage' $Request $Credential $script:D38State
+        & $script:AssessmentFixtureLeafObserver 'ReadScopedUserPage' $Request $Credential $script:AssessmentFixtureState
     }
 }
 
-$observer = (Get-Command -Name Read-D38FixtureResponse -CommandType Function).ScriptBlock
+$observer = (Get-Command -Name Read-AssessmentFixtureResponse -CommandType Function).ScriptBlock
 $reject = {
-    $script:D38State.AmbientAttempts.Add([string]$MyInvocation.InvocationName)
+    $script:AssessmentFixtureState.AmbientAttempts.Add([string]$MyInvocation.InvocationName)
     throw 'The scoped fixture attempted a provider operation outside the substituted leaf.'
 }
 $originalUserPage = $null
-if ($Case -ceq 'Direct') {
+if ($Case -ceq 'PasswordExpiryDirect') {
     if ($null -ne $commandScope) {
         $originalUserPage = & $commandScope {
             (Get-Command -Name Read-ADAnalyzerUserPage -CommandType Function -ErrorAction Stop).ScriptBlock
@@ -255,37 +260,37 @@ if ($Case -ceq 'Direct') {
 }
 
 if ($null -ne $commandScope) {
-    & $commandScope $installFixture $script:D38State $observer $reject $forbidden
+    & $commandScope $installFixture $script:AssessmentFixtureState $observer $reject $forbidden
 }
 else {
-    . $installFixture $script:D38State $observer $reject $forbidden
+    . $installFixture $script:AssessmentFixtureState $observer $reject $forbidden
 }
 
-function Assert-D38Outcome($Result, [string]$Expected) {
-    Assert-D38 ($null -ne $Result -and [string]$Result.Outcome -ceq $Expected) (
+function Assert-AccountOutcome($Result, [string]$Expected) {
+    Assert-AccountFixture ($null -ne $Result -and [string]$Result.Outcome -ceq $Expected) (
         "The scoped account-setting result should be $Expected."
     )
 }
 
-function Invoke-D38Calibration {
-    $script:D38State.Response = 'Set'
-    $script:D38State.ObservedAt = [datetimeoffset]'2030-01-02T10:00:04Z'
+function Invoke-AssessmentFixtureCalibration {
+    $script:AssessmentFixtureState.Response = 'Set'
+    $script:AssessmentFixtureState.ObservedAt = [datetimeoffset]'2030-01-02T10:00:04Z'
     foreach ($variant in 'UnrelatedOperation', 'WrongSource', 'WrongScope', 'WrongReader') {
-        Reset-D38Observer
+        Reset-AssessmentFixtureObserver
         if ($variant -ceq 'UnrelatedOperation') {
-            $expected = $script:D38State.Allowed[0]
+            $expected = $script:AssessmentFixtureState.Allowed[0]
             $field = 'Operation'
             $value = 'ReadGroupMembership'
             $dispatch = 'ReadGroupMembership'
         }
         else {
-            $bootstrap = Read-D38FixtureResponse 'ReadBoundDirectoryIdentity' $script:D38State.Allowed[0] (
-                $script:D38State.Credential
-            ) $script:D38State
-            Assert-D38 ($null -ne $bootstrap -and $script:D38State.ResponseCount -eq 1) (
+            $bootstrap = Read-AssessmentFixtureResponse 'ReadBoundDirectoryIdentity' $script:AssessmentFixtureState.Allowed[0] (
+                $script:AssessmentFixtureState.Credential
+            ) $script:AssessmentFixtureState
+            Assert-AccountFixture ($null -ne $bootstrap -and $script:AssessmentFixtureState.ResponseCount -eq 1) (
                 'The observer could not consume the independent bootstrap prefix.'
             )
-            $expected = $script:D38State.Allowed[1]
+            $expected = $script:AssessmentFixtureState.Allowed[1]
             $dispatch = 'ReadScopedUserPage'
             $field, $value = switch ($variant) {
                 'WrongSource' { 'SourceId', 'source-fixture-unapproved' }
@@ -300,53 +305,53 @@ function Invoke-D38Calibration {
         }
         $fields[$field] = $value
         $request = [pscustomobject]$fields
-        $priorAttempts = $script:D38State.Trace.Count
-        $priorResponses = $script:D38State.ResponseCount
+        $priorAttempts = $script:AssessmentFixtureState.Trace.Count
+        $priorResponses = $script:AssessmentFixtureState.ResponseCount
         $caught = $null
         try {
-            $null = Read-D38FixtureResponse $dispatch $request $script:D38State.Credential $script:D38State
+            $null = Read-AssessmentFixtureResponse $dispatch $request $script:AssessmentFixtureState.Credential $script:AssessmentFixtureState
         }
         catch {
             $caught = $_
         }
 
-        Assert-D38 ($null -ne $caught -and $caught.Exception.Message -like 'D38 fixture refused provider attempt:*') (
+        Assert-AccountFixture ($null -ne $caught -and $caught.Exception.Message -like 'Assessment fixture refused provider attempt:*') (
             "Calibrated forbidden request was accepted for $variant."
         )
-        Assert-D38 ($script:D38State.Trace.Count -eq ($priorAttempts + 1) -and
-            $script:D38State.ResponseCount -eq $priorResponses -and
-            $script:D38State.Trace[$priorAttempts].Disposition -ceq 'Refused' -and
-            [object]::ReferenceEquals($script:D38State.Trace[$priorAttempts].Request, $request)) (
+        Assert-AccountFixture ($script:AssessmentFixtureState.Trace.Count -eq ($priorAttempts + 1) -and
+            $script:AssessmentFixtureState.ResponseCount -eq $priorResponses -and
+            $script:AssessmentFixtureState.Trace[$priorAttempts].Disposition -ceq 'Refused' -and
+            [object]::ReferenceEquals($script:AssessmentFixtureState.Trace[$priorAttempts].Request, $request)) (
             "The observer lost the exact blocked request or consumed a response for $variant."
         )
     }
-    Reset-D38Observer
+    Reset-AssessmentFixtureObserver
 }
 
-if ($Case -in 'A82Packaged', 'A82Direct') {
-    . (Join-Path $PSScriptRoot 'A82AccountFlagsFixture.ps1')
-    Invoke-A82AccountFlagsFixture $Case
+if ($Case -in 'AccountFlagsPackaged', 'AccountFlagsDirect') {
+    . (Join-Path $PSScriptRoot 'AccountFlagsFixture.ps1')
+    Invoke-AccountFlagsFixture $Case
     return
 }
 
-$profile = New-D38Profile
+$profile = New-AccountFixtureProfile
 $analyzer = New-ADAnalyzer -DirectoryProfile $profile
 $plan = $analyzer.Assessment.Plan()
-Assert-D38 ($null -ne $plan -and $script:D38State.Trace.Count -eq 0 -and $script:D38State.AmbientAttempts.Count -eq 0) (
+Assert-AccountFixture ($null -ne $plan -and $script:AssessmentFixtureState.Trace.Count -eq 0 -and $script:AssessmentFixtureState.AmbientAttempts.Count -eq 0) (
     'Construction and Plan must complete without any provider attempt.'
 )
-Assert-D38 ($plan.Profile.ProfileId -ceq 'profile-fixture-a/v1' -and
+Assert-AccountFixture ($plan.Profile.ProfileId -ceq 'profile-fixture-a/v1' -and
     $plan.Profile.RuleId -ceq 'ACCOUNT.PASSWORD_NEVER_EXPIRES' -and
-    $plan.Profile.CheckId -ceq 'check-d38-fixture' -and
-    $plan.Profile.ScopeId -ceq $script:D38State.Scope -and
+    $plan.Profile.CheckId -ceq 'check-account-fixture' -and
+    $plan.Profile.ScopeId -ceq $script:AssessmentFixtureState.Scope -and
     $plan.IdentityRequest.Operation -ceq 'ReadBoundDirectoryIdentity' -and
     $plan.UserRequest.Operation -ceq 'ReadScopedUserPage' -and
-    $plan.UserRequest.SearchBase -ceq $script:D38State.SearchBase -and
+    $plan.UserRequest.SearchBase -ceq $script:AssessmentFixtureState.SearchBase -and
     -not [string]::IsNullOrWhiteSpace([string]$plan.EvidenceBoundary)) (
     'Plan did not retain the intended scope, check, required reads and evidence boundary.'
 )
 
-$invalidProfile = New-D38Profile
+$invalidProfile = New-AccountFixtureProfile
 $invalidProfile.SearchBase = ''
 $invalidPlan = $null
 $planFailure = $null
@@ -357,10 +362,10 @@ try {
 catch {
     $planFailure = $_
 }
-Assert-D38 ($null -eq $invalidPlan -and $null -ne $planFailure -and $script:D38State.Trace.Count -eq 0 -and
-    $script:D38State.AmbientAttempts.Count -eq 0) 'Missing subject scope must be refused before provider attempts.'
+Assert-AccountFixture ($null -eq $invalidPlan -and $null -ne $planFailure -and $script:AssessmentFixtureState.Trace.Count -eq 0 -and
+    $script:AssessmentFixtureState.AmbientAttempts.Count -eq 0) 'Missing subject scope must be refused before provider attempts.'
 
-if ($Case -ceq 'Direct') {
+if ($Case -ceq 'PasswordExpiryDirect') {
     $probeCategories = {
         param([scriptblock]$ReadUserPage, $Request, [pscredential]$Credential)
 
@@ -369,9 +374,9 @@ if ($Case -ceq 'Direct') {
             if ($Name -cne 'Get-ADUser') {
                 throw 'Unexpected provider command in the diagnostic fixture.'
             }
-            Get-Command -Name Invoke-D38SyntheticUserFailure -CommandType Function -ErrorAction Stop
+            Get-Command -Name Invoke-AssessmentFixtureUserFailure -CommandType Function -ErrorAction Stop
         }
-        function script:Invoke-D38SyntheticUserFailure {
+        function script:Invoke-AssessmentFixtureUserFailure {
             [CmdletBinding()]
             param(
                 [string]$Server,
@@ -384,15 +389,15 @@ if ($Case -ceq 'Direct') {
                 [int]$ResultSetSize
             )
 
-            $script:D38RawDiagnostic.Attempts++
-            Write-Error -Message 'The synthetic scoped user command could not return a page.' -Category $script:D38RawDiagnostic.Category
+            $script:AssessmentFixtureRawDiagnostic.Attempts++
+            Write-Error -Message 'The synthetic scoped user command could not return a page.' -Category $script:AssessmentFixtureRawDiagnostic.Category
         }
 
         try {
             foreach ($category in 'PermissionDenied', 'SecurityError') {
-                $script:D38RawDiagnostic = @{ Category = $category; Attempts = 0 }
+                $script:AssessmentFixtureRawDiagnostic = @{ Category = $category; Attempts = 0 }
                 $page = & $ReadUserPage -Request $Request -Credential $Credential
-                if ($script:D38RawDiagnostic.Attempts -ne 1 -or $null -eq $page -or
+                if ($script:AssessmentFixtureRawDiagnostic.Attempts -ne 1 -or $null -eq $page -or
                     $page.Available -or $page.Terminal -or $page.ReaderViewVerified -or
                     $page.Denied -ne ($category -ceq 'PermissionDenied')) {
                     throw "The raw provider leaf misclassified $category."
@@ -401,13 +406,13 @@ if ($Case -ceq 'Direct') {
         }
         finally {
             Set-Item -LiteralPath 'Function:script:Get-ADAnalyzerDirectoryCommand' -Value $originalSelector
-            Remove-Item -LiteralPath 'Function:script:Invoke-D38SyntheticUserFailure'
-            Remove-Variable -Name D38RawDiagnostic -Scope Script -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath 'Function:script:Invoke-AssessmentFixtureUserFailure'
+            Remove-Variable -Name AssessmentFixtureRawDiagnostic -Scope Script -ErrorAction SilentlyContinue
         }
     }
 
     $evaluator = [ADAnalyzer.Assessment.AccountSettingEvaluator]::new()
-    Assert-D38 ($evaluator.GetType().FullName -ceq 'ADAnalyzer.Assessment.AccountSettingEvaluator') (
+    Assert-AccountFixture ($evaluator.GetType().FullName -ceq 'ADAnalyzer.Assessment.AccountSettingEvaluator') (
         'The supported package did not load the named C# evaluator.'
     )
     $cases = @(
@@ -424,53 +429,53 @@ if ($Case -ceq 'Direct') {
         @{ Classes = @('top', 'person', 'organizationalPerson', 'contact'); Category = 'person'; Control = 66048; Verified = $true; Terminal = $true; Outcome = 'NotApplicable'; Reason = 'SubjectIsNotUser' }
     )
     foreach ($rowCase in $cases) {
-        $classes = $script:D38State.ObjectClasses
+        $classes = $script:AssessmentFixtureState.ObjectClasses
         $category = 'person'
         if ($rowCase.ContainsKey('Classes')) {
             $classes = $rowCase.Classes
             $category = $rowCase.Category
         }
         $row = [ADAnalyzer.Assessment.UserRecord]::new(
-            $script:D38State.UserId,
-            $script:D38State.UserDn,
+            $script:AssessmentFixtureState.UserId,
+            $script:AssessmentFixtureState.UserDn,
             $classes,
             $category,
             $rowCase.Control
         )
         $result = $evaluator.Evaluate($plan, $row, $rowCase.Verified, $rowCase.Terminal)
-        Assert-D38Outcome $result $rowCase.Outcome
+        Assert-AccountOutcome $result $rowCase.Outcome
         if ($rowCase.ContainsKey('Reason')) {
-            Assert-D38 ($result.Reason -ceq $rowCase.Reason) 'Direct evaluation changed the evidence disposition.'
+            Assert-AccountFixture ($result.Reason -ceq $rowCase.Reason) 'Direct evaluation changed the evidence disposition.'
         }
-        Assert-D38 ($result.ObjectGuid -eq $script:D38State.UserId) 'The C# evaluator changed the stable subject.'
+        Assert-AccountFixture ($result.ObjectGuid -eq $script:AssessmentFixtureState.UserId) 'The C# evaluator changed the stable subject.'
         if ($rowCase.Outcome -in 'Finding', 'ScopedNonfinding') {
-            Assert-D38 ($result.Enabled -eq $true -and
+            Assert-AccountFixture ($result.Enabled -eq $true -and
                 $result.PasswordNeverExpires -eq ($rowCase.Outcome -ceq 'Finding')) (
                 'Enablement and the password flag do not match the same UAC value.'
             )
         }
     }
-    Assert-D38 ($script:D38State.Trace.Count -eq 0 -and $script:D38State.AmbientAttempts.Count -eq 0) (
+    Assert-AccountFixture ($script:AssessmentFixtureState.Trace.Count -eq 0 -and $script:AssessmentFixtureState.AmbientAttempts.Count -eq 0) (
         'C# evaluation must use supplied observations only.'
     )
     if ($null -ne $commandScope) {
-        & $commandScope $probeCategories $originalUserPage $plan.UserRequest $script:D38State.Credential
+        & $commandScope $probeCategories $originalUserPage $plan.UserRequest $script:AssessmentFixtureState.Credential
     }
     else {
-        & $probeCategories $originalUserPage $plan.UserRequest $script:D38State.Credential
+        & $probeCategories $originalUserPage $plan.UserRequest $script:AssessmentFixtureState.Credential
     }
-    Assert-D38 ($script:D38State.AmbientAttempts.Count -eq 0) 'The raw provider diagnostic probe attempted ambient access.'
-    Write-Host ('PASS unpacked package D38 direct C# evaluator {0}' -f $cases.Count)
-    Write-Host 'PASS unpacked package D38 provider diagnostic categories 2'
+    Assert-AccountFixture ($script:AssessmentFixtureState.AmbientAttempts.Count -eq 0) 'The raw provider diagnostic probe attempted ambient access.'
+    Write-Host ('PASS unpacked package password expiry direct C# evaluator {0}' -f $cases.Count)
+    Write-Host 'PASS unpacked package account provider diagnostic categories 2'
     return
 }
 
-Invoke-D38Calibration
+Invoke-AssessmentFixtureCalibration
 
-$otherAnalyzer = New-ADAnalyzer -DirectoryProfile (New-D38Profile)
+$otherAnalyzer = New-ADAnalyzer -DirectoryProfile (New-AccountFixtureProfile)
 $wrongReader = [pscredential]::new('reader-unapproved@fixture.invalid', [Security.SecureString]::new())
 foreach ($inputCase in @(
-        @{ Plan = $otherAnalyzer.Assessment.Plan(); Credential = $script:D38State.Credential }
+        @{ Plan = $otherAnalyzer.Assessment.Plan(); Credential = $script:AssessmentFixtureState.Credential }
         @{ Plan = $plan; Credential = $wrongReader }
     )) {
     $scan = $null
@@ -481,26 +486,26 @@ foreach ($inputCase in @(
     catch {
         $scanFailure = $_
     }
-    Assert-D38 ($null -eq $scan -and $null -ne $scanFailure -and $script:D38State.Trace.Count -eq 0 -and
-        $script:D38State.AmbientAttempts.Count -eq 0) 'Foreign plans and unapproved readers must stop before provider attempts.'
+    Assert-AccountFixture ($null -eq $scan -and $null -ne $scanFailure -and $script:AssessmentFixtureState.Trace.Count -eq 0 -and
+        $script:AssessmentFixtureState.AmbientAttempts.Count -eq 0) 'Foreign plans and unapproved readers must stop before provider attempts.'
 }
 
-$script:D38State.Response = 'DifferentDirectory'
-$script:D38State.ObservedAt = [datetimeoffset]'2030-01-02T09:59:58Z'
-$wrongDirectory = $analyzer.Assessment.Scan($plan, $script:D38State.Credential)
-Assert-D38 ($script:D38State.Trace.Count -eq 1 -and $script:D38State.ResponseCount -eq 1 -and
-    $script:D38State.AmbientAttempts.Count -eq 0 -and $wrongDirectory.Status -ceq 'Limited' -and
+$script:AssessmentFixtureState.Response = 'DifferentDirectory'
+$script:AssessmentFixtureState.ObservedAt = [datetimeoffset]'2030-01-02T09:59:58Z'
+$wrongDirectory = $analyzer.Assessment.Scan($plan, $script:AssessmentFixtureState.Credential)
+Assert-AccountFixture ($script:AssessmentFixtureState.Trace.Count -eq 1 -and $script:AssessmentFixtureState.ResponseCount -eq 1 -and
+    $script:AssessmentFixtureState.AmbientAttempts.Count -eq 0 -and $wrongDirectory.Status -ceq 'Limited' -and
     $wrongDirectory.Results.Count -eq 1 -and $wrongDirectory.Results[0].Reason -ceq 'DirectoryIdentityMismatch') (
     'A mismatching directory bootstrap must stop the user read and preserve the reason.'
 )
-Assert-D38Outcome $wrongDirectory.Results[0] 'Unknown'
+Assert-AccountOutcome $wrongDirectory.Results[0] 'Unknown'
 
 # Changing the original caller-owned hashtable must not expand the approved plan used by Scan.
 $profile.SearchBase = 'OU=Unapproved,DC=fixture,DC=invalid'
 $profile.Server = 'should-not-be-used.fixture.invalid'
 $profile.AllowPasswordNeverExpires = $true
 
-$script:D38State.ObservedAt = [datetimeoffset]'2030-01-02T10:00:04Z'
+$script:AssessmentFixtureState.ObservedAt = [datetimeoffset]'2030-01-02T10:00:04Z'
 $probes = @(
     @{ Name = 'Set'; Outcome = 'Finding'; Reason = 'PasswordNeverExpiresSet'; Status = 'Complete' }
     @{ Name = 'Clear'; Outcome = 'ScopedNonfinding'; Reason = 'PasswordNeverExpiresClear'; Status = 'Complete' }
@@ -511,30 +516,30 @@ $probes = @(
 $priorResult = $null
 $priorScan = $null
 foreach ($probe in $probes) {
-    Reset-D38Observer
-    $script:D38State.Response = $probe.Name
-    $scan = $analyzer.Assessment.Scan($plan, $script:D38State.Credential)
-    Assert-D38 ($script:D38State.Trace.Count -eq 2 -and $script:D38State.ResponseCount -eq 2 -and
-        $script:D38State.Trace[0].Disposition -ceq 'Allowed' -and $script:D38State.Trace[1].Disposition -ceq 'Allowed' -and
-        $script:D38State.AmbientAttempts.Count -eq 0) (
+    Reset-AssessmentFixtureObserver
+    $script:AssessmentFixtureState.Response = $probe.Name
+    $scan = $analyzer.Assessment.Scan($plan, $script:AssessmentFixtureState.Credential)
+    Assert-AccountFixture ($script:AssessmentFixtureState.Trace.Count -eq 2 -and $script:AssessmentFixtureState.ResponseCount -eq 2 -and
+        $script:AssessmentFixtureState.Trace[0].Disposition -ceq 'Allowed' -and $script:AssessmentFixtureState.Trace[1].Disposition -ceq 'Allowed' -and
+        $script:AssessmentFixtureState.AmbientAttempts.Count -eq 0) (
         "The supported packaged Scan changed the bounded provider attempts for $($probe.Name)."
     )
     $results = $scan.Results
-    Assert-D38 ($results.Count -eq 1 -and $scan.ObservedAt -eq $script:D38State.ObservedAt -and
+    Assert-AccountFixture ($results.Count -eq 1 -and $scan.ObservedAt -eq $script:AssessmentFixtureState.ObservedAt -and
         [object]::ReferenceEquals($scan.Plan, $plan)) (
         'The scoped result must retain the approved plan, exact observation time and single decision or visible gap.'
     )
     $result = $results[0]
-    Assert-D38Outcome $result $probe.Outcome
-    Assert-D38 ($result.Reason -ceq $probe.Reason -and [string]$scan.Status -ceq $probe.Status) (
+    Assert-AccountOutcome $result $probe.Outcome
+    Assert-AccountFixture ($result.Reason -ceq $probe.Reason -and [string]$scan.Status -ceq $probe.Status) (
         "The packaged result changed the independently expected reason or status for $($probe.Name)."
     )
-    Assert-D38 ($result.GetType().Assembly -eq [ADAnalyzer.Assessment.AccountSettingEvaluator].Assembly) (
+    Assert-AccountFixture ($result.GetType().Assembly -eq [ADAnalyzer.Assessment.AccountSettingEvaluator].Assembly) (
         'The packaged operation did not return the owning C# evaluator result type.'
     )
     switch ($probe.Name) {
         'Set' {
-            Assert-D38 ($result.ObjectGuid -eq $script:D38State.UserId -and
+            Assert-AccountFixture ($result.ObjectGuid -eq $script:AssessmentFixtureState.UserId -and
                 $result.Enabled -eq $true -and $result.PasswordNeverExpires -eq $true) (
                 'Scoped set evidence must describe the selected enabled user.'
             )
@@ -542,7 +547,7 @@ foreach ($probe in $probes) {
             $priorScan = $scan
         }
         'Clear' {
-            Assert-D38 ($result.ObjectGuid -eq $script:D38State.UserId -and
+            Assert-AccountFixture ($result.ObjectGuid -eq $script:AssessmentFixtureState.UserId -and
                 $result.ObjectGuid -eq $priorResult.ObjectGuid -and
                 $result.Enabled -eq $true -and $result.PasswordNeverExpires -eq $false -and
                 $scan.ObservedAt -gt $priorScan.ObservedAt) (
@@ -550,20 +555,20 @@ foreach ($probe in $probes) {
             )
         }
     }
-    $script:D38State.ObservedAt = $script:D38State.ObservedAt.AddMinutes(5)
+    $script:AssessmentFixtureState.ObservedAt = $script:AssessmentFixtureState.ObservedAt.AddMinutes(5)
 }
 
-Reset-D38Observer
-$script:D38State.Response = 'Conflicting'
-$conflict = $analyzer.Assessment.Scan($plan, $script:D38State.Credential)
-Assert-D38 ($script:D38State.Trace.Count -eq 2 -and $script:D38State.ResponseCount -eq 2 -and
-    $script:D38State.AmbientAttempts.Count -eq 0 -and $conflict.Status -ceq 'Limited' -and
+Reset-AssessmentFixtureObserver
+$script:AssessmentFixtureState.Response = 'Conflicting'
+$conflict = $analyzer.Assessment.Scan($plan, $script:AssessmentFixtureState.Credential)
+Assert-AccountFixture ($script:AssessmentFixtureState.Trace.Count -eq 2 -and $script:AssessmentFixtureState.ResponseCount -eq 2 -and
+    $script:AssessmentFixtureState.AmbientAttempts.Count -eq 0 -and $conflict.Status -ceq 'Limited' -and
     $conflict.Results.Count -eq 2) 'The conflicting observations must stay explicit within the bounded scan.'
 foreach ($result in $conflict.Results) {
-    Assert-D38Outcome $result 'Unknown'
-    Assert-D38 ($result.ObjectGuid -eq $script:D38State.UserId -and $result.Reason -ceq 'SubjectIdentityAmbiguous') (
+    Assert-AccountOutcome $result 'Unknown'
+    Assert-AccountFixture ($result.ObjectGuid -eq $script:AssessmentFixtureState.UserId -and $result.Reason -ceq 'SubjectIdentityAmbiguous') (
         'A duplicate subject must not be used to clear the earlier setting.'
     )
 }
 
-Write-Host ('PASS unpacked package D38 scoped Plan and Scan {0}' -f $probes.Count)
+Write-Host ('PASS unpacked package password expiry Plan and Scan {0}' -f $probes.Count)

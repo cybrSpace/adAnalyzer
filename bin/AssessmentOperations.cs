@@ -11,13 +11,13 @@ namespace ADAnalyzer.Assessment
 
         private static readonly AccountRule[] Supported = {
             PasswordNeverExpires,
-            new AccountRule("A82.ACCOUNT.PASSWORD_NOT_REQUIRED", 0x00000020U,
+            new AccountRule("ACCOUNT.PASSWORD_NOT_REQUIRED", 0x00000020U,
                 "PasswordNotRequiredSet", "PasswordNotRequiredClear"),
-            new AccountRule("A82.ACCOUNT.REVERSIBLE_STORAGE_FLAG", 0x00000080U,
+            new AccountRule("ACCOUNT.REVERSIBLE_STORAGE_FLAG", 0x00000080U,
                 "ReversibleStorageAccountFlagSet", "ReversibleStorageAccountFlagClear"),
-            new AccountRule("A82.KERBEROS.DES_ONLY", 0x00200000U,
+            new AccountRule("KERBEROS.DES_ONLY", 0x00200000U,
                 "DesOnlySet", "DesOnlyClear"),
-            new AccountRule("A82.KERBEROS.PREAUTH_NOT_REQUIRED", 0x00400000U,
+            new AccountRule("KERBEROS.PREAUTH_NOT_REQUIRED", 0x00400000U,
                 "PreauthenticationNotRequiredSet", "PreauthenticationNotRequiredClear")
         };
 
