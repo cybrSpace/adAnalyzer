@@ -328,6 +328,21 @@ To display one selected cold result, use the report owner with the admitted reco
 
 The returned object identifies the result, checked scope, observation time, coverage, available account facts, uncertainty, and a next safe observation. Generating it uses the selected result in memory and leaves the original artifact unchanged.
 
+### Compare two approved account observations
+
+Once each exact original has been admitted separately, compare the typed objects using the independently approved shared profile, rule version and subject, the approved timestamp of each original, and reader visibility and terminal coverage qualified for both.
+
+```powershell
+$comparison = $reference.Compare(
+    $candidate, $approvedProfile, $approvedRuleVersion, $approvedSubjectGuid,
+    $approvedReferenceObservation, $approvedCandidateObservation,
+    $bothReaderViewsQualified, $bothTerminalCoveragesQualified
+)
+$comparison
+```
+
+The candidate observation must be newer. For comparable, qualified password-expiry evidence, compare returns `Changed` or `Unchanged` and identifies changes to the observed enabled state and password-never-expires flag. Subject identity uses the directory authority and stable GUID in the approved scope. Insufficient facts or coverage return `Limited`, and incompatible identity, source, rule or time return `Incomparable`. The operation uses admitted facts only. Recorded decisions and original bytes remain available on the selected inputs. The package verifies this route with synthetic fixture-backed originals.
+
 ## Constructor API
 
 Dot source the portable object entrypoint in a fresh PowerShell process to construct the assessment engine directly:

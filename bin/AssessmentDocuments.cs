@@ -211,6 +211,45 @@ namespace ADAnalyzer.Assessment
             return NewEvaluation(result.Outcome, result.Reason, terminal ? "Complete" : "Limited");
         }
 
+        public AccountEvidenceComparison Compare(SavedAccountEvidence candidate, Profile approvedProfile,
+            string approvedRuleVersion, Guid approvedSubject, DateTimeOffset approvedReferenceObservation,
+            DateTimeOffset approvedCandidateObservation, bool bothReaderViewsQualified,
+            bool bothTerminalCoveragesQualified)
+        {
+            if (candidate == null)
+                throw new ArgumentNullException("candidate");
+            if (ArtifactId == candidate.ArtifactId && ArtifactVersion == candidate.ArtifactVersion &&
+                Sha256 != candidate.Sha256)
+                return new AccountEvidenceComparison(this, candidate, "Incomparable", "ArtifactVersionConflict");
+            if (RuleId != PasswordExpiryRule || candidate.RuleId != PasswordExpiryRule ||
+                RuleVersion != PasswordExpiryRuleVersion || candidate.RuleVersion != PasswordExpiryRuleVersion ||
+                approvedRuleVersion != PasswordExpiryRuleVersion)
+                return new AccountEvidenceComparison(this, candidate, "Incomparable", "AccountRuleNotComparable");
+            if (approvedProfile == null)
+                return new AccountEvidenceComparison(this, candidate, "Limited", "IndependentComparisonContextUnavailable");
+            if (!MatchesApproval(approvedProfile, approvedSubject, approvedReferenceObservation) ||
+                !candidate.MatchesApproval(approvedProfile, approvedSubject, approvedCandidateObservation))
+                return new AccountEvidenceComparison(this, candidate, "Incomparable", "ComparisonProvenanceMismatch");
+            if (candidate.ObservedAt <= ObservedAt)
+                return new AccountEvidenceComparison(this, candidate, "Incomparable", "CandidateObservationNotNewer");
+
+            // Admission binds bytes. The comparison still requires independent qualification for both records.
+            if (!bothReaderViewsQualified || !readerViewVerified || !candidate.readerViewVerified)
+                return new AccountEvidenceComparison(this, candidate, "Limited", "ReaderViewUnverified");
+            if (!bothTerminalCoveragesQualified || !terminalCoverageVerified || !candidate.terminalCoverageVerified)
+                return new AccountEvidenceComparison(this, candidate, "Limited", "PageIncomplete");
+            if (eligible != true || candidate.eligible != true)
+                return new AccountEvidenceComparison(this, candidate, "Limited", "SubjectEligibilityUnverified");
+            if (!enabled.HasValue || !candidate.enabled.HasValue || !flagSet.HasValue || !candidate.flagSet.HasValue)
+                return new AccountEvidenceComparison(this, candidate, "Limited", "DecisiveAccountFactUnavailable");
+
+            bool enabledChanged = enabled.Value != candidate.enabled.Value;
+            bool flagChanged = flagSet.Value != candidate.flagSet.Value;
+            bool changed = enabledChanged || flagChanged;
+            return new AccountEvidenceComparison(this, candidate, changed ? "Changed" : "Unchanged",
+                changed ? "DecisiveAccountFactsChanged" : "DecisiveAccountFactsUnchanged", enabledChanged, flagChanged);
+        }
+
         private bool MatchesApproval(Profile profile, Guid subject, DateTimeOffset observation)
         {
             return profile != null && subject == ObjectGuid && observation.EqualsExact(ObservedAt) &&
@@ -225,6 +264,34 @@ namespace ADAnalyzer.Assessment
         {
             return new SavedEvaluation(this, Guid.NewGuid().ToString("D"), "Reevaluated", outcome, reason, coverage);
         }
+    }
+
+    public sealed class AccountEvidenceComparison
+    {
+        internal AccountEvidenceComparison(SavedAccountEvidence reference, SavedAccountEvidence candidate,
+            string status, string reason, bool? enabledChanged = null, bool? passwordNeverExpiresChanged = null)
+        {
+            ReferenceSha256 = reference.Sha256;
+            CandidateSha256 = candidate.Sha256;
+            ReferenceObservedAt = reference.ObservedAt;
+            CandidateObservedAt = candidate.ObservedAt;
+            Status = status;
+            Reason = reason;
+            if (enabledChanged.HasValue)
+                ObjectGuid = reference.ObjectGuid;
+            EnabledChanged = enabledChanged;
+            PasswordNeverExpiresChanged = passwordNeverExpiresChanged;
+        }
+
+        public string ReferenceSha256 { get; private set; }
+        public string CandidateSha256 { get; private set; }
+        public DateTimeOffset ReferenceObservedAt { get; private set; }
+        public DateTimeOffset CandidateObservedAt { get; private set; }
+        public string Status { get; private set; }
+        public string Reason { get; private set; }
+        public Guid? ObjectGuid { get; private set; }
+        public bool? EnabledChanged { get; private set; }
+        public bool? PasswordNeverExpiresChanged { get; private set; }
     }
 
     public sealed class SavedEvaluation

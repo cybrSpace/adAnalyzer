@@ -205,6 +205,17 @@ try {
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
             }
 
+            if ($case -ceq 'Class') {
+                $comparisonFixture = Join-Path $PSScriptRoot 'CompareAccountEvidenceFixture.ps1'
+                $comparisonOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $comparisonFixture -RepositoryRoot $package)
+                $comparisonExit = $LASTEXITCODE
+                $comparisonOutput | Write-Host
+                $marker = 'PASS unpacked fixture-backed account evidence-only comparison via Class'
+                if ($comparisonExit -ne 0 -or @($comparisonOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw 'The unpacked account evidence-only comparison did not execute successfully.'
+                }
+            }
+
             if ((Get-VerifiedPackageInventory -PackageRoot $package) -cne $inventory) {
                 throw ('The unpacked ' + $case + ' test changed package bytes.')
             }
