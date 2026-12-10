@@ -179,6 +179,10 @@ namespace ADAnalyzer.Assessment
         public string ProvenanceIdentifier { get; private set; }
         public SavedEvaluation Recorded { get; private set; }
 
+        internal string SearchBase { get { return searchBase; } }
+        internal bool? Enabled { get { return enabled; } }
+        internal bool? FlagSet { get { return flagSet; } }
+
         public byte[] GetOriginalBytes()
         {
             return (byte[])original.Clone();

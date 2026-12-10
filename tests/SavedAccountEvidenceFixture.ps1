@@ -260,6 +260,13 @@ try {
         'An unknown recorded rule version blocked Read or ran an incompatible evaluator.'
     )
     $definition.ruleVersion = '1'
+    $definition.enabled = $false
+    $definition.flagSet = $true
+    $disabledBytes = $encoding.GetBytes((ConvertTo-Json -InputObject $definition -Compress))
+    $disabledRecord = Read-EvidenceFixture -Bytes $disabledBytes -ExpectedHash (Get-FixtureDigest $disabledBytes) -ExpectRead
+    $disabledEvaluation = $disabledRecord.Evaluate($approval, '1', $subject, $observed, $true, $false)
+    $definition.enabled = $true
+    $definition.flagSet = $null
 
     Assert-EvidenceRefusal { Read-EvidenceFixture -Bytes $clearBytes -ExpectedHash $hash } '*approved bytes*'
     Assert-EvidenceRefusal { Read-EvidenceFixture -Bytes $bytes -ExpectedHash $hash -ExpectedVersion 'substituted-version' } '*approved artifact version*'
@@ -295,12 +302,57 @@ try {
     $external = $encoding.GetBytes((ConvertTo-Json -InputObject $definition -Compress))
     Assert-EvidenceRefusal { Read-EvidenceFixture -Bytes $external -ExpectedHash (Get-FixtureDigest $external) } '*external resolution*'
 
+    $sourceHashBeforeReport = Get-FixtureDigest ([IO.File]::ReadAllBytes($file))
+    $recordedReport = [ADAnalyzer.Assessment.Reports]::Generate($record, $record.Recorded)
+    $findingReport = [ADAnalyzer.Assessment.Reports]::Generate($record, $evaluated)
+    $clearReport = [ADAnalyzer.Assessment.Reports]::Generate($clear, $complete)
+    $unknownReport = [ADAnalyzer.Assessment.Reports]::Generate($gap, $gapEvaluation)
+    $unsupportedReport = [ADAnalyzer.Assessment.Reports]::Generate($record, $unavailable)
+    $disabledReport = [ADAnalyzer.Assessment.Reports]::Generate($disabledRecord, $disabledEvaluation)
+
+    Assert-ColdEvidence ($recordedReport.Execution -ceq 'Recorded' -and $recordedReport.FactStatus -ceq 'Retained' -and
+        $recordedReport.Coverage -ceq 'Limited' -and $recordedReport.EvaluationId -ceq 'original-evaluation' -and
+        $findingReport.Execution -ceq 'Reevaluated' -and $findingReport.Outcome -ceq 'Finding' -and
+        $findingReport.GetType().FullName -ceq 'ADAnalyzer.Assessment.AccountEvidenceReport' -and
+        $findingReport.EvaluationId -ceq $evaluated.EvaluationId -and
+        $findingReport.Coverage -ceq 'Complete' -and $findingReport.PasswordNeverExpires -eq $true -and
+        $findingReport.Enabled -eq $true -and $findingReport.FactStatus -ceq 'QualifiedWithinScope' -and
+        $findingReport.ScopeId -ceq 'fixture-user-scope' -and $findingReport.ReaderViewId -ceq 'fixture-reader-view' -and
+        $findingReport.SearchBase -ceq 'OU=Fixture,DC=fixture,DC=example,DC=invalid' -and
+        $findingReport.ObjectGuid -eq $subject -and $findingReport.ObservedAt.EqualsExact($observed)) (
+        'The selected recorded and reevaluated reports lost their decision, scope, or decisive observation.'
+    )
+    Assert-ColdEvidence ($clearReport.Outcome -ceq 'ScopedNonfinding' -and $clearReport.PasswordNeverExpires -eq $false -and
+        $unknownReport.Outcome -ceq 'Unknown' -and $unknownReport.Coverage -ceq 'Limited' -and
+        $unknownReport.FactStatus -ceq 'Incomplete' -and $null -eq $unknownReport.PasswordNeverExpires -and
+        $unknownReport.Uncertainty -and $unknownReport.NextSafeObservation -and
+        $unsupportedReport.Execution -ceq 'UnsupportedImplementation' -and $null -eq $unsupportedReport.EvaluationId) (
+        'The report lost the difference between qualified absence, missing facts, and an unavailable rule.'
+    )
+    Assert-ColdEvidence ($disabledReport.Outcome -ceq 'NotApplicable' -and
+        $disabledReport.Coverage -ceq 'Limited' -and $disabledReport.Reason -ceq 'AccountDisabled' -and
+        $disabledReport.Enabled -eq $false -and
+        $disabledReport.Uncertainty -ceq 'This decision applies to the observed account. Broader coverage is unverified.') (
+        'The report mislabeled a limited disabled-account decision as a finding.'
+    )
+    Assert-EvidenceRefusal {
+        [ADAnalyzer.Assessment.Reports]::Generate($record, $complete)
+    } '*bound to the admitted account evidence*'
+    $displayed = ConvertTo-Json -InputObject $findingReport -Compress
+    Assert-ColdEvidence ($displayed -notmatch 'fixture-resolution-canary|fixture-operator|originalBytes|credential' -and
+        (Get-FixtureDigest ([IO.File]::ReadAllBytes($file))) -ceq $sourceHashBeforeReport -and
+        $record.Recorded.EvaluationId -ceq 'original-evaluation' -and
+        (Get-FixtureDigest $record.GetOriginalBytes()) -ceq $hash) (
+        'Generating a report leaked non-report data or changed a selected result or fixture file.'
+    )
+
     Assert-ColdEvidence ($script:ForbiddenColdAttempts.Count -eq 0 -and @(
             [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object {
                 $_.GetName().Name -ceq 'Microsoft.ActiveDirectory.Management'
             }
         ).Count -eq 0) 'The packaged cold route attempted a guarded effect or loaded the native AD provider.'
     Write-Host 'PASS unpacked fixture-backed account evidence admission and explicit offline evaluation via Class'
+    Write-Host 'PASS unpacked fixture-backed account evidence reporting without acquisition via Class'
 }
 finally {
     foreach ($guard in $guards) {

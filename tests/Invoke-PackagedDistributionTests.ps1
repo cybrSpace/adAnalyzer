@@ -147,9 +147,17 @@ try {
                 $coldOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $coldFixture -RepositoryRoot $package)
                 $coldExit = $LASTEXITCODE
                 $coldOutput | Write-Host
-                $marker = 'PASS unpacked fixture-backed account evidence admission and explicit offline evaluation via Class'
-                if ($coldExit -ne 0 -or @($coldOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                $markers = @(
+                    'PASS unpacked fixture-backed account evidence admission and explicit offline evaluation via Class'
+                    'PASS unpacked fixture-backed account evidence reporting without acquisition via Class'
+                )
+                if ($coldExit -ne 0) {
                     throw 'The unpacked saved account evidence test did not execute successfully.'
+                }
+                foreach ($marker in $markers) {
+                    if (@($coldOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                        throw ('The unpacked saved account evidence test did not report ' + $marker)
+                    }
                 }
             }
 

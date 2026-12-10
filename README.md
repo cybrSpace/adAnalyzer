@@ -318,6 +318,14 @@ $evaluation
 
 The cold evaluator supports version 1 of `ACCOUNT.PASSWORD_NEVER_EXPIRES`. Insufficient qualified facts produce `Unknown`. Reevaluation returns its own result and preserves the saved decision. The original observation time remains the evidence time. Authorization of the local bytes and qualification of their decision evidence are independent. The input contract is a pre-authorized local handle selected by the caller. The package does not open or resolve paths for this operation. This route is verified with synthetic fixture-backed inputs and does not create saved files.
 
+To display one selected cold result, use the report owner with the admitted record and either the recorded or explicitly reevaluated decision:
+
+```powershell
+[ADAnalyzer.Assessment.Reports]::Generate($record, $evaluation)
+```
+
+The returned object identifies the result, checked scope, observation time, coverage, available account facts, uncertainty, and a next safe observation. Generating it uses the selected result in memory and leaves the original artifact unchanged.
+
 ## Constructor API
 
 Dot source the portable object entrypoint in a fresh PowerShell process to construct the assessment engine directly:

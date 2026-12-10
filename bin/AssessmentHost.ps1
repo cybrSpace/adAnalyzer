@@ -9,6 +9,7 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'AssessmentModel.cs'
             Join-Path $PSScriptRoot 'AssessmentOperations.cs'
             Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
+            Join-Path $PSScriptRoot 'AssessmentReports.cs'
         )
         ErrorAction = 'Stop'
     }
