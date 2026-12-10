@@ -184,6 +184,13 @@ class ADAnalyzerMembershipGraph {
         [string]$DomainSid,
         [string[]]$PrivilegedSids
     ) {
+        $privilegedLookup = $null
+        # Unwrap only the collector's index, without probing caller-borrowed indexes for additional members.
+        if ($GroupIndex -is [Tuple[object, Collections.Generic.HashSet[string]]] -and
+            [object]::ReferenceEquals($GroupIndex, $this.State.GetValue())) {
+            $privilegedLookup = $GroupIndex.Item2
+            $GroupIndex = $GroupIndex.Item1
+        }
         $byDn = $GroupIndex.ByDn
         $bySid = $GroupIndex.BySid
         $stack = [Collections.Generic.Stack[object]]::new()
@@ -280,7 +287,18 @@ class ADAnalyzerMembershipGraph {
                 }
             }
         }
-        $privileged = @($effective | Where-Object { $_ -in $PrivilegedSids })
+        if ($null -eq $privilegedLookup) {
+            $privileged = @($effective | Where-Object { $_ -in $PrivilegedSids })
+        }
+        else {
+            $privileged = @(
+                foreach ($effectiveSid in $effective) {
+                    if ($privilegedLookup.Contains($effectiveSid)) {
+                        $effectiveSid
+                    }
+                }
+            )
+        }
         return [pscustomobject]@{
             DirectSids = @(
                 $direct.ToArray() |
@@ -1312,7 +1330,26 @@ class ADAnalyzerDirectoryCollector {
                 $privilegedSids += $expanded
             }
         }
+        # Only the collector-owned strings can be indexed once for the entire account loop.
+        $privilegedLookup = $null
+        if ($privilegedSids.Count -ge 32) {
+            $privilegedLookup = [Collections.Generic.HashSet[string]]::new([StringComparer]::InvariantCultureIgnoreCase)
+            foreach ($sid in $privilegedSids) {
+                if ($sid -isnot [string]) {
+                    $privilegedLookup = $null
+                    break
+                }
+                [void]$privilegedLookup.Add($sid)
+            }
+        }
         $membershipGraph = [ADAnalyzerMembershipGraph]::new($groups)
+        if ($null -ne $privilegedLookup) {
+            $index = [Tuple[object, Collections.Generic.HashSet[string]]]::new($membershipGraph.State.GetValue(), $privilegedLookup)
+            $membershipGraph.State = [Activator]::CreateInstance(
+                ('ADAnalyzer.InternalState' -as [type]),
+                [object[]]@($index)
+            )
+        }
         $accountClassifier = [ADAnalyzerAccountClassifier]::new()
         foreach ($object in @($users) + @($computers) + @($services)) {
             $rawAttributes = $null

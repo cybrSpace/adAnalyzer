@@ -2693,7 +2693,8 @@ foreach ($case in @(
         'Serialization',
         'Isolation',
         'LongChain',
-        'DirectoryRoute'
+        'DirectoryRoute',
+        'CollectorPrivilegeLookup'
     )) {
     Invoke-DirectoryTest ('constructor membership graph: ' + $case) {
         $executable = (Get-Process -Id $PID).Path
@@ -2825,7 +2826,7 @@ foreach ($case in $hostCollectorCases.Keys) {
 $directoryCollectorCases = [ordered]@{
     Native = 6
     Construction = 3
-    Direct = 8
+    Direct = 10
     Isolation = 2
     UsersCoverage = 15
     AclCoverage = 8
@@ -2854,6 +2855,13 @@ foreach ($case in $directoryCollectorCases.Keys) {
         $expected = 'PASS directory collector {0} {1}' -f $case, $directoryCollectorCases[$case]
         $sentinels = @($process.Lines | Where-Object { [string]$_ -clike 'PASS directory collector *' })
         Assert-DirectoryTrue ($sentinels.Count -eq 1 -and [string]$sentinels[0] -ceq $expected) 'Fresh process did not execute every selected directory collector check.'
+        if ($case -ceq 'Direct') {
+            $captures = @($process.Lines | Where-Object { [string]$_ -clike 'DIRECTORY WIDE CAPTURE *' })
+            Assert-DirectoryEqual 2 $captures.Count
+            foreach ($capture in $captures) {
+                Write-Host $capture
+            }
+        }
     }
 }
 

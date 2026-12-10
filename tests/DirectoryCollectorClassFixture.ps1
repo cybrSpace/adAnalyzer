@@ -1396,11 +1396,28 @@ if ($Case -eq 'Construction') {
 
 if ($Case -eq 'Direct') {
     $native = @{}
+    $wideProfiles = @{}
+    $nativeWide = @{}
     foreach ($transport in 'PSDrive', 'Direct') {
         Clear-FixtureObservations
         $reference = Invoke-FixtureNative (New-FixtureContext) (New-FixtureProfile $transport)
         $native[$transport] = @{
             Snapshot = ConvertTo-FixtureSnapshotComparisonJson $reference.Rows[0]
+            Queries = ConvertTo-FixtureJson ($script:Trace.ToArray())
+            CapturedErrors = ConvertTo-FixtureJson $reference.Errors
+            CapturedErrorCount = $reference.Errors.Count
+            SnapshotErrors = ConvertTo-FixtureJson $reference.Rows[0].Errors
+        }
+
+        $profile = New-FixtureProfile $transport
+        $profile.Policy = @{
+            PrivilegedSids = @('{DomainSid}-513') + @(1..40 | ForEach-Object { 'S-1-5-21-1-2-3-' + (6200 + $_) })
+        }
+        $wideProfiles[$transport] = $profile
+        Clear-FixtureObservations
+        $reference = Invoke-FixtureNative (New-FixtureContext) $profile
+        $nativeWide[$transport] = @{
+            Result = $reference
             Queries = ConvertTo-FixtureJson ($script:Trace.ToArray())
         }
     }
@@ -1425,6 +1442,39 @@ if ($Case -eq 'Direct') {
             Assert-DirectoryCollector ((ConvertTo-FixtureSnapshotComparisonJson $actual[0]) -ceq $native[$transport].Snapshot -and
                 (ConvertTo-FixtureJson ($script:Trace.ToArray())) -ceq $native[$transport].Queries) `
                 'Direct collection changed normalized data, order or request observations.'
+        }
+
+        Test-DirectoryCollector ('privilege policy lookup in full collection on ' + $transport) {
+            $before = ConvertTo-FixtureJson $wideProfiles[$transport]
+            Clear-FixtureObservations
+            $actual = Invoke-FixtureDirect $collector (New-FixtureContext) $wideProfiles[$transport]
+            $reference = $nativeWide[$transport].Result
+            Assert-DirectoryCollector ($reference.Rows.Count -eq 1 -and
+                $reference.WarningStream.Count -eq 0 -and $null -eq $reference.Failure -and $reference.Restored
+            ) ('The native privilege fixture did not complete normally: rows={0}, warnings={1}, restored={2}, terminal error ID={3}.' -f
+                $reference.Rows.Count, $reference.WarningStream.Count, $reference.Restored, $reference.Failure.Id)
+            # Windows PowerShell can include handled diagnostics in -ErrorVariable on a successful command.
+            Assert-DirectoryCollector (
+                (ConvertTo-FixtureJson $reference.Errors) -ceq $native[$transport].CapturedErrors -and
+                (ConvertTo-FixtureJson $reference.Rows[0].Errors) -ceq $native[$transport].SnapshotErrors
+            ) ('The wide privilege policy changed captured or reported directory errors: captured control={0}, wide={1}.' -f
+                $native[$transport].CapturedErrorCount, $reference.Errors.Count)
+            Write-Host ('DIRECTORY WIDE CAPTURE {0}: errors={1}/{2}' -f
+                $transport, $native[$transport].CapturedErrorCount, $reference.Errors.Count)
+            foreach ($snapshot in @($reference.Rows[0], $actual)) {
+                Assert-DirectoryCollector ($snapshot.Users.Count -eq 2 -and $snapshot.Domain.PrivilegedSids.Count -ge 40) 'The full collection did not use the wide privilege policy.'
+                foreach ($account in $snapshot.Users) {
+                    Assert-DirectoryCollector (($account.Membership.PrivilegedSids -join '|') -ceq 'S-1-5-21-1-2-3-513' -and
+                        $account.Privileged -and $account.PrivilegeResolutionStatus -ceq 'Complete'
+                    ) 'The collector did not classify the configured primary group as privileged.'
+                }
+            }
+            Assert-FixtureDirectTrace $script:SelectedServer ($transport -ceq 'PSDrive')
+            Assert-DirectoryCollector ((ConvertTo-FixtureSnapshotComparisonJson $actual) -ceq
+                (ConvertTo-FixtureSnapshotComparisonJson $reference.Rows[0]) -and
+                (ConvertTo-FixtureJson ($script:Trace.ToArray())) -ceq $nativeWide[$transport].Queries -and
+                (ConvertTo-FixtureJson $wideProfiles[$transport]) -ceq $before
+            ) 'The lookup changed collection outputs, queries, or the supplied profile.'
         }
     }
 
