@@ -1200,6 +1200,34 @@ try {
             Assert-Equal '{}' (ConvertTo-Json -InputObject $normalized[0] -Compress)
         }
     }
+    Invoke-Test 'comparable evidence preserves typed scalar values and collection order' {
+        $record = [pscustomobject][ordered]@{
+            Count = [long]5
+            Fraction = [double]1.25
+            Enabled = $false
+            PresentNull = $null
+            Series = @([long]7, $false, [double]-1.25, [long]7, $null)
+            Members = @([long]7, $false, [long]7)
+        }
+        $comparer = [ADAnalyzerAssessmentComparer]::new()
+        $native = @(ConvertTo-ADAnalyzerComparableValue -Value $record)
+        $direct = @($comparer.NormalizeValue($record, ''))
+        foreach ($rows in @(@{ Rows = $native }, @{ Rows = $direct })) {
+            Assert-Equal 1 $rows.Rows.Count
+            $value = $rows.Rows[0]
+            Assert-True ($value.Count -is [long] -and $value.Count -eq 5) 'Comparable integer changed.'
+            Assert-True ($value.Fraction -is [double] -and $value.Fraction -eq 1.25) 'Comparable decimal changed.'
+            Assert-True ($value.Enabled -is [bool] -and -not $value.Enabled) 'Comparable Boolean changed.'
+            $nullField = $value.PSObject.Properties['PresentNull']
+            Assert-True ($null -ne $nullField -and $null -eq $nullField.Value -and
+                $null -eq $value.PSObject.Properties['Absent']) 'Null and absent fields became indistinguishable.'
+            Assert-True ($value.Series.Count -eq 5 -and $value.Series[0] -is [long] -and
+                $value.Series[1] -is [bool] -and -not $value.Series[1] -and
+                $value.Series[2] -is [double] -and $value.Series[2] -eq -1.25 -and
+                $value.Series[3] -eq 7 -and $null -eq $value.Series[4]) 'Ordered scalar sequence changed.'
+            Assert-True (($value.Members -join ',') -ceq '7,7,false') 'Multiset lost a duplicate or changed ordering.'
+        }
+    }
     Invoke-Test 'export WhatIf has no filesystem effects' {
         $path = Join-Path $script:Temporary 'not-created/assessment.json'
         $null = Export-ADAnalyzerAssessment -Assessment $script:Assessment -Path $path -WhatIf

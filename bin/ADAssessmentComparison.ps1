@@ -1257,7 +1257,8 @@ function ConvertTo-ADAnalyzerComparableValue {
     if ($kind -eq 'Collection') {
         $items = @(
             foreach ($item in $Value) {
-                if ($item -is [string]) {
+                if ($item -is [string] -or $item -is [bool] -or
+                    $item -is [long] -or $item -is [double]) {
                     $item
                 }
                 else {
@@ -1296,8 +1297,9 @@ function ConvertTo-ADAnalyzerComparableValue {
         else {
             $child = $Value.PSObject.Properties[$name].Value
         }
-        # String leaves need no normalization. Keep the existing key conversions for other names.
-        if ($name -is [string] -and $child -is [string]) {
+        # Common JSON scalars need no normalization. Keep key conversions for other names.
+        if ($name -is [string] -and
+            ($child -is [string] -or $child -is [bool] -or $child -is [long] -or $child -is [double])) {
             $output[[string]$name] = $child
         }
         else {
