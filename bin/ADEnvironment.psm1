@@ -10,7 +10,7 @@ using namespace System.Management.Automation
 . (Join-Path $PSScriptRoot 'ADHostAnalysis.ps1')
 . (Join-Path $PSScriptRoot 'ADOperations.ps1')
 . (Join-Path $PSScriptRoot 'ADAssessment.ps1')
-. (Join-Path $PSScriptRoot 'ADScopedAssessment.ps1')
+. (Join-Path $PSScriptRoot 'AssessmentHost.ps1')
 . (Join-Path $PSScriptRoot 'Start-ADAnalyzer.ps1')
 
 ######################################################################################################################################################################################################################################################

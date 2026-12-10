@@ -5,7 +5,7 @@ using System.Collections.ObjectModel;
 
 namespace ADAnalyzer.Assessment
 {
-    public sealed class ScopedAssessmentProfile
+    public sealed class Profile
     {
         public string ProfileId { get; private set; }
         public string CheckId { get; private set; }
@@ -20,9 +20,9 @@ namespace ADAnalyzer.Assessment
         public string SearchBase { get; private set; }
         public bool AllowPasswordNeverExpires { get; private set; }
 
-        internal ScopedAccountRule AccountRule { get; private set; }
+        internal AccountRule AccountRule { get; private set; }
 
-        public ScopedAssessmentProfile(IDictionary definition)
+        public Profile(IDictionary definition)
         {
             if (definition == null)
                 throw new ArgumentNullException("definition");
@@ -49,8 +49,8 @@ namespace ADAnalyzer.Assessment
 
             object ruleId;
             AccountRule = fields.TryGetValue("RuleId", out ruleId)
-                ? ScopedAccountRule.Select(ruleId as string)
-                : ScopedAccountRule.PasswordNeverExpires;
+                ? AccountRule.Select(ruleId as string)
+                : AccountRule.PasswordNeverExpires;
             fields.Remove("RuleId");
 
             object allowed;
@@ -68,7 +68,7 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("The scoped profile contains unsupported fields.");
             if (Uri.CheckHostName(Server) != UriHostNameType.Dns || Server.IndexOf('.') < 0)
                 throw new ArgumentException("Server must identify an explicit directory host by DNS name.");
-            if (!ScopedDirectoryName.IsOuInContext(SearchBase, NamingContext))
+            if (!DirectoryName.IsOuInContext(SearchBase, NamingContext))
                 throw new ArgumentException("SearchBase must be a bounded OU in the named directory context.");
         }
 
@@ -90,27 +90,27 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    public sealed class ScopedAssessmentPlan
+    public sealed class Plan
     {
-        public ScopedAssessmentProfile Profile { get; private set; }
-        public ScopedDirectoryRequest IdentityRequest { get; private set; }
-        public ScopedDirectoryRequest UserRequest { get; private set; }
+        public Profile Profile { get; private set; }
+        public DirectoryRequest IdentityRequest { get; private set; }
+        public DirectoryRequest UserRequest { get; private set; }
         public string EvidenceBoundary { get; private set; }
 
         internal object Owner { get; private set; }
 
-        internal ScopedAssessmentPlan(ScopedAssessmentProfile profile, object owner)
+        internal Plan(Profile profile, object owner)
         {
             Profile = profile;
             Owner = owner;
-            IdentityRequest = new ScopedDirectoryRequest(profile, false);
-            UserRequest = new ScopedDirectoryRequest(profile, true);
+            IdentityRequest = new DirectoryRequest(profile, false);
+            UserRequest = new DirectoryRequest(profile, true);
             EvidenceBoundary = "One selected source and reader, one OU level, one bounded user page. " +
                 "The observed account setting does not establish resultant policy or directory-wide visibility.";
         }
     }
 
-    public sealed class ScopedDirectoryRequest
+    public sealed class DirectoryRequest
     {
         public string Operation { get; private set; }
         public string DirectoryAuthority { get; private set; }
@@ -126,7 +126,7 @@ namespace ADAnalyzer.Assessment
         public int PageSize { get; private set; }
         public string ContinuationToken { get { return null; } }
 
-        internal ScopedDirectoryRequest(ScopedAssessmentProfile profile, bool users)
+        internal DirectoryRequest(Profile profile, bool users)
         {
             DirectoryAuthority = profile.DirectoryAuthority;
             SourceId = profile.SourceId;
@@ -153,13 +153,13 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    public sealed class ScopedDirectoryIdentity
+    public sealed class DirectoryIdentity
     {
         public string Server { get; private set; }
         public string NamingContext { get; private set; }
         public bool Available { get; private set; }
 
-        public ScopedDirectoryIdentity(string server, string namingContext, bool available)
+        public DirectoryIdentity(string server, string namingContext, bool available)
         {
             Server = server;
             NamingContext = namingContext;
@@ -167,7 +167,7 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    public sealed class ScopedUserRecord
+    public sealed class UserRecord
     {
         public Guid? ObjectGuid { get; private set; }
         public string DistinguishedName { get; private set; }
@@ -176,7 +176,7 @@ namespace ADAnalyzer.Assessment
         public uint? UserAccountControl { get; private set; }
         internal bool HasAccountControl { get; private set; }
 
-        public ScopedUserRecord(object guid, string dn, string[] classes, string category, object uac)
+        public UserRecord(object guid, string dn, string[] classes, string category, object uac)
         {
             Guid identity;
             if (guid is Guid)
@@ -199,25 +199,25 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    public sealed class ScopedUserPage
+    public sealed class UserPage
     {
-        public ReadOnlyCollection<ScopedUserRecord> Rows { get; private set; }
+        public ReadOnlyCollection<UserRecord> Rows { get; private set; }
         public bool Available { get; private set; }
         public bool Terminal { get; private set; }
         public bool ReaderViewVerified { get; private set; }
         public bool Denied { get; private set; }
         public DateTimeOffset ObservedAt { get; private set; }
 
-        public ScopedUserPage(ScopedUserRecord[] rows, bool available, bool terminal,
+        public UserPage(UserRecord[] rows, bool available, bool terminal,
             bool readerViewVerified, DateTimeOffset observedAt)
             : this(rows, available, terminal, readerViewVerified, observedAt, null)
         {
         }
 
-        public ScopedUserPage(ScopedUserRecord[] rows, bool available, bool terminal,
+        public UserPage(UserRecord[] rows, bool available, bool terminal,
             bool readerViewVerified, DateTimeOffset observedAt, string reason)
         {
-            Rows = Array.AsReadOnly(rows == null ? new ScopedUserRecord[0] : (ScopedUserRecord[])rows.Clone());
+            Rows = Array.AsReadOnly(rows == null ? new UserRecord[0] : (UserRecord[])rows.Clone());
             Available = available;
             Denied = !available && reason == "DirectoryReadDenied";
             Terminal = terminal;
@@ -226,7 +226,7 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    public sealed class ScopedAccountResult
+    public sealed class AccountResult
     {
         public string Outcome { get; private set; }
         public string Reason { get; private set; }
@@ -234,7 +234,7 @@ namespace ADAnalyzer.Assessment
         public bool? Enabled { get; private set; }
         public bool? PasswordNeverExpires { get; private set; }
 
-        internal ScopedAccountResult(string outcome, string reason, Guid? guid = null,
+        internal AccountResult(string outcome, string reason, Guid? guid = null,
             bool? enabled = null, bool? neverExpires = null)
         {
             Outcome = outcome;
@@ -245,24 +245,24 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    public sealed class ScopedScanResult
+    public sealed class ScanResult
     {
-        public ScopedAssessmentPlan Plan { get; private set; }
+        public Plan Plan { get; private set; }
         public string Status { get; private set; }
-        public ReadOnlyCollection<ScopedAccountResult> Results { get; private set; }
+        public ReadOnlyCollection<AccountResult> Results { get; private set; }
         public DateTimeOffset? ObservedAt { get; private set; }
 
-        internal ScopedScanResult(ScopedAssessmentPlan plan, string status,
-            IList<ScopedAccountResult> results, DateTimeOffset? observedAt)
+        internal ScanResult(Plan plan, string status,
+            IList<AccountResult> results, DateTimeOffset? observedAt)
         {
             Plan = plan;
             Status = status;
-            Results = new List<ScopedAccountResult>(results).AsReadOnly();
+            Results = new List<AccountResult>(results).AsReadOnly();
             ObservedAt = observedAt;
         }
     }
 
-    internal static class ScopedDirectoryName
+    internal static class DirectoryName
     {
         internal static bool IsOuInContext(string ou, string namingContext)
         {

@@ -12,7 +12,7 @@ $RepositoryRoot = (Resolve-Path -LiteralPath $RepositoryRoot).ProviderPath
 $git = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $engine = (Get-Process -Id $PID).Path
 $fixture = Join-Path $PSScriptRoot 'PackageSmokeFixture.ps1'
-$scopedFixture = Join-Path $PSScriptRoot 'D38ScopedAssessmentFixture.ps1'
+$scopedFixture = Join-Path $PSScriptRoot 'D38AssessmentFixture.ps1'
 $packageRoots = @('ADEnvironment.psd1', 'README.md', 'bin', 'lib', 'profiles')
 
 function Invoke-PackageGit {

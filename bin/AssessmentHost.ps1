@@ -8,13 +8,13 @@ function New-ADAnalyzer {
 
     if (-not ('ADAnalyzer.Assessment.Analyzer' -as [type])) {
         $sourceFiles = @(
-            Join-Path $PSScriptRoot 'ADScopedAssessmentModel.cs'
-            Join-Path $PSScriptRoot 'ADScopedAssessment.cs'
+            Join-Path $PSScriptRoot 'AssessmentModel.cs'
+            Join-Path $PSScriptRoot 'AssessmentOperations.cs'
         )
         Microsoft.PowerShell.Utility\Add-Type -LiteralPath $sourceFiles -ErrorAction Stop
     }
 
-    $configuration = [ADAnalyzer.Assessment.ScopedAssessmentProfile]::new($DirectoryProfile)
+    $configuration = [ADAnalyzer.Assessment.Profile]::new($DirectoryProfile)
     $reader = [Func[object, string]] {
         param($InputObject)
 
@@ -22,20 +22,20 @@ function New-ADAnalyzer {
             $InputObject.UserName
         }
     }
-    $identity = [Func[ADAnalyzer.Assessment.ScopedDirectoryRequest, object, ADAnalyzer.Assessment.ScopedDirectoryIdentity]] {
+    $identity = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryIdentity]] {
         param($Request, [pscredential]$Credential)
 
-        Read-ADAnalyzerScopedDirectoryIdentity -Request $Request -Credential $Credential
+        Read-ADAnalyzerDirectoryIdentity -Request $Request -Credential $Credential
     }
-    $users = [Func[ADAnalyzer.Assessment.ScopedDirectoryRequest, object, ADAnalyzer.Assessment.ScopedUserPage]] {
+    $users = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.UserPage]] {
         param($Request, [pscredential]$Credential)
 
-        Read-ADAnalyzerScopedDirectoryUserPage -Request $Request -Credential $Credential
+        Read-ADAnalyzerUserPage -Request $Request -Credential $Credential
     }
     [ADAnalyzer.Assessment.Analyzer]::new($configuration, $reader, $identity, $users)
 }
 
-function Get-ADAnalyzerScopedDirectoryCommand {
+function Get-ADAnalyzerDirectoryCommand {
     param([string]$Name)
 
     # The manifest loads the bundle. Looking up an imported cmdlet cannot auto-load RSAT or bind a default drive.
@@ -52,12 +52,12 @@ function Get-ADAnalyzerScopedDirectoryCommand {
     }
 }
 
-function Read-ADAnalyzerScopedDirectoryIdentity {
+function Read-ADAnalyzerDirectoryIdentity {
     param($Request, [pscredential]$Credential)
 
-    $command = Get-ADAnalyzerScopedDirectoryCommand 'Get-ADRootDSE'
+    $command = Get-ADAnalyzerDirectoryCommand 'Get-ADRootDSE'
     if ($null -eq $command) {
-        return [ADAnalyzer.Assessment.ScopedDirectoryIdentity]::new($null, $null, $false)
+        return [ADAnalyzer.Assessment.DirectoryIdentity]::new($null, $null, $false)
     }
 
     $arguments = @{
@@ -69,7 +69,7 @@ function Read-ADAnalyzerScopedDirectoryIdentity {
     try {
         $response = @(& $command @arguments)
         if ($response.Count -eq 1) {
-            return [ADAnalyzer.Assessment.ScopedDirectoryIdentity]::new(
+            return [ADAnalyzer.Assessment.DirectoryIdentity]::new(
                 $response[0].DnsHostName, $response[0].DefaultNamingContext, $true
             )
         }
@@ -78,15 +78,15 @@ function Read-ADAnalyzerScopedDirectoryIdentity {
         # The typed result records an unavailable identity without exposing diagnostic values.
         Write-Verbose 'The selected directory identity could not be read.'
     }
-    [ADAnalyzer.Assessment.ScopedDirectoryIdentity]::new($null, $null, $false)
+    [ADAnalyzer.Assessment.DirectoryIdentity]::new($null, $null, $false)
 }
 
-function Read-ADAnalyzerScopedDirectoryUserPage {
+function Read-ADAnalyzerUserPage {
     param($Request, [pscredential]$Credential)
 
-    $command = Get-ADAnalyzerScopedDirectoryCommand 'Get-ADUser'
+    $command = Get-ADAnalyzerDirectoryCommand 'Get-ADUser'
     if ($null -eq $command) {
-        return [ADAnalyzer.Assessment.ScopedUserPage]::new($null, $false, $false, $false, [datetimeoffset]::UtcNow)
+        return [ADAnalyzer.Assessment.UserPage]::new($null, $false, $false, $false, [datetimeoffset]::UtcNow)
     }
 
     $arguments = @{
@@ -103,7 +103,7 @@ function Read-ADAnalyzerScopedDirectoryUserPage {
     try {
         $rows = @(
             foreach ($entry in @(& $command @arguments)) {
-                [ADAnalyzer.Assessment.ScopedUserRecord]::new(
+                [ADAnalyzer.Assessment.UserRecord]::new(
                     $entry.ObjectGUID,
                     $entry.DistinguishedName,
                     [string[]]@($entry.ObjectClass),
@@ -113,7 +113,7 @@ function Read-ADAnalyzerScopedDirectoryUserPage {
             }
         )
         # The cmdlet exposes neither verified reader visibility nor terminal-page evidence.
-        return [ADAnalyzer.Assessment.ScopedUserPage]::new(
+        return [ADAnalyzer.Assessment.UserPage]::new(
             $rows, $true, $false, $false, [datetimeoffset]::UtcNow
         )
     }
@@ -124,6 +124,6 @@ function Read-ADAnalyzerScopedDirectoryUserPage {
         else {
             'DirectoryReadUnavailable'
         }
-        [ADAnalyzer.Assessment.ScopedUserPage]::new($null, $false, $false, $false, [datetimeoffset]::UtcNow, $reason)
+        [ADAnalyzer.Assessment.UserPage]::new($null, $false, $false, $false, [datetimeoffset]::UtcNow, $reason)
     }
 }

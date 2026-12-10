@@ -20,7 +20,7 @@ function New-A82FixtureSelection([string]$RuleId) {
 }
 
 function New-A82FixtureAccount([guid]$Identity, [string]$DistinguishedName, $Control) {
-    [ADAnalyzer.Assessment.ScopedUserRecord]::new(
+    [ADAnalyzer.Assessment.UserRecord]::new(
         $Identity, $DistinguishedName, $script:D38State.ObjectClasses, 'person', $Control
     )
 }
@@ -28,8 +28,8 @@ function New-A82FixtureAccount([guid]$Identity, [string]$DistinguishedName, $Con
 function Invoke-A82FixtureScan($Selection, [object[]]$Rows, [datetimeoffset]$ObservedAt, [string]$Status) {
     Reset-D38Observer
     $script:D38State.Response = 'A82Fixture'
-    $script:D38State.A82Page = [ADAnalyzer.Assessment.ScopedUserPage]::new(
-        [ADAnalyzer.Assessment.ScopedUserRecord[]]$Rows, $true, $true, $true, $ObservedAt
+    $script:D38State.A82Page = [ADAnalyzer.Assessment.UserPage]::new(
+        [ADAnalyzer.Assessment.UserRecord[]]$Rows, $true, $true, $true, $ObservedAt
     )
     $scan = $Selection.Analyzer.Assessment.Scan($Selection.Plan, $script:D38State.Credential)
     Assert-D38 ($script:D38State.Trace.Count -eq 2 -and $script:D38State.ResponseCount -eq 2 -and
@@ -58,7 +58,7 @@ function Assert-A82FixtureDecision($Result, [guid]$Identity, [string]$Outcome, [
     }
 }
 
-function Invoke-A82ScopedAccountFlagsFixture([string]$Case) {
+function Invoke-A82AccountFlagsFixture([string]$Case) {
     Assert-D38 ($null -eq ('ADAnalyzer.Assessment.AccountSettingEvaluator' -as [type])) (
         'The selected A82 profile must trigger fresh packaged first use of the C# evaluator.'
     )

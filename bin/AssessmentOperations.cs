@@ -3,27 +3,27 @@ using System.Collections.Generic;
 
 namespace ADAnalyzer.Assessment
 {
-    internal sealed class ScopedAccountRule
+    internal sealed class AccountRule
     {
-        internal static readonly ScopedAccountRule PasswordNeverExpires =
-            new ScopedAccountRule("ACCOUNT.PASSWORD_NEVER_EXPIRES", 0x00010000U,
+        internal static readonly AccountRule PasswordNeverExpires =
+            new AccountRule("ACCOUNT.PASSWORD_NEVER_EXPIRES", 0x00010000U,
                 "PasswordNeverExpiresSet", "PasswordNeverExpiresClear");
 
-        private static readonly ScopedAccountRule[] Supported = {
+        private static readonly AccountRule[] Supported = {
             PasswordNeverExpires,
-            new ScopedAccountRule("A82.ACCOUNT.PASSWORD_NOT_REQUIRED", 0x00000020U,
+            new AccountRule("A82.ACCOUNT.PASSWORD_NOT_REQUIRED", 0x00000020U,
                 "PasswordNotRequiredSet", "PasswordNotRequiredClear"),
-            new ScopedAccountRule("A82.ACCOUNT.REVERSIBLE_STORAGE_FLAG", 0x00000080U,
+            new AccountRule("A82.ACCOUNT.REVERSIBLE_STORAGE_FLAG", 0x00000080U,
                 "ReversibleStorageAccountFlagSet", "ReversibleStorageAccountFlagClear"),
-            new ScopedAccountRule("A82.KERBEROS.DES_ONLY", 0x00200000U,
+            new AccountRule("A82.KERBEROS.DES_ONLY", 0x00200000U,
                 "DesOnlySet", "DesOnlyClear"),
-            new ScopedAccountRule("A82.KERBEROS.PREAUTH_NOT_REQUIRED", 0x00400000U,
+            new AccountRule("A82.KERBEROS.PREAUTH_NOT_REQUIRED", 0x00400000U,
                 "PreauthenticationNotRequiredSet", "PreauthenticationNotRequiredClear")
         };
 
         private readonly uint mask;
 
-        private ScopedAccountRule(string ruleId, uint mask, string setReason, string clearReason)
+        private AccountRule(string ruleId, uint mask, string setReason, string clearReason)
         {
             RuleId = ruleId;
             this.mask = mask;
@@ -40,7 +40,7 @@ namespace ADAnalyzer.Assessment
             get { return ReferenceEquals(this, PasswordNeverExpires); }
         }
 
-        internal static ScopedAccountRule Select(string ruleId)
+        internal static AccountRule Select(string ruleId)
         {
             foreach (var rule in Supported)
             {
@@ -60,32 +60,32 @@ namespace ADAnalyzer.Assessment
     {
         private const uint AccountDisabled = 0x00000002;
 
-        public ScopedAccountResult Evaluate(ScopedAssessmentPlan plan, ScopedUserRecord row,
+        public AccountResult Evaluate(Plan plan, UserRecord row,
             bool readerViewVerified, bool terminalPage)
         {
             if (plan == null)
                 throw new ArgumentNullException("plan");
             if (row == null || !row.ObjectGuid.HasValue)
-                return new ScopedAccountResult("Unknown", "SubjectIdentityUnverified");
+                return new AccountResult("Unknown", "SubjectIdentityUnverified");
 
             var guid = row.ObjectGuid;
-            if (!ScopedDirectoryName.IsImmediateChild(row.DistinguishedName, plan.Profile.SearchBase))
-                return new ScopedAccountResult("Unknown", "SubjectOutOfScope", guid);
+            if (!DirectoryName.IsImmediateChild(row.DistinguishedName, plan.Profile.SearchBase))
+                return new AccountResult("Unknown", "SubjectOutOfScope", guid);
             if (row.ObjectClasses.Count == 0 || string.IsNullOrWhiteSpace(row.ObjectCategory))
-                return new ScopedAccountResult("Unknown", "SubjectKindUnverified", guid);
+                return new AccountResult("Unknown", "SubjectKindUnverified", guid);
             bool isUser = ContainsClass(row, "user");
-            bool isPerson = ScopedDirectoryName.IsPersonCategory(row.ObjectCategory);
+            bool isPerson = DirectoryName.IsPersonCategory(row.ObjectCategory);
             bool isComputer = ContainsClass(row, "computer");
             bool isContact = ContainsClass(row, "contact");
             // Computer records can include the inherited user class. A partial class list proves neither kind.
             if ((isComputer && !isPerson && !isContact) || (isContact && !isUser && !isComputer))
-                return new ScopedAccountResult("NotApplicable", "SubjectIsNotUser", guid);
+                return new AccountResult("NotApplicable", "SubjectIsNotUser", guid);
             if (!isUser || !isPerson || isComputer || isContact)
-                return new ScopedAccountResult("Unknown", "SubjectKindUnverified", guid);
+                return new AccountResult("Unknown", "SubjectKindUnverified", guid);
             if (!row.UserAccountControl.HasValue)
             {
                 var reason = row.HasAccountControl ? "UserAccountControlInvalid" : "UserAccountControlMissing";
-                return new ScopedAccountResult("Unknown", reason, guid);
+                return new AccountResult("Unknown", reason, guid);
             }
 
             uint control = row.UserAccountControl.Value;
@@ -94,19 +94,19 @@ namespace ADAnalyzer.Assessment
             bool flagSet = rule.IsSet(control);
             bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
             if (!readerViewVerified)
-                return new ScopedAccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires);
+                return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires);
             if (!enabled)
-                return new ScopedAccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires);
+                return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires);
             bool allowedByProfile = rule.IsPasswordNeverExpires && plan.Profile.AllowPasswordNeverExpires;
             if (flagSet && !allowedByProfile)
-                return new ScopedAccountResult("Finding", rule.SetReason, guid, enabled, neverExpires);
+                return new AccountResult("Finding", rule.SetReason, guid, enabled, neverExpires);
             if (!terminalPage)
-                return new ScopedAccountResult("Unknown", "PageIncomplete", guid, enabled, neverExpires);
-            return new ScopedAccountResult("ScopedNonfinding",
+                return new AccountResult("Unknown", "PageIncomplete", guid, enabled, neverExpires);
+            return new AccountResult("ScopedNonfinding",
                 flagSet ? "AllowedByProfile" : rule.ClearReason, guid, enabled, neverExpires);
         }
 
-        private static bool ContainsClass(ScopedUserRecord row, string name)
+        private static bool ContainsClass(UserRecord row, string name)
         {
             foreach (string objectClass in row.ObjectClasses)
             {
@@ -119,28 +119,28 @@ namespace ADAnalyzer.Assessment
 
     public sealed class Analyzer
     {
-        public ScopedAssessment Assessment { get; private set; }
+        public Operations Assessment { get; private set; }
 
-        public Analyzer(ScopedAssessmentProfile profile, Func<object, string> readerIdentity,
-            Func<ScopedDirectoryRequest, object, ScopedDirectoryIdentity> readIdentity,
-            Func<ScopedDirectoryRequest, object, ScopedUserPage> readUsers)
+        public Analyzer(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers)
         {
-            Assessment = new ScopedAssessment(profile, readerIdentity, readIdentity, readUsers);
+            Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers);
         }
     }
 
-    public sealed class ScopedAssessment
+    public sealed class Operations
     {
-        private readonly ScopedAssessmentProfile profile;
+        private readonly Profile profile;
         private readonly Func<object, string> readerIdentity;
-        private readonly Func<ScopedDirectoryRequest, object, ScopedDirectoryIdentity> readIdentity;
-        private readonly Func<ScopedDirectoryRequest, object, ScopedUserPage> readUsers;
+        private readonly Func<DirectoryRequest, object, DirectoryIdentity> readIdentity;
+        private readonly Func<DirectoryRequest, object, UserPage> readUsers;
         private readonly object owner = new object();
         private readonly AccountSettingEvaluator evaluator = new AccountSettingEvaluator();
 
-        internal ScopedAssessment(ScopedAssessmentProfile profile, Func<object, string> readerIdentity,
-            Func<ScopedDirectoryRequest, object, ScopedDirectoryIdentity> readIdentity,
-            Func<ScopedDirectoryRequest, object, ScopedUserPage> readUsers)
+        internal Operations(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers)
         {
             if (profile == null)
                 throw new ArgumentNullException("profile");
@@ -156,12 +156,12 @@ namespace ADAnalyzer.Assessment
             this.readUsers = readUsers;
         }
 
-        public ScopedAssessmentPlan Plan()
+        public Plan Plan()
         {
-            return new ScopedAssessmentPlan(profile, owner);
+            return new Plan(profile, owner);
         }
 
-        public ScopedScanResult Scan(ScopedAssessmentPlan plan, object credential)
+        public ScanResult Scan(Plan plan, object credential)
         {
             if (plan == null || !ReferenceEquals(plan.Owner, owner))
                 throw new ArgumentException("Scan requires a plan issued by this assessment.", "plan");
@@ -198,23 +198,23 @@ namespace ADAnalyzer.Assessment
                 counts[guid] = count + 1;
             }
 
-            var results = new List<ScopedAccountResult>(page.Rows.Count);
+            var results = new List<AccountResult>(page.Rows.Count);
             bool limited = !page.ReaderViewVerified || !page.Terminal;
             foreach (var row in page.Rows)
             {
                 var result = row != null && row.ObjectGuid.HasValue && counts[row.ObjectGuid.Value] > 1
-                    ? new ScopedAccountResult("Unknown", "SubjectIdentityAmbiguous", row.ObjectGuid)
+                    ? new AccountResult("Unknown", "SubjectIdentityAmbiguous", row.ObjectGuid)
                     : evaluator.Evaluate(plan, row, page.ReaderViewVerified, page.Terminal);
                 limited = limited || result.Outcome == "Unknown";
                 results.Add(result);
             }
-            return new ScopedScanResult(plan, limited ? "Limited" : "Complete", results, page.ObservedAt);
+            return new ScanResult(plan, limited ? "Limited" : "Complete", results, page.ObservedAt);
         }
 
-        private static ScopedScanResult Limited(ScopedAssessmentPlan plan, string reason, DateTimeOffset? observedAt)
+        private static ScanResult Limited(Plan plan, string reason, DateTimeOffset? observedAt)
         {
-            return new ScopedScanResult(plan, "Limited",
-                new[] { new ScopedAccountResult("Unknown", reason) }, observedAt);
+            return new ScanResult(plan, "Limited",
+                new[] { new AccountResult("Unknown", reason) }, observedAt);
         }
     }
 }

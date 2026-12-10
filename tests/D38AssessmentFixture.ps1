@@ -57,7 +57,7 @@ if ($Loader -ceq 'Command') {
     $manifest = Join-Path $RepositoryRoot 'ADEnvironment.psd1'
     $commandScope = Import-Module -Name $manifest -PassThru -ErrorAction Stop -WarningAction SilentlyContinue
     $factory = Get-Command -Name New-ADAnalyzer -CommandType Function -ErrorAction Stop
-    $source = [IO.Path]::GetFullPath((Join-Path $RepositoryRoot 'bin/ADScopedAssessment.ps1'))
+    $source = [IO.Path]::GetFullPath((Join-Path $RepositoryRoot 'bin/AssessmentHost.ps1'))
     Assert-D38 ($commandScope.ExportedFunctions.ContainsKey('New-ADAnalyzer') -and
         [string]::Equals($source, $factory.ScriptBlock.File, [StringComparison]::OrdinalIgnoreCase) -and
         $null -eq (Get-PSDrive -Name AD -ErrorAction SilentlyContinue)) (
@@ -164,7 +164,7 @@ function Read-D38FixtureResponse([string]$Dispatched, $Request, [pscredential]$C
         if ($Fixture.Response -ceq 'DifferentDirectory') {
             $observedServer = 'other-source.fixture.invalid'
         }
-        return [ADAnalyzer.Assessment.ScopedDirectoryIdentity]::new(
+        return [ADAnalyzer.Assessment.DirectoryIdentity]::new(
             $observedServer, $Fixture.NamingContext, $true
         )
     }
@@ -173,18 +173,18 @@ function Read-D38FixtureResponse([string]$Dispatched, $Request, [pscredential]$C
         return $Fixture.A82Page
     }
 
-    $rows = [ADAnalyzer.Assessment.ScopedUserRecord[]]@()
+    $rows = [ADAnalyzer.Assessment.UserRecord[]]@()
     if ($Fixture.Response -ceq 'Denied') {
-        return [ADAnalyzer.Assessment.ScopedUserPage]::new(
+        return [ADAnalyzer.Assessment.UserPage]::new(
             $rows, $false, $false, $false, $Fixture.ObservedAt, 'DirectoryReadDenied'
         )
     }
     if ($Fixture.Response -ceq 'Conflicting') {
-        $rows = [ADAnalyzer.Assessment.ScopedUserRecord[]]@(
-            [ADAnalyzer.Assessment.ScopedUserRecord]::new(
+        $rows = [ADAnalyzer.Assessment.UserRecord[]]@(
+            [ADAnalyzer.Assessment.UserRecord]::new(
                 $Fixture.UserId, $Fixture.UserDn, $Fixture.ObjectClasses, 'person', 66048
             )
-            [ADAnalyzer.Assessment.ScopedUserRecord]::new(
+            [ADAnalyzer.Assessment.UserRecord]::new(
                 $Fixture.UserId, $Fixture.UserDn, $Fixture.ObjectClasses, 'person', 512
             )
         )
@@ -196,8 +196,8 @@ function Read-D38FixtureResponse([string]$Dispatched, $Request, [pscredential]$C
             'Unavailable' { $null }
             default { throw 'The fixture response name is unknown.' }
         }
-        $rows = [ADAnalyzer.Assessment.ScopedUserRecord[]]@(
-            [ADAnalyzer.Assessment.ScopedUserRecord]::new(
+        $rows = [ADAnalyzer.Assessment.UserRecord[]]@(
+            [ADAnalyzer.Assessment.UserRecord]::new(
                 $Fixture.UserId,
                 $Fixture.UserDn,
                 $Fixture.ObjectClasses,
@@ -206,7 +206,7 @@ function Read-D38FixtureResponse([string]$Dispatched, $Request, [pscredential]$C
             )
         )
     }
-    return [ADAnalyzer.Assessment.ScopedUserPage]::new(
+    return [ADAnalyzer.Assessment.UserPage]::new(
         $rows, $true, $true, $true, $Fixture.ObservedAt
     )
 }
@@ -225,12 +225,12 @@ $installFixture = {
     foreach ($name in $ForbiddenNames) {
         Set-Alias -Name $name -Value Stop-D38AmbientProvider -Scope Script -Force
     }
-    function script:Read-ADAnalyzerScopedDirectoryIdentity {
+    function script:Read-ADAnalyzerDirectoryIdentity {
         [CmdletBinding()]
         param($Request, [pscredential]$Credential)
         & $script:D38LeafObserver 'ReadBoundDirectoryIdentity' $Request $Credential $script:D38State
     }
-    function script:Read-ADAnalyzerScopedDirectoryUserPage {
+    function script:Read-ADAnalyzerUserPage {
         [CmdletBinding()]
         param($Request, [pscredential]$Credential)
         & $script:D38LeafObserver 'ReadScopedUserPage' $Request $Credential $script:D38State
@@ -246,11 +246,11 @@ $originalUserPage = $null
 if ($Case -ceq 'Direct') {
     if ($null -ne $commandScope) {
         $originalUserPage = & $commandScope {
-            (Get-Command -Name Read-ADAnalyzerScopedDirectoryUserPage -CommandType Function -ErrorAction Stop).ScriptBlock
+            (Get-Command -Name Read-ADAnalyzerUserPage -CommandType Function -ErrorAction Stop).ScriptBlock
         }
     }
     else {
-        $originalUserPage = (Get-Command -Name Read-ADAnalyzerScopedDirectoryUserPage -CommandType Function -ErrorAction Stop).ScriptBlock
+        $originalUserPage = (Get-Command -Name Read-ADAnalyzerUserPage -CommandType Function -ErrorAction Stop).ScriptBlock
     }
 }
 
@@ -324,8 +324,8 @@ function Invoke-D38Calibration {
 }
 
 if ($Case -in 'A82Packaged', 'A82Direct') {
-    . (Join-Path $PSScriptRoot 'A82ScopedAccountFlagsFixture.ps1')
-    Invoke-A82ScopedAccountFlagsFixture $Case
+    . (Join-Path $PSScriptRoot 'A82AccountFlagsFixture.ps1')
+    Invoke-A82AccountFlagsFixture $Case
     return
 }
 
@@ -364,8 +364,8 @@ if ($Case -ceq 'Direct') {
     $probeCategories = {
         param([scriptblock]$ReadUserPage, $Request, [pscredential]$Credential)
 
-        $originalSelector = (Get-Command -Name Get-ADAnalyzerScopedDirectoryCommand -CommandType Function -ErrorAction Stop).ScriptBlock
-        function script:Get-ADAnalyzerScopedDirectoryCommand([string]$Name) {
+        $originalSelector = (Get-Command -Name Get-ADAnalyzerDirectoryCommand -CommandType Function -ErrorAction Stop).ScriptBlock
+        function script:Get-ADAnalyzerDirectoryCommand([string]$Name) {
             if ($Name -cne 'Get-ADUser') {
                 throw 'Unexpected provider command in the diagnostic fixture.'
             }
@@ -400,7 +400,7 @@ if ($Case -ceq 'Direct') {
             }
         }
         finally {
-            Set-Item -LiteralPath 'Function:script:Get-ADAnalyzerScopedDirectoryCommand' -Value $originalSelector
+            Set-Item -LiteralPath 'Function:script:Get-ADAnalyzerDirectoryCommand' -Value $originalSelector
             Remove-Item -LiteralPath 'Function:script:Invoke-D38SyntheticUserFailure'
             Remove-Variable -Name D38RawDiagnostic -Scope Script -ErrorAction SilentlyContinue
         }
@@ -430,7 +430,7 @@ if ($Case -ceq 'Direct') {
             $classes = $rowCase.Classes
             $category = $rowCase.Category
         }
-        $row = [ADAnalyzer.Assessment.ScopedUserRecord]::new(
+        $row = [ADAnalyzer.Assessment.UserRecord]::new(
             $script:D38State.UserId,
             $script:D38State.UserDn,
             $classes,
