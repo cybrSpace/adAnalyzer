@@ -2,6 +2,8 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Text;
 
 namespace ADAnalyzer.Assessment
 {
@@ -21,6 +23,7 @@ namespace ADAnalyzer.Assessment
         public bool AllowPasswordNeverExpires { get; private set; }
 
         internal AccountRule AccountRule { get; private set; }
+        internal Guid? SubjectGuid { get; private set; }
 
         public Profile(IDictionary definition)
         {
@@ -53,6 +56,16 @@ namespace ADAnalyzer.Assessment
                 : AccountRule.PasswordNeverExpires;
             fields.Remove("RuleId");
 
+            object subjectGuid;
+            bool hasSubjectGuid = fields.TryGetValue("SubjectGuid", out subjectGuid);
+            if (AccountRule.IsDisabledState)
+            {
+                SubjectGuid = ReadSubjectGuid(subjectGuid);
+                fields.Remove("SubjectGuid");
+            }
+            else if (hasSubjectGuid)
+                throw new ArgumentException("SubjectGuid applies only to a supported named-user rule.", "SubjectGuid");
+
             object allowed;
             if (fields.TryGetValue("AllowPasswordNeverExpires", out allowed))
             {
@@ -70,6 +83,22 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("Server must identify an explicit directory host by DNS name.");
             if (!DirectoryName.IsOuInContext(SearchBase, NamingContext))
                 throw new ArgumentException("SearchBase must be a bounded OU in the named directory context.");
+        }
+
+        private static Guid ReadSubjectGuid(object value)
+        {
+            Guid guid;
+            if (value is Guid)
+                guid = (Guid)value;
+            else
+            {
+                var text = value as string;
+                if (text == null || text.Length != 36 || !Guid.TryParseExact(text, "D", out guid))
+                    guid = Guid.Empty;
+            }
+            if (guid == Guid.Empty)
+                throw new ArgumentException("The named disabled-state rule requires a nonempty SubjectGuid.", "SubjectGuid");
+            return guid;
         }
 
         private static string TakeText(IDictionary<string, object> fields, string name)
@@ -105,8 +134,10 @@ namespace ADAnalyzer.Assessment
             Owner = owner;
             IdentityRequest = new DirectoryRequest(profile, false);
             UserRequest = new DirectoryRequest(profile, true);
-            EvidenceBoundary = "One selected source and reader, one OU level, one bounded user page. " +
-                "The observed account setting does not establish resultant policy or directory-wide visibility.";
+            EvidenceBoundary = "One selected source and reader, one OU level, one bounded user page. ";
+            if (profile.SubjectGuid.HasValue)
+                EvidenceBoundary += "The selected subject is " + profile.SubjectGuid.Value.ToString("D") + ". ";
+            EvidenceBoundary += "The observed account setting does not establish resultant policy or directory-wide visibility.";
         }
     }
 
@@ -139,7 +170,9 @@ namespace ADAnalyzer.Assessment
                 ScopeId = profile.ScopeId;
                 SearchBase = profile.SearchBase;
                 SearchScope = "OneLevel";
-                PopulationFilter = "(&(objectClass=user)(objectCategory=person))";
+                const string userClauses = "(objectClass=user)(objectCategory=person)";
+                var guidClause = profile.SubjectGuid.HasValue ? FormatGuidClause(profile.SubjectGuid.Value) : string.Empty;
+                PopulationFilter = "(&" + userClauses + guidClause + ")";
                 Properties = Array.AsReadOnly(new[] {
                     "objectGUID", "userAccountControl", "objectClass", "objectCategory", "distinguishedName"
                 });
@@ -150,6 +183,15 @@ namespace ADAnalyzer.Assessment
                 Operation = "ReadBoundDirectoryIdentity";
                 Properties = Array.AsReadOnly(new[] { "dnsHostName", "defaultNamingContext" });
             }
+        }
+
+        private static string FormatGuidClause(Guid guid)
+        {
+            // LDAP compares the directory GUID as escaped octets in its binary order.
+            var clause = new StringBuilder("(objectGUID=");
+            foreach (byte part in guid.ToByteArray())
+                clause.Append('\\').Append(part.ToString("X2", CultureInfo.InvariantCulture));
+            return clause.Append(')').ToString();
         }
     }
 

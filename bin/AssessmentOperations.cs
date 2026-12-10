@@ -5,12 +5,19 @@ namespace ADAnalyzer.Assessment
 {
     internal sealed class AccountRule
     {
+        internal const uint AccountDisabled = 0x00000002U;
+
         internal static readonly AccountRule PasswordNeverExpires =
             new AccountRule("ACCOUNT.PASSWORD_NEVER_EXPIRES", 0x00010000U,
                 "PasswordNeverExpiresSet", "PasswordNeverExpiresClear");
 
+        private static readonly AccountRule DisabledState =
+            new AccountRule("ACCOUNT.DISABLED_STATE", AccountDisabled,
+                "AccountDisabledSet", "AccountDisabledClear");
+
         private static readonly AccountRule[] Supported = {
             PasswordNeverExpires,
+            DisabledState,
             new AccountRule("ACCOUNT.PASSWORD_NOT_REQUIRED", 0x00000020U,
                 "PasswordNotRequiredSet", "PasswordNotRequiredClear"),
             new AccountRule("ACCOUNT.REVERSIBLE_STORAGE_FLAG", 0x00000080U,
@@ -40,6 +47,11 @@ namespace ADAnalyzer.Assessment
             get { return ReferenceEquals(this, PasswordNeverExpires); }
         }
 
+        internal bool IsDisabledState
+        {
+            get { return ReferenceEquals(this, DisabledState); }
+        }
+
         internal static AccountRule Select(string ruleId)
         {
             foreach (var rule in Supported)
@@ -58,8 +70,6 @@ namespace ADAnalyzer.Assessment
 
     public sealed class AccountSettingEvaluator
     {
-        private const uint AccountDisabled = 0x00000002;
-
         public AccountResult Evaluate(Plan plan, UserRecord row,
             bool readerViewVerified, bool terminalPage)
         {
@@ -69,6 +79,8 @@ namespace ADAnalyzer.Assessment
                 return new AccountResult("Unknown", "SubjectIdentityUnverified");
 
             var guid = row.ObjectGuid;
+            if (plan.Profile.SubjectGuid.HasValue && guid != plan.Profile.SubjectGuid)
+                return new AccountResult("Unknown", "SubjectIdentityMismatch");
             if (!DirectoryName.IsImmediateChild(row.DistinguishedName, plan.Profile.SearchBase))
                 return new AccountResult("Unknown", "SubjectOutOfScope", guid);
             if (row.ObjectClasses.Count == 0 || string.IsNullOrWhiteSpace(row.ObjectCategory))
@@ -89,13 +101,13 @@ namespace ADAnalyzer.Assessment
             }
 
             uint control = row.UserAccountControl.Value;
-            bool enabled = (control & AccountDisabled) == 0;
+            bool enabled = (control & AccountRule.AccountDisabled) == 0;
             var rule = plan.Profile.AccountRule;
             bool flagSet = rule.IsSet(control);
             bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
             if (!readerViewVerified)
                 return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires);
-            if (!enabled)
+            if (!enabled && !rule.IsDisabledState)
                 return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires);
             bool allowedByProfile = rule.IsPasswordNeverExpires && plan.Profile.AllowPasswordNeverExpires;
             if (flagSet && !allowedByProfile)
@@ -186,6 +198,8 @@ namespace ADAnalyzer.Assessment
                 return Limited(plan, "PageLimitExceeded", page.ObservedAt);
             if (page.Rows.Count == 0)
                 return Limited(plan, "NoSubjectsObserved", page.ObservedAt);
+            if (profile.SubjectGuid.HasValue && page.Rows.Count > 1)
+                return Limited(plan, "SubjectIdentityAmbiguous", page.ObservedAt);
 
             var counts = new Dictionary<Guid, int>();
             foreach (var row in page.Rows)

@@ -144,6 +144,8 @@ try {
                 PasswordExpiryDirect = 'PASS unpacked package password expiry direct C# evaluator 11'
                 AccountFlagsPackaged = 'PASS unpacked package account flags Plan and Scan 14'
                 AccountFlagsDirect = 'PASS unpacked package account flags direct C# evaluator 25'
+                NamedDisabledUserPackaged = 'PASS unpacked package named disabled-user Plan and Scan 13'
+                NamedDisabledUserDirect = 'PASS unpacked package named disabled-user direct C# evaluator 9'
             }
             foreach ($scopeCase in $assessmentCases.Keys) {
                 $childArguments = @(
