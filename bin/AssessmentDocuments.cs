@@ -52,6 +52,17 @@ namespace ADAnalyzer.Assessment
             return evidence;
         }
 
+        public static OpenedAccountEvidence Open(FileStream input, string sourcePath, string sha256,
+            string artifactId, string artifactVersion, Profile approvedProfile, string approvedRuleVersion,
+            Guid approvedSubject, DateTimeOffset approvedObservation, bool approvedReaderView,
+            bool approvedTerminalCoverage)
+        {
+            var evidence = Read(input, sourcePath, sha256, artifactId, artifactVersion);
+            var evaluation = evidence.Evaluate(approvedProfile, approvedRuleVersion, approvedSubject,
+                approvedObservation, approvedReaderView, approvedTerminalCoverage);
+            return new OpenedAccountEvidence(evidence, evaluation);
+        }
+
         private static void ValidateSelection(FileStream input, string sourcePath, string sha256,
             string artifactId, string artifactVersion)
         {
@@ -105,6 +116,18 @@ namespace ADAnalyzer.Assessment
                     return false;
             return true;
         }
+    }
+
+    public sealed class OpenedAccountEvidence
+    {
+        internal OpenedAccountEvidence(SavedAccountEvidence evidence, SavedEvaluation evaluation)
+        {
+            Evidence = evidence;
+            Evaluation = evaluation;
+        }
+
+        public SavedAccountEvidence Evidence { get; private set; }
+        public SavedEvaluation Evaluation { get; private set; }
     }
 
     public sealed class SavedAccountEvidence

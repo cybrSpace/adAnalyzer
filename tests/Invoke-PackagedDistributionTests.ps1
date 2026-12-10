@@ -150,6 +150,7 @@ try {
                 $markers = @(
                     'PASS unpacked fixture-backed account evidence admission and explicit offline evaluation via Class'
                     'PASS unpacked fixture-backed account evidence reporting without acquisition via Class'
+                    'PASS unpacked fixture-backed account evidence Open and offline evaluation via Class'
                 )
                 if ($coldExit -ne 0) {
                     throw 'The unpacked saved account evidence test did not execute successfully.'

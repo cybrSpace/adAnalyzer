@@ -34,6 +34,31 @@ function Read-ADAnalyzerAccountEvidence {
     [ADAnalyzer.Assessment.Documents]::Read($InputStream, $SourcePath, $Sha256, $ArtifactId, $ArtifactVersion)
 }
 
+function Open-ADAnalyzerAccountEvidence {
+    [CmdletBinding(PositionalBinding = $false)]
+    param(
+        [Parameter(Mandatory)][IO.FileStream]$InputStream,
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$Sha256,
+        [Parameter(Mandatory)][string]$ArtifactId,
+        [Parameter(Mandatory)][string]$ArtifactVersion,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$ApprovedProfile,
+        [Parameter(Mandatory)][string]$ApprovedRuleVersion,
+        [Parameter(Mandatory)][guid]$ApprovedSubject,
+        [Parameter(Mandatory)][datetimeoffset]$ApprovedObservation,
+        [Parameter(Mandatory)][bool]$ApprovedReaderView,
+        [Parameter(Mandatory)][bool]$ApprovedTerminalCoverage
+    )
+
+    Initialize-ADAnalyzerAssessmentTypes
+    $typedProfile = [ADAnalyzer.Assessment.Profile]::new($ApprovedProfile)
+    [ADAnalyzer.Assessment.Documents]::Open(
+        $InputStream, $SourcePath, $Sha256, $ArtifactId, $ArtifactVersion,
+        $typedProfile, $ApprovedRuleVersion, $ApprovedSubject, $ApprovedObservation,
+        $ApprovedReaderView, $ApprovedTerminalCoverage
+    )
+}
+
 function Read-ADAnalyzerAssessmentProfileFile {
     param([Parameter(Mandatory)][string]$Path)
 

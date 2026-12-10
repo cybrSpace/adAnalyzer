@@ -29,6 +29,7 @@ function Stop-ColdEffect {
 }
 
 $guards = @(
+    'New-ADAnalyzer',
     'Get-ADAnalyzerDirectoryCommand',
     'Read-ADAnalyzerDirectoryIdentity',
     'Read-ADAnalyzerUserPage',
@@ -80,10 +81,12 @@ try {
 
     . (Join-Path $root 'bin/ADAnalyzer.ps1')
     $command = Get-Command -Name Read-ADAnalyzerAccountEvidence -ErrorAction Stop
-    Assert-ColdEvidence ($command.CommandType -eq 'Function' -and
-        $command.ScriptBlock.File -ceq (Join-Path $root 'bin/AssessmentHost.ps1') -and
+    $openCommand = Get-Command -Name Open-ADAnalyzerAccountEvidence -ErrorAction Stop
+    $expectedSource = Join-Path $root 'bin/AssessmentHost.ps1'
+    Assert-ColdEvidence ($command.CommandType -eq 'Function' -and $openCommand.CommandType -eq 'Function' -and
+        $command.ScriptBlock.File -ceq $expectedSource -and $openCommand.ScriptBlock.File -ceq $expectedSource -and
         -not ('ADAnalyzer.Assessment.SavedAccountEvidence' -as [type])) (
-        'The cold entry point is not a first use of the packaged Class loader.'
+        'The cold entry points are not a first use of the packaged Class loader.'
     )
 
     $subject = [guid]'11111111-1111-4111-8111-111111111111'
@@ -123,6 +126,20 @@ try {
     $bytes = $encoding.GetBytes((ConvertTo-Json -InputObject $definition -Compress))
     $hash = Get-FixtureDigest $bytes
     $file = Join-Path $temporary 'exact-original.json'
+
+    # This fixture approval is independent of the document read and its recorded decision.
+    $profileData = @{
+        ProfileId = 'fixture-profile-one'
+        CheckId = 'fixture-password-expiry'
+        DirectoryAuthority = 'fixture.example.invalid'
+        SourceId = 'fixture-source-one'
+        Server = 'dc.fixture.example.invalid'
+        NamingContext = 'DC=fixture,DC=example,DC=invalid'
+        ReaderViewId = 'fixture-reader-view'
+        ReaderIdentity = 'fixture-operator'
+        ScopeId = 'fixture-user-scope'
+        SearchBase = 'OU=Fixture,DC=fixture,DC=example,DC=invalid'
+    }
 
     function Read-EvidenceFixture {
         param(
@@ -168,6 +185,118 @@ try {
         )
     }
 
+    function Open-EvidenceFixture {
+        param(
+            [byte[]]$Bytes,
+            [string]$ExpectedHash,
+            [string]$ExpectedPath = $file,
+            [string]$ExpectedVersion = 'version-one',
+            [guid]$ApprovedSubject = $subject,
+            [datetimeoffset]$ApprovedTime = $observed,
+            [string]$ApprovedRuleVersion = '1',
+            [bool]$HasApprovedView = $true,
+            [bool]$HasTerminalCoverage = $true
+        )
+
+        [IO.File]::WriteAllBytes($file, $Bytes)
+        $stream = [IO.File]::OpenRead($file)
+        try {
+            $selection = @{
+                InputStream              = $stream
+                SourcePath               = $ExpectedPath
+                Sha256                   = $ExpectedHash
+                ArtifactId               = 'selected-opaque-artifact'
+                ArtifactVersion          = $ExpectedVersion
+                ApprovedProfile          = $profileData
+                ApprovedRuleVersion      = $ApprovedRuleVersion
+                ApprovedSubject          = $ApprovedSubject
+                ApprovedObservation      = $ApprovedTime
+                ApprovedReaderView       = $HasApprovedView
+                ApprovedTerminalCoverage = $HasTerminalCoverage
+            }
+            $result = & $openCommand @selection
+            Assert-ColdEvidence ($stream.Position -eq $Bytes.Length) 'Open did not consume exactly the selected handle.'
+            return $result
+        }
+        finally {
+            Assert-ColdEvidence $stream.CanRead 'Open closed the caller-owned handle.'
+            $stream.Dispose()
+        }
+    }
+
+    # First use composes the cold workflow for legacy bytes without readerIdentity.
+    $definition.flagSet = $false
+    $openBytes = $encoding.GetBytes((ConvertTo-Json -InputObject $definition -Compress))
+    $openHash = Get-FixtureDigest $openBytes
+    $definition.flagSet = $true
+    $opened = Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash
+    Assert-ColdEvidence ($opened.GetType().FullName -ceq 'ADAnalyzer.Assessment.OpenedAccountEvidence' -and
+        $opened.Evidence.Recorded.EvaluationId -ceq 'original-evaluation' -and
+        $opened.Evidence.Recorded.Outcome -ceq 'Finding' -and
+        $opened.Evaluation.Execution -ceq 'Reevaluated' -and $opened.Evaluation.EvaluationId -and
+        $opened.Evaluation.EvaluationId -cne $opened.Evidence.Recorded.EvaluationId -and
+        $opened.Evaluation.EvidenceSha256 -ceq $openHash -and
+        $opened.Evaluation.Outcome -ceq 'ScopedNonfinding' -and $opened.Evaluation.Coverage -ceq 'Complete') (
+        'The composed Class route did not keep the recorded and separately reevaluated decisions bound to the same bytes.'
+    )
+    $openCopy = $opened.Evidence.GetOriginalBytes()
+    $openCopy[0] = 0
+    Assert-ColdEvidence ((Get-FixtureDigest $opened.Evidence.GetOriginalBytes()) -ceq $openHash -and
+        (Get-FixtureDigest ([IO.File]::ReadAllBytes($file))) -ceq $openHash) (
+        'Open altered the admitted or source bytes.'
+    )
+    [IO.File]::Delete($file)
+    $openReport = [ADAnalyzer.Assessment.Reports]::Generate($opened.Evidence, $opened.Evaluation)
+    Assert-ColdEvidence ($openReport.EvaluationId -ceq $opened.Evaluation.EvaluationId -and
+        $openReport.Outcome -ceq 'ScopedNonfinding' -and $openReport.ObservedAt.EqualsExact($observed) -and
+        -not [IO.File]::Exists($file)) 'The opened evaluation was unusable after the handle and file were released.'
+
+    $wrongContext = @(
+        (Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash -ApprovedTime ($observed.AddSeconds(1)))
+        (Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash -ApprovedSubject ([guid]::Empty))
+    )
+    foreach ($mismatch in $wrongContext) {
+        Assert-ColdEvidence ($mismatch.Evidence.Recorded.Outcome -ceq 'Finding' -and
+            $mismatch.Evaluation.Outcome -ceq 'Unknown' -and $mismatch.Evaluation.Coverage -ceq 'Limited' -and
+            $mismatch.Evaluation.Reason -ceq 'IndependentDecisionProvenanceUnavailable') (
+            'Open used document fields to fill mismatched independent decision approval.'
+        )
+    }
+    $unverifiedReader = Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash -HasApprovedView $false
+    $incompleteScope = Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash -HasTerminalCoverage $false
+    Assert-ColdEvidence ($unverifiedReader.Evaluation.Outcome -ceq 'Unknown' -and
+        $unverifiedReader.Evaluation.Reason -ceq 'IndependentDecisionProvenanceUnavailable' -and
+        $incompleteScope.Evaluation.Outcome -ceq 'Unknown' -and
+        $incompleteScope.Evaluation.Reason -ceq 'PageIncomplete') (
+        'Open interchanged or ignored the independently supplied reader view and terminal coverage approvals.'
+    )
+    $openUnavailable = Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash -ApprovedRuleVersion 'unavailable'
+    Assert-ColdEvidence ($openUnavailable.Evidence.Recorded.EvaluationId -ceq 'original-evaluation' -and
+        $openUnavailable.Evaluation.Execution -ceq 'UnsupportedImplementation' -and
+        $openUnavailable.Evaluation.Outcome -ceq 'Unknown' -and $null -eq $openUnavailable.Evaluation.EvaluationId) (
+        'Open ran an incompatible evaluator or lost the recorded decision.'
+    )
+    $definition.flagSet = $null
+    $openGapBytes = $encoding.GetBytes((ConvertTo-Json -InputObject $definition -Compress))
+    $openGap = Open-EvidenceFixture -Bytes $openGapBytes -ExpectedHash (Get-FixtureDigest $openGapBytes)
+    Assert-ColdEvidence ($openGap.Evaluation.Outcome -ceq 'Unknown' -and $openGap.Evaluation.Coverage -ceq 'Limited' -and
+        $openGap.Evaluation.Reason -ceq 'DecisiveAccountFactUnavailable') 'Open qualified unavailable decisive facts.'
+    $definition.flagSet = $true
+
+    Assert-EvidenceRefusal { Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $hash } '*approved bytes*'
+    Assert-EvidenceRefusal {
+        Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash -ExpectedVersion 'substituted-version'
+    } '*approved artifact version*'
+    Assert-EvidenceRefusal {
+        Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash -ExpectedPath 'fixture-resolution-canary:required-evidence'
+    } '*exact absolute local path*'
+    $definition.readerIdentity = $null
+    $malformedReader = $encoding.GetBytes((ConvertTo-Json -InputObject $definition -Compress))
+    Assert-EvidenceRefusal {
+        Open-EvidenceFixture -Bytes $malformedReader -ExpectedHash (Get-FixtureDigest $malformedReader)
+    } '*invalid or unsupported format*'
+    $definition.Remove('readerIdentity')
+
     $record = Read-EvidenceFixture -Bytes $bytes -ExpectedHash $hash -ExpectRead
     Assert-ColdEvidence ($record.GetType().FullName -ceq 'ADAnalyzer.Assessment.SavedAccountEvidence' -and
         $record.ArtifactId -ceq 'selected-opaque-artifact' -and $record.ArtifactVersion -ceq 'version-one' -and
@@ -196,19 +325,6 @@ try {
     )
     Assert-EvidenceRefusal { Read-EvidenceFixture -Bytes $bomBytes -ExpectedHash $hash } '*approved bytes*'
 
-    # This fixture profile is independently specified. No live Analyzer or directory factory is used.
-    $profileData = @{
-        ProfileId = 'fixture-profile-one'
-        CheckId = 'fixture-password-expiry'
-        DirectoryAuthority = 'fixture.example.invalid'
-        SourceId = 'fixture-source-one'
-        Server = 'dc.fixture.example.invalid'
-        NamingContext = 'DC=fixture,DC=example,DC=invalid'
-        ReaderViewId = 'fixture-reader-view'
-        ReaderIdentity = 'fixture-operator'
-        ScopeId = 'fixture-user-scope'
-        SearchBase = 'OU=Fixture,DC=fixture,DC=example,DC=invalid'
-    }
     $approval = [ADAnalyzer.Assessment.Profile]::new($profileData)
     [IO.File]::Delete($file)
     $evaluated = $record.Evaluate($approval, '1', $subject, $observed, $true, $true)
@@ -353,6 +469,7 @@ try {
         ).Count -eq 0) 'The packaged cold route attempted a guarded effect or loaded the native AD provider.'
     Write-Host 'PASS unpacked fixture-backed account evidence admission and explicit offline evaluation via Class'
     Write-Host 'PASS unpacked fixture-backed account evidence reporting without acquisition via Class'
+    Write-Host 'PASS unpacked fixture-backed account evidence Open and offline evaluation via Class'
 }
 finally {
     foreach ($guard in $guards) {

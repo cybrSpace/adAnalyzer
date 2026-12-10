@@ -331,6 +331,33 @@ $evaluation
 
 The cold evaluator supports version 1 of `ACCOUNT.PASSWORD_NEVER_EXPIRES`. Insufficient qualified facts produce `Unknown`. Reevaluation returns its own result and preserves the saved decision. The original observation time remains the evidence time. Authorization of the local bytes and qualification of their decision evidence are independent. The input contract is a pre-authorized local handle selected by the caller. The package does not open or resolve paths for this operation. This route is verified with synthetic fixture-backed inputs and does not create saved files.
 
+### Open and reevaluate an approved account observation
+
+When both approvals are already available, use the portable Class loader's `Open-ADAnalyzerAccountEvidence` to admit the exact bytes and explicitly reevaluate them in one call. Supply the approved assessment profile as a dictionary and take the other approval values from the independent decision context.
+
+```powershell
+. ./bin/ADAnalyzer.ps1
+
+$openArguments = @{
+    InputStream              = $approvedStream
+    SourcePath               = $approvedPath
+    Sha256                   = $approvedSha256
+    ArtifactId               = $approvedArtifactId
+    ArtifactVersion          = $approvedVersion
+    ApprovedProfile          = $approvedProfileData
+    ApprovedRuleVersion      = $approvedRuleVersion
+    ApprovedSubject          = $approvedSubjectGuid
+    ApprovedObservation      = $approvedObservation
+    ApprovedReaderView        = $approvedReaderView
+    ApprovedTerminalCoverage = $approvedTerminalCoverage
+}
+$opened = Open-ADAnalyzerAccountEvidence @openArguments
+$opened.Evidence.Recorded
+$opened.Evaluation
+```
+
+Open borrows the selected handle under the same bounded read contract. It preserves the original bytes and decision, leaves the handle open, and returns the separate offline evaluation. An invalid profile or rejected file selection fails admission. A mismatched or unqualified evaluation context yields `Unknown` under the existing evaluator. Older artifacts without `readerIdentity` remain usable offline. To display the selected evaluation, pass `$opened.Evidence` and `$opened.Evaluation` to the report owner.
+
 To display one selected cold result, use the report owner with the admitted record and either the recorded or explicitly reevaluated decision:
 
 ```powershell
