@@ -9,7 +9,7 @@ namespace ADAnalyzer.Assessment
     {
         public string ProfileId { get; private set; }
         public string CheckId { get; private set; }
-        public string RuleId { get { return "ACCOUNT.PASSWORD_NEVER_EXPIRES"; } }
+        public string RuleId { get { return AccountRule.RuleId; } }
         public string DirectoryAuthority { get; private set; }
         public string NamingContext { get; private set; }
         public string SourceId { get; private set; }
@@ -19,6 +19,8 @@ namespace ADAnalyzer.Assessment
         public string ScopeId { get; private set; }
         public string SearchBase { get; private set; }
         public bool AllowPasswordNeverExpires { get; private set; }
+
+        internal ScopedAccountRule AccountRule { get; private set; }
 
         public ScopedAssessmentProfile(IDictionary definition)
         {
@@ -45,9 +47,18 @@ namespace ADAnalyzer.Assessment
             ScopeId = TakeText(fields, "ScopeId");
             SearchBase = TakeText(fields, "SearchBase");
 
+            object ruleId;
+            AccountRule = fields.TryGetValue("RuleId", out ruleId)
+                ? ScopedAccountRule.Select(ruleId as string)
+                : ScopedAccountRule.PasswordNeverExpires;
+            fields.Remove("RuleId");
+
             object allowed;
             if (fields.TryGetValue("AllowPasswordNeverExpires", out allowed))
             {
+                if (!AccountRule.IsPasswordNeverExpires)
+                    throw new ArgumentException("AllowPasswordNeverExpires applies only to the Password never expires rule.",
+                        "AllowPasswordNeverExpires");
                 if (!(allowed is bool))
                     throw new ArgumentException("AllowPasswordNeverExpires must be Boolean.");
                 AllowPasswordNeverExpires = (bool)allowed;

@@ -272,7 +272,18 @@ $scan = $analyzer.Assessment.Scan($plan, $credential)
 $scan.Results
 ```
 
-Plan displays the Password never expires check and its exact request scope without directory I/O. Scan corroborates the selected server and naming context, then requests at most four users from one level of the OU. The shipped C# evaluator reads the enabled and expiration bits from the same account-control observation. A scoped nonfinding requires an explicit clear setting from sufficient evidence. Incomplete or denied evidence stays Unknown.
+Plan displays the selected check and its exact request scope without directory I/O. The default is Password never expires. Scan corroborates the selected server and naming context, then requests at most four users from one level of the OU. The shipped C# evaluator reads the enabled and selected setting bits from the same account-control observation. A scoped nonfinding requires an explicit clear setting from sufficient evidence. Incomplete or denied evidence stays Unknown.
+
+Set the optional `RuleId` profile field to select one read-only check. `CheckId` identifies the configured check instance independently of the selected rule.
+
+| Rule ID | Account flag |
+| --- | --- |
+| `A82.ACCOUNT.PASSWORD_NOT_REQUIRED` | Password not required |
+| `A82.ACCOUNT.REVERSIBLE_STORAGE_FLAG` | Reversible password storage account flag |
+| `A82.KERBEROS.DES_ONLY` | Kerberos DES-only restriction |
+| `A82.KERBEROS.PREAUTH_NOT_REQUIRED` | Kerberos preauthentication omitted |
+
+Rule IDs are case-sensitive. `ACCOUNT.PASSWORD_NEVER_EXPIRES` is also accepted explicitly. Omit `AllowPasswordNeverExpires` when selecting an A82 rule. The result's `PasswordNeverExpires` field is null for each A82 rule, and the selected rule is visible on the plan. Results describe the configured account flag. Effective policy, stored credential material, current authentication behavior, and broader directory visibility require separate evidence.
 
 The shipped Windows adapter returns Limited for native scans. It supplies bounded rows and raw observations, while verified reader visibility and terminal-page evidence still require separate qualification. The standalone object loader, both packaged loaders, and the evaluator are exercised with synthetic I/O. Launch a fresh process when switching package versions so the runtime compiles the shipped C# sources for that version.
 

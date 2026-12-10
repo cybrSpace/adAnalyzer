@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)]
     [string]$RepositoryRoot,
 
-    [ValidateSet('Packaged', 'Direct')]
+    [ValidateSet('Packaged', 'Direct', 'A82Packaged', 'A82Direct')]
     [string]$Case = 'Packaged',
 
     [ValidateSet('Class', 'Command')]
@@ -169,6 +169,10 @@ function Read-D38FixtureResponse([string]$Dispatched, $Request, [pscredential]$C
         )
     }
 
+    if ($Fixture.Response -ceq 'A82Fixture') {
+        return $Fixture.A82Page
+    }
+
     $rows = [ADAnalyzer.Assessment.ScopedUserRecord[]]@()
     if ($Fixture.Response -ceq 'Denied') {
         return [ADAnalyzer.Assessment.ScopedUserPage]::new(
@@ -317,6 +321,12 @@ function Invoke-D38Calibration {
         )
     }
     Reset-D38Observer
+}
+
+if ($Case -in 'A82Packaged', 'A82Direct') {
+    . (Join-Path $PSScriptRoot 'A82ScopedAccountFlagsFixture.ps1')
+    Invoke-A82ScopedAccountFlagsFixture $Case
+    return
 }
 
 $profile = New-D38Profile

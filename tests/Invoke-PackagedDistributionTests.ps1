@@ -142,6 +142,8 @@ try {
             $scopedCases = [ordered]@{
                 Packaged = 'PASS unpacked package D38 scoped Plan and Scan 5'
                 Direct = 'PASS unpacked package D38 direct C# evaluator 11'
+                A82Packaged = 'PASS unpacked package A82 selected Plan and Scan 14'
+                A82Direct = 'PASS unpacked package A82 direct C# evaluator 25'
             }
             foreach ($scopeCase in $scopedCases.Keys) {
                 $childArguments = @(
@@ -161,8 +163,9 @@ try {
                 $childExit = $LASTEXITCODE
                 $childOutput | Write-Host
                 $matched = @($childOutput | Where-Object { $_ -ceq $scopedCases[$scopeCase] })
+                $caseFamily = if ($scopeCase -clike 'A82*') { 'A82' } else { 'D38' }
                 if ($childExit -ne 0 -or $matched.Count -ne 1) {
-                    throw ('The unpacked D38 {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
+                    throw ('The unpacked {0} {1} test via {2} did not execute successfully.' -f $caseFamily, $scopeCase, $case)
                 }
                 if ($scopeCase -ceq 'Direct') {
                     $diagnostics = @($childOutput | Where-Object {
@@ -172,7 +175,7 @@ try {
                         throw ('The unpacked D38 provider diagnostic test via ' + $case + ' did not execute.')
                     }
                 }
-                Write-Host ('PASS unpacked D38 {0} via {1}' -f $scopeCase, $case)
+                Write-Host ('PASS unpacked {0} {1} via {2}' -f $caseFamily, $scopeCase, $case)
             }
 
             if ((Get-VerifiedPackageInventory -PackageRoot $package) -cne $inventory) {

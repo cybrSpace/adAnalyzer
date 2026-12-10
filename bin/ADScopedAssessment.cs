@@ -3,10 +3,62 @@ using System.Collections.Generic;
 
 namespace ADAnalyzer.Assessment
 {
+    internal sealed class ScopedAccountRule
+    {
+        internal static readonly ScopedAccountRule PasswordNeverExpires =
+            new ScopedAccountRule("ACCOUNT.PASSWORD_NEVER_EXPIRES", 0x00010000U,
+                "PasswordNeverExpiresSet", "PasswordNeverExpiresClear");
+
+        private static readonly ScopedAccountRule[] Supported = {
+            PasswordNeverExpires,
+            new ScopedAccountRule("A82.ACCOUNT.PASSWORD_NOT_REQUIRED", 0x00000020U,
+                "PasswordNotRequiredSet", "PasswordNotRequiredClear"),
+            new ScopedAccountRule("A82.ACCOUNT.REVERSIBLE_STORAGE_FLAG", 0x00000080U,
+                "ReversibleStorageAccountFlagSet", "ReversibleStorageAccountFlagClear"),
+            new ScopedAccountRule("A82.KERBEROS.DES_ONLY", 0x00200000U,
+                "DesOnlySet", "DesOnlyClear"),
+            new ScopedAccountRule("A82.KERBEROS.PREAUTH_NOT_REQUIRED", 0x00400000U,
+                "PreauthenticationNotRequiredSet", "PreauthenticationNotRequiredClear")
+        };
+
+        private readonly uint mask;
+
+        private ScopedAccountRule(string ruleId, uint mask, string setReason, string clearReason)
+        {
+            RuleId = ruleId;
+            this.mask = mask;
+            SetReason = setReason;
+            ClearReason = clearReason;
+        }
+
+        internal string RuleId { get; private set; }
+        internal string SetReason { get; private set; }
+        internal string ClearReason { get; private set; }
+
+        internal bool IsPasswordNeverExpires
+        {
+            get { return ReferenceEquals(this, PasswordNeverExpires); }
+        }
+
+        internal static ScopedAccountRule Select(string ruleId)
+        {
+            foreach (var rule in Supported)
+            {
+                if (StringComparer.Ordinal.Equals(ruleId, rule.RuleId))
+                    return rule;
+            }
+            throw new ArgumentException("The profile selects an unsupported account setting.", "RuleId");
+        }
+
+        internal bool IsSet(uint accountControl)
+        {
+            return (accountControl & mask) != 0;
+        }
+    }
+
     public sealed class AccountSettingEvaluator
     {
         private const uint AccountDisabled = 0x00000002;
-        private const uint PasswordDoesNotExpire = 0x00010000;
 
         public ScopedAccountResult Evaluate(ScopedAssessmentPlan plan, ScopedUserRecord row,
             bool readerViewVerified, bool terminalPage)
@@ -38,17 +90,20 @@ namespace ADAnalyzer.Assessment
 
             uint control = row.UserAccountControl.Value;
             bool enabled = (control & AccountDisabled) == 0;
-            bool neverExpires = (control & PasswordDoesNotExpire) != 0;
+            var rule = plan.Profile.AccountRule;
+            bool flagSet = rule.IsSet(control);
+            bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
             if (!readerViewVerified)
                 return new ScopedAccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires);
             if (!enabled)
                 return new ScopedAccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires);
-            if (neverExpires && !plan.Profile.AllowPasswordNeverExpires)
-                return new ScopedAccountResult("Finding", "PasswordNeverExpiresSet", guid, enabled, neverExpires);
+            bool allowedByProfile = rule.IsPasswordNeverExpires && plan.Profile.AllowPasswordNeverExpires;
+            if (flagSet && !allowedByProfile)
+                return new ScopedAccountResult("Finding", rule.SetReason, guid, enabled, neverExpires);
             if (!terminalPage)
                 return new ScopedAccountResult("Unknown", "PageIncomplete", guid, enabled, neverExpires);
             return new ScopedAccountResult("ScopedNonfinding",
-                neverExpires ? "AllowedByProfile" : "PasswordNeverExpiresClear", guid, enabled, neverExpires);
+                flagSet ? "AllowedByProfile" : rule.ClearReason, guid, enabled, neverExpires);
         }
 
         private static bool ContainsClass(ScopedUserRecord row, string name)
