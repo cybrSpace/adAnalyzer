@@ -441,6 +441,32 @@ else {
     }
     Assert-BaselineFixture ($service.GetType().Name -ceq 'ADAnalyzerBaselineImporter') 'Literal construction did not return the importer.'
     $script:Count++
+
+    foreach ($invalid in @(
+            @{
+                Category = ''
+                Target = 'fixture'
+                Parameter = 'RuleId'
+            }
+            @{
+                Category = 'BASELINE.REGISTRY'
+                Target = ''
+                Parameter = 'Target'
+            }
+        )) {
+        $failure = $null
+        try {
+            $null = $service.RuleId($invalid.Category, $invalid.Target)
+        }
+        catch {
+            $failure = $_.Exception.GetBaseException()
+        }
+        Assert-BaselineFixture (
+            $failure -is [ArgumentException] -and $failure.ParamName -ceq $invalid.Parameter -and
+            $failure.Message.StartsWith(($invalid.Parameter + ' is required.'), [StringComparison]::Ordinal)
+        ) ('Generated baseline identity validation changed for ' + $invalid.Parameter)
+        $script:Count++
+    }
 }
 
 $temporary = Join-Path ([IO.Path]::GetTempPath()) ('baseline-importer-fixture-' + [guid]::NewGuid().ToString('N'))
@@ -473,6 +499,14 @@ try {
         $expected.Registry[1].ExpectedType -ceq 'System.UInt32' -and
         $expected.Registry[0].Id -ne $expected.Registry[1].Id) 'Registry fixtures did not exercise typed distinct tuples and first-source deduplication.'
     $set = @($expected.Security | Where-Object Aggregate)[0]
+    # These IDs are derived independently from each rule's canonical identity.
+    $minimum = @($expected.Security | Where-Object Name -CEQ 'MinimumPasswordLength')
+    Assert-BaselineFixture (
+        $expected.Registry[0].Id -ceq 'BASELINE.REGISTRY.c974dda59a0c7737' -and
+        $expected.Registry[1].Id -ceq 'BASELINE.REGISTRY.c899e6205ac20e1f' -and
+        $minimum.Count -eq 1 -and $minimum[0].Id -ceq 'BASELINE.SECURITY.564003ba65b3f330' -and
+        $set.Id -ceq 'BASELINE.SECURITY.aad2a1c5a76d52e5'
+    ) 'The baseline fixtures did not produce the expected generated IDs.'
     Assert-BaselineFixture ($expected.Security.Count -eq 2 -and $set.Source -ceq $first -and
         ($set.Expected -join ',') -ceq 'a,z,z' -and
         $set.ExpectedType -ceq 'System.Object[]') 'Security fixture did not exercise ordered grouping with a duplicate member.'

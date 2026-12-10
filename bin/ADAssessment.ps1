@@ -759,8 +759,14 @@ class ADAnalyzerBaselineImporter {
     }
 
     hidden [string] RuleId([string]$Category, [string]$Target) {
-        $check = [ADAnalyzerCheckFactory]::new().Create($Category, 'Pass', $Target)
-        return $Category + '.' + $check.CheckId.Substring(0, 16)
+        $factory = [ADAnalyzerCheckFactory]::new()
+        if ([string]::IsNullOrEmpty($Category) -or [string]::IsNullOrEmpty($Target)) {
+            # Keep the check factory's validation and argument errors for direct calls.
+            $check = $factory.Create($Category, 'Pass', $Target)
+            return $Category + '.' + $check.CheckId.Substring(0, 16)
+        }
+        $id = $factory.CreateId($Category, $Target)
+        return $Category + '.' + $id.Substring(0, 16)
     }
 
     hidden [void] AddRegistryRule(
