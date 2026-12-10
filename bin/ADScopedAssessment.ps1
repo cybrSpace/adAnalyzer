@@ -118,7 +118,7 @@ function Read-ADAnalyzerScopedDirectoryUserPage {
         )
     }
     catch {
-        $reason = if ($_.CategoryInfo.Category -in 'PermissionDenied', 'SecurityError') {
+        $reason = if ($_.CategoryInfo.Category -eq 'PermissionDenied') {
             'DirectoryReadDenied'
         }
         else {

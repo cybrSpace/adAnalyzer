@@ -141,7 +141,7 @@ try {
 
             $scopedCases = [ordered]@{
                 Packaged = 'PASS unpacked package D38 scoped Plan and Scan 5'
-                Direct = 'PASS unpacked package D38 direct C# evaluator 7'
+                Direct = 'PASS unpacked package D38 direct C# evaluator 11'
             }
             foreach ($scopeCase in $scopedCases.Keys) {
                 $childArguments = @(
@@ -163,6 +163,14 @@ try {
                 $matched = @($childOutput | Where-Object { $_ -ceq $scopedCases[$scopeCase] })
                 if ($childExit -ne 0 -or $matched.Count -ne 1) {
                     throw ('The unpacked D38 {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
+                }
+                if ($scopeCase -ceq 'Direct') {
+                    $diagnostics = @($childOutput | Where-Object {
+                            $_ -ceq 'PASS unpacked package D38 provider diagnostic categories 2'
+                        })
+                    if ($diagnostics.Count -ne 1) {
+                        throw ('The unpacked D38 provider diagnostic test via ' + $case + ' did not execute.')
+                    }
                 }
                 Write-Host ('PASS unpacked D38 {0} via {1}' -f $scopeCase, $case)
             }

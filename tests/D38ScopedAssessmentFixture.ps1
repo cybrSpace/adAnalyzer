@@ -238,6 +238,18 @@ $reject = {
     $script:D38State.AmbientAttempts.Add([string]$MyInvocation.InvocationName)
     throw 'The scoped fixture attempted a provider operation outside the substituted leaf.'
 }
+$originalUserPage = $null
+if ($Case -ceq 'Direct') {
+    if ($null -ne $commandScope) {
+        $originalUserPage = & $commandScope {
+            (Get-Command -Name Read-ADAnalyzerScopedDirectoryUserPage -CommandType Function -ErrorAction Stop).ScriptBlock
+        }
+    }
+    else {
+        $originalUserPage = (Get-Command -Name Read-ADAnalyzerScopedDirectoryUserPage -CommandType Function -ErrorAction Stop).ScriptBlock
+    }
+}
+
 if ($null -ne $commandScope) {
     & $commandScope $installFixture $script:D38State $observer $reject $forbidden
 }
@@ -339,6 +351,51 @@ Assert-D38 ($null -eq $invalidPlan -and $null -ne $planFailure -and $script:D38S
     $script:D38State.AmbientAttempts.Count -eq 0) 'Missing subject scope must be refused before provider attempts.'
 
 if ($Case -ceq 'Direct') {
+    $probeCategories = {
+        param([scriptblock]$ReadUserPage, $Request, [pscredential]$Credential)
+
+        $originalSelector = (Get-Command -Name Get-ADAnalyzerScopedDirectoryCommand -CommandType Function -ErrorAction Stop).ScriptBlock
+        function script:Get-ADAnalyzerScopedDirectoryCommand([string]$Name) {
+            if ($Name -cne 'Get-ADUser') {
+                throw 'Unexpected provider command in the diagnostic fixture.'
+            }
+            Get-Command -Name Invoke-D38SyntheticUserFailure -CommandType Function -ErrorAction Stop
+        }
+        function script:Invoke-D38SyntheticUserFailure {
+            [CmdletBinding()]
+            param(
+                [string]$Server,
+                [pscredential]$Credential,
+                [string]$SearchBase,
+                [string]$SearchScope,
+                [string]$LDAPFilter,
+                [string[]]$Properties,
+                [int]$ResultPageSize,
+                [int]$ResultSetSize
+            )
+
+            $script:D38RawDiagnostic.Attempts++
+            Write-Error -Message 'The synthetic scoped user command could not return a page.' -Category $script:D38RawDiagnostic.Category
+        }
+
+        try {
+            foreach ($category in 'PermissionDenied', 'SecurityError') {
+                $script:D38RawDiagnostic = @{ Category = $category; Attempts = 0 }
+                $page = & $ReadUserPage -Request $Request -Credential $Credential
+                if ($script:D38RawDiagnostic.Attempts -ne 1 -or $null -eq $page -or
+                    $page.Available -or $page.Terminal -or $page.ReaderViewVerified -or
+                    $page.Denied -ne ($category -ceq 'PermissionDenied')) {
+                    throw "The raw provider leaf misclassified $category."
+                }
+            }
+        }
+        finally {
+            Set-Item -LiteralPath 'Function:script:Get-ADAnalyzerScopedDirectoryCommand' -Value $originalSelector
+            Remove-Item -LiteralPath 'Function:script:Invoke-D38SyntheticUserFailure'
+            Remove-Variable -Name D38RawDiagnostic -Scope Script -ErrorAction SilentlyContinue
+        }
+    }
+
     $evaluator = [ADAnalyzer.Assessment.AccountSettingEvaluator]::new()
     Assert-D38 ($evaluator.GetType().FullName -ceq 'ADAnalyzer.Assessment.AccountSettingEvaluator') (
         'The supported package did not load the named C# evaluator.'
@@ -351,13 +408,23 @@ if ($Case -ceq 'Direct') {
         @{ Control = 66050; Verified = $true; Terminal = $true; Outcome = 'NotApplicable' }
         @{ Control = 512; Verified = $false; Terminal = $true; Outcome = 'Unknown'; Reason = 'ReaderViewUnverified' }
         @{ Control = 512; Verified = $true; Terminal = $false; Outcome = 'Unknown'; Reason = 'PageIncomplete' }
+        @{ Classes = @($null, ''); Category = 'person'; Control = 512; Verified = $true; Terminal = $true; Outcome = 'Unknown'; Reason = 'SubjectKindUnverified' }
+        @{ Classes = @('top', 'person'); Category = 'person'; Control = 512; Verified = $true; Terminal = $true; Outcome = 'Unknown'; Reason = 'SubjectKindUnverified' }
+        @{ Classes = @('top', 'person', 'organizationalPerson', 'user', 'computer'); Category = 'computer'; Control = 66048; Verified = $true; Terminal = $true; Outcome = 'NotApplicable'; Reason = 'SubjectIsNotUser' }
+        @{ Classes = @('top', 'person', 'organizationalPerson', 'contact'); Category = 'person'; Control = 66048; Verified = $true; Terminal = $true; Outcome = 'NotApplicable'; Reason = 'SubjectIsNotUser' }
     )
     foreach ($rowCase in $cases) {
+        $classes = $script:D38State.ObjectClasses
+        $category = 'person'
+        if ($rowCase.ContainsKey('Classes')) {
+            $classes = $rowCase.Classes
+            $category = $rowCase.Category
+        }
         $row = [ADAnalyzer.Assessment.ScopedUserRecord]::new(
             $script:D38State.UserId,
             $script:D38State.UserDn,
-            $script:D38State.ObjectClasses,
-            'person',
+            $classes,
+            $category,
             $rowCase.Control
         )
         $result = $evaluator.Evaluate($plan, $row, $rowCase.Verified, $rowCase.Terminal)
@@ -376,7 +443,15 @@ if ($Case -ceq 'Direct') {
     Assert-D38 ($script:D38State.Trace.Count -eq 0 -and $script:D38State.AmbientAttempts.Count -eq 0) (
         'C# evaluation must use supplied observations only.'
     )
+    if ($null -ne $commandScope) {
+        & $commandScope $probeCategories $originalUserPage $plan.UserRequest $script:D38State.Credential
+    }
+    else {
+        & $probeCategories $originalUserPage $plan.UserRequest $script:D38State.Credential
+    }
+    Assert-D38 ($script:D38State.AmbientAttempts.Count -eq 0) 'The raw provider diagnostic probe attempted ambient access.'
     Write-Host ('PASS unpacked package D38 direct C# evaluator {0}' -f $cases.Count)
+    Write-Host 'PASS unpacked package D38 provider diagnostic categories 2'
     return
 }
 

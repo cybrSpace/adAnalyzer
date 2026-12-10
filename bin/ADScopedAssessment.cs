@@ -21,9 +21,14 @@ namespace ADAnalyzer.Assessment
                 return new ScopedAccountResult("Unknown", "SubjectOutOfScope", guid);
             if (row.ObjectClasses.Count == 0 || string.IsNullOrWhiteSpace(row.ObjectCategory))
                 return new ScopedAccountResult("Unknown", "SubjectKindUnverified", guid);
-            if (!ContainsClass(row, "user") || ContainsClass(row, "computer"))
+            bool isUser = ContainsClass(row, "user");
+            bool isPerson = ScopedDirectoryName.IsPersonCategory(row.ObjectCategory);
+            bool isComputer = ContainsClass(row, "computer");
+            bool isContact = ContainsClass(row, "contact");
+            // Computer records can include the inherited user class. A partial class list proves neither kind.
+            if ((isComputer && !isPerson && !isContact) || (isContact && !isUser && !isComputer))
                 return new ScopedAccountResult("NotApplicable", "SubjectIsNotUser", guid);
-            if (!ScopedDirectoryName.IsPersonCategory(row.ObjectCategory))
+            if (!isUser || !isPerson || isComputer || isContact)
                 return new ScopedAccountResult("Unknown", "SubjectKindUnverified", guid);
             if (!row.UserAccountControl.HasValue)
             {

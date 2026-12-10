@@ -274,7 +274,7 @@ $scan.Results
 
 Plan displays the Password never expires check and its exact request scope without directory I/O. Scan corroborates the selected server and naming context, then requests at most four users from one level of the OU. The shipped C# evaluator reads the enabled and expiration bits from the same account-control observation. A scoped nonfinding requires an explicit clear setting from sufficient evidence. Incomplete or denied evidence stays Unknown.
 
-The existing Windows provider supplies bounded rows but lacks a verified reader-visibility and terminal-page receipt. Its scan reports Limited when that proof is unavailable. The standalone object loader, both packaged loaders, and the evaluator are exercised with synthetic I/O. Launch a fresh process when switching package versions so the runtime compiles the shipped C# sources for that version.
+The shipped Windows adapter returns Limited for native scans. It supplies bounded rows and raw observations, while verified reader visibility and terminal-page evidence still require separate qualification. The standalone object loader, both packaged loaders, and the evaluator are exercised with synthetic I/O. Launch a fresh process when switching package versions so the runtime compiles the shipped C# sources for that version.
 
 ## Constructor API
 
