@@ -198,8 +198,15 @@ namespace ADAnalyzer.Assessment
         public Analyzer(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
             Func<DirectoryRequest, object, UserPage> readUsers)
+            : this(profile, readerIdentity, readIdentity, readUsers, () => DateTimeOffset.UtcNow)
         {
-            Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers);
+        }
+
+        public Analyzer(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime)
+        {
+            Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers, readTime);
         }
     }
 
@@ -208,12 +215,13 @@ namespace ADAnalyzer.Assessment
         private readonly Profile profile;
         private readonly Func<object, string> readerIdentity;
         private readonly DirectoryCollector collector;
+        private readonly Func<DateTimeOffset> readTime;
         private readonly object owner = new object();
         private readonly AccountSettingEvaluator evaluator = new AccountSettingEvaluator();
 
         internal Operations(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
-            Func<DirectoryRequest, object, UserPage> readUsers)
+            Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime)
         {
             if (profile == null)
                 throw new ArgumentNullException("profile");
@@ -222,6 +230,9 @@ namespace ADAnalyzer.Assessment
             this.profile = profile;
             this.readerIdentity = readerIdentity;
             collector = new DirectoryCollector(readIdentity, readUsers);
+            if (readTime == null)
+                throw new ArgumentNullException("readTime");
+            this.readTime = readTime;
         }
 
         public Plan Plan()
@@ -249,15 +260,26 @@ namespace ADAnalyzer.Assessment
             return new AccountRecheckPlan(new Plan(profile, owner, selection.SubjectGuid), selection);
         }
 
+        public AccountRecheckResult ScanRecheck(AccountRecheckPlan recheck, object credential, TimeSpan maximumEvidenceAge)
+        {
+            return ScanRecheck(recheck, credential, maximumEvidenceAge, readTime);
+        }
+
         public AccountRecheckResult ScanRecheck(AccountRecheckPlan recheck, object credential,
             DateTimeOffset comparisonTime, TimeSpan maximumEvidenceAge)
+        {
+            return ScanRecheck(recheck, credential, maximumEvidenceAge, () => comparisonTime);
+        }
+
+        private AccountRecheckResult ScanRecheck(AccountRecheckPlan recheck, object credential,
+            TimeSpan maximumEvidenceAge, Func<DateTimeOffset> clock)
         {
             if (recheck == null || !ReferenceEquals(recheck.CollectionPlan.Owner, owner))
                 throw new ArgumentException("Scan requires a recheck plan issued by this assessment.", "recheck");
             if (maximumEvidenceAge <= TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException("maximumEvidenceAge");
-            if (comparisonTime <= recheck.Selection.OriginalWindow.Latest ||
-                comparisonTime > recheck.Selection.ValidThrough)
+            var startedAt = clock();
+            if (startedAt <= recheck.Selection.OriginalWindow.Latest || startedAt > recheck.Selection.ValidThrough)
                 throw new ArgumentException("The approved original selection is unavailable at the comparison time.",
                     "comparisonTime");
 
@@ -265,9 +287,10 @@ namespace ADAnalyzer.Assessment
             // A decisive receipt belongs to this execution's request, even when reusing a recheck plan.
             var plan = new Plan(profile, owner, recheck.Selection.SubjectGuid);
             var evidence = collector.Collect(plan, credential);
+            var completedAt = clock();
             var scan = Evaluate(plan, evidence);
             return AccountRecheckResult.FromObservation(recheck, plan.UserRequest, evidence.Page, scan,
-                comparisonTime, maximumEvidenceAge);
+                startedAt, completedAt, maximumEvidenceAge);
         }
 
         private void ValidateCredential(object credential)

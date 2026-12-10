@@ -115,6 +115,7 @@ namespace ADAnalyzer.Assessment
         private readonly byte[] original;
         private readonly string recordedFindingId;
         private readonly string collectionObservationId;
+        private readonly string originalReaderIdentity;
         private readonly string server;
         private readonly string namingContext;
         private readonly string searchBase;
@@ -139,6 +140,7 @@ namespace ADAnalyzer.Assessment
             DirectoryAuthority = fields.ReadText("directoryAuthority");
             SourceId = fields.ReadText("sourceId");
             ReaderViewId = fields.ReadText("readerViewId");
+            originalReaderIdentity = fields.ReadOptionalText("readerIdentity", allowNull: false);
             ScopeId = fields.ReadText("scopeId");
             server = fields.ReadText("server");
             namingContext = fields.ReadText("namingContext");
@@ -264,6 +266,7 @@ namespace ADAnalyzer.Assessment
                 RuleId != PasswordExpiryRule || RuleVersion != PasswordExpiryRuleVersion ||
                 selection.RuleVersion != RuleVersion || !selection.OriginalWindow.Contains(ObservedAt) ||
                 !MatchesApproval(profile, selection.SubjectGuid, selection.ObservedAt) ||
+                !StringComparer.OrdinalIgnoreCase.Equals(originalReaderIdentity, profile.ReaderIdentity) ||
                 eligible != true || enabled != true || flagSet != true || !readerViewVerified || !terminalCoverageVerified)
                 return false;
 
@@ -465,10 +468,10 @@ namespace ADAnalyzer.Assessment
             return value;
         }
 
-        internal string ReadOptionalText(string key)
+        internal string ReadOptionalText(string key, bool allowNull = true)
         {
             var value = Take(key);
-            if (value.Key == null || value.Key == "null")
+            if (value.Key == null || (allowNull && value.Key == "null"))
                 return null;
             if (value.Key != "string" || !IsText(value.Value))
                 throw InvalidRecord();

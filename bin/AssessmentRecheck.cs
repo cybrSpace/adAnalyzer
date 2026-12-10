@@ -119,9 +119,15 @@ namespace ADAnalyzer.Assessment
         public ObservationWindow FreshWindow { get; private set; }
 
         internal static AccountRecheckResult FromObservation(AccountRecheckPlan approved, DirectoryRequest actualRequest,
-            UserPage page, ScanResult scan, DateTimeOffset comparisonTime, TimeSpan maximumEvidenceAge)
+            UserPage page, ScanResult scan, DateTimeOffset startedAt, DateTimeOffset completedAt,
+            TimeSpan maximumEvidenceAge)
         {
             var account = scan.Results[0];
+            if (completedAt < startedAt)
+                return new AccountRecheckResult(approved, account, "Incomplete", "RecheckClockMovedBackward", scan.ObservedAt);
+            if (completedAt > approved.Selection.ValidThrough)
+                return new AccountRecheckResult(approved, account, "Incomplete", "RecheckApprovalExpiredDuringCollection",
+                    scan.ObservedAt);
             if (scan.Status != "Complete" && account.Outcome != "Unknown")
                 return new AccountRecheckResult(approved, account, "Incomplete", "FreshCoverageUnverified", scan.ObservedAt);
             if (scan.Status != "Complete" || account.Enabled != true || !account.PasswordNeverExpires.HasValue)
@@ -134,8 +140,8 @@ namespace ADAnalyzer.Assessment
                 return new AccountRecheckResult(approved, account, "Incomplete", "FreshObservationUnverified", scan.ObservedAt);
 
             var window = observation.Window;
-            if (window.Earliest <= approved.Selection.OriginalWindow.Latest || window.Latest > comparisonTime ||
-                comparisonTime - window.Earliest > maximumEvidenceAge)
+            if (window.Earliest <= approved.Selection.OriginalWindow.Latest || window.Latest > completedAt ||
+                completedAt - window.Earliest > maximumEvidenceAge)
                 return new AccountRecheckResult(approved, account, "Incomplete", "FreshObservationNotComparable",
                     scan.ObservedAt, observation);
 

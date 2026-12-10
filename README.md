@@ -345,7 +345,7 @@ The candidate observation must be newer. For comparable, qualified password-expi
 
 ### Explicit fresh recheck of one approved finding
 
-Use the same scoped analyzer and the admitted record for a selected Password never expires finding. Recheck-capable originals carry a recorded finding ID in `recordedFindingId` and a stable observation identity in `collectionObservationId`. Select the exact artifact version, digest, evaluation, finding, observation identity, configured rule version, subject and bounds from independently approved evidence.
+Use the same scoped analyzer and the admitted record for a selected Password never expires finding. Recheck-capable originals carry the original reader account in `readerIdentity`, a recorded finding ID in `recordedFindingId`, and a stable observation identity in `collectionObservationId`. The original reader account must match the configured reader and the supplied credential. Older records that omit `readerIdentity` remain usable for supported offline operations. Select the exact artifact version, digest, evaluation, finding, observation identity, configured rule version, subject and bounds from independently approved evidence.
 
 ```powershell
 $window = [ADAnalyzer.Assessment.ObservationWindow]::new($earliestOriginal, $latestOriginal)
@@ -356,11 +356,13 @@ $selection = [ADAnalyzer.Assessment.AccountRecheckSelection]::new(
 )
 $recheck = $analyzer.Assessment.PlanRecheck($record, $selection)
 $recheck.UserRequest
-$result = $analyzer.Assessment.ScanRecheck($recheck, $credential, $approvedComparisonTime, $maximumEvidenceAge)
+$result = $analyzer.Assessment.ScanRecheck($recheck, $credential, $maximumEvidenceAge)
 $result
 ```
 
 Planning uses the retained original and performs no directory acquisition. An explicit scan performs at most one identity read and one bounded read for the same GUID, source, reader and scope. The linked outcome is `Persists` for a qualified later explicit set, `VerifiedAbsentWithinCheckedScope` for a qualified later explicit clear, or `Incomplete` when the evidence cannot establish either. The result retains the selected original identity and the observed account result. Only previously approved, bounded, comparable evidence can establish clearance. The package verifies qualified observations with synthetic provider replies. The native adapter continues to return limited evidence. The original artifact and its recorded decision remain available unchanged.
+
+The three-argument recheck checks the original approval before collection and evaluates freshness using the time collection finishes. It returns `Incomplete` if approval expires during collection or if the clock moves backward. Use the four-argument overload with an explicit `comparisonTime` only when you intend to compare against that fixed cutoff.
 
 ## Constructor API
 

@@ -37,6 +37,7 @@ function Invoke-FreshAccountRecheckFixture {
         server = 'dc1.fixture.invalid'
         namingContext = 'DC=fixture,DC=invalid'
         readerViewId = 'reader-fixture-a'
+        readerIdentity = 'READER-FIXTURE-A@fixture.invalid'
         scopeId = 'scope-fixture-users'
         searchBase = 'OU=Fixture Users,DC=fixture,DC=invalid'
         allowPasswordNeverExpires = $false
@@ -113,6 +114,47 @@ function Invoke-FreshAccountRecheckFixture {
             )
         }
 
+        $otherReaderProfile = $configuration.Clone()
+        $otherReaderProfile.ReaderIdentity = 'other-reader@fixture.invalid'
+        $otherReader = (New-ADAnalyzer -DirectoryProfile $otherReaderProfile).Assessment
+        $caught = $null
+        try { $null = $otherReader.PlanRecheck($original, $selection) } catch { $caught = $_.Exception.GetBaseException() }
+        Assert-AccountFixture (
+            $caught -is [ArgumentException] -and $caught.ParamName -ceq 'selection' -and $Fixture.Trace.Count -eq 0
+        ) 'An analyzer with a different principal and the same reader view accepted the original finding.'
+
+        $admitVariant = {
+            [IO.File]::WriteAllText($path, (ConvertTo-Json -InputObject $fields -Compress), [Text.UTF8Encoding]::new($false))
+            $variantDigest = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $handle = [IO.File]::OpenRead($path)
+            try {
+                [ADAnalyzer.Assessment.Documents]::Read($handle, $path, $variantDigest, 'package-original', 'v1')
+            }
+            finally {
+                $handle.Dispose()
+            }
+        }
+        $fields.readerIdentity = $null
+        $caught = $null
+        try { $null = & $admitVariant } catch { $caught = $_.Exception.GetBaseException() }
+        Assert-AccountFixture ($caught -is [IO.InvalidDataException] -and $Fixture.Trace.Count -eq 0) (
+            'An explicitly null original reader was admitted.'
+        )
+        $fields.Remove('readerIdentity')
+        $legacy = & $admitVariant
+        $legacySelection = [ADAnalyzer.Assessment.AccountRecheckSelection]::new(
+            'package-original', 'v1', $legacy.Sha256, 'evaluation-original', 'finding-original',
+            'run-original/collection-original/v1', '1', $subject, $when, $window, $validThrough
+        )
+        $caught = $null
+        try { $null = $operations.PlanRecheck($legacy, $legacySelection) } catch { $caught = $_.Exception.GetBaseException() }
+        Assert-AccountFixture (
+            $legacy.Recorded.Outcome -ceq 'Finding' -and
+            $legacy.Evaluate($ordinaryPlan.Profile, '1', $subject, $when, $true, $true).Outcome -ceq 'Finding' -and
+            $caught -is [ArgumentException] -and $caught.ParamName -ceq 'selection' -and
+            $Fixture.Trace.Count -eq 0 -and $Fixture.AmbientAttempts.Count -eq 0
+        ) 'A legacy record changed offline behavior or qualified a fresh recheck without its original principal.'
+
         $plan = $operations.PlanRecheck($original, $selection)
         $filter = '(&(objectClass=user)(objectCategory=person)(objectGUID=\11\11\11\11\11\11\11\41\81\11\11\11\11\11\11\11))'
         Assert-AccountFixture (
@@ -166,10 +208,12 @@ function Invoke-FreshAccountRecheckFixture {
                 'Earlier' { [datetimeoffset]'2030-01-02T09:55:00Z' }
                 'Overlap' { [datetimeoffset]'2030-01-02T10:00:08Z' }
                 'Future' { [datetimeoffset]'2030-01-02T10:09:00Z' }
+                'CurrentClock' { [datetimeoffset]::UtcNow }
                 default { [datetimeoffset]'2030-01-02T10:05:00Z' }
             }
-            $when = $earliest.AddSeconds(4)
-            $window = [ADAnalyzer.Assessment.ObservationWindow]::new($earliest, $earliest.AddSeconds(8))
+            $halfWindow = if ($kind -ceq 'CurrentClock') { 0 } else { 4 }
+            $when = $earliest.AddSeconds($halfWindow)
+            $window = [ADAnalyzer.Assessment.ObservationWindow]::new($earliest, $earliest.AddSeconds(2 * $halfWindow))
             $binding = if ($kind -ceq 'BorrowedReceipt') { $State.PriorRequest } else { $Request }
             $readerView = if ($kind -ceq 'OtherView') { 'another-view' } else { 'reader-fixture-a' }
             $observationId = if ($kind -ceq 'RepeatedObservation') {
@@ -234,6 +278,28 @@ function Invoke-FreshAccountRecheckFixture {
             }
         }
 
+        $currentOriginalTime = ([datetimeoffset]::UtcNow).AddMinutes(-5)
+        $fields.readerIdentity = $configuration.ReaderIdentity
+        $fields.observedAt = $currentOriginalTime.ToString('o')
+        $currentOriginal = & $admitVariant
+        $currentOriginalWindow = [ADAnalyzer.Assessment.ObservationWindow]::new($currentOriginalTime, $currentOriginalTime)
+        $currentSelection = [ADAnalyzer.Assessment.AccountRecheckSelection]::new(
+            'package-original', 'v1', $currentOriginal.Sha256, 'evaluation-original', 'finding-original',
+            'run-original/collection-original/v1', '1', $subject, $currentOriginalTime,
+            $currentOriginalWindow, $currentOriginalTime.AddMinutes(15)
+        )
+        Reset-AssessmentFixtureObserver
+        $currentPlan = $operations.PlanRecheck($currentOriginal, $currentSelection)
+        Assert-AccountFixture ($Fixture.Trace.Count -eq 0) 'The current-time plan acquired provider evidence.'
+        $Fixture.Response = 'RecheckObservation'
+        $Fixture.RecheckCase = 'CurrentClock'
+        $current = $operations.ScanRecheck($currentPlan, $Fixture.Credential, $maximumAge)
+        Assert-AccountFixture (
+            $current.Outcome -ceq 'VerifiedAbsentWithinCheckedScope' -and
+            $current.FreshObservationId -ceq 'fresh-CurrentClock' -and
+            $Fixture.Trace.Count -eq 2 -and $Fixture.AmbientAttempts.Count -eq 0
+        ) 'The packaged current-time recheck did not qualify the synthetic observation made during collection.'
+
         $directProfile = [ADAnalyzer.Assessment.Profile]::new($configuration)
         $directReader = [Func[object, string]] { param([pscredential]$Credential) $Credential.UserName }
         $directIdentity = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryIdentity]] {
@@ -261,6 +327,82 @@ function Invoke-FreshAccountRecheckFixture {
             $directResult.Outcome -ceq 'VerifiedAbsentWithinCheckedScope' -and
             $Fixture.Trace.Count -eq 2 -and $Fixture.AmbientAttempts.Count -eq 0
         ) 'The independent direct C# entry failed to compose the exact-original recheck.'
+
+        $clockTimes = [Collections.Generic.Queue[datetimeoffset]]::new()
+        $clockCallTrace = [Collections.Generic.List[int]]::new()
+        $clock = [Func[datetimeoffset]]({
+            $clockCallTrace.Add($Fixture.Trace.Count)
+            $clockTimes.Dequeue()
+        }.GetNewClosure())
+        $timed = [ADAnalyzer.Assessment.Analyzer]::new(
+            $directProfile, $directReader, $directIdentity, $directUsers, $clock
+        ).Assessment
+        $timedPlan = $timed.PlanRecheck($original, $selection)
+        Assert-AccountFixture ($clockCallTrace.Count -eq 0) 'Constructing or planning a timed recheck read its clock.'
+
+        $start = [datetimeoffset]'2030-01-02T10:04:59Z'
+        $complete = [datetimeoffset]'2030-01-02T10:05:09Z'
+        $timings = @(
+            @{
+                Case = 'During collection'
+                Start = $start
+                Complete = $complete
+                Age = 9
+                Result = 'VerifiedAbsentWithinCheckedScope|PasswordNeverExpiresClear'
+            }
+            @{
+                Case = 'Beyond completion'
+                Start = $start
+                Complete = $complete.AddSeconds(-2)
+                Age = 9
+                Result = 'Incomplete|FreshObservationNotComparable'
+            }
+            @{
+                Case = 'Too old at completion'
+                Start = $start
+                Complete = $complete
+                Age = 8
+                Result = 'Incomplete|FreshObservationNotComparable'
+            }
+            @{
+                Case = 'Clock reversal'
+                Start = $complete.AddSeconds(1)
+                Complete = $complete
+                Age = 9
+                Result = 'Incomplete|RecheckClockMovedBackward'
+            }
+            @{
+                Case = 'Expiry during collection'
+                Start = $start
+                Complete = $validThrough.AddTicks(1)
+                Age = 1200
+                Result = 'Incomplete|RecheckApprovalExpiredDuringCollection'
+            }
+        )
+        foreach ($timing in $timings) {
+            Reset-AssessmentFixtureObserver
+            $clockCallTrace.Clear()
+            $clockTimes.Enqueue($timing.Start)
+            $clockTimes.Enqueue($timing.Complete)
+            $result = $timed.ScanRecheck($timedPlan, $Fixture.Credential, [timespan]::FromSeconds($timing.Age))
+            Assert-AccountFixture (
+                ($clockCallTrace -join '|') -ceq '0|2' -and $clockTimes.Count -eq 0 -and
+                $Fixture.ResponseCount -eq 2 -and $Fixture.AmbientAttempts.Count -eq 0 -and
+                ($result.Outcome + '|' + $result.Reason) -ceq $timing.Result -and
+                $result.ObservedAt -eq [datetimeoffset]'2030-01-02T10:05:04Z'
+            ) "The timed recheck returned an unexpected result or sampled the clock out of order for $($timing.Case)."
+        }
+        Reset-AssessmentFixtureObserver
+        $clockCallTrace.Clear()
+        $clockTimes.Enqueue($validThrough.AddTicks(1))
+        $caught = $null
+        try { $null = $timed.ScanRecheck($timedPlan, $Fixture.Credential, $maximumAge) }
+        catch { $caught = $_.Exception.GetBaseException() }
+        Assert-AccountFixture (
+            $caught -is [ArgumentException] -and $caught.ParamName -ceq 'comparisonTime' -and
+            ($clockCallTrace -join '|') -ceq '0' -and $clockTimes.Count -eq 0 -and $Fixture.Trace.Count -eq 0
+        ) 'An expired original approval reached the provider or read the clock after refusal.'
+        Write-Host 'PASS original reader binding and post-collection recheck freshness'
 
         $restoreLeaves = {
             param([scriptblock]$Identity, [scriptblock]$Users)
