@@ -430,10 +430,10 @@ function New-AdmxTemplates([string]$Directory) {
     $null = [IO.Directory]::CreateDirectory($ambiguous)
     $null = [IO.Directory]::CreateDirectory((Join-Path $damaged 'en-US'))
     $admx = @'
-<policyDefinitions xmlns="urn:fixture:admx" revision="1.0" schemaVersion="1.0">
+<policyDefinitions xmlns="urn:fixture:admx" xmlns:f="urn:fixture:attributes" revision="1.0" schemaVersion="1.0">
   <policyNamespaces><target prefix="f" namespace="Fixture.Resolver" /></policyNamespaces>
   <policies>
-    <policy name="First" class="Machine" displayName="$(string.First)" key="Software\Fixture\Resolver" valueName="Flag">
+    <policy f:NAME="First" name="Ignored" class="Machine" displayName="$(string.First)" key="Software\Fixture\Resolver" valueName="Flag">
       <enabledValue><delete /></enabledValue>
       <disabledValue><decimal value="17" /></disabledValue>
     </policy>
@@ -446,7 +446,7 @@ function New-AdmxTemplates([string]$Directory) {
           <item displayName="$(string.Option)"><value><decimal value="2" /></value></item>
         </enum>
         <list id="List" valuePrefix="Entry" />
-        <text id="Text" valueName="Unsupported" />
+        <text id="Text" key="" valueName="Unsupported" />
       </elements>
     </policy>
   </policies>
@@ -585,6 +585,8 @@ function Invoke-AdmxRecords([string]$Name, [string]$Route, $Resolver) {
                     SecretPresent = $true
                 }
             )
+            # The enum inherits its missing key. The text element keeps its explicit empty key.
+            $rows[4].Key = ''
             $statuses = 'Resolved,LanguageResourceMissing,Resolved,Resolved,UnsupportedDefinition,NoMatch,PresenceOnly'
         }
         'MissingLanguage' {
@@ -633,9 +635,11 @@ function Invoke-AdmxRecords([string]$Name, [string]$Route, $Resolver) {
     if ($Name -eq 'Valid') {
         Assert-Admx (($result[0..5].State -join ',') -ceq 'Disabled,Enabled,Configured,Configured,Unknown,Unknown' -and
             ($result[0..2].DisplayName -join ',') -ceq 'First localized,Middle,Last localized' -and
+            $result[0].PolicyId -ceq 'First' -and
+            $result[4].Key -ceq '' -and $result[4].ElementId -ceq 'Text' -and
             $result[2].Options[0].Label -ceq 'Option localized' -and
             $result[6].SecretPresent -eq $true -and
-            $null -eq $result[6].PSObject.Properties['Value']) 'Resolver lost a policy state, resource, or presence-only projection.'
+            $null -eq $result[6].PSObject.Properties['Value']) 'Resolver lost attribute precedence, key handling, a policy state, resource, or presence-only projection.'
     }
     if ($Name -eq 'DamagedSiblings') {
         $files = @($result[0].TemplateErrors | Sort-Object)
