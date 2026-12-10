@@ -92,6 +92,7 @@ $collectLinkedAssessment = {
                 }
                 switch -CaseSensitive ($state.QuotaCase) {
                     'Nonzero' { $rootReply['ms-DS-MachineAccountQuota'] = [int]10 }
+                    'AtAllowance' { $rootReply['ms-DS-MachineAccountQuota'] = [uint32]10 }
                     'MissingValue' { $rootReply.Remove('ms-DS-MachineAccountQuota') }
                     'WrongRoot' { $rootReply.DistinguishedName = 'DC=other,DC=fixture,DC=invalid' }
                     'MissingRoot' { $rootReply.Remove('DistinguishedName') }
@@ -350,10 +351,10 @@ Invoke-PackageLinkedDirectoryQuery 'LINKED_FIXTURE_QUERY' $PSBoundParameters
 
     # Keep the quota probes independent of the saved linked assessment reports.
     $state.Scenario = 'After'
-    $options.Profile.Policy.MachineAccountQuota = 0
     $quotaCases = [ordered]@{
         Zero = @{ Status = 'Pass'; Observed = [int]0 }
         Nonzero = @{ Status = 'Fail'; Observed = [int]10 }
+        AtAllowance = @{ Status = 'Pass'; Observed = [uint32]10; Maximum = [long]10 }
         MissingValue = @{ Status = 'Unknown'; Observed = $null }
         WrongRoot = @{ Status = 'Unknown'; Observed = $null }
         MissingRoot = @{ Status = 'Unknown'; Observed = $null }
@@ -363,6 +364,9 @@ Invoke-PackageLinkedDirectoryQuery 'LINKED_FIXTURE_QUERY' $PSBoundParameters
     }
     $failures = [Collections.Generic.List[string]]::new()
     foreach ($quotaCase in $quotaCases.Keys) {
+        $expected = $quotaCases[$quotaCase]
+        $maximum = if ($expected.ContainsKey('Maximum')) { $expected.Maximum } else { 0 }
+        $options.Profile.Policy.MachineAccountQuota = $maximum
         $state.QuotaCase = $quotaCase
         $state.Calls.Clear()
         $state.Imports = 0
@@ -384,11 +388,10 @@ Invoke-PackageLinkedDirectoryQuery 'LINKED_FIXTURE_QUERY' $PSBoundParameters
             $script:PackageEffectAttempts.Count -ne 0) {
             throw ('Unexpected provider attempts in the quota case ' + $quotaCase)
         }
-        $expected = $quotaCases[$quotaCase]
         $directory = $assessments[0].Data.Directory
         $checks = @($assessments[0].Checks | Where-Object RuleId -CEQ 'DOMAIN.MACHINE_ACCOUNT_QUOTA')
         if ($checks.Count -ne 1 -or $checks[0].Target -cne $state.DomainDn -or
-            $checks[0].Applicability -cne 'Configured' -or $checks[0].Expected -ne 0 -or
+            $checks[0].Applicability -cne 'Configured' -or $checks[0].Expected -ne $maximum -or
             $checks[0].Message -cne 'Configured quota; join rights may also be delegated through directory ACLs.') {
             throw ('The configured quota decision lost its existing root, expectation or rights boundary: ' + $quotaCase)
         }
@@ -397,8 +400,8 @@ Invoke-PackageLinkedDirectoryQuery 'LINKED_FIXTURE_QUERY' $PSBoundParameters
             $null -eq $quota.Observed -and $null -eq $directory.Domain.MachineAccountQuota
         }
         else {
-            $quota.Observed -is [int] -and $quota.Observed -eq $expected.Observed -and
-            $directory.Domain.MachineAccountQuota -is [int] -and
+            $quota.Observed -eq $expected.Observed -and $quota.Observed.GetType() -eq $expected.Observed.GetType() -and
+            $directory.Domain.MachineAccountQuota.GetType() -eq $expected.Observed.GetType() -and
             $directory.Domain.MachineAccountQuota -eq $expected.Observed
         }
         if ($quota.Status -cne $expected.Status -or -not $observedMatches) {

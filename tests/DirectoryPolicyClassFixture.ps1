@@ -436,6 +436,78 @@ switch ($Case) {
         Assert-Policy (
             $null -eq $domainSettings::BindMachineAccountQuota($root, 'DC=other,DC=fixture,DC=invalid', [int]0)
         ) 'Quota from another root gained an observation.'
+        $quotaContext = New-PolicyContext
+        $quotaContext.Profile.Policy = [pscustomobject]@{}
+        $quotaContext.Data.Domain | Add-Member ScriptProperty MachineAccountQuota {
+            $script:QuotaFieldReads.Add('Observed')
+            $script:ObservedQuota
+        } -Force
+        $quotaContext.Profile.Policy | Add-Member ScriptProperty MachineAccountQuota {
+            $script:QuotaFieldReads.Add('Expected')
+            $script:ExpectedQuota
+        }
+        $evaluator = [ADAnalyzerDirectoryPolicyEvaluator]::new()
+        foreach ($quotaCase in @(
+                @{ Observed = [uint32]10; Expected = [decimal]10.49; Status = 'Pass' },
+                @{ Observed = '11'; Expected = [decimal]10.49; Status = 'Fail' },
+                @{ Observed = $null; Expected = [pscustomobject]@{ Missing = $true }; Status = 'Unknown' }
+            )) {
+            $script:ObservedQuota = $quotaCase.Observed
+            $script:ExpectedQuota = $quotaCase.Expected
+            foreach ($route in @('Direct', 'Command')) {
+                $script:QuotaFieldReads = [Collections.Generic.List[string]]::new()
+                $quotaChecks = if ($route -eq 'Direct') {
+                    $evaluator.Evaluate($quotaContext.Data, $quotaContext.Profile)
+                }
+                else {
+                    Test-ADAnalyzerDirectoryPolicy -Data $quotaContext.Data -Profile $quotaContext.Profile
+                }
+                $finding = @($quotaChecks | Where-Object RuleId -eq DOMAIN.MACHINE_ACCOUNT_QUOTA)
+                Assert-Policy ($finding.Count -eq 1) "Expected one quota check via $route."
+                $observedMatches = $finding[0].Observed -ceq $quotaCase.Observed -and
+                    ($null -eq $quotaCase.Observed -or $finding[0].Observed.GetType() -eq $quotaCase.Observed.GetType())
+                $expectedMatches = if ($quotaCase.Expected -is [decimal]) {
+                    $finding[0].Expected -is [decimal] -and $finding[0].Expected -eq $quotaCase.Expected
+                }
+                else {
+                    [object]::ReferenceEquals($finding[0].Expected, $quotaCase.Expected)
+                }
+                Assert-Policy (
+                    ($script:QuotaFieldReads -join '|') -ceq 'Observed|Expected' -and
+                    $finding[0].Status -ceq $quotaCase.Status -and $observedMatches -and $expectedMatches -and
+                    $finding[0].Target -ceq 'DC=example,DC=invalid' -and
+                    $finding[0].Applicability -ceq 'Configured' -and
+                    $finding[0].Evidence -is [object[]] -and $finding[0].Evidence.Count -eq 0
+                ) "Quota evaluation changed native conversion, getter order, raw values or check shape via $route."
+            }
+        }
+        $script:ObservedQuota = 'fixture-invalid-observed'
+        $script:ExpectedQuota = 'fixture-invalid-expected'
+        foreach ($route in @('Direct', 'Command')) {
+            $script:QuotaFieldReads.Clear()
+            $beforeFailure = [Collections.Generic.List[object]]::new()
+            $failure = $null
+            try {
+                if ($route -eq 'Direct') {
+                    $evaluator.Evaluate($quotaContext.Data, $quotaContext.Profile) |
+                        ForEach-Object { $beforeFailure.Add($_) }
+                }
+                else {
+                    Test-ADAnalyzerDirectoryPolicy -Data $quotaContext.Data -Profile $quotaContext.Profile -ErrorAction Stop |
+                        ForEach-Object { $beforeFailure.Add($_) }
+                }
+            }
+            catch {
+                $failure = $_
+            }
+            $prefixCount = if ($route -eq 'Direct') { 0 } else { 11 }
+            Assert-Policy (
+                ($script:QuotaFieldReads -join '|') -ceq 'Observed|Expected' -and
+                $null -ne $failure -and $failure.Exception.Message.Contains('fixture-invalid-observed') -and
+                -not $failure.Exception.Message.Contains('fixture-invalid-expected') -and
+                $beforeFailure.Count -eq $prefixCount
+            ) "Quota conversion failure changed its precedence or streamed prefix via $route."
+        }
         $flag = @($checks | Where-Object {
                 $_.RuleId -eq 'ACCOUNT.PASSWORD_NOT_REQUIRED' -and $_.Target -eq 'CN=User'
             })[0]

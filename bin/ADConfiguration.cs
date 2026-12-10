@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 
 namespace ADAnalyzer
 {
@@ -67,6 +68,28 @@ namespace ADAnalyzer.Directory
             }
 
             return null;
+        }
+
+        public static Hashtable EvaluateMachineAccountQuota(string target, long? quota, long maximum)
+        {
+            string status = "Unknown";
+            if (quota.HasValue)
+            {
+                status = quota.Value > maximum ? "Fail" : "Pass";
+            }
+
+            return new Hashtable(StringComparer.OrdinalIgnoreCase)
+            {
+                { "RuleId", "DOMAIN.MACHINE_ACCOUNT_QUOTA" },
+                { "Status", status },
+                { "Severity", "High" },
+                { "Category", "Domain" },
+                { "Target", target },
+                { "Evidence", new object[0] },
+                { "Message", "Configured quota; join rights may also be delegated through directory ACLs." },
+                { "Object", null },
+                { "Applicability", "Configured" }
+            };
         }
     }
 }

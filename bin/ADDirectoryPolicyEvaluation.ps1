@@ -332,28 +332,19 @@ class ADAnalyzerDirectoryPolicyEvaluator {
         }
         $quota = Get-ADAnalyzerDirectoryField $domain 'MachineAccountQuota'
         $expectedQuota = Get-ADAnalyzerDirectoryField $policy 'MachineAccountQuota' 0
-        $status = if ($null -eq $quota) {
-            'Unknown'
+
+        # Keep native casts in order and preserve the original values for the check.
+        $quotaCount = $null
+        $maximumCount = 0L
+        if ($null -ne $quota) {
+            $quotaCount = [long]$quota
+            $maximumCount = [long]$expectedQuota
         }
-        elseif ([long]$quota -gt [long]$expectedQuota) {
-            'Fail'
-        }
-        else {
-            'Pass'
-        }
-        $this.Emit($Evaluation, @{
-            RuleId = 'DOMAIN.MACHINE_ACCOUNT_QUOTA'
-            Status = $status
-            Severity = 'High'
-            Category = 'Domain'
-            Target = $domainTarget
-            Observed = $quota
-            Expected = $expectedQuota
-            Evidence = @()
-            Message = 'Configured quota; join rights may also be delegated through directory ACLs.'
-            Object = $null
-            Applicability = 'Configured'
-        })
+        $settingsType = 'ADAnalyzer.Directory.DomainSettings' -as [type]
+        $specification = $settingsType::EvaluateMachineAccountQuota($domainTarget, $quotaCount, $maximumCount)
+        $specification['Observed'] = $quota
+        $specification['Expected'] = $expectedQuota
+        $this.Emit($Evaluation, $specification)
         $recycle = @(Get-ADAnalyzerDirectoryField $domain 'OptionalFeatures' @() | Where-Object { [string](Get-ADAnalyzerDirectoryField $_ 'FeatureGUID') -eq '766ddcd8-acd0-445e-f3b9-a7f9b6744f2a' })
         $recycleStatus = if ((Get-ADAnalyzerDirectoryField $coverage 'OptionalFeatures') -ne 'Collected') {
             'Unknown'
