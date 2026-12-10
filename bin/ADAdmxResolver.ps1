@@ -129,6 +129,20 @@ class ADAnalyzerAdmxResolver {
         return $this.BuildCatalogue($TemplatePath, $Language, $templateMissing, $files)
     }
 
+    hidden [string] ReadCatalogueAttribute([Xml.XmlNode]$Node, [string]$Name, [string]$Default) {
+        if ($Node) {
+            # Preserve the first case-insensitive local-name match, even when namespaces differ.
+            $attributes = $Node.PSBase.Attributes
+            for ($index = 0; $index -lt $attributes.Count; $index++) {
+                $attribute = $attributes[$index]
+                if ($attribute.PSBase.LocalName -ieq $Name) {
+                    return $attribute.PSBase.Value
+                }
+            }
+        }
+        return $Default
+    }
+
     hidden [hashtable] BuildCatalogue(
         [string]$TemplatePath,
         [string]$Language,
@@ -157,19 +171,23 @@ class ADAnalyzerAdmxResolver {
                     if (Test-Path -LiteralPath $resourcePath -PathType Leaf) {
                         $adml = Read-AnalyzerPolicyXml $resourcePath
                         foreach ($resource in @($adml.SelectNodes('//*[local-name()="stringTable"]/*[local-name()="string"]'))) {
-                            $resources[(Get-ADAnalyzerXmlAttribute $resource id)] = $resource.PSBase.InnerText
+                            $resources[($this.ReadCatalogueAttribute($resource, 'id', ''))] = $resource.PSBase.InnerText
                         }
                     }
                     else {
                         $resourceFileMissing = $true
                     }
-                    $namespace = Get-ADAnalyzerXmlAttribute ($xml.SelectSingleNode('//*[local-name()="policyNamespaces"]/*[local-name()="target"]')) namespace
+                    $namespace = $this.ReadCatalogueAttribute(
+                        $xml.SelectSingleNode('//*[local-name()="policyNamespaces"]/*[local-name()="target"]'),
+                        'namespace',
+                        ''
+                    )
                     foreach ($policy in @($xml.SelectNodes('//*[local-name()="policies"]/*[local-name()="policy"]'))) {
                         $languageMissing = $resourceFileMissing
-                        $key = Get-ADAnalyzerXmlAttribute $policy key
-                        $valueName = Get-ADAnalyzerXmlAttribute $policy valueName
-                        $name = Get-ADAnalyzerXmlAttribute $policy name
-                        $display = Get-ADAnalyzerXmlAttribute $policy displayName
+                        $key = $this.ReadCatalogueAttribute($policy, 'key', '')
+                        $valueName = $this.ReadCatalogueAttribute($policy, 'valueName', '')
+                        $name = $this.ReadCatalogueAttribute($policy, 'name', '')
+                        $display = $this.ReadCatalogueAttribute($policy, 'displayName', '')
                         if ($display -match '^\$\(string\.(.+)\)$') {
                             if ($resources.ContainsKey($Matches[1])) {
                                 $display = $resources[$Matches[1]]
@@ -183,7 +201,7 @@ class ADAnalyzerAdmxResolver {
                             PolicyId = $name
                             PolicyNamespace = $namespace
                             DisplayName = $display
-                            Class = (Get-ADAnalyzerXmlAttribute $policy class)
+                            Class = $this.ReadCatalogueAttribute($policy, 'class', '')
                             Template = $file.Name
                             LanguageMissing = $languageMissing
                             Resources = $resources
@@ -199,14 +217,14 @@ class ADAnalyzerAdmxResolver {
                                 })
                         }
                         foreach ($element in @($policy.SelectNodes('./*[local-name()="elements"]/*'))) {
-                            $elementKey = Get-ADAnalyzerXmlAttribute $element key $key
-                            $elementName = Get-ADAnalyzerXmlAttribute $element valueName
+                            $elementKey = $this.ReadCatalogueAttribute($element, 'key', $key)
+                            $elementName = $this.ReadCatalogueAttribute($element, 'valueName', '')
                             $definitions.Add([pscustomobject]@{
                                     Common = $common
                                     Kind = $element.PSBase.LocalName
                                     Key = $elementKey
                                     ValueName = $elementName
-                                    ElementId = (Get-ADAnalyzerXmlAttribute $element id)
+                                    ElementId = $this.ReadCatalogueAttribute($element, 'id', '')
                                     Node = $element
                                 })
                         }
@@ -215,8 +233,8 @@ class ADAnalyzerAdmxResolver {
                                 $definitions.Add([pscustomobject]@{
                                         Common = $common
                                         Kind = 'PolicyValueList'
-                                        Key = (Get-ADAnalyzerXmlAttribute $item key $key)
-                                        ValueName = (Get-ADAnalyzerXmlAttribute $item valueName)
+                                        Key = $this.ReadCatalogueAttribute($item, 'key', $key)
+                                        ValueName = $this.ReadCatalogueAttribute($item, 'valueName', '')
                                         ElementId = $null
                                         Node = $item
                                     })
