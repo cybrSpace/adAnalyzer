@@ -173,6 +173,7 @@ try {
                 RawDirectoryPackaged = 'PASS unpacked package raw directory replies through Scan 12'
                 ProfileFilePackaged = 'PASS unpacked package scoped profile file planning'
                 FreshRecheckPackaged = 'PASS unpacked package exact-original fresh account recheck'
+                CollectedEvidencePackaged = 'PASS unpacked package bounded account evidence collection and reuse'
             }
             foreach ($scopeCase in $assessmentCases.Keys) {
                 $childArguments = @(

@@ -282,24 +282,56 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    // Profile, identity and page are immutable. The evidence carries neither a
-    // credential nor the operation's process-local plan owner.
-    internal sealed class DirectoryEvidence
+    // Captured inputs remain immutable and carry no credential or plan owner.
+    public sealed class DirectoryEvidence
     {
         internal Profile Profile { get; private set; }
+        internal Guid? SubjectGuid { get; private set; }
         internal DirectoryIdentity Identity { get; private set; }
         internal bool SourceMatches { get; private set; }
-        internal int PageLimit { get; private set; }
+        internal bool PageLimitExceeded { get; private set; }
         internal UserPage Page { get; private set; }
 
-        internal DirectoryEvidence(Profile profile, DirectoryIdentity identity,
-            bool sourceMatches, int pageLimit, UserPage page)
+        public DateTimeOffset? ObservedAt
         {
-            Profile = profile;
+            get { return Page == null || Page.ObservedAt == DateTimeOffset.MinValue ? null : (DateTimeOffset?)Page.ObservedAt; }
+        }
+
+        public bool ReaderViewVerified
+        {
+            get { return Page != null && Page.Available && !PageLimitExceeded && Page.ReaderViewVerified; }
+        }
+
+        public bool TerminalPage
+        {
+            get { return Page != null && Page.Available && !PageLimitExceeded && Page.Terminal; }
+        }
+
+        internal DirectoryEvidence(Plan plan, DirectoryIdentity identity, bool sourceMatches, UserPage page)
+        {
+            Profile = plan.Profile;
+            SubjectGuid = plan.SubjectGuid;
             Identity = identity;
             SourceMatches = sourceMatches;
-            PageLimit = pageLimit;
-            Page = page;
+            PageLimitExceeded = page != null && page.Rows.Count > plan.UserRequest.PageSize;
+            // Keep the diagnostic metadata without retaining an out-of-budget reply.
+            Page = PageLimitExceeded
+                ? new UserPage(null, page.Available, page.Terminal, page.ReaderViewVerified, page.ObservedAt,
+                    page.Denied ? "DirectoryReadDenied" : null)
+                : page;
+        }
+
+        internal bool Matches(Plan plan)
+        {
+            var candidate = plan.Profile;
+            return SubjectGuid == plan.SubjectGuid && Profile.ProfileId == candidate.ProfileId &&
+                Profile.CheckId == candidate.CheckId && Profile.RuleId == candidate.RuleId &&
+                Profile.DirectoryAuthority == candidate.DirectoryAuthority && Profile.SourceId == candidate.SourceId &&
+                Profile.Server == candidate.Server && Profile.NamingContext == candidate.NamingContext &&
+                Profile.ReaderViewId == candidate.ReaderViewId &&
+                StringComparer.OrdinalIgnoreCase.Equals(Profile.ReaderIdentity, candidate.ReaderIdentity) &&
+                Profile.ScopeId == candidate.ScopeId && Profile.SearchBase == candidate.SearchBase &&
+                Profile.AllowPasswordNeverExpires == candidate.AllowPasswordNeverExpires;
         }
     }
 
