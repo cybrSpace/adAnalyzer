@@ -1,8 +1,46 @@
 param(
     [string]$RepositoryRoot,
-    [string]$Mode
+    [string]$Mode,
+    [switch]$Batch
 )
 $ErrorActionPreference = 'Stop'
+
+if ($Batch) {
+    if ($PSBoundParameters.ContainsKey('Mode')) {
+        throw 'Select a single retry mode or the batch.'
+    }
+
+    $modes = @('First', 'Final', 'Exhausted', 'NoRetry', 'Values', 'Invalid', 'Partial', 'NonTerminating', 'Delay', 'Defaults')
+    $failures = [Collections.Generic.List[string]]::new()
+    foreach ($case in $modes) {
+        # Each case gets a fresh error collection, preferences and mock state.
+        $engine = [powershell]::Create()
+        try {
+            $null = $engine.AddCommand($PSCommandPath)
+            $null = $engine.AddParameter('RepositoryRoot', $RepositoryRoot)
+            $null = $engine.AddParameter('Mode', $case)
+            $result = $engine.Invoke()
+            $marker = 'PASS retry contract ' + $case
+            # Internally caught retry exceptions do not produce an error stream entry.
+            if ($engine.InvocationStateInfo.State -ne [Management.Automation.PSInvocationState]::Completed -or
+                $engine.Streams.Error.Count -ne 0 -or $result.Count -ne 1 -or [string]$result[0] -cne $marker) {
+                throw "Retry fixture $case did not return its success marker."
+            }
+            [string]$result[0]
+        }
+        catch {
+            $failures.Add("${case}: $($_.Exception.GetBaseException().Message)")
+        }
+        finally {
+            $engine.Dispose()
+        }
+    }
+    if ($failures.Count -gt 0) {
+        throw ("Retry batch failed: " + ($failures -join ', '))
+    }
+    return
+}
+
 $tokens = $null
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $RepositoryRoot 'etc/Test-Runspace.ps1'), [ref]$tokens, [ref]$errors)

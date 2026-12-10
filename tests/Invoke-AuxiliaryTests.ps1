@@ -337,18 +337,30 @@ try {
             Assert-True (($output -join ' ') -match ('PASS pool contract ' + $mode)) 'Pool child did not finish'
         }
     }
-    foreach ($mode in @('First', 'Final', 'Exhausted', 'NoRetry', 'Values', 'Invalid', 'Partial', 'NonTerminating', 'Delay', 'Defaults')) {
+    $retryModes = @('First', 'Final', 'Exhausted', 'NoRetry', 'Values', 'Invalid', 'Partial', 'NonTerminating', 'Delay', 'Defaults')
+    $retryLaunchError = $null
+    try {
+        $retryOutput = @(& (Get-Process -Id $PID).Path `
+                -NoLogo `
+                -NoProfile `
+                -NonInteractive `
+                -File (Join-Path $RepositoryRoot 'tests/RetryFixture.ps1') `
+                -RepositoryRoot $RepositoryRoot `
+                -Batch)
+        $retryExitCode = $LASTEXITCODE
+    }
+    catch {
+        $retryLaunchError = $_
+    }
+    for ($retryIndex = 0; $retryIndex -lt $retryModes.Count; $retryIndex++) {
+        $mode = $retryModes[$retryIndex]
         Invoke-AuxiliaryTest ('retry contract: ' + $mode) {
-            $output = @(& (Get-Process `
-                        -Id $PID).Path `
-                    -NoLogo `
-                    -NoProfile `
-                    -NonInteractive `
-                    -File (Join-Path $RepositoryRoot 'tests/RetryFixture.ps1') `
-                    -RepositoryRoot $RepositoryRoot `
-                    -Mode $mode)
-            Assert-Equal 0 $LASTEXITCODE
-            Assert-True (($output -join ' ') -match ('PASS retry contract ' + $mode)) 'Retry child did not finish'
+            if ($null -ne $retryLaunchError) {
+                throw $retryLaunchError
+            }
+            Assert-Equal 0 $retryExitCode
+            Assert-Equal $retryModes.Count $retryOutput.Count
+            Assert-True ($retryOutput[$retryIndex] -ceq ('PASS retry contract ' + $mode)) 'Retry batch marker missing or out of order'
         }
     }
     foreach ($mode in @('ClassifierGroup',
