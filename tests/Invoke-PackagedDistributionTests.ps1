@@ -96,7 +96,10 @@ try {
                     ('PASS unpacked package deferred host coverage via ' + $case)
                     ('PASS unpacked package offline report and plan via ' + $case)
                 )
-                CollectLinked = @('PASS unpacked package linked assessment collection via ' + $case)
+                CollectLinked = @(
+                    ('PASS unpacked package linked assessment collection via ' + $case)
+                    ('PASS unpacked package configured machine-account quota via ' + $case)
+                )
                 CompareLinked = @(
                     ('PASS unpacked package linked assessment comparison via ' + $case)
                     ('PASS unpacked package linked assessment evidence boundaries via ' + $case)
@@ -139,6 +142,25 @@ try {
                 Pop-Location
             }
 
+            if ($case -ceq 'Class') {
+                $coldFixture = Join-Path $PSScriptRoot 'SavedAccountEvidenceFixture.ps1'
+                $coldOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $coldFixture -RepositoryRoot $package)
+                $coldExit = $LASTEXITCODE
+                $coldOutput | Write-Host
+                $markers = @(
+                    'PASS unpacked fixture-backed account evidence admission and explicit offline evaluation via Class'
+                    'PASS unpacked fixture-backed account evidence reporting without acquisition via Class'
+                )
+                if ($coldExit -ne 0) {
+                    throw 'The unpacked saved account evidence test did not execute successfully.'
+                }
+                foreach ($marker in $markers) {
+                    if (@($coldOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                        throw ('The unpacked saved account evidence test did not report ' + $marker)
+                    }
+                }
+            }
+
             $assessmentCases = [ordered]@{
                 PasswordExpiryPackaged = 'PASS unpacked package password expiry Plan and Scan 5'
                 PasswordExpiryDirect = 'PASS unpacked package password expiry direct C# evaluator 11'
@@ -148,6 +170,9 @@ try {
                 NamedDisabledUserDirect = 'PASS unpacked package named disabled-user direct C# evaluator 9'
                 NamedNondelegablePackaged = 'PASS unpacked package named nondelegable Plan and Scan 11'
                 NamedNondelegableDirect = 'PASS unpacked package named nondelegable direct C# evaluator 10'
+                RawDirectoryPackaged = 'PASS unpacked package raw directory replies through Scan 12'
+                ProfileFilePackaged = 'PASS unpacked package scoped profile file planning'
+                FreshRecheckPackaged = 'PASS unpacked package exact-original fresh account recheck'
             }
             foreach ($scopeCase in $assessmentCases.Keys) {
                 $childArguments = @(
@@ -179,6 +204,17 @@ try {
                     }
                 }
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
+            }
+
+            if ($case -ceq 'Class') {
+                $comparisonFixture = Join-Path $PSScriptRoot 'CompareAccountEvidenceFixture.ps1'
+                $comparisonOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $comparisonFixture -RepositoryRoot $package)
+                $comparisonExit = $LASTEXITCODE
+                $comparisonOutput | Write-Host
+                $marker = 'PASS unpacked fixture-backed account evidence-only comparison via Class'
+                if ($comparisonExit -ne 0 -or @($comparisonOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw 'The unpacked account evidence-only comparison did not execute successfully.'
+                }
             }
 
             if ((Get-VerifiedPackageInventory -PackageRoot $package) -cne $inventory) {

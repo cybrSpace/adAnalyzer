@@ -1,0 +1,544 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Xml;
+
+namespace ADAnalyzer.Assessment
+{
+    public static class Documents
+    {
+        private const int MaximumBytes = 64 * 1024;
+
+        public static SavedAccountEvidence Read(FileStream input, string sourcePath, string sha256,
+            string artifactId, string artifactVersion)
+        {
+            ValidateSelection(input, sourcePath, sha256, artifactId, artifactVersion);
+
+            // Borrow one independently authorized local handle. Never resolve a path or reopen it.
+            var buffer = new byte[MaximumBytes + 1];
+            int count = 0;
+            while (count < buffer.Length)
+            {
+                int read = input.Read(buffer, count, buffer.Length - count);
+                if (read == 0)
+                    break;
+                count += read;
+            }
+            if (count == 0 || count > MaximumBytes)
+                throw new InvalidDataException("The selected account evidence has an unsupported byte length.");
+
+            using (var hash = SHA256.Create())
+            {
+                var observedHash = BitConverter.ToString(hash.ComputeHash(buffer, 0, count))
+                    .Replace("-", string.Empty);
+                if (!StringComparer.OrdinalIgnoreCase.Equals(observedHash, sha256))
+                    throw new InvalidDataException("The selected account evidence does not match the approved bytes.");
+            }
+
+            var bytes = new byte[count];
+            Buffer.BlockCopy(buffer, 0, bytes, 0, count);
+            var fields = SavedFields.Parse(bytes);
+            fields.RequireNumber("schemaVersion", "1");
+            if (!StringComparer.Ordinal.Equals(fields.ReadText("artifactId"), artifactId) ||
+                !StringComparer.Ordinal.Equals(fields.ReadText("artifactVersion"), artifactVersion))
+                throw new InvalidDataException("The selected account evidence does not match the approved artifact version.");
+
+            var evidence = new SavedAccountEvidence(bytes, sha256.ToLowerInvariant(), artifactId, artifactVersion, fields);
+            fields.RequireConsumed();
+            return evidence;
+        }
+
+        private static void ValidateSelection(FileStream input, string sourcePath, string sha256,
+            string artifactId, string artifactVersion)
+        {
+            if (input == null || input.GetType() != typeof(FileStream))
+                throw new ArgumentException("Select an independently approved, open local FileStream.", "input");
+            if (!IsExactLocalPathShape(sourcePath) || !StringComparer.Ordinal.Equals(sourcePath, input.Name))
+                throw new ArgumentException("Select the exact absolute local path of the approved handle.", "sourcePath");
+            if (!IsDigest(sha256))
+                throw new ArgumentException("An independently approved SHA-256 is required.", "sha256");
+            if (!SavedFields.IsText(artifactId) || !SavedFields.IsText(artifactVersion))
+                throw new ArgumentException("An independently approved artifact ID and version are required.");
+            if (!input.CanRead || !input.CanSeek || input.CanWrite || input.Position != 0)
+                throw new ArgumentException("The approved handle must be read-only, seekable, and at position zero.", "input");
+        }
+
+        private static bool IsExactLocalPathShape(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value != value.Trim())
+                return false;
+
+            char separator = Path.DirectorySeparatorChar;
+            int start = 1;
+            if (separator == '\\')
+            {
+                if (value.Length < 4 || value[1] != ':' || value[2] != separator ||
+                    !((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z')))
+                    return false;
+                start = 3;
+            }
+            else if (value[0] != separator || value.Length < 2)
+                return false;
+
+            foreach (var part in value.Substring(start).Split(separator))
+            {
+                if (part.Length == 0 || part == "." || part == ".." ||
+                    part.IndexOfAny(new[] { ':', '/', '\\', '*', '?' }) >= 0)
+                    return false;
+                foreach (char character in part)
+                    if (char.IsControl(character))
+                        return false;
+            }
+            return true;
+        }
+
+        internal static bool IsDigest(string value)
+        {
+            if (value == null || value.Length != 64)
+                return false;
+            foreach (char c in value)
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                    return false;
+            return true;
+        }
+    }
+
+    public sealed class SavedAccountEvidence
+    {
+        private const string PasswordExpiryRule = "ACCOUNT.PASSWORD_NEVER_EXPIRES";
+        private const string PasswordExpiryRuleVersion = "1";
+
+        private readonly byte[] original;
+        private readonly string recordedFindingId;
+        private readonly string collectionObservationId;
+        private readonly string originalReaderIdentity;
+        private readonly string server;
+        private readonly string namingContext;
+        private readonly string searchBase;
+        private readonly bool allowed;
+        private readonly bool? eligible;
+        private readonly bool? enabled;
+        private readonly bool? flagSet;
+        private readonly bool readerViewVerified;
+        private readonly bool terminalCoverageVerified;
+
+        internal SavedAccountEvidence(byte[] bytes, string sha256, string artifactId, string artifactVersion,
+            SavedFields fields)
+        {
+            original = bytes;
+            Sha256 = sha256;
+            ArtifactId = artifactId;
+            ArtifactVersion = artifactVersion;
+            RuleId = fields.ReadText("ruleId");
+            RuleVersion = fields.ReadText("ruleVersion");
+            ProfileId = fields.ReadText("profileId");
+            CheckId = fields.ReadText("checkId");
+            DirectoryAuthority = fields.ReadText("directoryAuthority");
+            SourceId = fields.ReadText("sourceId");
+            ReaderViewId = fields.ReadText("readerViewId");
+            originalReaderIdentity = fields.ReadOptionalText("readerIdentity", allowNull: false);
+            ScopeId = fields.ReadText("scopeId");
+            server = fields.ReadText("server");
+            namingContext = fields.ReadText("namingContext");
+            searchBase = fields.ReadText("searchBase");
+            allowed = fields.ReadBoolean("allowPasswordNeverExpires", false).Value;
+            ObjectGuid = fields.ReadGuid("subjectGuid");
+            ObservedAt = fields.ReadTime("observedAt");
+            eligible = fields.ReadBoolean("eligible", true);
+            enabled = fields.ReadBoolean("enabled", true);
+            flagSet = fields.ReadBoolean("flagSet", true);
+            readerViewVerified = fields.ReadBoolean("readerViewVerified", true) == true;
+            terminalCoverageVerified = fields.ReadBoolean("terminalCoverageVerified", true) == true;
+            ProvenanceIdentifier = fields.ReadOptionalText("provenanceIdentifier");
+
+            string evaluationId = fields.ReadText("recordedEvaluationId");
+            recordedFindingId = fields.ReadOptionalText("recordedFindingId");
+            collectionObservationId = fields.ReadOptionalText("collectionObservationId");
+            string outcome = fields.ReadText("recordedOutcome");
+            if (outcome != "Finding" && outcome != "ScopedNonfinding" && outcome != "Unknown" &&
+                outcome != "NotApplicable")
+                throw new InvalidDataException("The recorded account evaluation has an unsupported outcome.");
+            string coverage = fields.ReadText("recordedCoverage");
+            if (coverage != "Complete" && coverage != "Limited")
+                throw new InvalidDataException("The recorded account evaluation has unsupported coverage.");
+            Recorded = new SavedEvaluation(this, evaluationId, "Recorded", outcome,
+                fields.ReadText("recordedReason"), coverage);
+        }
+
+        public string ArtifactId { get; private set; }
+        public string ArtifactVersion { get; private set; }
+        public string Sha256 { get; private set; }
+        public string RuleId { get; private set; }
+        public string RuleVersion { get; private set; }
+        public string ProfileId { get; private set; }
+        public string CheckId { get; private set; }
+        public string DirectoryAuthority { get; private set; }
+        public string SourceId { get; private set; }
+        public string ReaderViewId { get; private set; }
+        public string ScopeId { get; private set; }
+        public Guid ObjectGuid { get; private set; }
+        public DateTimeOffset ObservedAt { get; private set; }
+        public string ProvenanceIdentifier { get; private set; }
+        public SavedEvaluation Recorded { get; private set; }
+
+        internal string SearchBase { get { return searchBase; } }
+        internal bool? Enabled { get { return enabled; } }
+        internal bool? FlagSet { get { return flagSet; } }
+
+        public byte[] GetOriginalBytes()
+        {
+            return (byte[])original.Clone();
+        }
+
+        public SavedEvaluation Evaluate(Profile approvedProfile, string approvedRuleVersion, Guid approvedSubject,
+            DateTimeOffset approvedObservation, bool approvedReaderView, bool approvedTerminalCoverage)
+        {
+            if (RuleId != PasswordExpiryRule || RuleVersion != PasswordExpiryRuleVersion ||
+                approvedRuleVersion != PasswordExpiryRuleVersion)
+                return new SavedEvaluation(this, null, "UnsupportedImplementation", "Unknown",
+                    "CompatibleAccountRuleUnavailable", "Limited");
+
+            // An admitted file authorizes viewing the record. A separately qualified context authorizes reevaluation.
+            if (!MatchesApproval(approvedProfile, approvedSubject, approvedObservation) ||
+                !approvedReaderView || !readerViewVerified)
+                return NewEvaluation("Unknown", "IndependentDecisionProvenanceUnavailable", "Limited");
+            if (eligible != true)
+                return NewEvaluation("Unknown", "SubjectEligibilityUnverified", "Limited");
+            if (!enabled.HasValue || !flagSet.HasValue)
+                return NewEvaluation("Unknown", "DecisiveAccountFactUnavailable", "Limited");
+
+            bool terminal = approvedTerminalCoverage && terminalCoverageVerified;
+            var result = new AccountSettingEvaluator().EvaluateSetting(
+                approvedProfile, ObjectGuid, enabled.Value, flagSet.Value, true, terminal);
+            return NewEvaluation(result.Outcome, result.Reason, terminal ? "Complete" : "Limited");
+        }
+
+        public AccountEvidenceComparison Compare(SavedAccountEvidence candidate, Profile approvedProfile,
+            string approvedRuleVersion, Guid approvedSubject, DateTimeOffset approvedReferenceObservation,
+            DateTimeOffset approvedCandidateObservation, bool bothReaderViewsQualified,
+            bool bothTerminalCoveragesQualified)
+        {
+            if (candidate == null)
+                throw new ArgumentNullException("candidate");
+            if (ArtifactId == candidate.ArtifactId && ArtifactVersion == candidate.ArtifactVersion &&
+                Sha256 != candidate.Sha256)
+                return new AccountEvidenceComparison(this, candidate, "Incomparable", "ArtifactVersionConflict");
+            if (RuleId != PasswordExpiryRule || candidate.RuleId != PasswordExpiryRule ||
+                RuleVersion != PasswordExpiryRuleVersion || candidate.RuleVersion != PasswordExpiryRuleVersion ||
+                approvedRuleVersion != PasswordExpiryRuleVersion)
+                return new AccountEvidenceComparison(this, candidate, "Incomparable", "AccountRuleNotComparable");
+            if (approvedProfile == null)
+                return new AccountEvidenceComparison(this, candidate, "Limited", "IndependentComparisonContextUnavailable");
+            if (!MatchesApproval(approvedProfile, approvedSubject, approvedReferenceObservation) ||
+                !candidate.MatchesApproval(approvedProfile, approvedSubject, approvedCandidateObservation))
+                return new AccountEvidenceComparison(this, candidate, "Incomparable", "ComparisonProvenanceMismatch");
+            if (candidate.ObservedAt <= ObservedAt)
+                return new AccountEvidenceComparison(this, candidate, "Incomparable", "CandidateObservationNotNewer");
+
+            // Admission binds bytes. The comparison still requires independent qualification for both records.
+            if (!bothReaderViewsQualified || !readerViewVerified || !candidate.readerViewVerified)
+                return new AccountEvidenceComparison(this, candidate, "Limited", "ReaderViewUnverified");
+            if (!bothTerminalCoveragesQualified || !terminalCoverageVerified || !candidate.terminalCoverageVerified)
+                return new AccountEvidenceComparison(this, candidate, "Limited", "PageIncomplete");
+            if (eligible != true || candidate.eligible != true)
+                return new AccountEvidenceComparison(this, candidate, "Limited", "SubjectEligibilityUnverified");
+            if (!enabled.HasValue || !candidate.enabled.HasValue || !flagSet.HasValue || !candidate.flagSet.HasValue)
+                return new AccountEvidenceComparison(this, candidate, "Limited", "DecisiveAccountFactUnavailable");
+
+            bool enabledChanged = enabled.Value != candidate.enabled.Value;
+            bool flagChanged = flagSet.Value != candidate.flagSet.Value;
+            bool changed = enabledChanged || flagChanged;
+            return new AccountEvidenceComparison(this, candidate, changed ? "Changed" : "Unchanged",
+                changed ? "DecisiveAccountFactsChanged" : "DecisiveAccountFactsUnchanged", enabledChanged, flagChanged);
+        }
+
+        internal bool IsSelectedFinding(Profile profile, AccountRecheckSelection selection)
+        {
+            if (ArtifactId != selection.ArtifactId || ArtifactVersion != selection.ArtifactVersion ||
+                !StringComparer.OrdinalIgnoreCase.Equals(Sha256, selection.Sha256) ||
+                Recorded.EvaluationId != selection.EvaluationId || recordedFindingId != selection.FindingId ||
+                collectionObservationId != selection.ObservationId || Recorded.Outcome != "Finding" ||
+                Recorded.Reason != AccountRule.PasswordNeverExpires.SetReason || Recorded.Coverage != "Complete" ||
+                RuleId != PasswordExpiryRule || RuleVersion != PasswordExpiryRuleVersion ||
+                selection.RuleVersion != RuleVersion || !selection.OriginalWindow.Contains(ObservedAt) ||
+                !MatchesApproval(profile, selection.SubjectGuid, selection.ObservedAt) ||
+                !StringComparer.OrdinalIgnoreCase.Equals(originalReaderIdentity, profile.ReaderIdentity) ||
+                eligible != true || enabled != true || flagSet != true || !readerViewVerified || !terminalCoverageVerified)
+                return false;
+
+            var result = new AccountSettingEvaluator().EvaluateSetting(profile, ObjectGuid, true, true, true, true);
+            return result.Outcome == "Finding" && result.Reason == Recorded.Reason;
+        }
+
+        private bool MatchesApproval(Profile profile, Guid subject, DateTimeOffset observation)
+        {
+            return profile != null && subject == ObjectGuid && observation.EqualsExact(ObservedAt) &&
+                profile.RuleId == RuleId && profile.ProfileId == ProfileId && profile.CheckId == CheckId &&
+                profile.DirectoryAuthority == DirectoryAuthority && profile.SourceId == SourceId &&
+                profile.ReaderViewId == ReaderViewId && profile.ScopeId == ScopeId &&
+                profile.Server == server && profile.NamingContext == namingContext &&
+                profile.SearchBase == searchBase && profile.AllowPasswordNeverExpires == allowed;
+        }
+
+        private SavedEvaluation NewEvaluation(string outcome, string reason, string coverage)
+        {
+            return new SavedEvaluation(this, Guid.NewGuid().ToString("D"), "Reevaluated", outcome, reason, coverage);
+        }
+    }
+
+    public sealed class AccountEvidenceComparison
+    {
+        internal AccountEvidenceComparison(SavedAccountEvidence reference, SavedAccountEvidence candidate,
+            string status, string reason, bool? enabledChanged = null, bool? passwordNeverExpiresChanged = null)
+        {
+            ReferenceSha256 = reference.Sha256;
+            CandidateSha256 = candidate.Sha256;
+            ReferenceObservedAt = reference.ObservedAt;
+            CandidateObservedAt = candidate.ObservedAt;
+            Status = status;
+            Reason = reason;
+            if (enabledChanged.HasValue)
+                ObjectGuid = reference.ObjectGuid;
+            EnabledChanged = enabledChanged;
+            PasswordNeverExpiresChanged = passwordNeverExpiresChanged;
+        }
+
+        public string ReferenceSha256 { get; private set; }
+        public string CandidateSha256 { get; private set; }
+        public DateTimeOffset ReferenceObservedAt { get; private set; }
+        public DateTimeOffset CandidateObservedAt { get; private set; }
+        public string Status { get; private set; }
+        public string Reason { get; private set; }
+        public Guid? ObjectGuid { get; private set; }
+        public bool? EnabledChanged { get; private set; }
+        public bool? PasswordNeverExpiresChanged { get; private set; }
+    }
+
+    public sealed class SavedEvaluation
+    {
+        internal SavedEvaluation(SavedAccountEvidence evidence, string evaluationId, string execution,
+            string outcome, string reason, string coverage)
+        {
+            ArtifactId = evidence.ArtifactId;
+            ArtifactVersion = evidence.ArtifactVersion;
+            EvidenceSha256 = evidence.Sha256;
+            EvaluationId = evaluationId;
+            Execution = execution;
+            Outcome = outcome;
+            Reason = reason;
+            Coverage = coverage;
+        }
+
+        public string ArtifactId { get; private set; }
+        public string ArtifactVersion { get; private set; }
+        public string EvidenceSha256 { get; private set; }
+        public string EvaluationId { get; private set; }
+        public string Execution { get; private set; }
+        public string Outcome { get; private set; }
+        public string Reason { get; private set; }
+        public string Coverage { get; private set; }
+    }
+
+    internal sealed class SavedFields
+    {
+        private readonly Dictionary<string, KeyValuePair<string, string>> fields =
+            new Dictionary<string, KeyValuePair<string, string>>(StringComparer.Ordinal);
+
+        internal static SavedFields Parse(byte[] bytes)
+        {
+            var result = new SavedFields();
+            var quotas = new XmlDictionaryReaderQuotas
+            {
+                MaxDepth = 2,
+                MaxStringContentLength = 1024,
+                MaxNameTableCharCount = 4096
+            };
+            try
+            {
+                // A strict UTF-8 check prevents replacement characters changing admitted evidence.
+                int offset = HasUtf8Preamble(bytes) ? 3 : 0;
+                int count = bytes.Length - offset;
+                new UTF8Encoding(false, true).GetCharCount(bytes, offset, count);
+                RequireExactEnvelope(bytes, offset);
+                using (var reader = JsonReaderWriterFactory.CreateJsonReader(bytes, offset, count, quotas))
+                {
+                    if (reader.MoveToContent() != XmlNodeType.Element || reader.LocalName != "root" ||
+                        reader.GetAttribute("type") != "object" || reader.AttributeCount != 1)
+                        throw InvalidRecord();
+                    reader.ReadStartElement();
+                    while (reader.MoveToContent() == XmlNodeType.Element)
+                    {
+                        string name = reader.LocalName;
+                        string type = reader.GetAttribute("type");
+                        if (reader.NamespaceURI.Length != 0 || reader.AttributeCount != 1 || result.fields.ContainsKey(name) ||
+                            (type != "string" && type != "number" && type != "boolean" && type != "null"))
+                            throw InvalidRecord();
+                        if (name == "requiredExternalReference")
+                            throw new InvalidDataException("Required account evidence would need external resolution.");
+                        string value = reader.ReadElementContentAsString();
+                        result.fields.Add(name, new KeyValuePair<string, string>(type, value));
+                    }
+                    reader.ReadEndElement();
+                    if (reader.MoveToContent() != XmlNodeType.None)
+                        throw InvalidRecord();
+                }
+            }
+            catch (XmlException)
+            {
+                throw InvalidRecord();
+            }
+            catch (DecoderFallbackException)
+            {
+                throw InvalidRecord();
+            }
+            return result;
+        }
+
+        private static bool HasUtf8Preamble(byte[] bytes)
+        {
+            return bytes.Length >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf;
+        }
+
+        private static void RequireExactEnvelope(byte[] bytes, int index)
+        {
+            // The framework reader accepts a trailing comma or material after its first object.
+            // Reject that ambiguity on the admitted flat scalar format before decoding fields.
+            while (index < bytes.Length && IsJsonWhitespace(bytes[index]))
+                index++;
+            if (index == bytes.Length || bytes[index] != '{')
+                throw InvalidRecord();
+
+            bool quoted = false;
+            bool escaped = false;
+            int previous = '{';
+            for (index++; index < bytes.Length; index++)
+            {
+                int value = bytes[index];
+                if (quoted)
+                {
+                    if (value < 0x20)
+                        throw InvalidRecord();
+                    if (escaped)
+                        escaped = false;
+                    else if (value == '\\')
+                        escaped = true;
+                    else if (value == '"')
+                    {
+                        quoted = false;
+                        previous = value;
+                    }
+                    continue;
+                }
+
+                if (IsJsonWhitespace(value))
+                    continue;
+                if (value == '}')
+                {
+                    if (previous == ',')
+                        throw InvalidRecord();
+                    for (index++; index < bytes.Length; index++)
+                        if (!IsJsonWhitespace(bytes[index]))
+                            throw InvalidRecord();
+                    return;
+                }
+                if (value == '{' || value == '[' || value == ']' || value < 0x20 ||
+                    (value == ',' && (previous == ',' || previous == '{')))
+                    throw InvalidRecord();
+                if (value == '"')
+                    quoted = true;
+                previous = value;
+            }
+            throw InvalidRecord();
+        }
+
+        private static bool IsJsonWhitespace(int value)
+        {
+            return value == 0x20 || value == 0x09 || value == 0x0a || value == 0x0d;
+        }
+
+        internal string ReadText(string key)
+        {
+            string value = ReadOptionalText(key);
+            if (value == null)
+                throw InvalidRecord();
+            return value;
+        }
+
+        internal string ReadOptionalText(string key, bool allowNull = true)
+        {
+            var value = Take(key);
+            if (value.Key == null || (allowNull && value.Key == "null"))
+                return null;
+            if (value.Key != "string" || !IsText(value.Value))
+                throw InvalidRecord();
+            return value.Value;
+        }
+
+        internal bool? ReadBoolean(string key, bool optional)
+        {
+            var value = Take(key);
+            if (optional && (value.Key == null || value.Key == "null"))
+                return null;
+            if (value.Key != "boolean" || (value.Value != "true" && value.Value != "false"))
+                throw InvalidRecord();
+            return value.Value == "true";
+        }
+
+        internal Guid ReadGuid(string key)
+        {
+            Guid value;
+            if (!Guid.TryParseExact(ReadText(key), "D", out value) || value == Guid.Empty)
+                throw InvalidRecord();
+            return value;
+        }
+
+        internal DateTimeOffset ReadTime(string key)
+        {
+            DateTimeOffset value;
+            if (!DateTimeOffset.TryParseExact(ReadText(key), "o", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out value))
+                throw InvalidRecord();
+            return value;
+        }
+
+        internal void RequireNumber(string key, string expected)
+        {
+            var value = Take(key);
+            if (value.Key != "number" || value.Value != expected)
+                throw InvalidRecord();
+        }
+
+        internal void RequireConsumed()
+        {
+            if (fields.Count != 0)
+                throw InvalidRecord();
+        }
+
+        internal static bool IsText(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value.Length > 1024 || value != value.Trim())
+                return false;
+            foreach (char character in value)
+                if (char.IsControl(character))
+                    return false;
+            return true;
+        }
+
+        private KeyValuePair<string, string> Take(string key)
+        {
+            KeyValuePair<string, string> value;
+            if (fields.TryGetValue(key, out value))
+                fields.Remove(key);
+            return value;
+        }
+
+        private static InvalidDataException InvalidRecord()
+        {
+            return new InvalidDataException("The selected account evidence has an invalid or unsupported format.");
+        }
+    }
+}

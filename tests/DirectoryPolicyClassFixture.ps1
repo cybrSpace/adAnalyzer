@@ -422,6 +422,20 @@ switch ($Case) {
         $checks = [ADAnalyzerDirectoryPolicyEvaluator]::new().Evaluate($context.Data, $context.Profile)
         $quota = @($checks | Where-Object RuleId -eq DOMAIN.MACHINE_ACCOUNT_QUOTA)[0]
         Assert-Policy ($quota.Observed -is [uint32] -and $quota.Observed -eq 0) 'Typed quota zero changed.'
+        $domainSettings = 'ADAnalyzer.Directory.DomainSettings' -as [type]
+        $root = 'DC=quota,DC=fixture,DC=invalid'
+        $typedZero = $domainSettings::BindMachineAccountQuota($root, $root.ToLowerInvariant(), [uint32]0)
+        $typedLimit = $domainSettings::BindMachineAccountQuota($root, $root, [long][int]::MaxValue)
+        Assert-Policy ($typedZero -is [uint32] -and $typedZero -eq 0) 'Bound quota lost unsigned zero.'
+        Assert-Policy ($typedLimit -is [long] -and $typedLimit -eq [int]::MaxValue) 'Bound quota lost the typed limit.'
+        foreach ($rejected in $false, '0', [int]-1, [long]2147483648) {
+            Assert-Policy (
+                $null -eq $domainSettings::BindMachineAccountQuota($root, $root, $rejected)
+            ) 'Malformed raw quota gained an observation.'
+        }
+        Assert-Policy (
+            $null -eq $domainSettings::BindMachineAccountQuota($root, 'DC=other,DC=fixture,DC=invalid', [int]0)
+        ) 'Quota from another root gained an observation.'
         $flag = @($checks | Where-Object {
                 $_.RuleId -eq 'ACCOUNT.PASSWORD_NOT_REQUIRED' -and $_.Target -eq 'CN=User'
             })[0]

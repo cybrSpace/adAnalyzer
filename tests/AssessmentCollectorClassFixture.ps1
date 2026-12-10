@@ -1826,7 +1826,10 @@ function Invoke-CompositionProvider([string]$Command, [Collections.IDictionary]$
                 }
             }
             elseif ('ms-DS-MachineAccountQuota' -in $Bound['Properties']) {
-                [pscustomobject]@{ 'ms-DS-MachineAccountQuota' = 0 }
+                [pscustomobject]@{
+                    DistinguishedName = $Bound['Identity']
+                    'ms-DS-MachineAccountQuota' = 0
+                }
             }
         }
     }

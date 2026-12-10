@@ -45,3 +45,28 @@ namespace ADAnalyzer
         }
     }
 }
+
+namespace ADAnalyzer.Directory
+{
+    public static class DomainSettings
+    {
+        // The schema-defined quota at the domain root is a single 32-bit count.
+        public static object BindMachineAccountQuota(string expectedRoot, object reportedRoot, object quota)
+        {
+            if (string.IsNullOrEmpty(expectedRoot) ||
+                !string.Equals(expectedRoot, reportedRoot as string, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            if (quota is int && (int)quota >= 0 ||
+                quota is uint && (uint)quota <= int.MaxValue ||
+                quota is long && (long)quota >= 0 && (long)quota <= int.MaxValue)
+            {
+                return quota;
+            }
+
+            return null;
+        }
+    }
+}

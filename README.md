@@ -274,6 +274,8 @@ $scan.Results
 
 Plan displays the selected check and its exact request scope without directory I/O. The default is Password never expires. Scan corroborates the selected server and naming context, then requests a bounded user page from one level of the OU. The shipped C# evaluator reads the enabled and selected setting bits from the same account-control observation. For Password never expires, a scoped nonfinding requires an explicit clear setting from sufficient evidence. Incomplete or denied evidence stays Unknown.
 
+To load the same flat assessment fields from a file, save the dictionary as restricted PowerShell data and pass its absolute local path to `New-ADAnalyzer -ProfilePath`. For example, run `New-ADAnalyzer -ProfilePath (Join-Path $PWD.Path 'scoped-profile.psd1')` from its local directory. Choose a nonempty ordinary file in a trusted local directory tree you control, on a fixed drive on Windows. Keep it and its ancestors stable through loading. The loader checks the drive and existing path components for links or reparse points before the restricted parser opens the file by path. File-backed and in-memory profiles share scoped validation and defaults, and Plan remains read-only. The general analysis profiles used by `Import-ADAnalyzerProfile` have a separate schema.
+
 Set the optional `RuleId` profile field to select one read-only check. `CheckId` identifies the configured check instance independently of the selected rule.
 
 | Rule ID | Account flag |
@@ -292,6 +294,75 @@ For `ACCOUNT.DISABLED_STATE` or `ACCOUNT.NONDELEGABLE_REQUIRED`, supply `Subject
 Use the nondelegable rule for a user designated by the operator. An explicit clear flag is a finding. A flag observed set supports a scoped nonfinding when the page is qualified. Backup role, usable delegation paths, and effective authentication require independent evidence.
 
 The shipped Windows adapter returns Limited for native scans. It supplies bounded rows and raw observations, while verified reader visibility and terminal-page evidence still require separate qualification. The standalone object loader, both packaged loaders, and the evaluator are exercised with synthetic I/O. Launch a fresh process when switching package versions so the runtime compiles the shipped C# sources for that version.
+
+### Read an approved local account-evidence file
+
+Use the portable Class loader in a fresh PowerShell process for cold account evidence. The caller independently approves the local file handle, its exact absolute path, byte SHA-256, artifact ID, and artifact version. The eligible handle is a concrete, read-only, seekable `FileStream` at position zero. The package accepts up to 64 KiB of UTF-8 JSON from that handle. An optional UTF-8 BOM remains part of the approved bytes and digest. It borrows the handle, advances its position, and leaves it open for the caller to dispose.
+
+```powershell
+. ./bin/ADAnalyzer.ps1
+
+# Obtain the approved local handle and matching selection out of band.
+$record = Read-ADAnalyzerAccountEvidence -InputStream $approvedStream -SourcePath $approvedPath `
+    -Sha256 $approvedSha256 -ArtifactId $approvedArtifactId -ArtifactVersion $approvedVersion
+$record.Recorded
+```
+
+Reading preserves the recorded decision and exact original bytes. To evaluate the original observation separately, pass a trusted typed `[ADAnalyzer.Assessment.Profile]`, compatible rule version, approved subject GUID and observation time, and independently established reader visibility and terminal coverage:
+
+```powershell
+$evaluation = $record.Evaluate(
+    $approvedProfile, $approvedRuleVersion, $approvedSubjectGuid, $approvedObservation,
+    $approvedReaderView, $approvedTerminalCoverage
+)
+$evaluation
+```
+
+The cold evaluator supports version 1 of `ACCOUNT.PASSWORD_NEVER_EXPIRES`. Insufficient qualified facts produce `Unknown`. Reevaluation returns its own result and preserves the saved decision. The original observation time remains the evidence time. Authorization of the local bytes and qualification of their decision evidence are independent. The input contract is a pre-authorized local handle selected by the caller. The package does not open or resolve paths for this operation. This route is verified with synthetic fixture-backed inputs and does not create saved files.
+
+To display one selected cold result, use the report owner with the admitted record and either the recorded or explicitly reevaluated decision:
+
+```powershell
+[ADAnalyzer.Assessment.Reports]::Generate($record, $evaluation)
+```
+
+The returned object identifies the result, checked scope, observation time, coverage, available account facts, uncertainty, and a next safe observation. Generating it uses the selected result in memory and leaves the original artifact unchanged.
+
+### Compare two approved account observations
+
+Once each exact original has been admitted separately, compare the typed objects using the independently approved shared profile, rule version and subject, the approved timestamp of each original, and reader visibility and terminal coverage qualified for both.
+
+```powershell
+$comparison = $reference.Compare(
+    $candidate, $approvedProfile, $approvedRuleVersion, $approvedSubjectGuid,
+    $approvedReferenceObservation, $approvedCandidateObservation,
+    $bothReaderViewsQualified, $bothTerminalCoveragesQualified
+)
+$comparison
+```
+
+The candidate observation must be newer. For comparable, qualified password-expiry evidence, compare returns `Changed` or `Unchanged` and identifies changes to the observed enabled state and password-never-expires flag. Subject identity uses the directory authority and stable GUID in the approved scope. Insufficient facts or coverage return `Limited`, and incompatible identity, source, rule or time return `Incomparable`. The operation uses admitted facts only. Recorded decisions and original bytes remain available on the selected inputs. The package verifies this route with synthetic fixture-backed originals.
+
+### Explicit fresh recheck of one approved finding
+
+Use the same scoped analyzer and the admitted record for a selected Password never expires finding. Recheck-capable originals carry the original reader account in `readerIdentity`, a recorded finding ID in `recordedFindingId`, and a stable observation identity in `collectionObservationId`. The original reader account must match the configured reader and the supplied credential. Older records that omit `readerIdentity` remain usable for supported offline operations. Select the exact artifact version, digest, evaluation, finding, observation identity, configured rule version, subject and bounds from independently approved evidence.
+
+```powershell
+$window = [ADAnalyzer.Assessment.ObservationWindow]::new($earliestOriginal, $latestOriginal)
+$selection = [ADAnalyzer.Assessment.AccountRecheckSelection]::new(
+    $approvedArtifactId, $approvedVersion, $approvedSha256, $approvedEvaluationId, $approvedFindingId,
+    $approvedOriginalObservationId, $approvedRuleVersion, $approvedSubjectGuid, $approvedObservedAt,
+    $window, $approvedValidThrough
+)
+$recheck = $analyzer.Assessment.PlanRecheck($record, $selection)
+$recheck.UserRequest
+$result = $analyzer.Assessment.ScanRecheck($recheck, $credential, $maximumEvidenceAge)
+$result
+```
+
+Planning uses the retained original and performs no directory acquisition. An explicit scan performs at most one identity read and one bounded read for the same GUID, source, reader and scope. The linked outcome is `Persists` for a qualified later explicit set, `VerifiedAbsentWithinCheckedScope` for a qualified later explicit clear, or `Incomplete` when the evidence cannot establish either. The result retains the selected original identity and the observed account result. Only previously approved, bounded, comparable evidence can establish clearance. The package verifies qualified observations with synthetic provider replies. The native adapter continues to return limited evidence. The original artifact and its recorded decision remain available unchanged.
+
+The three-argument recheck checks the original approval before collection and evaluates freshness using the time collection finishes. It returns `Incomplete` if approval expires during collection or if the clock moves backward. Use the four-argument overload with an explicit `comparisonTime` only when you intend to compare against that fixed cutoff.
 
 ## Constructor API
 

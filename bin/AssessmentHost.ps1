@@ -1,18 +1,94 @@
 # This host adapter keeps credentials and command lookup outside the typed assessment engine.
-function New-ADAnalyzer {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)]
-        [System.Collections.IDictionary]$DirectoryProfile
-    )
+function Initialize-ADAnalyzerAssessmentTypes {
+    if ('ADAnalyzer.Assessment.Analyzer' -as [type]) {
+        return
+    }
 
-    if (-not ('ADAnalyzer.Assessment.Analyzer' -as [type])) {
-        $sourceFiles = @(
+    $compile = @{
+        LiteralPath = @(
             Join-Path $PSScriptRoot 'AssessmentModel.cs'
             Join-Path $PSScriptRoot 'AssessmentOperations.cs'
+            Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
+            Join-Path $PSScriptRoot 'AssessmentReports.cs'
+            Join-Path $PSScriptRoot 'AssessmentRecheck.cs'
         )
-        Microsoft.PowerShell.Utility\Add-Type -LiteralPath $sourceFiles -ErrorAction Stop
+        ErrorAction = 'Stop'
     }
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $compile.ReferencedAssemblies = @('System.dll', 'System.Core.dll', 'System.Xml.dll', 'System.Runtime.Serialization.dll')
+    }
+    Microsoft.PowerShell.Utility\Add-Type @compile
+}
+
+function Read-ADAnalyzerAccountEvidence {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][IO.FileStream]$InputStream,
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$Sha256,
+        [Parameter(Mandatory)][string]$ArtifactId,
+        [Parameter(Mandatory)][string]$ArtifactVersion
+    )
+
+    Initialize-ADAnalyzerAssessmentTypes
+    [ADAnalyzer.Assessment.Documents]::Read($InputStream, $SourcePath, $Sha256, $ArtifactId, $ArtifactVersion)
+}
+
+function Read-ADAnalyzerAssessmentProfileFile {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+    $nativeRooted = if ($windows) {
+        $Path -match '^[a-zA-Z]:[\\/][^:]+$'
+    }
+    else {
+        $Path -match '^/(?!/)[^:]+$'
+    }
+    if (-not $nativeRooted) {
+        throw 'ProfilePath must be an absolute local filesystem path.'
+    }
+    if ([IO.Path]::GetExtension($Path) -ine '.psd1') {
+        throw 'ProfilePath must select a restricted .psd1 data file.'
+    }
+
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($fullPath)
+    if ($windows -and [IO.DriveInfo]::new($root).DriveType -ne [IO.DriveType]::Fixed) {
+        throw 'ProfilePath must select a file on a local fixed drive.'
+    }
+    $component = $root
+    foreach ($name in $fullPath.Substring($root.Length).Split([IO.Path]::DirectorySeparatorChar)) {
+        $component = [IO.Path]::Combine($component, $name)
+        $attributes = [IO.File]::GetAttributes($component)
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'ProfilePath cannot traverse a symbolic link or reparse point.'
+        }
+    }
+    if ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::Device)) {
+        throw 'ProfilePath must select an ordinary file.'
+    }
+    if ([IO.FileInfo]::new($fullPath).Length -eq 0) {
+        throw 'ProfilePath must select a nonempty data file.'
+    }
+
+    # Pin the native FileSystem provider and preserve the platform's restricted data parser.
+    Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath ('FileSystem::' + $fullPath) -ErrorAction Stop
+}
+
+function New-ADAnalyzer {
+    [CmdletBinding(DefaultParameterSetName = 'Dictionary', PositionalBinding = $false)]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Dictionary', Position = 0)]
+        [System.Collections.IDictionary]$DirectoryProfile,
+
+        [Parameter(Mandatory, ParameterSetName = 'File')]
+        [string]$ProfilePath
+    )
+
+    if ($PSCmdlet.ParameterSetName -eq 'File') {
+        $DirectoryProfile = Read-ADAnalyzerAssessmentProfileFile $ProfilePath
+    }
+    Initialize-ADAnalyzerAssessmentTypes
 
     $configuration = [ADAnalyzer.Assessment.Profile]::new($DirectoryProfile)
     $reader = [Func[object, string]] {

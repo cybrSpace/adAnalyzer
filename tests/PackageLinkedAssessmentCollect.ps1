@@ -11,6 +11,7 @@ $collectLinkedAssessment = {
         Capabilities = @{}
         Imports = 0
         Collecting = $false
+        QuotaCase = $null
         DeniedMessage = 'Fixture Users query access denied.'
     }
     $state.Scope = 'OU=Selected,' + $state.DomainDn
@@ -80,10 +81,30 @@ $collectLinkedAssessment = {
                 [pscustomobject]@{ HostName = $state.Controller }
             }
             'Get-ADObject' {
-                if ($Bound['Identity'] -cne $state.DomainDn -or 'ms-DS-MachineAccountQuota' -notin $Bound['Properties']) {
+                if ($Bound['Identity'] -cne $state.DomainDn -or
+                    ($Bound['Properties'] -join '|') -cne 'ms-DS-MachineAccountQuota|msDS-Behavior-Version') {
                     Stop-PackageLinkedProviderCall $Name
                 }
-                [pscustomobject]@{ 'ms-DS-MachineAccountQuota' = 0 }
+
+                $rootReply = [ordered]@{
+                    DistinguishedName = $state.DomainDn
+                    'ms-DS-MachineAccountQuota' = [int]0
+                }
+                switch -CaseSensitive ($state.QuotaCase) {
+                    'Nonzero' { $rootReply['ms-DS-MachineAccountQuota'] = [int]10 }
+                    'MissingValue' { $rootReply.Remove('ms-DS-MachineAccountQuota') }
+                    'WrongRoot' { $rootReply.DistinguishedName = 'DC=other,DC=fixture,DC=invalid' }
+                    'MissingRoot' { $rootReply.Remove('DistinguishedName') }
+                    'Malformed' { $rootReply['ms-DS-MachineAccountQuota'] = $false }
+                    'Denied' { throw [UnauthorizedAccessException]::new('Fixture domain settings access denied.') }
+                    'Duplicate' {
+                        [pscustomobject]@{
+                            DistinguishedName = $state.DomainDn
+                            'ms-DS-MachineAccountQuota' = [int]10
+                        }
+                    }
+                }
+                [pscustomobject]$rootReply
             }
             'Get-ADUserResultantPasswordPolicy' {
                 if ($Bound['Identity'] -cne $state.SubjectDn) {
@@ -326,6 +347,77 @@ Invoke-PackageLinkedDirectoryQuery 'LINKED_FIXTURE_QUERY' $PSBoundParameters
     if ([IO.Directory]::GetFileSystemEntries($OutputRoot).Length -ne 6 -or $script:PackageEffectAttempts.Count -ne 0) {
         throw 'The linked assessment producer left unexpected files or attempted a forbidden operation.'
     }
+
+    # Keep the quota probes independent of the saved linked assessment reports.
+    $state.Scenario = 'After'
+    $options.Profile.Policy.MachineAccountQuota = 0
+    $quotaCases = [ordered]@{
+        Zero = @{ Status = 'Pass'; Observed = [int]0 }
+        Nonzero = @{ Status = 'Fail'; Observed = [int]10 }
+        MissingValue = @{ Status = 'Unknown'; Observed = $null }
+        WrongRoot = @{ Status = 'Unknown'; Observed = $null }
+        MissingRoot = @{ Status = 'Unknown'; Observed = $null }
+        Malformed = @{ Status = 'Unknown'; Observed = $null }
+        Denied = @{ Status = 'Unknown'; Observed = $null }
+        Duplicate = @{ Status = 'Unknown'; Observed = $null }
+    }
+    $failures = [Collections.Generic.List[string]]::new()
+    foreach ($quotaCase in $quotaCases.Keys) {
+        $state.QuotaCase = $quotaCase
+        $state.Calls.Clear()
+        $state.Imports = 0
+        $state.Collecting = $true
+        try {
+            $assessments = if ($Route -ceq 'Class') {
+                @($collector.Collect($options))
+            }
+            else {
+                @(Get-ADAnalyzerAssessment @options)
+            }
+        }
+        finally {
+            $state.Collecting = $false
+        }
+
+        if (@($assessments).Count -ne 1 -or $state.Imports -ne $expectedImports -or
+            @($state.Calls | Where-Object { $_ -ceq 'Get-ADObject' }).Count -ne 1 -or
+            $script:PackageEffectAttempts.Count -ne 0) {
+            throw ('Unexpected provider attempts in the quota case ' + $quotaCase)
+        }
+        $expected = $quotaCases[$quotaCase]
+        $directory = $assessments[0].Data.Directory
+        $checks = @($assessments[0].Checks | Where-Object RuleId -CEQ 'DOMAIN.MACHINE_ACCOUNT_QUOTA')
+        if ($checks.Count -ne 1 -or $checks[0].Target -cne $state.DomainDn -or
+            $checks[0].Applicability -cne 'Configured' -or $checks[0].Expected -ne 0 -or
+            $checks[0].Message -cne 'Configured quota; join rights may also be delegated through directory ACLs.') {
+            throw ('The configured quota decision lost its existing root, expectation or rights boundary: ' + $quotaCase)
+        }
+        $quota = $checks[0]
+        $observedMatches = if ($null -eq $expected.Observed) {
+            $null -eq $quota.Observed -and $null -eq $directory.Domain.MachineAccountQuota
+        }
+        else {
+            $quota.Observed -is [int] -and $quota.Observed -eq $expected.Observed -and
+            $directory.Domain.MachineAccountQuota -is [int] -and
+            $directory.Domain.MachineAccountQuota -eq $expected.Observed
+        }
+        if ($quota.Status -cne $expected.Status -or -not $observedMatches) {
+            $failures.Add(('{0} observed {1}, expected {2}' -f $quotaCase, $quota.Status, $expected.Status))
+        }
+        if ($quotaCase -ceq 'Denied' -and -not @($directory.Errors | Where-Object {
+                    $_.Collector -ceq 'DomainSettings' -and $_.Status -ceq 'Unreadable' -and
+                    $_.Message -ceq 'Fixture domain settings access denied.'
+                }).Count) {
+            throw 'Quota denial lost its existing collection diagnostic.'
+        }
+    }
+    if ($failures.Count) {
+        throw ('Unexpected configured quota decisions: ' + ($failures -join '; '))
+    }
+    if ([IO.Directory]::GetFileSystemEntries($OutputRoot).Length -ne 6) {
+        throw 'Configured quota qualification wrote an unexpected report.'
+    }
+    Write-Host ('PASS unpacked package configured machine-account quota via ' + $Route)
 }
 
 if ($null -ne $commandScope) {

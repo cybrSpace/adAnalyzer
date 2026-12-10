@@ -11,7 +11,10 @@ param(
         'NamedDisabledUserPackaged',
         'NamedDisabledUserDirect',
         'NamedNondelegablePackaged',
-        'NamedNondelegableDirect'
+        'NamedNondelegableDirect',
+        'RawDirectoryPackaged',
+        'ProfileFilePackaged',
+        'FreshRecheckPackaged'
     )]
     [string]$Case = 'PasswordExpiryPackaged',
 
@@ -124,6 +127,18 @@ function New-AccountFixtureProfile {
     }
 }
 
+if ($Case -ceq 'RawDirectoryPackaged') {
+    . (Join-Path $PSScriptRoot 'RawAccountAssessmentFixture.ps1')
+    Invoke-RawAccountAssessmentFixture $commandScope $script:AssessmentFixtureState $forbidden
+    return
+}
+
+if ($Case -ceq 'ProfileFilePackaged') {
+    . (Join-Path $PSScriptRoot 'AccountProfileFileFixture.ps1')
+    Invoke-AccountProfileFileFixture $commandScope $script:AssessmentFixtureState $forbidden
+    return
+}
+
 function Reset-AssessmentFixtureObserver {
     $script:AssessmentFixtureState.Trace.Clear()
     $script:AssessmentFixtureState.ResponseCount = 0
@@ -176,6 +191,10 @@ function Read-AssessmentFixtureResponse([string]$Dispatched, $Request, [pscreden
         return [ADAnalyzer.Assessment.DirectoryIdentity]::new(
             $observedServer, $Fixture.NamingContext, $true
         )
+    }
+
+    if ($Fixture.Response -ceq 'RecheckObservation') {
+        return & $Fixture.ReadRecheck $Request $Fixture
     }
 
     if ($Fixture.Response -ceq 'SelectedFixture') {
@@ -252,13 +271,18 @@ $reject = {
     throw 'The scoped fixture attempted a provider operation outside the substituted leaf.'
 }
 $originalUserPage = $null
-if ($Case -ceq 'PasswordExpiryDirect') {
+$originalIdentity = $null
+if ($Case -in 'PasswordExpiryDirect', 'FreshRecheckPackaged') {
     if ($null -ne $commandScope) {
+        $originalIdentity = & $commandScope {
+            (Get-Command -Name Read-ADAnalyzerDirectoryIdentity -CommandType Function -ErrorAction Stop).ScriptBlock
+        }
         $originalUserPage = & $commandScope {
             (Get-Command -Name Read-ADAnalyzerUserPage -CommandType Function -ErrorAction Stop).ScriptBlock
         }
     }
     else {
+        $originalIdentity = (Get-Command -Name Read-ADAnalyzerDirectoryIdentity -CommandType Function -ErrorAction Stop).ScriptBlock
         $originalUserPage = (Get-Command -Name Read-ADAnalyzerUserPage -CommandType Function -ErrorAction Stop).ScriptBlock
     }
 }
@@ -330,6 +354,12 @@ function Invoke-AssessmentFixtureCalibration {
         )
     }
     Reset-AssessmentFixtureObserver
+}
+
+if ($Case -ceq 'FreshRecheckPackaged') {
+    . (Join-Path $PSScriptRoot 'FreshAccountRecheckFixture.ps1')
+    Invoke-FreshAccountRecheckFixture $commandScope $script:AssessmentFixtureState $originalIdentity $originalUserPage $forbidden
+    return
 }
 
 if ($Case -in 'NamedNondelegablePackaged', 'NamedNondelegableDirect') {

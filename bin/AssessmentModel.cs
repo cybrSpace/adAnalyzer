@@ -130,16 +130,18 @@ namespace ADAnalyzer.Assessment
         public string EvidenceBoundary { get; private set; }
 
         internal object Owner { get; private set; }
+        internal Guid? SubjectGuid { get; private set; }
 
-        internal Plan(Profile profile, object owner)
+        internal Plan(Profile profile, object owner, Guid? subjectGuid = null)
         {
             Profile = profile;
             Owner = owner;
-            IdentityRequest = new DirectoryRequest(profile, false);
-            UserRequest = new DirectoryRequest(profile, true);
+            SubjectGuid = subjectGuid ?? profile.SubjectGuid;
+            IdentityRequest = new DirectoryRequest(profile, false, null);
+            UserRequest = new DirectoryRequest(profile, true, SubjectGuid);
             EvidenceBoundary = "One selected source and reader, one OU level, one bounded user page. ";
-            if (profile.SubjectGuid.HasValue)
-                EvidenceBoundary += "The selected subject is " + profile.SubjectGuid.Value.ToString("D") + ". ";
+            if (SubjectGuid.HasValue)
+                EvidenceBoundary += "The selected subject is " + SubjectGuid.Value.ToString("D") + ". ";
             EvidenceBoundary += "The observed account setting does not establish resultant policy or directory-wide visibility.";
         }
     }
@@ -160,7 +162,7 @@ namespace ADAnalyzer.Assessment
         public int PageSize { get; private set; }
         public string ContinuationToken { get { return null; } }
 
-        internal DirectoryRequest(Profile profile, bool users)
+        internal DirectoryRequest(Profile profile, bool users, Guid? subjectGuid)
         {
             DirectoryAuthority = profile.DirectoryAuthority;
             SourceId = profile.SourceId;
@@ -174,7 +176,7 @@ namespace ADAnalyzer.Assessment
                 SearchBase = profile.SearchBase;
                 SearchScope = "OneLevel";
                 const string userClauses = "(objectClass=user)(objectCategory=person)";
-                var guidClause = profile.SubjectGuid.HasValue ? FormatGuidClause(profile.SubjectGuid.Value) : string.Empty;
+                var guidClause = subjectGuid.HasValue ? FormatGuidClause(subjectGuid.Value) : string.Empty;
                 PopulationFilter = "(&" + userClauses + guidClause + ")";
                 Properties = Array.AsReadOnly(new[] {
                     "objectGUID", "userAccountControl", "objectClass", "objectCategory", "distinguishedName"
@@ -253,6 +255,8 @@ namespace ADAnalyzer.Assessment
         public bool Denied { get; private set; }
         public DateTimeOffset ObservedAt { get; private set; }
 
+        internal DecisiveAccountObservation DecisiveObservation { get; private set; }
+
         public UserPage(UserRecord[] rows, bool available, bool terminal,
             bool readerViewVerified, DateTimeOffset observedAt)
             : this(rows, available, terminal, readerViewVerified, observedAt, null)
@@ -261,6 +265,12 @@ namespace ADAnalyzer.Assessment
 
         public UserPage(UserRecord[] rows, bool available, bool terminal,
             bool readerViewVerified, DateTimeOffset observedAt, string reason)
+            : this(rows, available, terminal, readerViewVerified, observedAt, reason, null)
+        {
+        }
+
+        public UserPage(UserRecord[] rows, bool available, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, string reason, DecisiveAccountObservation decisiveObservation)
         {
             Rows = Array.AsReadOnly(rows == null ? new UserRecord[0] : (UserRecord[])rows.Clone());
             Available = available;
@@ -268,6 +278,28 @@ namespace ADAnalyzer.Assessment
             Terminal = terminal;
             ReaderViewVerified = readerViewVerified;
             ObservedAt = observedAt;
+            DecisiveObservation = decisiveObservation;
+        }
+    }
+
+    // Profile, identity and page are immutable. The evidence carries neither a
+    // credential nor the operation's process-local plan owner.
+    internal sealed class DirectoryEvidence
+    {
+        internal Profile Profile { get; private set; }
+        internal DirectoryIdentity Identity { get; private set; }
+        internal bool SourceMatches { get; private set; }
+        internal int PageLimit { get; private set; }
+        internal UserPage Page { get; private set; }
+
+        internal DirectoryEvidence(Profile profile, DirectoryIdentity identity,
+            bool sourceMatches, int pageLimit, UserPage page)
+        {
+            Profile = profile;
+            Identity = identity;
+            SourceMatches = sourceMatches;
+            PageLimit = pageLimit;
+            Page = page;
         }
     }
 

@@ -509,6 +509,7 @@ function Get-ADObject {
     }
     if ($Properties -contains 'ms-DS-MachineAccountQuota') {
         return [pscustomobject]@{
+            DistinguishedName = $Identity
             'ms-DS-MachineAccountQuota' = 10
         }
     }
