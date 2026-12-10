@@ -1,0 +1,256 @@
+using System;
+using System.Collections.Generic;
+
+namespace ADAnalyzer.Assessment
+{
+    internal sealed class AccountRule
+    {
+        internal const uint AccountDisabled = 0x00000002U;
+
+        internal static readonly AccountRule PasswordNeverExpires =
+            new AccountRule("ACCOUNT.PASSWORD_NEVER_EXPIRES", 0x00010000U,
+                "PasswordNeverExpiresSet", "PasswordNeverExpiresClear");
+
+        private static readonly AccountRule DisabledState =
+            new AccountRule("ACCOUNT.DISABLED_STATE", AccountDisabled,
+                "AccountDisabledSet", "AccountDisabledClear", requiresSubjectGuid: true, includeDisabledAccounts: true);
+
+        private static readonly AccountRule[] Supported = {
+            PasswordNeverExpires,
+            DisabledState,
+            new AccountRule("ACCOUNT.NONDELEGABLE_REQUIRED", 0x00100000U,
+                "NondelegableFlagSet", "NondelegableFlagClear", requiresSubjectGuid: true,
+                includeDisabledAccounts: true, findingWhenSet: false),
+            new AccountRule("ACCOUNT.PASSWORD_NOT_REQUIRED", 0x00000020U,
+                "PasswordNotRequiredSet", "PasswordNotRequiredClear"),
+            new AccountRule("ACCOUNT.REVERSIBLE_STORAGE_FLAG", 0x00000080U,
+                "ReversibleStorageAccountFlagSet", "ReversibleStorageAccountFlagClear"),
+            new AccountRule("KERBEROS.DES_ONLY", 0x00200000U,
+                "DesOnlySet", "DesOnlyClear"),
+            new AccountRule("KERBEROS.PREAUTH_NOT_REQUIRED", 0x00400000U,
+                "PreauthenticationNotRequiredSet", "PreauthenticationNotRequiredClear")
+        };
+
+        private readonly uint mask;
+        private readonly bool includeDisabledAccounts;
+        private readonly bool findingWhenSet;
+
+        private AccountRule(string ruleId, uint mask, string setReason, string clearReason,
+            bool requiresSubjectGuid = false, bool includeDisabledAccounts = false, bool findingWhenSet = true)
+        {
+            RuleId = ruleId;
+            this.mask = mask;
+            SetReason = setReason;
+            ClearReason = clearReason;
+            RequiresSubjectGuid = requiresSubjectGuid;
+            this.includeDisabledAccounts = includeDisabledAccounts;
+            this.findingWhenSet = findingWhenSet;
+        }
+
+        internal string RuleId { get; private set; }
+        internal string SetReason { get; private set; }
+        internal string ClearReason { get; private set; }
+        internal bool RequiresSubjectGuid { get; private set; }
+
+        internal bool IsPasswordNeverExpires
+        {
+            get { return ReferenceEquals(this, PasswordNeverExpires); }
+        }
+
+        internal bool IsDisabledState
+        {
+            get { return ReferenceEquals(this, DisabledState); }
+        }
+
+        internal static AccountRule Select(string ruleId)
+        {
+            foreach (var rule in Supported)
+            {
+                if (StringComparer.Ordinal.Equals(ruleId, rule.RuleId))
+                    return rule;
+            }
+            throw new ArgumentException("The profile selects an unsupported account setting.", "RuleId");
+        }
+
+        internal bool AppliesTo(bool enabled)
+        {
+            return enabled || includeDisabledAccounts;
+        }
+
+        internal bool IsFinding(bool flagSet)
+        {
+            return flagSet == findingWhenSet;
+        }
+
+        internal bool IsSet(uint accountControl)
+        {
+            return (accountControl & mask) != 0;
+        }
+    }
+
+    public sealed class AccountSettingEvaluator
+    {
+        public AccountResult Evaluate(Plan plan, UserRecord row,
+            bool readerViewVerified, bool terminalPage)
+        {
+            if (plan == null)
+                throw new ArgumentNullException("plan");
+            if (row == null || !row.ObjectGuid.HasValue)
+                return new AccountResult("Unknown", "SubjectIdentityUnverified");
+
+            var guid = row.ObjectGuid;
+            if (plan.Profile.SubjectGuid.HasValue && guid != plan.Profile.SubjectGuid)
+                return new AccountResult("Unknown", "SubjectIdentityMismatch");
+            if (!DirectoryName.IsImmediateChild(row.DistinguishedName, plan.Profile.SearchBase))
+                return new AccountResult("Unknown", "SubjectOutOfScope", guid);
+            if (row.ObjectClasses.Count == 0 || string.IsNullOrWhiteSpace(row.ObjectCategory))
+                return new AccountResult("Unknown", "SubjectKindUnverified", guid);
+            bool isUser = ContainsClass(row, "user");
+            bool isPerson = DirectoryName.IsPersonCategory(row.ObjectCategory);
+            bool isComputer = ContainsClass(row, "computer");
+            bool isContact = ContainsClass(row, "contact");
+            // Computer records can include the inherited user class. A partial class list proves neither kind.
+            if ((isComputer && !isPerson && !isContact) || (isContact && !isUser && !isComputer))
+                return new AccountResult("NotApplicable", "SubjectIsNotUser", guid);
+            if (!isUser || !isPerson || isComputer || isContact)
+                return new AccountResult("Unknown", "SubjectKindUnverified", guid);
+            if (!row.UserAccountControl.HasValue)
+            {
+                var reason = row.HasAccountControl ? "UserAccountControlInvalid" : "UserAccountControlMissing";
+                return new AccountResult("Unknown", reason, guid);
+            }
+
+            uint control = row.UserAccountControl.Value;
+            bool enabled = (control & AccountRule.AccountDisabled) == 0;
+            var rule = plan.Profile.AccountRule;
+            bool flagSet = rule.IsSet(control);
+            bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
+            if (!readerViewVerified)
+                return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires);
+            if (!rule.AppliesTo(enabled))
+                return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires);
+            bool isFinding = rule.IsFinding(flagSet);
+            var observedReason = flagSet ? rule.SetReason : rule.ClearReason;
+            bool allowedByProfile = rule.IsPasswordNeverExpires && plan.Profile.AllowPasswordNeverExpires;
+            if (isFinding && !allowedByProfile)
+                return new AccountResult("Finding", observedReason, guid, enabled, neverExpires);
+            if (!terminalPage)
+                return new AccountResult("Unknown", "PageIncomplete", guid, enabled, neverExpires);
+            return new AccountResult("ScopedNonfinding",
+                isFinding ? "AllowedByProfile" : observedReason, guid, enabled, neverExpires);
+        }
+
+        private static bool ContainsClass(UserRecord row, string name)
+        {
+            foreach (string objectClass in row.ObjectClasses)
+            {
+                if (StringComparer.OrdinalIgnoreCase.Equals(objectClass, name))
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    public sealed class Analyzer
+    {
+        public Operations Assessment { get; private set; }
+
+        public Analyzer(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers)
+        {
+            Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers);
+        }
+    }
+
+    public sealed class Operations
+    {
+        private readonly Profile profile;
+        private readonly Func<object, string> readerIdentity;
+        private readonly Func<DirectoryRequest, object, DirectoryIdentity> readIdentity;
+        private readonly Func<DirectoryRequest, object, UserPage> readUsers;
+        private readonly object owner = new object();
+        private readonly AccountSettingEvaluator evaluator = new AccountSettingEvaluator();
+
+        internal Operations(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers)
+        {
+            if (profile == null)
+                throw new ArgumentNullException("profile");
+            if (readerIdentity == null)
+                throw new ArgumentNullException("readerIdentity");
+            if (readIdentity == null)
+                throw new ArgumentNullException("readIdentity");
+            if (readUsers == null)
+                throw new ArgumentNullException("readUsers");
+            this.profile = profile;
+            this.readerIdentity = readerIdentity;
+            this.readIdentity = readIdentity;
+            this.readUsers = readUsers;
+        }
+
+        public Plan Plan()
+        {
+            return new Plan(profile, owner);
+        }
+
+        public ScanResult Scan(Plan plan, object credential)
+        {
+            if (plan == null || !ReferenceEquals(plan.Owner, owner))
+                throw new ArgumentException("Scan requires a plan issued by this assessment.", "plan");
+            if (credential == null ||
+                !StringComparer.OrdinalIgnoreCase.Equals(profile.ReaderIdentity, readerIdentity(credential)))
+                throw new ArgumentException("Scan requires the explicit credential selected by the plan.", "credential");
+
+            var identity = readIdentity(plan.IdentityRequest, credential);
+            if (identity == null || !identity.Available)
+                return Limited(plan, "DirectoryIdentityUnavailable", null);
+            if (!StringComparer.OrdinalIgnoreCase.Equals(identity.Server, profile.Server) ||
+                !StringComparer.OrdinalIgnoreCase.Equals(identity.NamingContext, profile.NamingContext))
+                return Limited(plan, "DirectoryIdentityMismatch", null);
+
+            var page = readUsers(plan.UserRequest, credential);
+            if (page == null || !page.Available)
+                return Limited(plan, page != null && page.Denied ? "DirectoryReadDenied" :
+                    "DirectoryReadUnavailable", page == null ? null : (DateTimeOffset?)page.ObservedAt);
+            if (page.ObservedAt == DateTimeOffset.MinValue)
+                return Limited(plan, "ObservationTimeUnverified", null);
+            if (page.Rows.Count > plan.UserRequest.PageSize)
+                return Limited(plan, "PageLimitExceeded", page.ObservedAt);
+            if (page.Rows.Count == 0)
+                return Limited(plan, "NoSubjectsObserved", page.ObservedAt);
+            if (profile.SubjectGuid.HasValue && page.Rows.Count > 1)
+                return Limited(plan, "SubjectIdentityAmbiguous", page.ObservedAt);
+
+            var counts = new Dictionary<Guid, int>();
+            foreach (var row in page.Rows)
+            {
+                if (row == null || !row.ObjectGuid.HasValue)
+                    continue;
+                var guid = row.ObjectGuid.Value;
+                int count;
+                counts.TryGetValue(guid, out count);
+                counts[guid] = count + 1;
+            }
+
+            var results = new List<AccountResult>(page.Rows.Count);
+            bool limited = !page.ReaderViewVerified || !page.Terminal;
+            foreach (var row in page.Rows)
+            {
+                var result = row != null && row.ObjectGuid.HasValue && counts[row.ObjectGuid.Value] > 1
+                    ? new AccountResult("Unknown", "SubjectIdentityAmbiguous", row.ObjectGuid)
+                    : evaluator.Evaluate(plan, row, page.ReaderViewVerified, page.Terminal);
+                limited = limited || result.Outcome == "Unknown";
+                results.Add(result);
+            }
+            return new ScanResult(plan, limited ? "Limited" : "Complete", results, page.ObservedAt);
+        }
+
+        private static ScanResult Limited(Plan plan, string reason, DateTimeOffset? observedAt)
+        {
+            return new ScanResult(plan, "Limited",
+                new[] { new AccountResult("Unknown", reason) }, observedAt);
+        }
+    }
+}

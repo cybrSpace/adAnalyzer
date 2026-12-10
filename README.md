@@ -245,6 +245,54 @@ Credential-exposure and template-metadata check identities preserve their compon
 
 Zero-byte ordinary DWORD, big-endian DWORD, and QWORD records remain in the reader inventory as `KeyOnly` records; they do not establish an effective numeric value or satisfy a value baseline. Valid numeric zero still requires 4, 4, or 8 payload bytes respectively. Empty binary values and deletion directives retain their existing behavior. This follows the documented [zero-field key-creation interpretation](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/policy/registry-policy-file-format) without discarding the original policy record.
 
+## Scoped account-setting assessment
+
+In a fresh Windows PowerShell process, load the shipped manifest and select one directory server, reader, and OU. The profile supplies scope and evidence identifiers. Pass the credential explicitly to Scan.
+
+```powershell
+$env:ADPS_LoadDefaultDrive = '0'
+Import-Module .\ADEnvironment.psd1
+$reader = 'reader@example.com'
+$analyzer = New-ADAnalyzer -DirectoryProfile @{
+    ProfileId = 'scoped-user-assessment/v1'
+    CheckId = 'accounts-expiration'
+    DirectoryAuthority = 'example.com'
+    NamingContext = 'DC=example,DC=com'
+    SourceId = 'dc1.example.com'
+    Server = 'dc1.example.com'
+    ReaderViewId = 'account-review'
+    ReaderIdentity = $reader
+    ScopeId = 'reviewed-users'
+    SearchBase = 'OU=Reviewed Users,DC=example,DC=com'
+}
+$plan = $analyzer.Assessment.Plan()
+$plan
+$credential = Get-Credential -UserName $reader -Message 'Use the selected directory reader'
+$scan = $analyzer.Assessment.Scan($plan, $credential)
+$scan.Results
+```
+
+Plan displays the selected check and its exact request scope without directory I/O. The default is Password never expires. Scan corroborates the selected server and naming context, then requests a bounded user page from one level of the OU. The shipped C# evaluator reads the enabled and selected setting bits from the same account-control observation. For Password never expires, a scoped nonfinding requires an explicit clear setting from sufficient evidence. Incomplete or denied evidence stays Unknown.
+
+Set the optional `RuleId` profile field to select one read-only check. `CheckId` identifies the configured check instance independently of the selected rule.
+
+| Rule ID | Account flag |
+| --- | --- |
+| `ACCOUNT.PASSWORD_NOT_REQUIRED` | Password not required |
+| `ACCOUNT.REVERSIBLE_STORAGE_FLAG` | Reversible password storage account flag |
+| `KERBEROS.DES_ONLY` | Kerberos DES-only restriction |
+| `KERBEROS.PREAUTH_NOT_REQUIRED` | Kerberos preauthentication omitted |
+| `ACCOUNT.DISABLED_STATE` | Disabled state of one named user |
+| `ACCOUNT.NONDELEGABLE_REQUIRED` | Required nondelegable flag for one designated user |
+
+Rule IDs are case-sensitive. `ACCOUNT.PASSWORD_NEVER_EXPIRES` is also accepted explicitly. Use `AllowPasswordNeverExpires` only with `ACCOUNT.PASSWORD_NEVER_EXPIRES`. For other rules, the result's `PasswordNeverExpires` field is null. The plan shows the selected rule. Results describe the configured account flag. Effective policy, stored credential material, current authentication behavior, and broader directory visibility require separate evidence.
+
+For `ACCOUNT.DISABLED_STATE` or `ACCOUNT.NONDELEGABLE_REQUIRED`, supply `SubjectGuid` as a nonempty GUID or a hyphenated GUID string without braces. Plan shows the selected GUID. Scan retains the chosen source, reader, one-level OU, and four-row read cap while filtering on the selected GUID. Only one matching row with sufficient typed account-control evidence can establish the selected flag. An empty response, multiple rows, a mismatched GUID, or an unreadable value stays Unknown. Leave `SubjectGuid` out of the other rule profiles. This assessment makes no account changes.
+
+Use the nondelegable rule for a user designated by the operator. An explicit clear flag is a finding. A flag observed set supports a scoped nonfinding when the page is qualified. Backup role, usable delegation paths, and effective authentication require independent evidence.
+
+The shipped Windows adapter returns Limited for native scans. It supplies bounded rows and raw observations, while verified reader visibility and terminal-page evidence still require separate qualification. The standalone object loader, both packaged loaders, and the evaluator are exercised with synthetic I/O. Launch a fresh process when switching package versions so the runtime compiles the shipped C# sources for that version.
+
 ## Constructor API
 
 Dot source the portable object entrypoint in a fresh PowerShell process to construct the assessment engine directly:

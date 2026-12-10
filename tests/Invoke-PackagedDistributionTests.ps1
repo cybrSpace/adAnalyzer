@@ -12,6 +12,7 @@ $RepositoryRoot = (Resolve-Path -LiteralPath $RepositoryRoot).ProviderPath
 $git = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $engine = (Get-Process -Id $PID).Path
 $fixture = Join-Path $PSScriptRoot 'PackageSmokeFixture.ps1'
+$assessmentFixture = Join-Path $PSScriptRoot 'AccountAssessmentFixture.ps1'
 $packageRoots = @('ADEnvironment.psd1', 'README.md', 'bin', 'lib', 'profiles')
 
 function Invoke-PackageGit {
@@ -136,6 +137,48 @@ try {
             }
             finally {
                 Pop-Location
+            }
+
+            $assessmentCases = [ordered]@{
+                PasswordExpiryPackaged = 'PASS unpacked package password expiry Plan and Scan 5'
+                PasswordExpiryDirect = 'PASS unpacked package password expiry direct C# evaluator 11'
+                AccountFlagsPackaged = 'PASS unpacked package account flags Plan and Scan 14'
+                AccountFlagsDirect = 'PASS unpacked package account flags direct C# evaluator 25'
+                NamedDisabledUserPackaged = 'PASS unpacked package named disabled-user Plan and Scan 13'
+                NamedDisabledUserDirect = 'PASS unpacked package named disabled-user direct C# evaluator 9'
+                NamedNondelegablePackaged = 'PASS unpacked package named nondelegable Plan and Scan 11'
+                NamedNondelegableDirect = 'PASS unpacked package named nondelegable direct C# evaluator 10'
+            }
+            foreach ($scopeCase in $assessmentCases.Keys) {
+                $childArguments = @(
+                    '-NoLogo'
+                    '-NoProfile'
+                    '-NonInteractive'
+                    '-File'
+                    $assessmentFixture
+                    '-RepositoryRoot'
+                    $package
+                    '-Loader'
+                    $case
+                    '-Case'
+                    $scopeCase
+                )
+                $childOutput = @(& $engine @childArguments)
+                $childExit = $LASTEXITCODE
+                $childOutput | Write-Host
+                $matched = @($childOutput | Where-Object { $_ -ceq $assessmentCases[$scopeCase] })
+                if ($childExit -ne 0 -or $matched.Count -ne 1) {
+                    throw ('The unpacked account assessment {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
+                }
+                if ($scopeCase -ceq 'PasswordExpiryDirect') {
+                    $diagnostics = @($childOutput | Where-Object {
+                            $_ -ceq 'PASS unpacked package account provider diagnostic categories 2'
+                        })
+                    if ($diagnostics.Count -ne 1) {
+                        throw ('The unpacked account provider diagnostic test via ' + $case + ' did not execute.')
+                    }
+                }
+                Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
             }
 
             if ((Get-VerifiedPackageInventory -PackageRoot $package) -cne $inventory) {
