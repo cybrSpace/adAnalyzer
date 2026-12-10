@@ -58,9 +58,9 @@ namespace ADAnalyzer.Assessment
 
             object subjectGuid;
             bool hasSubjectGuid = fields.TryGetValue("SubjectGuid", out subjectGuid);
-            if (AccountRule.IsDisabledState)
+            if (AccountRule.RequiresSubjectGuid)
             {
-                SubjectGuid = ReadSubjectGuid(subjectGuid);
+                SubjectGuid = ReadSubjectGuid(subjectGuid, AccountRule);
                 fields.Remove("SubjectGuid");
             }
             else if (hasSubjectGuid)
@@ -85,7 +85,7 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("SearchBase must be a bounded OU in the named directory context.");
         }
 
-        private static Guid ReadSubjectGuid(object value)
+        private static Guid ReadSubjectGuid(object value, AccountRule rule)
         {
             Guid guid;
             if (value is Guid)
@@ -97,7 +97,10 @@ namespace ADAnalyzer.Assessment
                     guid = Guid.Empty;
             }
             if (guid == Guid.Empty)
-                throw new ArgumentException("The named disabled-state rule requires a nonempty SubjectGuid.", "SubjectGuid");
+            {
+                string ruleDescription = rule.IsDisabledState ? "The named disabled-state rule" : "The nondelegable-required rule";
+                throw new ArgumentException(ruleDescription + " requires a nonempty SubjectGuid.", "SubjectGuid");
+            }
             return guid;
         }
 

@@ -146,6 +146,8 @@ try {
                 AccountFlagsDirect = 'PASS unpacked package account flags direct C# evaluator 25'
                 NamedDisabledUserPackaged = 'PASS unpacked package named disabled-user Plan and Scan 13'
                 NamedDisabledUserDirect = 'PASS unpacked package named disabled-user direct C# evaluator 9'
+                NamedNondelegablePackaged = 'PASS unpacked package named nondelegable Plan and Scan 11'
+                NamedNondelegableDirect = 'PASS unpacked package named nondelegable direct C# evaluator 10'
             }
             foreach ($scopeCase in $assessmentCases.Keys) {
                 $childArguments = @(

@@ -272,7 +272,7 @@ $scan = $analyzer.Assessment.Scan($plan, $credential)
 $scan.Results
 ```
 
-Plan displays the selected check and its exact request scope without directory I/O. The default is Password never expires. Scan corroborates the selected server and naming context, then requests a bounded user page from one level of the OU. The shipped C# evaluator reads the enabled and selected setting bits from the same account-control observation. A scoped nonfinding requires an explicit clear setting from sufficient evidence. Incomplete or denied evidence stays Unknown.
+Plan displays the selected check and its exact request scope without directory I/O. The default is Password never expires. Scan corroborates the selected server and naming context, then requests a bounded user page from one level of the OU. The shipped C# evaluator reads the enabled and selected setting bits from the same account-control observation. For Password never expires, a scoped nonfinding requires an explicit clear setting from sufficient evidence. Incomplete or denied evidence stays Unknown.
 
 Set the optional `RuleId` profile field to select one read-only check. `CheckId` identifies the configured check instance independently of the selected rule.
 
@@ -283,10 +283,13 @@ Set the optional `RuleId` profile field to select one read-only check. `CheckId`
 | `KERBEROS.DES_ONLY` | Kerberos DES-only restriction |
 | `KERBEROS.PREAUTH_NOT_REQUIRED` | Kerberos preauthentication omitted |
 | `ACCOUNT.DISABLED_STATE` | Disabled state of one named user |
+| `ACCOUNT.NONDELEGABLE_REQUIRED` | Required nondelegable flag for one designated user |
 
 Rule IDs are case-sensitive. `ACCOUNT.PASSWORD_NEVER_EXPIRES` is also accepted explicitly. Use `AllowPasswordNeverExpires` only with `ACCOUNT.PASSWORD_NEVER_EXPIRES`. For other rules, the result's `PasswordNeverExpires` field is null. The plan shows the selected rule. Results describe the configured account flag. Effective policy, stored credential material, current authentication behavior, and broader directory visibility require separate evidence.
 
-For `ACCOUNT.DISABLED_STATE`, supply `SubjectGuid` as a nonempty GUID or a hyphenated GUID string without braces. Plan shows the selected GUID. Scan retains the chosen source, reader, one-level OU, and four-row read cap while filtering on the selected GUID. Only one matching row with sufficient typed account-control evidence can establish the disabled state. An empty response, multiple rows, a mismatched GUID, or an unreadable value stays Unknown. Leave `SubjectGuid` out of the other rule profiles. This assessment makes no account changes.
+For `ACCOUNT.DISABLED_STATE` or `ACCOUNT.NONDELEGABLE_REQUIRED`, supply `SubjectGuid` as a nonempty GUID or a hyphenated GUID string without braces. Plan shows the selected GUID. Scan retains the chosen source, reader, one-level OU, and four-row read cap while filtering on the selected GUID. Only one matching row with sufficient typed account-control evidence can establish the selected flag. An empty response, multiple rows, a mismatched GUID, or an unreadable value stays Unknown. Leave `SubjectGuid` out of the other rule profiles. This assessment makes no account changes.
+
+Use the nondelegable rule for a user designated by the operator. An explicit clear flag is a finding. A flag observed set supports a scoped nonfinding when the page is qualified. Backup role, usable delegation paths, and effective authentication require independent evidence.
 
 The shipped Windows adapter returns Limited for native scans. It supplies bounded rows and raw observations, while verified reader visibility and terminal-page evidence still require separate qualification. The standalone object loader, both packaged loaders, and the evaluator are exercised with synthetic I/O. Launch a fresh process when switching package versions so the runtime compiles the shipped C# sources for that version.
 

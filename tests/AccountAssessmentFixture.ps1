@@ -9,7 +9,9 @@ param(
         'AccountFlagsPackaged',
         'AccountFlagsDirect',
         'NamedDisabledUserPackaged',
-        'NamedDisabledUserDirect'
+        'NamedDisabledUserDirect',
+        'NamedNondelegablePackaged',
+        'NamedNondelegableDirect'
     )]
     [string]$Case = 'PasswordExpiryPackaged',
 
@@ -328,6 +330,14 @@ function Invoke-AssessmentFixtureCalibration {
         )
     }
     Reset-AssessmentFixtureObserver
+}
+
+if ($Case -in 'NamedNondelegablePackaged', 'NamedNondelegableDirect') {
+    . (Join-Path $PSScriptRoot 'AccountFlagsFixture.ps1')
+    . (Join-Path $PSScriptRoot 'NamedDisabledUserFixture.ps1')
+    . (Join-Path $PSScriptRoot 'NamedNondelegableFixture.ps1')
+    Invoke-NamedNondelegableFixture $Case
+    return
 }
 
 if ($Case -in 'NamedDisabledUserPackaged', 'NamedDisabledUserDirect') {

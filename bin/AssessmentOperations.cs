@@ -13,11 +13,14 @@ namespace ADAnalyzer.Assessment
 
         private static readonly AccountRule DisabledState =
             new AccountRule("ACCOUNT.DISABLED_STATE", AccountDisabled,
-                "AccountDisabledSet", "AccountDisabledClear");
+                "AccountDisabledSet", "AccountDisabledClear", requiresSubjectGuid: true, includeDisabledAccounts: true);
 
         private static readonly AccountRule[] Supported = {
             PasswordNeverExpires,
             DisabledState,
+            new AccountRule("ACCOUNT.NONDELEGABLE_REQUIRED", 0x00100000U,
+                "NondelegableFlagSet", "NondelegableFlagClear", requiresSubjectGuid: true,
+                includeDisabledAccounts: true, findingWhenSet: false),
             new AccountRule("ACCOUNT.PASSWORD_NOT_REQUIRED", 0x00000020U,
                 "PasswordNotRequiredSet", "PasswordNotRequiredClear"),
             new AccountRule("ACCOUNT.REVERSIBLE_STORAGE_FLAG", 0x00000080U,
@@ -29,18 +32,25 @@ namespace ADAnalyzer.Assessment
         };
 
         private readonly uint mask;
+        private readonly bool includeDisabledAccounts;
+        private readonly bool findingWhenSet;
 
-        private AccountRule(string ruleId, uint mask, string setReason, string clearReason)
+        private AccountRule(string ruleId, uint mask, string setReason, string clearReason,
+            bool requiresSubjectGuid = false, bool includeDisabledAccounts = false, bool findingWhenSet = true)
         {
             RuleId = ruleId;
             this.mask = mask;
             SetReason = setReason;
             ClearReason = clearReason;
+            RequiresSubjectGuid = requiresSubjectGuid;
+            this.includeDisabledAccounts = includeDisabledAccounts;
+            this.findingWhenSet = findingWhenSet;
         }
 
         internal string RuleId { get; private set; }
         internal string SetReason { get; private set; }
         internal string ClearReason { get; private set; }
+        internal bool RequiresSubjectGuid { get; private set; }
 
         internal bool IsPasswordNeverExpires
         {
@@ -60,6 +70,16 @@ namespace ADAnalyzer.Assessment
                     return rule;
             }
             throw new ArgumentException("The profile selects an unsupported account setting.", "RuleId");
+        }
+
+        internal bool AppliesTo(bool enabled)
+        {
+            return enabled || includeDisabledAccounts;
+        }
+
+        internal bool IsFinding(bool flagSet)
+        {
+            return flagSet == findingWhenSet;
         }
 
         internal bool IsSet(uint accountControl)
@@ -107,15 +127,17 @@ namespace ADAnalyzer.Assessment
             bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
             if (!readerViewVerified)
                 return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires);
-            if (!enabled && !rule.IsDisabledState)
+            if (!rule.AppliesTo(enabled))
                 return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires);
+            bool isFinding = rule.IsFinding(flagSet);
+            var observedReason = flagSet ? rule.SetReason : rule.ClearReason;
             bool allowedByProfile = rule.IsPasswordNeverExpires && plan.Profile.AllowPasswordNeverExpires;
-            if (flagSet && !allowedByProfile)
-                return new AccountResult("Finding", rule.SetReason, guid, enabled, neverExpires);
+            if (isFinding && !allowedByProfile)
+                return new AccountResult("Finding", observedReason, guid, enabled, neverExpires);
             if (!terminalPage)
                 return new AccountResult("Unknown", "PageIncomplete", guid, enabled, neverExpires);
             return new AccountResult("ScopedNonfinding",
-                flagSet ? "AllowedByProfile" : rule.ClearReason, guid, enabled, neverExpires);
+                isFinding ? "AllowedByProfile" : observedReason, guid, enabled, neverExpires);
         }
 
         private static bool ContainsClass(UserRecord row, string name)
