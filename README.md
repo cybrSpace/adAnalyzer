@@ -368,12 +368,14 @@ $selection = [ADAnalyzer.Assessment.AccountRecheckSelection]::new(
 $recheck = $analyzer.Assessment.PlanRecheck($record, $selection)
 $recheck.UserRequest
 $result = $analyzer.Assessment.ScanRecheck($recheck, $credential, $maximumEvidenceAge)
-$result
+[ADAnalyzer.Assessment.Reports]::Generate($result)
 ```
 
 Planning uses the retained original and performs no directory acquisition. An explicit scan performs at most one identity read and one bounded read for the same GUID, source, reader and scope. The linked outcome is `Persists` for a qualified later explicit set, `VerifiedAbsentWithinCheckedScope` for a qualified later explicit clear, or `Incomplete` when the evidence cannot establish either. The result retains the selected original identity and the observed account result. Only previously approved, bounded, comparable evidence can establish clearance. The package verifies qualified observations with synthetic provider replies. The native adapter continues to return limited evidence. The original artifact and its recorded decision remain available unchanged.
 
 The three-argument recheck checks the original approval before collection and evaluates freshness using the time collection finishes. It returns `Incomplete` if approval expires during collection or if the clock moves backward. Use the four-argument overload with an explicit `comparisonTime` only when you intend to compare against that fixed cutoff.
+
+The linked report shows the original and fresh observation references, requested scope, issued decision, and a next safe observation. Incomplete results show unconfirmed scope and omit decisive flags. Report generation uses the supplied result in memory and leaves acquisition and evaluation to the explicit recheck operation.
 
 ## Constructor API
 

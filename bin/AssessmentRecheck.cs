@@ -98,16 +98,30 @@ namespace ADAnalyzer.Assessment
 
     public sealed class AccountRecheckResult
     {
-        private AccountRecheckResult(AccountRecheckPlan plan, AccountResult account, string outcome,
-            string reason, DateTimeOffset? observedAt, DecisiveAccountObservation observation = null)
+        private AccountRecheckResult(AccountRecheckPlan plan, ScanResult scan, string outcome,
+            string reason, DecisiveAccountObservation observation = null)
         {
             Selection = plan.Selection;
-            ObservedAccount = account;
+            ObservedAccount = scan.Results[0];
             Outcome = outcome;
             Reason = reason;
-            ObservedAt = observedAt;
+            ObservedAt = scan.ObservedAt;
             FreshObservationId = observation == null ? null : observation.ObservationId;
             FreshWindow = observation == null ? null : observation.Window;
+
+            // Retain only the reportable scope of the bound scan, never its reader or request.
+            if (ReferenceEquals(plan.CollectionPlan.Owner, scan.Plan.Owner) &&
+                ReferenceEquals(plan.CollectionPlan.Profile, scan.Plan.Profile) &&
+                scan.Plan.SubjectGuid == plan.Selection.SubjectGuid)
+            {
+                var request = scan.Plan.UserRequest;
+                RuleId = scan.Plan.Profile.RuleId;
+                DirectoryAuthority = request.DirectoryAuthority;
+                SourceId = request.SourceId;
+                ScopeId = request.ScopeId;
+                SearchBase = request.SearchBase;
+                SearchScope = request.SearchScope;
+            }
         }
 
         public AccountRecheckSelection Selection { get; private set; }
@@ -118,36 +132,41 @@ namespace ADAnalyzer.Assessment
         public string FreshObservationId { get; private set; }
         public ObservationWindow FreshWindow { get; private set; }
 
+        internal string RuleId { get; private set; }
+        internal string DirectoryAuthority { get; private set; }
+        internal string SourceId { get; private set; }
+        internal string ScopeId { get; private set; }
+        internal string SearchBase { get; private set; }
+        internal string SearchScope { get; private set; }
+
         internal static AccountRecheckResult FromObservation(AccountRecheckPlan approved, DirectoryRequest actualRequest,
             UserPage page, ScanResult scan, DateTimeOffset startedAt, DateTimeOffset completedAt,
             TimeSpan maximumEvidenceAge)
         {
             var account = scan.Results[0];
             if (completedAt < startedAt)
-                return new AccountRecheckResult(approved, account, "Incomplete", "RecheckClockMovedBackward", scan.ObservedAt);
+                return new AccountRecheckResult(approved, scan, "Incomplete", "RecheckClockMovedBackward");
             if (completedAt > approved.Selection.ValidThrough)
-                return new AccountRecheckResult(approved, account, "Incomplete", "RecheckApprovalExpiredDuringCollection",
-                    scan.ObservedAt);
+                return new AccountRecheckResult(approved, scan, "Incomplete", "RecheckApprovalExpiredDuringCollection");
             if (scan.Status != "Complete" && account.Outcome != "Unknown")
-                return new AccountRecheckResult(approved, account, "Incomplete", "FreshCoverageUnverified", scan.ObservedAt);
+                return new AccountRecheckResult(approved, scan, "Incomplete", "FreshCoverageUnverified");
             if (scan.Status != "Complete" || account.Enabled != true || !account.PasswordNeverExpires.HasValue)
-                return new AccountRecheckResult(approved, account, "Incomplete", account.Reason, scan.ObservedAt);
+                return new AccountRecheckResult(approved, scan, "Incomplete", account.Reason);
 
             var observation = page.DecisiveObservation;
             if (observation == null || !ReferenceEquals(actualRequest, observation.Request) ||
                 observation.ObservationId == approved.Selection.ObservationId ||
                 observation.ReaderViewId != actualRequest.ReaderViewId || !observation.Window.Contains(page.ObservedAt))
-                return new AccountRecheckResult(approved, account, "Incomplete", "FreshObservationUnverified", scan.ObservedAt);
+                return new AccountRecheckResult(approved, scan, "Incomplete", "FreshObservationUnverified");
 
             var window = observation.Window;
             if (window.Earliest <= approved.Selection.OriginalWindow.Latest || window.Latest > completedAt ||
                 completedAt - window.Earliest > maximumEvidenceAge)
-                return new AccountRecheckResult(approved, account, "Incomplete", "FreshObservationNotComparable",
-                    scan.ObservedAt, observation);
+                return new AccountRecheckResult(approved, scan, "Incomplete", "FreshObservationNotComparable", observation);
 
-            return new AccountRecheckResult(approved, account,
+            return new AccountRecheckResult(approved, scan,
                 account.PasswordNeverExpires.Value ? "Persists" : "VerifiedAbsentWithinCheckedScope",
-                account.Reason, scan.ObservedAt, observation);
+                account.Reason, observation);
         }
     }
 }
