@@ -148,6 +148,7 @@ try {
                 NamedDisabledUserDirect = 'PASS unpacked package named disabled-user direct C# evaluator 9'
                 NamedNondelegablePackaged = 'PASS unpacked package named nondelegable Plan and Scan 11'
                 NamedNondelegableDirect = 'PASS unpacked package named nondelegable direct C# evaluator 10'
+                RawDirectoryPackaged = 'PASS unpacked package raw directory replies through Scan 12'
             }
             foreach ($scopeCase in $assessmentCases.Keys) {
                 $childArguments = @(

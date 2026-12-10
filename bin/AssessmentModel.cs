@@ -271,6 +271,27 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // Profile, identity and page are immutable. The evidence carries neither a
+    // credential nor the operation's process-local plan owner.
+    internal sealed class DirectoryEvidence
+    {
+        internal Profile Profile { get; private set; }
+        internal DirectoryIdentity Identity { get; private set; }
+        internal bool SourceMatches { get; private set; }
+        internal int PageLimit { get; private set; }
+        internal UserPage Page { get; private set; }
+
+        internal DirectoryEvidence(Profile profile, DirectoryIdentity identity,
+            bool sourceMatches, int pageLimit, UserPage page)
+        {
+            Profile = profile;
+            Identity = identity;
+            SourceMatches = sourceMatches;
+            PageLimit = pageLimit;
+            Page = page;
+        }
+    }
+
     public sealed class AccountResult
     {
         public string Outcome { get; private set; }

@@ -1,0 +1,296 @@
+function New-RawAccountFixtureRow {
+    param(
+        $Guid,
+        [string]$Name,
+        $AccountControl
+    )
+
+    [ordered]@{
+        ObjectGUID = $Guid
+        DistinguishedName = "CN=$Name,OU=Fixture Users,DC=fixture,DC=invalid"
+        ObjectClass = @('top', 'person', 'organizationalPerson', 'user')
+        ObjectCategory = 'CN=Person,CN=Schema,CN=Configuration,DC=fixture,DC=invalid'
+        UserAccountControl = $AccountControl
+    }
+}
+
+function New-RawAccountFixtureResult {
+    param(
+        [string]$Reason,
+        $Guid,
+        $Enabled,
+        $NeverExpires
+    )
+
+    @{
+        Reason = $Reason
+        Guid = $Guid
+        Enabled = $Enabled
+        NeverExpires = $NeverExpires
+    }
+}
+
+function Invoke-RawAccountAssessmentFixture {
+    param(
+        $CommandScope,
+        [hashtable]$Fixture,
+        [string[]]$ForbiddenNames
+    )
+
+    $state = @{
+        Credential = $Fixture.Credential
+        Lookups = [Collections.Generic.List[string]]::new()
+        Calls = [Collections.Generic.List[string]]::new()
+        Refused = [Collections.Generic.List[string]]::new()
+        AmbientAttempts = $Fixture.AmbientAttempts
+    }
+    $install = {
+        param($State, [string[]]$ForbiddenNames)
+
+        $script:RawAccountFixture = $State
+
+        function script:Stop-RawAccountAmbientProvider {
+            $script:RawAccountFixture.AmbientAttempts.Add([string]$MyInvocation.InvocationName)
+            throw 'The raw account fixture refused an ambient provider attempt.'
+        }
+
+        foreach ($name in $ForbiddenNames) {
+            Set-Alias -Name $name -Value Stop-RawAccountAmbientProvider -Scope Script -Force
+        }
+
+        function script:Get-ADAnalyzerDirectoryCommand([string]$Name) {
+            $script:RawAccountFixture.Lookups.Add($Name)
+            switch -CaseSensitive ($Name) {
+                'Get-ADRootDSE' { Get-Command Invoke-RawAccountRootReply -CommandType Function -ErrorAction Stop }
+                'Get-ADUser' { Get-Command Invoke-RawAccountUserReply -CommandType Function -ErrorAction Stop }
+                default {
+                    $script:RawAccountFixture.Refused.Add($Name)
+                    throw 'The raw account fixture refused an unrelated directory command.'
+                }
+            }
+        }
+
+        function script:Assert-RawAccountArguments {
+            param(
+                [string]$Name,
+                [System.Collections.IDictionary]$Arguments
+            )
+
+            $state = $script:RawAccountFixture
+            $index = $state.Calls.Count
+            $state.Calls.Add($Name)
+            $valid = $index -lt $state.ExpectedCalls.Count -and $state.ExpectedCalls[$index] -ceq $Name -and
+                $Arguments.Server -ceq 'dc1.fixture.invalid' -and
+                [object]::ReferenceEquals($Arguments.Credential, $state.Credential) -and
+                [string]$Arguments.ErrorAction -ceq 'Stop'
+
+            if ($Name -ceq 'Get-ADRootDSE') {
+                $valid = $valid -and $Arguments.Count -eq 4 -and
+                    ($Arguments.Properties -join '|') -ceq 'dnsHostName|defaultNamingContext'
+            }
+            else {
+                $valid = $valid -and $Arguments.Count -eq 9 -and
+                    $Arguments.SearchBase -ceq 'OU=Fixture Users,DC=fixture,DC=invalid' -and
+                    $Arguments.SearchScope -ceq 'OneLevel' -and $Arguments.LDAPFilter -ceq $state.ExpectedFilter -and
+                    ($Arguments.Properties -join '|') -ceq 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName' -and
+                    $Arguments.ResultPageSize -eq 4 -and $Arguments.ResultSetSize -eq 4
+            }
+
+            if (-not $valid) {
+                $state.Refused.Add($Name)
+                throw 'The raw account fixture refused incorrect provider binding.'
+            }
+        }
+
+        function script:Invoke-RawAccountRootReply {
+            [CmdletBinding()]
+            param([string]$Server, [pscredential]$Credential, [string[]]$Properties)
+
+            Assert-RawAccountArguments Get-ADRootDSE $PSBoundParameters
+            [pscustomobject]$script:RawAccountFixture.Probe.Identity
+        }
+
+        function script:Invoke-RawAccountUserReply {
+            [CmdletBinding()]
+            param(
+                [string]$Server, [pscredential]$Credential, [string]$SearchBase, [string]$SearchScope,
+                [string]$LDAPFilter, [string[]]$Properties, [int]$ResultPageSize, [int]$ResultSetSize
+            )
+
+            Assert-RawAccountArguments Get-ADUser $PSBoundParameters
+            foreach ($row in $script:RawAccountFixture.Probe.Rows) {
+                [pscustomobject]$row
+            }
+            if ($script:RawAccountFixture.Probe.Failure) {
+                Write-Error -Message 'Synthetic directory read failure.' -Category $script:RawAccountFixture.Probe.Failure
+            }
+        }
+    }
+    if ($null -ne $CommandScope) {
+        & $CommandScope $install $state $ForbiddenNames
+    }
+    else {
+        . $install $state $ForbiddenNames
+    }
+
+    # Prove the observer records out-of-scope attempts even when the caller catches them.
+    $calibrate = {
+        try { $null = Get-ADAnalyzerDirectoryCommand 'Get-ADGroup' } catch { }
+        try { $null = Get-ADGroup } catch { }
+    }
+    if ($null -ne $CommandScope) {
+        & $CommandScope $calibrate
+    }
+    else {
+        & $calibrate
+    }
+    Assert-AccountFixture (($state.Refused -join '|') -ceq 'Get-ADGroup' -and
+        ($state.AmbientAttempts -join '|') -ceq 'Get-ADGroup' -and $state.Calls.Count -eq 0) (
+        'The raw fixture failed to record a caught unrelated provider attempt.'
+    )
+    $state.Lookups.Clear()
+    $state.Refused.Clear()
+    $state.AmbientAttempts.Clear()
+
+    $identity = @{ DnsHostName = 'DC1.FIXTURE.INVALID'; DefaultNamingContext = 'dc=fixture,dc=invalid' }
+    $subject = [guid]'11111111-1111-4111-8111-111111111111'
+    $named = [guid]'00112233-4455-4677-8899-aabbccddeeff'
+    $set = New-RawAccountFixtureRow $subject 'Mapped flag' 66048
+    $clear = New-RawAccountFixtureRow ([string]$subject) 'Mapped flag' ([uint32]512)
+    $missingControl = New-RawAccountFixtureRow $subject 'Missing value' $null
+    $missingControl.Remove('UserAccountControl')
+    $malformedControl = New-RawAccountFixtureRow $subject 'Malformed value' '66048'
+    $malformedSubject = New-RawAccountFixtureRow 'not-a-guid' 'Malformed subject' 66048
+    $partialSubject = [guid]'22222222-2222-4222-8222-222222222222'
+    $partial = New-RawAccountFixtureRow $partialSubject 'Partial subject' 66048
+    $partial.Remove('ObjectClass')
+    $cases = [ordered]@{
+        MappedSet = @{
+            Rows = @($set)
+            Expected = @(New-RawAccountFixtureResult 'ReaderViewUnverified' $subject $true $true)
+        }
+        MappedClear = @{
+            Rows = @($clear)
+            Expected = @(New-RawAccountFixtureResult 'ReaderViewUnverified' $subject $true $false)
+        }
+        MissingAccountControl = @{
+            Rows = @($missingControl)
+            Expected = @(New-RawAccountFixtureResult 'UserAccountControlMissing' $subject)
+        }
+        MalformedAccountControl = @{
+            Rows = @($malformedControl)
+            Expected = @(New-RawAccountFixtureResult 'UserAccountControlInvalid' $subject)
+        }
+        MalformedSubject = @{
+            Rows = @($malformedSubject)
+            Expected = @(New-RawAccountFixtureResult 'SubjectIdentityUnverified')
+        }
+        MissingDirectoryContext = @{
+            Identity = @{ DnsHostName = 'dc1.fixture.invalid' }
+            IdentityOnly = $true
+            Expected = @(New-RawAccountFixtureResult 'DirectoryIdentityMismatch')
+        }
+        WrongSource = @{
+            Identity = @{ DnsHostName = 'dc2.fixture.invalid'; DefaultNamingContext = 'DC=fixture,DC=invalid' }
+            IdentityOnly = $true
+            Expected = @(New-RawAccountFixtureResult 'DirectoryIdentityMismatch')
+        }
+        Denied = @{
+            Failure = 'PermissionDenied'
+            Expected = @(New-RawAccountFixtureResult 'DirectoryReadDenied')
+        }
+        PartialPage = @{
+            Rows = @($set, $partial)
+            Expected = @(
+                New-RawAccountFixtureResult 'ReaderViewUnverified' $subject $true $true
+                New-RawAccountFixtureResult 'SubjectKindUnverified' $partialSubject
+            )
+        }
+        PartialReadFailure = @{
+            Rows = @($set)
+            Failure = 'InvalidOperation'
+            Expected = @(New-RawAccountFixtureResult 'DirectoryReadUnavailable')
+        }
+        EmptyPage = @{
+            Expected = @(New-RawAccountFixtureResult 'NoSubjectsObserved')
+        }
+        NamedSubject = @{
+            Rows = @(New-RawAccountFixtureRow $named 'Designated account' 514)
+            Expected = @(New-RawAccountFixtureResult 'ReaderViewUnverified' $named $false $null)
+        }
+    }
+    foreach ($caseName in $cases.Keys) {
+        $probe = $cases[$caseName]
+        if (-not $probe.Identity) {
+            $probe.Identity = $identity
+        }
+        $state.Probe = $probe
+        $state.Lookups.Clear()
+        $state.Calls.Clear()
+        $state.ExpectedCalls = @('Get-ADRootDSE')
+        if (-not $probe.IdentityOnly) {
+            $state.ExpectedCalls += 'Get-ADUser'
+        }
+        $profile = New-AccountFixtureProfile
+        $state.ExpectedFilter = '(&(objectClass=user)(objectCategory=person))'
+        if ($caseName -ceq 'NamedSubject') {
+            $profile.RuleId = 'ACCOUNT.DISABLED_STATE'
+            $profile.SubjectGuid = $named
+            $profile.Remove('AllowPasswordNeverExpires')
+            $state.ExpectedFilter = '(&(objectClass=user)(objectCategory=person)(objectGUID=\33\22\11\00\55\44\77\46\88\99\AA\BB\CC\DD\EE\FF))'
+        }
+
+        $analyzer = New-ADAnalyzer -DirectoryProfile $profile
+        $plan = $analyzer.Assessment.Plan()
+        Assert-AccountFixture ($state.Lookups.Count -eq 0 -and $state.Calls.Count -eq 0 -and
+            $state.Refused.Count -eq 0 -and $state.AmbientAttempts.Count -eq 0) (
+            "Raw provider case $caseName performed acquisition before Scan."
+        )
+        $before = [datetimeoffset]::UtcNow
+        $scan = $analyzer.Assessment.Scan($plan, $state.Credential)
+        $after = [datetimeoffset]::UtcNow
+        $expectedCalls = $state.ExpectedCalls -join '|'
+        Assert-AccountFixture (($state.Lookups -join '|') -ceq $expectedCalls -and
+            ($state.Calls -join '|') -ceq $expectedCalls -and $state.Refused.Count -eq 0 -and
+            $state.AmbientAttempts.Count -eq 0) (
+            "Raw provider case $caseName exceeded or missed its selected provider operations."
+        )
+        Assert-AccountFixture ([object]::ReferenceEquals($scan.Plan, $plan) -and $scan.Status -ceq 'Limited' -and
+            $scan.Results.Count -eq $probe.Expected.Count) (
+            "Raw provider case $caseName did not preserve the limited scan and exact result count."
+        )
+        if ($probe.IdentityOnly) {
+            Assert-AccountFixture ($null -eq $scan.ObservedAt) "Raw provider case $caseName reported an unobserved page."
+        }
+        else {
+            Assert-AccountFixture ($null -ne $scan.ObservedAt -and $scan.ObservedAt -ge $before -and
+                $scan.ObservedAt -le $after) "Raw provider case $caseName lost its observation time."
+        }
+        for ($i = 0; $i -lt $probe.Expected.Count; $i++) {
+            $expected = $probe.Expected[$i]
+            $actual = $scan.Results[$i]
+            Assert-AccountFixture ($actual -is [ADAnalyzer.Assessment.AccountResult] -and
+                $actual.Outcome -ceq 'Unknown' -and $actual.Reason -ceq $expected.Reason -and
+                $actual.ObjectGuid -eq $expected.Guid -and $actual.Enabled -eq $expected.Enabled -and
+                $actual.PasswordNeverExpires -eq $expected.NeverExpires) (
+                "Raw provider case $caseName did not preserve independently expected mapped evidence at result $i."
+            )
+        }
+    }
+
+    # The adapter catches the refused invocation, so inspect the recorder as well as the result.
+    $state.Probe = $cases.MappedSet
+    $state.Lookups.Clear()
+    $state.Calls.Clear()
+    $state.ExpectedCalls = @('Get-ADRootDSE', 'Get-ADUser')
+    $state.ExpectedFilter = '(objectClass=fixture-rejected)'
+    $analyzer = New-ADAnalyzer -DirectoryProfile (New-AccountFixtureProfile)
+    $scan = $analyzer.Assessment.Scan($analyzer.Assessment.Plan(), $state.Credential)
+    Assert-AccountFixture (($state.Refused -join '|') -ceq 'Get-ADUser' -and
+        ($state.Calls -join '|') -ceq 'Get-ADRootDSE|Get-ADUser' -and $state.AmbientAttempts.Count -eq 0 -and
+        $scan.Status -ceq 'Limited' -and $scan.Results.Count -eq 1 -and
+        $scan.Results[0].Outcome -ceq 'Unknown' -and $scan.Results[0].Reason -ceq 'DirectoryReadUnavailable') (
+        'The raw fixture failed to identify an incorrect binding caught by the adapter.'
+    )
+    Write-Host ('PASS unpacked package raw directory replies through Scan ' + $cases.Count)
+}

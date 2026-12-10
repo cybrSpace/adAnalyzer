@@ -95,13 +95,19 @@ namespace ADAnalyzer.Assessment
         {
             if (plan == null)
                 throw new ArgumentNullException("plan");
+            return EvaluateAccount(plan.Profile, row, readerViewVerified, terminalPage);
+        }
+
+        internal AccountResult EvaluateAccount(Profile profile, UserRecord row,
+            bool readerViewVerified, bool terminalPage)
+        {
             if (row == null || !row.ObjectGuid.HasValue)
                 return new AccountResult("Unknown", "SubjectIdentityUnverified");
 
             var guid = row.ObjectGuid;
-            if (plan.Profile.SubjectGuid.HasValue && guid != plan.Profile.SubjectGuid)
+            if (profile.SubjectGuid.HasValue && guid != profile.SubjectGuid)
                 return new AccountResult("Unknown", "SubjectIdentityMismatch");
-            if (!DirectoryName.IsImmediateChild(row.DistinguishedName, plan.Profile.SearchBase))
+            if (!DirectoryName.IsImmediateChild(row.DistinguishedName, profile.SearchBase))
                 return new AccountResult("Unknown", "SubjectOutOfScope", guid);
             if (row.ObjectClasses.Count == 0 || string.IsNullOrWhiteSpace(row.ObjectCategory))
                 return new AccountResult("Unknown", "SubjectKindUnverified", guid);
@@ -122,8 +128,14 @@ namespace ADAnalyzer.Assessment
 
             uint control = row.UserAccountControl.Value;
             bool enabled = (control & AccountRule.AccountDisabled) == 0;
-            var rule = plan.Profile.AccountRule;
-            bool flagSet = rule.IsSet(control);
+            bool flagSet = profile.AccountRule.IsSet(control);
+            return EvaluateSetting(profile, guid.Value, enabled, flagSet, readerViewVerified, terminalPage);
+        }
+
+        internal AccountResult EvaluateSetting(Profile profile, Guid guid, bool enabled, bool flagSet,
+            bool readerViewVerified, bool terminalPage)
+        {
+            var rule = profile.AccountRule;
             bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
             if (!readerViewVerified)
                 return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires);
@@ -131,7 +143,7 @@ namespace ADAnalyzer.Assessment
                 return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires);
             bool isFinding = rule.IsFinding(flagSet);
             var observedReason = flagSet ? rule.SetReason : rule.ClearReason;
-            bool allowedByProfile = rule.IsPasswordNeverExpires && plan.Profile.AllowPasswordNeverExpires;
+            bool allowedByProfile = rule.IsPasswordNeverExpires && profile.AllowPasswordNeverExpires;
             if (isFinding && !allowedByProfile)
                 return new AccountResult("Finding", observedReason, guid, enabled, neverExpires);
             if (!terminalPage)
@@ -151,6 +163,34 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    internal sealed class DirectoryCollector
+    {
+        private readonly Func<DirectoryRequest, object, DirectoryIdentity> readIdentity;
+        private readonly Func<DirectoryRequest, object, UserPage> readUsers;
+
+        internal DirectoryCollector(Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers)
+        {
+            if (readIdentity == null)
+                throw new ArgumentNullException("readIdentity");
+            if (readUsers == null)
+                throw new ArgumentNullException("readUsers");
+            this.readIdentity = readIdentity;
+            this.readUsers = readUsers;
+        }
+
+        internal DirectoryEvidence Collect(Plan plan, object credential)
+        {
+            var profile = plan.Profile;
+            var identity = readIdentity(plan.IdentityRequest, credential);
+            bool sourceMatches = identity != null && identity.Available &&
+                StringComparer.OrdinalIgnoreCase.Equals(identity.Server, profile.Server) &&
+                StringComparer.OrdinalIgnoreCase.Equals(identity.NamingContext, profile.NamingContext);
+            var page = sourceMatches ? readUsers(plan.UserRequest, credential) : null;
+            return new DirectoryEvidence(profile, identity, sourceMatches, plan.UserRequest.PageSize, page);
+        }
+    }
+
     public sealed class Analyzer
     {
         public Operations Assessment { get; private set; }
@@ -167,8 +207,7 @@ namespace ADAnalyzer.Assessment
     {
         private readonly Profile profile;
         private readonly Func<object, string> readerIdentity;
-        private readonly Func<DirectoryRequest, object, DirectoryIdentity> readIdentity;
-        private readonly Func<DirectoryRequest, object, UserPage> readUsers;
+        private readonly DirectoryCollector collector;
         private readonly object owner = new object();
         private readonly AccountSettingEvaluator evaluator = new AccountSettingEvaluator();
 
@@ -180,14 +219,9 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentNullException("profile");
             if (readerIdentity == null)
                 throw new ArgumentNullException("readerIdentity");
-            if (readIdentity == null)
-                throw new ArgumentNullException("readIdentity");
-            if (readUsers == null)
-                throw new ArgumentNullException("readUsers");
             this.profile = profile;
             this.readerIdentity = readerIdentity;
-            this.readIdentity = readIdentity;
-            this.readUsers = readUsers;
+            collector = new DirectoryCollector(readIdentity, readUsers);
         }
 
         public Plan Plan()
@@ -203,24 +237,31 @@ namespace ADAnalyzer.Assessment
                 !StringComparer.OrdinalIgnoreCase.Equals(profile.ReaderIdentity, readerIdentity(credential)))
                 throw new ArgumentException("Scan requires the explicit credential selected by the plan.", "credential");
 
-            var identity = readIdentity(plan.IdentityRequest, credential);
-            if (identity == null || !identity.Available)
-                return Limited(plan, "DirectoryIdentityUnavailable", null);
-            if (!StringComparer.OrdinalIgnoreCase.Equals(identity.Server, profile.Server) ||
-                !StringComparer.OrdinalIgnoreCase.Equals(identity.NamingContext, profile.NamingContext))
-                return Limited(plan, "DirectoryIdentityMismatch", null);
+            var evidence = collector.Collect(plan, credential);
+            return Evaluate(plan, evidence);
+        }
 
-            var page = readUsers(plan.UserRequest, credential);
+        private ScanResult Evaluate(Plan plan, DirectoryEvidence evidence)
+        {
+            if (!evidence.SourceMatches)
+            {
+                var reason = evidence.Identity == null || !evidence.Identity.Available
+                    ? "DirectoryIdentityUnavailable"
+                    : "DirectoryIdentityMismatch";
+                return Limited(plan, reason, null);
+            }
+
+            var page = evidence.Page;
             if (page == null || !page.Available)
                 return Limited(plan, page != null && page.Denied ? "DirectoryReadDenied" :
                     "DirectoryReadUnavailable", page == null ? null : (DateTimeOffset?)page.ObservedAt);
             if (page.ObservedAt == DateTimeOffset.MinValue)
                 return Limited(plan, "ObservationTimeUnverified", null);
-            if (page.Rows.Count > plan.UserRequest.PageSize)
+            if (page.Rows.Count > evidence.PageLimit)
                 return Limited(plan, "PageLimitExceeded", page.ObservedAt);
             if (page.Rows.Count == 0)
                 return Limited(plan, "NoSubjectsObserved", page.ObservedAt);
-            if (profile.SubjectGuid.HasValue && page.Rows.Count > 1)
+            if (evidence.Profile.SubjectGuid.HasValue && page.Rows.Count > 1)
                 return Limited(plan, "SubjectIdentityAmbiguous", page.ObservedAt);
 
             var counts = new Dictionary<Guid, int>();
@@ -240,7 +281,7 @@ namespace ADAnalyzer.Assessment
             {
                 var result = row != null && row.ObjectGuid.HasValue && counts[row.ObjectGuid.Value] > 1
                     ? new AccountResult("Unknown", "SubjectIdentityAmbiguous", row.ObjectGuid)
-                    : evaluator.Evaluate(plan, row, page.ReaderViewVerified, page.Terminal);
+                    : evaluator.EvaluateAccount(evidence.Profile, row, page.ReaderViewVerified, page.Terminal);
                 limited = limited || result.Outcome == "Unknown";
                 results.Add(result);
             }
