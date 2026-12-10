@@ -2693,7 +2693,8 @@ foreach ($case in @(
         'Serialization',
         'Isolation',
         'LongChain',
-        'DirectoryRoute'
+        'DirectoryRoute',
+        'CollectorPrivilegeLookup'
     )) {
     Invoke-DirectoryTest ('constructor membership graph: ' + $case) {
         $executable = (Get-Process -Id $PID).Path
@@ -2825,7 +2826,7 @@ foreach ($case in $hostCollectorCases.Keys) {
 $directoryCollectorCases = [ordered]@{
     Native = 6
     Construction = 3
-    Direct = 8
+    Direct = 10
     Isolation = 2
     UsersCoverage = 15
     AclCoverage = 8

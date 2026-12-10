@@ -1,12 +1,12 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('Construction', 'Ordered', 'Cycles', 'Aliases', 'Duplicates', 'Snapshot', 'Serialization', 'Isolation', 'LongChain', 'DirectoryRoute', 'RecordBaseline')]
+    [ValidateSet('Construction', 'Ordered', 'Cycles', 'Aliases', 'Duplicates', 'Snapshot', 'Serialization', 'Isolation', 'LongChain', 'DirectoryRoute', 'CollectorPrivilegeLookup', 'RecordBaseline')]
     [string]$Case = 'Construction'
 )
 
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
-if ($Case -eq 'DirectoryRoute') {
+if ($Case -in 'DirectoryRoute', 'CollectorPrivilegeLookup') {
     . (Join-Path $repositoryRoot 'bin/ADProfile.ps1')
     . (Join-Path $repositoryRoot 'bin/ADDirectoryAnalysis.ps1')
 }
@@ -355,6 +355,90 @@ switch ($Case) {
                 'S-1-5-21-1-2-3',
                 @('S-1-5-21-1-2-3-512')
             ))
+    }
+
+    'CollectorPrivilegeLookup' {
+        $domainSid = 'S-1-5-21-1-2-3'
+        $cycleSid = $domainSid + '-6101'
+        $customSid = $domainSid + '-6104'
+        $unicodeSid = $domainSid + '-caf' + [char]0x00e9
+        $unresolvedSid = 'S-1-5-99-7'
+        $groups = @(New-GraphGroups) + @(
+            for ($i = 0; $i -lt 40; $i++) {
+                [pscustomobject]@{
+                    DistinguishedName = 'CN=Chain' + $i
+                    SID = if ($i -eq 39) { $unicodeSid } else { $domainSid + '-' + (6100 + $i) }
+                    MemberOf = if ($i -eq 39) {
+                        @('CN=Chain1', 'CN=MissingTail')
+                    }
+                    else {
+                        @('CN=Chain' + ($i + 1))
+                    }
+                }
+            }
+        )
+        $policySids = @(
+            '{DomainSid}-6104'
+            $customSid.ToLowerInvariant()
+            ($domainSid + '-CAFE' + [char]0x0301)
+            $unresolvedSid
+        ) + @(1..40 | ForEach-Object { $domainSid + '-' + (7200 + $_) })
+        $profile = @{ Policy = @{ PrivilegedSids = $policySids } }
+        $groupsBefore = ConvertTo-Json -InputObject $groups -Depth 12 -Compress
+        $profileBefore = ConvertTo-Json -InputObject $profile -Depth 12 -Compress
+        $coverage = [ordered]@{ Users = 'Collected'; Groups = 'Collected'; FeatureSchema = 'Collected' }
+
+        function New-FixtureAccount {
+            [pscustomobject]@{
+                ObjectClass = 'User'
+                DirectoryObjectClass = 'user'
+                DistinguishedName = 'CN=FixtureUser'
+                MemberOf = @('cn=child', 'CN=Chain0', 'CN=Foreign', $unresolvedSid)
+                SID = $null
+                PrimaryGroupID = 513
+                AdminCount = $null
+                IsCriticalSystemObject = $null
+                UserAccountControl = 512
+                ProtectedFromAccidentalDeletion = $false
+            }
+        }
+
+        $expected = [pscustomobject]@{
+            DirectSids = @(($domainSid + '-1100'), ($domainSid + '-6100'), 'CN=Foreign', $unresolvedSid, ($domainSid + '-513'))
+            EffectiveSids = @(($domainSid + '-1100'), ($domainSid + '-512')) +
+                @(0..38 | ForEach-Object { $domainSid + '-' + (6100 + $_) }) +
+                @($unicodeSid, $unresolvedSid, ($domainSid + '-513'))
+            PrivilegedSids = @(($domainSid + '-512'), $customSid, $unicodeSid, $unresolvedSid)
+            Unresolved = @('CN=MissingTail', 'CN=Foreign', $unresolvedSid)
+            Cycles = @(($domainSid + '-1100'), $cycleSid)
+            IsPrivileged = $true
+            ResolutionStatus = 'Unknown'
+        }
+        $resolvedSids = @(($domainSid + '-512'), $customSid.ToLowerInvariant(), $policySids[2], $unresolvedSid)
+        $native = Resolve-ADAnalyzerMembership -Object (New-FixtureAccount) -Groups $groups -DomainSid $domainSid -PrivilegedSids $resolvedSids
+        Assert-GraphResult $expected $native
+        $graph = [ADAnalyzerMembershipGraph]::new($groups)
+        Assert-GraphResult $expected ($graph.Resolve((New-FixtureAccount), $domainSid, $resolvedSids))
+
+        $collector = [ADAnalyzerDirectoryCollector]::new()
+        $accounts = @((New-FixtureAccount), (New-FixtureAccount))
+        $summary = $collector.ClassifyAccounts($accounts, @(), @(), $groups, $domainSid, $domainSid, $profile, $coverage, $false)
+        Assert-Graph ($summary.PrivilegedSids -is [object[]] -and $summary.PrivilegedSids.Count -ge 40 -and
+            @($summary.PrivilegedSids | Where-Object { $_ -ceq $customSid }).Count -ge 1
+        ) 'Collector lookup changed the reported privilege policy type, breadth or expanded template.'
+        foreach ($account in $accounts) {
+            Assert-GraphResult $expected $account.Membership
+            Assert-Graph ($account.Privileged -and $account.PrivilegeResolutionStatus -ceq 'Unknown') 'The collector changed its classification of missing evidence.'
+        }
+        $accounts[0].Membership.PrivilegedSids[0] = 'Caller mutation'
+        Assert-GraphResult $expected $accounts[1].Membership
+
+        $small = New-FixtureAccount
+        $null = $collector.ClassifyAccounts(@($small), @(), @(), $groups, $domainSid, $domainSid, @{}, $coverage, $false)
+        Assert-Graph (($small.Membership.PrivilegedSids -join '|') -ceq ($domainSid + '-512')) 'A new collection inherited the prior privilege set.'
+        Assert-Graph ($groupsBefore -ceq (ConvertTo-Json -InputObject $groups -Depth 12 -Compress) -and
+            $profileBefore -ceq (ConvertTo-Json -InputObject $profile -Depth 12 -Compress)
+        ) 'Classification mutated caller-owned groups or profile.'
     }
 }
 
