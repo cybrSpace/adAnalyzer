@@ -274,6 +274,8 @@ $scan.Results
 
 Plan displays the selected check and its exact request scope without directory I/O. The default is Password never expires. Scan corroborates the selected server and naming context, then requests a bounded user page from one level of the OU. The shipped C# evaluator reads the enabled and selected setting bits from the same account-control observation. For Password never expires, a scoped nonfinding requires an explicit clear setting from sufficient evidence. Incomplete or denied evidence stays Unknown.
 
+To load the same flat assessment fields from a file, save the dictionary as restricted PowerShell data and pass its absolute local path to `New-ADAnalyzer -ProfilePath`. For example, run `New-ADAnalyzer -ProfilePath (Join-Path $PWD.Path 'scoped-profile.psd1')` from its local directory. Choose a nonempty ordinary file in a trusted local directory tree you control, on a fixed drive on Windows. Keep it and its ancestors stable through loading. The loader checks the drive and existing path components for links or reparse points before the restricted parser opens the file by path. File-backed and in-memory profiles share scoped validation and defaults, and Plan remains read-only. The general analysis profiles used by `Import-ADAnalyzerProfile` have a separate schema.
+
 Set the optional `RuleId` profile field to select one read-only check. `CheckId` identifies the configured check instance independently of the selected rule.
 
 | Rule ID | Account flag |

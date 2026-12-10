@@ -12,7 +12,8 @@ param(
         'NamedDisabledUserDirect',
         'NamedNondelegablePackaged',
         'NamedNondelegableDirect',
-        'RawDirectoryPackaged'
+        'RawDirectoryPackaged',
+        'ProfileFilePackaged'
     )]
     [string]$Case = 'PasswordExpiryPackaged',
 
@@ -128,6 +129,12 @@ function New-AccountFixtureProfile {
 if ($Case -ceq 'RawDirectoryPackaged') {
     . (Join-Path $PSScriptRoot 'RawAccountAssessmentFixture.ps1')
     Invoke-RawAccountAssessmentFixture $commandScope $script:AssessmentFixtureState $forbidden
+    return
+}
+
+if ($Case -ceq 'ProfileFilePackaged') {
+    . (Join-Path $PSScriptRoot 'AccountProfileFileFixture.ps1')
+    Invoke-AccountProfileFileFixture $commandScope $script:AssessmentFixtureState $forbidden
     return
 }
 
