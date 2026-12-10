@@ -142,6 +142,17 @@ try {
                 Pop-Location
             }
 
+            if ($case -ceq 'Class') {
+                $coldFixture = Join-Path $PSScriptRoot 'SavedAccountEvidenceFixture.ps1'
+                $coldOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $coldFixture -RepositoryRoot $package)
+                $coldExit = $LASTEXITCODE
+                $coldOutput | Write-Host
+                $marker = 'PASS unpacked fixture-backed account evidence admission and explicit offline evaluation via Class'
+                if ($coldExit -ne 0 -or @($coldOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw 'The unpacked saved account evidence test did not execute successfully.'
+                }
+            }
+
             $assessmentCases = [ordered]@{
                 PasswordExpiryPackaged = 'PASS unpacked package password expiry Plan and Scan 5'
                 PasswordExpiryDirect = 'PASS unpacked package password expiry direct C# evaluator 11'

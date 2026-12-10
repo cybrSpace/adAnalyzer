@@ -1,4 +1,37 @@
 # This host adapter keeps credentials and command lookup outside the typed assessment engine.
+function Initialize-ADAnalyzerAssessmentTypes {
+    if ('ADAnalyzer.Assessment.Analyzer' -as [type]) {
+        return
+    }
+
+    $compile = @{
+        LiteralPath = @(
+            Join-Path $PSScriptRoot 'AssessmentModel.cs'
+            Join-Path $PSScriptRoot 'AssessmentOperations.cs'
+            Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
+        )
+        ErrorAction = 'Stop'
+    }
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $compile.ReferencedAssemblies = @('System.dll', 'System.Core.dll', 'System.Xml.dll', 'System.Runtime.Serialization.dll')
+    }
+    Microsoft.PowerShell.Utility\Add-Type @compile
+}
+
+function Read-ADAnalyzerAccountEvidence {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][IO.FileStream]$InputStream,
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$Sha256,
+        [Parameter(Mandatory)][string]$ArtifactId,
+        [Parameter(Mandatory)][string]$ArtifactVersion
+    )
+
+    Initialize-ADAnalyzerAssessmentTypes
+    [ADAnalyzer.Assessment.Documents]::Read($InputStream, $SourcePath, $Sha256, $ArtifactId, $ArtifactVersion)
+}
+
 function New-ADAnalyzer {
     [CmdletBinding()]
     param(
@@ -6,13 +39,7 @@ function New-ADAnalyzer {
         [System.Collections.IDictionary]$DirectoryProfile
     )
 
-    if (-not ('ADAnalyzer.Assessment.Analyzer' -as [type])) {
-        $sourceFiles = @(
-            Join-Path $PSScriptRoot 'AssessmentModel.cs'
-            Join-Path $PSScriptRoot 'AssessmentOperations.cs'
-        )
-        Microsoft.PowerShell.Utility\Add-Type -LiteralPath $sourceFiles -ErrorAction Stop
-    }
+    Initialize-ADAnalyzerAssessmentTypes
 
     $configuration = [ADAnalyzer.Assessment.Profile]::new($DirectoryProfile)
     $reader = [Func[object, string]] {

@@ -293,6 +293,31 @@ Use the nondelegable rule for a user designated by the operator. An explicit cle
 
 The shipped Windows adapter returns Limited for native scans. It supplies bounded rows and raw observations, while verified reader visibility and terminal-page evidence still require separate qualification. The standalone object loader, both packaged loaders, and the evaluator are exercised with synthetic I/O. Launch a fresh process when switching package versions so the runtime compiles the shipped C# sources for that version.
 
+### Read an approved local account-evidence file
+
+Use the portable Class loader in a fresh PowerShell process for cold account evidence. The caller independently approves the local file handle, its exact absolute path, byte SHA-256, artifact ID, and artifact version. The eligible handle is a concrete, read-only, seekable `FileStream` at position zero. The package accepts up to 64 KiB of UTF-8 JSON from that handle. An optional UTF-8 BOM remains part of the approved bytes and digest. It borrows the handle, advances its position, and leaves it open for the caller to dispose.
+
+```powershell
+. ./bin/ADAnalyzer.ps1
+
+# Obtain the approved local handle and matching selection out of band.
+$record = Read-ADAnalyzerAccountEvidence -InputStream $approvedStream -SourcePath $approvedPath `
+    -Sha256 $approvedSha256 -ArtifactId $approvedArtifactId -ArtifactVersion $approvedVersion
+$record.Recorded
+```
+
+Reading preserves the recorded decision and exact original bytes. To evaluate the original observation separately, pass a trusted typed `[ADAnalyzer.Assessment.Profile]`, compatible rule version, approved subject GUID and observation time, and independently established reader visibility and terminal coverage:
+
+```powershell
+$evaluation = $record.Evaluate(
+    $approvedProfile, $approvedRuleVersion, $approvedSubjectGuid, $approvedObservation,
+    $approvedReaderView, $approvedTerminalCoverage
+)
+$evaluation
+```
+
+The cold evaluator supports version 1 of `ACCOUNT.PASSWORD_NEVER_EXPIRES`. Insufficient qualified facts produce `Unknown`. Reevaluation returns its own result and preserves the saved decision. The original observation time remains the evidence time. Authorization of the local bytes and qualification of their decision evidence are independent. The input contract is a pre-authorized local handle selected by the caller. The package does not open or resolve paths for this operation. This route is verified with synthetic fixture-backed inputs and does not create saved files.
+
 ## Constructor API
 
 Dot source the portable object entrypoint in a fresh PowerShell process to construct the assessment engine directly:
