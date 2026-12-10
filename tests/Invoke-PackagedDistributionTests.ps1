@@ -172,6 +172,7 @@ try {
                 NamedNondelegableDirect = 'PASS unpacked package named nondelegable direct C# evaluator 10'
                 RawDirectoryPackaged = 'PASS unpacked package raw directory replies through Scan 12'
                 ProfileFilePackaged = 'PASS unpacked package scoped profile file planning'
+                FreshRecheckPackaged = 'PASS unpacked package exact-original fresh account recheck'
             }
             foreach ($scopeCase in $assessmentCases.Keys) {
                 $childArguments = @(

@@ -13,7 +13,8 @@ param(
         'NamedNondelegablePackaged',
         'NamedNondelegableDirect',
         'RawDirectoryPackaged',
-        'ProfileFilePackaged'
+        'ProfileFilePackaged',
+        'FreshRecheckPackaged'
     )]
     [string]$Case = 'PasswordExpiryPackaged',
 
@@ -192,6 +193,10 @@ function Read-AssessmentFixtureResponse([string]$Dispatched, $Request, [pscreden
         )
     }
 
+    if ($Fixture.Response -ceq 'RecheckObservation') {
+        return & $Fixture.ReadRecheck $Request $Fixture
+    }
+
     if ($Fixture.Response -ceq 'SelectedFixture') {
         return $Fixture.SelectedPage
     }
@@ -266,13 +271,18 @@ $reject = {
     throw 'The scoped fixture attempted a provider operation outside the substituted leaf.'
 }
 $originalUserPage = $null
-if ($Case -ceq 'PasswordExpiryDirect') {
+$originalIdentity = $null
+if ($Case -in 'PasswordExpiryDirect', 'FreshRecheckPackaged') {
     if ($null -ne $commandScope) {
+        $originalIdentity = & $commandScope {
+            (Get-Command -Name Read-ADAnalyzerDirectoryIdentity -CommandType Function -ErrorAction Stop).ScriptBlock
+        }
         $originalUserPage = & $commandScope {
             (Get-Command -Name Read-ADAnalyzerUserPage -CommandType Function -ErrorAction Stop).ScriptBlock
         }
     }
     else {
+        $originalIdentity = (Get-Command -Name Read-ADAnalyzerDirectoryIdentity -CommandType Function -ErrorAction Stop).ScriptBlock
         $originalUserPage = (Get-Command -Name Read-ADAnalyzerUserPage -CommandType Function -ErrorAction Stop).ScriptBlock
     }
 }
@@ -344,6 +354,12 @@ function Invoke-AssessmentFixtureCalibration {
         )
     }
     Reset-AssessmentFixtureObserver
+}
+
+if ($Case -ceq 'FreshRecheckPackaged') {
+    . (Join-Path $PSScriptRoot 'FreshAccountRecheckFixture.ps1')
+    Invoke-FreshAccountRecheckFixture $commandScope $script:AssessmentFixtureState $originalIdentity $originalUserPage $forbidden
+    return
 }
 
 if ($Case -in 'NamedNondelegablePackaged', 'NamedNondelegableDirect') {

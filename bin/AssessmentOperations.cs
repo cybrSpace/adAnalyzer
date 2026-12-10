@@ -95,17 +95,17 @@ namespace ADAnalyzer.Assessment
         {
             if (plan == null)
                 throw new ArgumentNullException("plan");
-            return EvaluateAccount(plan.Profile, row, readerViewVerified, terminalPage);
+            return EvaluateAccount(plan.Profile, row, readerViewVerified, terminalPage, plan.SubjectGuid);
         }
 
         internal AccountResult EvaluateAccount(Profile profile, UserRecord row,
-            bool readerViewVerified, bool terminalPage)
+            bool readerViewVerified, bool terminalPage, Guid? subjectGuid)
         {
             if (row == null || !row.ObjectGuid.HasValue)
                 return new AccountResult("Unknown", "SubjectIdentityUnverified");
 
             var guid = row.ObjectGuid;
-            if (profile.SubjectGuid.HasValue && guid != profile.SubjectGuid)
+            if (subjectGuid.HasValue && guid != subjectGuid)
                 return new AccountResult("Unknown", "SubjectIdentityMismatch");
             if (!DirectoryName.IsImmediateChild(row.DistinguishedName, profile.SearchBase))
                 return new AccountResult("Unknown", "SubjectOutOfScope", guid);
@@ -233,12 +233,48 @@ namespace ADAnalyzer.Assessment
         {
             if (plan == null || !ReferenceEquals(plan.Owner, owner))
                 throw new ArgumentException("Scan requires a plan issued by this assessment.", "plan");
+            ValidateCredential(credential);
+            return Evaluate(plan, collector.Collect(plan, credential));
+        }
+
+        public AccountRecheckPlan PlanRecheck(SavedAccountEvidence original, AccountRecheckSelection selection)
+        {
+            if (original == null)
+                throw new ArgumentNullException("original");
+            if (selection == null)
+                throw new ArgumentNullException("selection");
+            if (!original.IsSelectedFinding(profile, selection))
+                throw new ArgumentException("The admitted record does not establish the approved original finding.", "selection");
+
+            return new AccountRecheckPlan(new Plan(profile, owner, selection.SubjectGuid), selection);
+        }
+
+        public AccountRecheckResult ScanRecheck(AccountRecheckPlan recheck, object credential,
+            DateTimeOffset comparisonTime, TimeSpan maximumEvidenceAge)
+        {
+            if (recheck == null || !ReferenceEquals(recheck.CollectionPlan.Owner, owner))
+                throw new ArgumentException("Scan requires a recheck plan issued by this assessment.", "recheck");
+            if (maximumEvidenceAge <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException("maximumEvidenceAge");
+            if (comparisonTime <= recheck.Selection.OriginalWindow.Latest ||
+                comparisonTime > recheck.Selection.ValidThrough)
+                throw new ArgumentException("The approved original selection is unavailable at the comparison time.",
+                    "comparisonTime");
+
+            ValidateCredential(credential);
+            // A decisive receipt belongs to this execution's request, even when reusing a recheck plan.
+            var plan = new Plan(profile, owner, recheck.Selection.SubjectGuid);
+            var evidence = collector.Collect(plan, credential);
+            var scan = Evaluate(plan, evidence);
+            return AccountRecheckResult.FromObservation(recheck, plan.UserRequest, evidence.Page, scan,
+                comparisonTime, maximumEvidenceAge);
+        }
+
+        private void ValidateCredential(object credential)
+        {
             if (credential == null ||
                 !StringComparer.OrdinalIgnoreCase.Equals(profile.ReaderIdentity, readerIdentity(credential)))
                 throw new ArgumentException("Scan requires the explicit credential selected by the plan.", "credential");
-
-            var evidence = collector.Collect(plan, credential);
-            return Evaluate(plan, evidence);
         }
 
         private ScanResult Evaluate(Plan plan, DirectoryEvidence evidence)
@@ -261,7 +297,7 @@ namespace ADAnalyzer.Assessment
                 return Limited(plan, "PageLimitExceeded", page.ObservedAt);
             if (page.Rows.Count == 0)
                 return Limited(plan, "NoSubjectsObserved", page.ObservedAt);
-            if (evidence.Profile.SubjectGuid.HasValue && page.Rows.Count > 1)
+            if (plan.SubjectGuid.HasValue && page.Rows.Count > 1)
                 return Limited(plan, "SubjectIdentityAmbiguous", page.ObservedAt);
 
             var counts = new Dictionary<Guid, int>();
@@ -281,7 +317,7 @@ namespace ADAnalyzer.Assessment
             {
                 var result = row != null && row.ObjectGuid.HasValue && counts[row.ObjectGuid.Value] > 1
                     ? new AccountResult("Unknown", "SubjectIdentityAmbiguous", row.ObjectGuid)
-                    : evaluator.EvaluateAccount(evidence.Profile, row, page.ReaderViewVerified, page.Terminal);
+                    : evaluator.EvaluateAccount(evidence.Profile, row, page.ReaderViewVerified, page.Terminal, plan.SubjectGuid);
                 limited = limited || result.Outcome == "Unknown";
                 results.Add(result);
             }

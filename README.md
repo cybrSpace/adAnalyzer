@@ -343,6 +343,25 @@ $comparison
 
 The candidate observation must be newer. For comparable, qualified password-expiry evidence, compare returns `Changed` or `Unchanged` and identifies changes to the observed enabled state and password-never-expires flag. Subject identity uses the directory authority and stable GUID in the approved scope. Insufficient facts or coverage return `Limited`, and incompatible identity, source, rule or time return `Incomparable`. The operation uses admitted facts only. Recorded decisions and original bytes remain available on the selected inputs. The package verifies this route with synthetic fixture-backed originals.
 
+### Explicit fresh recheck of one approved finding
+
+Use the same scoped analyzer and the admitted record for a selected Password never expires finding. Recheck-capable originals carry a recorded finding ID in `recordedFindingId` and a stable observation identity in `collectionObservationId`. Select the exact artifact version, digest, evaluation, finding, observation identity, configured rule version, subject and bounds from independently approved evidence.
+
+```powershell
+$window = [ADAnalyzer.Assessment.ObservationWindow]::new($earliestOriginal, $latestOriginal)
+$selection = [ADAnalyzer.Assessment.AccountRecheckSelection]::new(
+    $approvedArtifactId, $approvedVersion, $approvedSha256, $approvedEvaluationId, $approvedFindingId,
+    $approvedOriginalObservationId, $approvedRuleVersion, $approvedSubjectGuid, $approvedObservedAt,
+    $window, $approvedValidThrough
+)
+$recheck = $analyzer.Assessment.PlanRecheck($record, $selection)
+$recheck.UserRequest
+$result = $analyzer.Assessment.ScanRecheck($recheck, $credential, $approvedComparisonTime, $maximumEvidenceAge)
+$result
+```
+
+Planning uses the retained original and performs no directory acquisition. An explicit scan performs at most one identity read and one bounded read for the same GUID, source, reader and scope. The linked outcome is `Persists` for a qualified later explicit set, `VerifiedAbsentWithinCheckedScope` for a qualified later explicit clear, or `Incomplete` when the evidence cannot establish either. The result retains the selected original identity and the observed account result. Only previously approved, bounded, comparable evidence can establish clearance. The package verifies qualified observations with synthetic provider replies. The native adapter continues to return limited evidence. The original artifact and its recorded decision remain available unchanged.
+
 ## Constructor API
 
 Dot source the portable object entrypoint in a fresh PowerShell process to construct the assessment engine directly:

@@ -34,7 +34,8 @@ function Invoke-RawAccountAssessmentFixture {
     param(
         $CommandScope,
         [hashtable]$Fixture,
-        [string[]]$ForbiddenNames
+        [string[]]$ForbiddenNames,
+        [hashtable]$Recheck
     )
 
     $state = @{
@@ -157,6 +158,24 @@ function Invoke-RawAccountAssessmentFixture {
     $named = [guid]'00112233-4455-4677-8899-aabbccddeeff'
     $set = New-RawAccountFixtureRow $subject 'Mapped flag' 66048
     $clear = New-RawAccountFixtureRow ([string]$subject) 'Mapped flag' ([uint32]512)
+    if ($null -ne $Recheck) {
+        $state.Probe = @{ Identity = $identity; Rows = @($clear) }
+        $state.ExpectedCalls = @('Get-ADRootDSE', 'Get-ADUser')
+        $state.ExpectedFilter = $Recheck.ExpectedFilter
+        $operations = $Recheck.Operations
+        $fresh = $operations.ScanRecheck(
+            $Recheck.Plan, $state.Credential, $Recheck.ComparisonTime, $Recheck.MaximumAge
+        )
+        $calls = $state.ExpectedCalls -join '|'
+        Assert-AccountFixture (
+            ($state.Lookups -join '|') -ceq $calls -and ($state.Calls -join '|') -ceq $calls -and
+            $state.Refused.Count -eq 0 -and $state.AmbientAttempts.Count -eq 0 -and
+            $fresh.Outcome -ceq 'Incomplete' -and $fresh.ObservedAccount.Outcome -ceq 'Unknown' -and
+            $fresh.Reason -ceq 'ReaderViewUnverified' -and $fresh.ObservedAccount.PasswordNeverExpires -eq $false -and
+            $null -eq $fresh.FreshWindow
+        ) 'The native mapper must keep an explicitly clear raw reply limited in the named recheck.'
+        return
+    }
     $missingControl = New-RawAccountFixtureRow $subject 'Missing value' $null
     $missingControl.Remove('UserAccountControl')
     $malformedControl = New-RawAccountFixtureRow $subject 'Malformed value' '66048'

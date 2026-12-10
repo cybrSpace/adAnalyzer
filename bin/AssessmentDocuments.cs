@@ -96,7 +96,7 @@ namespace ADAnalyzer.Assessment
             return true;
         }
 
-        private static bool IsDigest(string value)
+        internal static bool IsDigest(string value)
         {
             if (value == null || value.Length != 64)
                 return false;
@@ -113,6 +113,8 @@ namespace ADAnalyzer.Assessment
         private const string PasswordExpiryRuleVersion = "1";
 
         private readonly byte[] original;
+        private readonly string recordedFindingId;
+        private readonly string collectionObservationId;
         private readonly string server;
         private readonly string namingContext;
         private readonly string searchBase;
@@ -152,6 +154,8 @@ namespace ADAnalyzer.Assessment
             ProvenanceIdentifier = fields.ReadOptionalText("provenanceIdentifier");
 
             string evaluationId = fields.ReadText("recordedEvaluationId");
+            recordedFindingId = fields.ReadOptionalText("recordedFindingId");
+            collectionObservationId = fields.ReadOptionalText("collectionObservationId");
             string outcome = fields.ReadText("recordedOutcome");
             if (outcome != "Finding" && outcome != "ScopedNonfinding" && outcome != "Unknown" &&
                 outcome != "NotApplicable")
@@ -248,6 +252,23 @@ namespace ADAnalyzer.Assessment
             bool changed = enabledChanged || flagChanged;
             return new AccountEvidenceComparison(this, candidate, changed ? "Changed" : "Unchanged",
                 changed ? "DecisiveAccountFactsChanged" : "DecisiveAccountFactsUnchanged", enabledChanged, flagChanged);
+        }
+
+        internal bool IsSelectedFinding(Profile profile, AccountRecheckSelection selection)
+        {
+            if (ArtifactId != selection.ArtifactId || ArtifactVersion != selection.ArtifactVersion ||
+                !StringComparer.OrdinalIgnoreCase.Equals(Sha256, selection.Sha256) ||
+                Recorded.EvaluationId != selection.EvaluationId || recordedFindingId != selection.FindingId ||
+                collectionObservationId != selection.ObservationId || Recorded.Outcome != "Finding" ||
+                Recorded.Reason != AccountRule.PasswordNeverExpires.SetReason || Recorded.Coverage != "Complete" ||
+                RuleId != PasswordExpiryRule || RuleVersion != PasswordExpiryRuleVersion ||
+                selection.RuleVersion != RuleVersion || !selection.OriginalWindow.Contains(ObservedAt) ||
+                !MatchesApproval(profile, selection.SubjectGuid, selection.ObservedAt) ||
+                eligible != true || enabled != true || flagSet != true || !readerViewVerified || !terminalCoverageVerified)
+                return false;
+
+            var result = new AccountSettingEvaluator().EvaluateSetting(profile, ObjectGuid, true, true, true, true);
+            return result.Outcome == "Finding" && result.Reason == Recorded.Reason;
         }
 
         private bool MatchesApproval(Profile profile, Guid subject, DateTimeOffset observation)
