@@ -3,6 +3,18 @@ if (-not ('ADAnalyzer.ConfigurationState' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'ADConfiguration.cs') -ErrorAction Stop
 }
 
+# Collector-owned policy rows can qualify scope beyond a supplied offline artifact.
+class ADAnalyzerCollectedPolicy {
+    [object]$Gpo
+    [object]$Policy
+    [object]$Error
+
+    ADAnalyzerCollectedPolicy([object]$Gpo, [object]$Policy) {
+        $this.Gpo = $Gpo
+        $this.Policy = $Policy
+    }
+}
+
 class ADAnalyzerAssessmentEngine {
     hidden [object]$Settings
 
@@ -75,6 +87,27 @@ class ADAnalyzerAssessmentEngine {
             }
         }
         return $values.ToArray()
+    }
+
+    hidden [object] QualifyMismatchedCredentialAbsence([object]$Check) {
+        if ($Check.RuleId -cne 'GPO.Preferences.CPassword' -or
+            $Check.Status -cne 'Pass' -or $Check.Observed -isnot [bool] -or $Check.Observed) {
+            return $Check
+        }
+
+        $evidence = $Check.Evidence
+        if ($evidence -isnot [hashtable] -or $evidence['SecretPresent'] -isnot [bool] -or
+            $evidence['SecretPresent']) {
+            return $Check
+        }
+
+        $qualified = $Check.PSObject.Copy()
+        $qualified.Evidence = $evidence.Clone()
+        $qualified.Evidence['SecretPresent'] = $null
+        $qualified.Observed = $null
+        $qualified.Status = 'Unknown'
+        $qualified.Message = 'Credential absence could not be established because the directory and SYSVOL versions differ.'
+        return $qualified
     }
 
     hidden [object] EvaluateCore(
@@ -167,6 +200,9 @@ class ADAnalyzerAssessmentEngine {
                 $ErrorPreference
             )
             foreach ($check in $policyChecks) {
+                if ($versionStatus -eq 'Fail' -and $gpo -is [ADAnalyzerCollectedPolicy]) {
+                    $check = $this.QualifyMismatchedCredentialAbsence($check)
+                }
                 $null = $checks.Add($check)
             }
             if ($configuration.Analysis.TemplatePath) {
@@ -393,7 +429,7 @@ class ADAnalyzerAssessmentCollector {
                 foreach ($gpo in $gpos) {
                     try {
                         $report = $reportService.Read($gpo, $Credential)
-                        $null = $policies.Add($this.NewPolicyOutcome($gpo, $report.Policy, $null))
+                        $null = $policies.Add([ADAnalyzerCollectedPolicy]::new($gpo, $report.Policy))
                     }
                     catch {
                         $null = $policies.Add($this.NewPolicyOutcome($gpo, $null, $_.Exception.Message))
@@ -600,7 +636,7 @@ function Get-ADAnalyzerAssessment {
                 try {
                     $report = Get-ADAnalyzerGpoReport -Gpo $gpo -Credential $Credential -AsObject
                     $policy = $report.Policy
-                    $null = $policies.Add($collector.NewPolicyOutcome($gpo, $policy, $null))
+                    $null = $policies.Add([ADAnalyzerCollectedPolicy]::new($gpo, $policy))
                 }
                 catch {
                     $null = $policies.Add($collector.NewPolicyOutcome($gpo, $null, $_.Exception.Message))

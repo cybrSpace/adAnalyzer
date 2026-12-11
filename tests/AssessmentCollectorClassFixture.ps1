@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Native', 'Construction', 'Direct', 'Isolation', 'Composition', 'HostRegistryCoverage', 'HostRegistryReturnCodes')]
+    [ValidateSet('Native', 'Construction', 'Direct', 'Isolation', 'Composition', 'HostRegistryCoverage', 'HostRegistryReturnCodes', 'GpoVersionCoverage')]
     [string]$Case,
     [Parameter(Mandatory)][string]$RepositoryRoot
 )
@@ -1767,7 +1767,8 @@ Invoke-CompositionProvider 'COMPOSITION_COMMAND' $PSBoundParameters
 
 function Invoke-CompositionProvider([string]$Command, [Collections.IDictionary]$Bound) {
     $server = $script:CompositionPinnedServer
-    if ($script:CompositionImports -eq 1 -and $Command -eq 'Get-ADRootDSE') {
+    if ($Command -eq 'Get-ADRootDSE' -and ($script:CompositionImports -eq 1 -or
+        ($script:CompositionNativeGpoEvidence -and $script:CompositionTrace.Count -eq 0))) {
         $server = $script:CompositionRequestedServer
     }
     $location = (Microsoft.PowerShell.Management\Get-Location).Drive.Name
@@ -2209,7 +2210,10 @@ function Invoke-AssessmentCompositionFixture {
         [switch]$CimRegistryDenied,
         [string]$CimRegistryReturnCase,
         [switch]$SkipGpo,
-        [switch]$DisableGpoInProfile
+        [switch]$DisableGpoInProfile,
+        [ValidateSet('Matching', 'Mismatch', 'UnavailableVersion', 'PresenceMismatch', 'Unreadable')]
+        [string]$PolicyEvidence,
+        [switch]$NativeGpoEvidence
     )
 
     $script:CompositionImports = 0
@@ -2217,6 +2221,7 @@ function Invoke-AssessmentCompositionFixture {
     $script:CompositionForeignCalls = 0
     $script:CompositionCallerPath = (Microsoft.PowerShell.Management\Get-Location).Path
     $script:CompositionSession = $null
+    $script:CompositionNativeGpoEvidence = [bool]$NativeGpoEvidence
     $script:CompositionCimCleanupError = [bool]$CimCleanupError
     $script:CompositionRegistryTimeout = [bool]$CimRegistryTimeout
     $script:CompositionRegistryDenied = [bool]$CimRegistryDenied
@@ -2289,7 +2294,26 @@ function Invoke-AssessmentCompositionFixture {
             $path = Join-Path $script:CompositionTemp $relative
             $machine = Join-Path $path 'Machine'
             $null = [IO.Directory]::CreateDirectory($machine)
-            [IO.File]::WriteAllText((Join-Path $path 'GPT.INI'), "[General]`nVersion=64")
+            $evidencePolicy = $PolicyEvidence -and $id -eq $script:CompositionGpoIds[1]
+            $version = if ($evidencePolicy -and $PolicyEvidence -in 'Mismatch', 'PresenceMismatch') {
+                65
+            }
+            else {
+                64
+            }
+            if (-not $evidencePolicy -or $PolicyEvidence -ne 'UnavailableVersion') {
+                [IO.File]::WriteAllText((Join-Path $path 'GPT.INI'), "[General]`nVersion=$version")
+            }
+            if ($evidencePolicy) {
+                $preference = Join-Path $machine 'Preferences/Groups'
+                $null = [IO.Directory]::CreateDirectory($preference)
+                $xml = switch ($PolicyEvidence) {
+                    'PresenceMismatch' { '<Groups><User cpasswordPresent="true" /></Groups>' }
+                    'Unreadable' { '<Groups' }
+                    default { '<Groups><User cpasswordPresent="false" /></Groups>' }
+                }
+                [IO.File]::WriteAllText((Join-Path $preference 'Groups.xml'), $xml)
+            }
             if ($id -eq $script:CompositionGpoIds[0]) {
                 [IO.File]::WriteAllBytes((Join-Path $machine 'Registry.pol'), [byte[]]@(1, 2, 3))
             }
@@ -2360,6 +2384,19 @@ function Invoke-AssessmentCompositionFixture {
             Assert-Fixture ($script:CompositionService.State -ceq 'Running') 'A terminal assessment disposed the borrowed service observation.'
             return
         }
+        if ($PolicyEvidence) {
+            $records = @(& {
+                if ($NativeGpoEvidence) {
+                    Get-ADAnalyzerAssessment @options -Credential $script:CompositionCredential
+                }
+                else {
+                    $Collector.Collect($options, $script:CompositionCredential)
+                }
+            } 3>&1)
+            Assert-CollectedGpoCredential $records $PolicyEvidence
+            return
+        }
+
         $result = $Collector.Collect($options, $script:CompositionCredential)
         $expectedIncludeGpo = -not ($SkipGpo -or $DisableGpoInProfile -or $script:CompositionPairedHosts)
         $includeGpo = $result.Context.PSObject.Properties['IncludeGpo']
@@ -2537,6 +2574,122 @@ function Invoke-AssessmentCompositionFixture {
         if ($null -ne $nativeService) {
             $nativeService.Dispose()
         }
+    }
+}
+
+function Assert-CollectedGpoCredential([object[]]$Records, [string]$Scenario) {
+    $expectedWarnings = [int]($Scenario -in 'Mismatch', 'PresenceMismatch')
+    $warnings = @($Records | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+    Assert-Fixture ($Records.Count -eq ($expectedWarnings + 1) -and $warnings.Count -eq $expectedWarnings) (
+        'The assessment changed the number of warnings or results.'
+    )
+    if ($expectedWarnings) {
+        $id = $script:CompositionGpoIds[1]
+        Assert-Fixture ($Records[0].Message -ceq
+            "GPO $id directory and SYSVOL versions differ; the policy may be updating or replicating") (
+            'The original version warning changed or was reordered.'
+        )
+    }
+    $result = $Records[-1]
+    $version = @($result.Checks | Where-Object RuleId -CEQ 'GPO.VERSION_CONSISTENCY')
+    $credential = @($result.Checks | Where-Object RuleId -CEQ 'GPO.Preferences.CPassword')
+    $unreadable = @($result.Checks | Where-Object RuleId -CEQ 'GPO.READ')
+    if ($Scenario -eq 'Unreadable') {
+        Assert-Fixture ($unreadable.Count -eq 2 -and $version.Count -eq 0 -and $credential.Count -eq 0) (
+            'An inaccessible artifact emitted a credential or version conclusion.'
+        )
+    }
+    else {
+        Assert-Fixture ($unreadable.Count -eq 1 -and $version.Count -eq 1 -and $credential.Count -eq 1) (
+            'A policy result or its unreadable sibling was omitted.'
+        )
+        $expected = switch ($Scenario) {
+            'Matching' { @{ Version = 'Pass'; Credential = 'Pass'; Presence = $false } }
+            'Mismatch' { @{ Version = 'Fail'; Credential = 'Unknown'; Presence = $null } }
+            'UnavailableVersion' { @{ Version = 'Unknown'; Credential = 'Pass'; Presence = $false } }
+            'PresenceMismatch' { @{ Version = 'Fail'; Credential = 'Fail'; Presence = $true } }
+        }
+        Assert-Fixture ($version[0].Status -ceq $expected.Version -and
+            $credential[0].Status -ceq $expected.Credential -and
+            [object]::Equals($expected.Presence, $credential[0].Observed) -and
+            [object]::Equals($expected.Presence, $credential[0].Evidence.SecretPresent) -and
+            $credential[0].Applicability -ceq 'Configured') (
+            'Expected directory/SYSVOL status {0}, credential status {1} and presence [{2}]. Observed {3}, {4}, [{5}].' -f
+                $expected.Version, $expected.Credential, $expected.Presence,
+                $version[0].Status, $credential[0].Status, $credential[0].Evidence.SecretPresent
+        )
+        Assert-Fixture ([array]::IndexOf($result.Checks, $unreadable[0]) -lt
+            [array]::IndexOf($result.Checks, $version[0]) -and [array]::IndexOf($result.Checks, $version[0]) -lt
+            [array]::IndexOf($result.Checks, $credential[0])) 'Policy checks were reordered.'
+    }
+    Assert-Fixture (
+        $result.Data.Policies.Count -eq 2 -and
+        ($result.Data.Policies.Gpo.Id -join ',') -ceq ($script:CompositionGpoIds -join ',') -and
+        @($script:CompositionTrace | Where-Object { $_ -match '^SysvolRead\|' }).Count -eq 2 -and
+        @($script:CompositionTrace | Where-Object { $_ -match '^SysvolRemove\|' }).Count -eq 2 -and
+        $script:CompositionOwned.Count -eq 0 -and $script:CompositionForeignCalls -eq 0 -and
+        $null -eq $script:CompositionSession
+    ) 'Credentials, source selection or owned I/O escaped the existing collection scope.'
+}
+
+if ($Case -eq 'GpoVersionCoverage') {
+    Install-AssessmentCompositionMocks $RepositoryRoot
+    $collector = [ADAnalyzerAssessmentCollector]::new()
+    $failures = [Collections.Generic.List[string]]::new()
+    foreach ($route in 'Class', 'Command') {
+        if ($route -eq 'Command') {
+            foreach ($name in $script:CompositionExports.Keys) {
+                Set-Item -LiteralPath ('Function:script:' + $name) -Value $script:CompositionExports[$name].ScriptBlock
+            }
+        }
+        foreach ($scenario in 'Matching', 'Mismatch', 'UnavailableVersion', 'PresenceMismatch', 'Unreadable') {
+            try {
+                Test-Fixture ($route + ' ' + $scenario) {
+                    Invoke-AssessmentCompositionFixture Direct $collector -PolicyEvidence $scenario -NativeGpoEvidence:($route -eq 'Command')
+                }
+            }
+            catch {
+                $failures.Add(('{0} {1}: {2}' -f $route, $scenario, $_.Exception.Message))
+            }
+        }
+        try {
+            Test-Fixture ($route + ' supplied offline artifact') {
+                $directory = New-NativeDirectoryFixture
+                $policy = New-NativePolicyFixture
+                $policy.SysvolVersion = 65
+                $inputPolicy = [pscustomobject]@{
+                    Gpo = [pscustomobject]@{
+                        Id = [guid]'33333333-3333-3333-3333-333333333333'
+                        Flags = 0
+                        Links = @()
+                        Version = 64
+                    }
+                    Policy = $policy
+                    Error = $null
+                }
+                $script:CompositionTrace.Clear()
+                $result = if ($route -eq 'Command') {
+                    Invoke-ADAnalyzerAssessment -DirectoryData $directory -GpoData @($inputPolicy)
+                }
+                else {
+                    ([ADAnalyzerAssessmentEngine]::new()).Evaluate($directory, @($inputPolicy))
+                }
+                $version = @($result.Checks | Where-Object RuleId -CEQ 'GPO.VERSION_CONSISTENCY')
+                $credential = @($result.Checks | Where-Object RuleId -CEQ 'GPO.Preferences.CPassword')
+                Assert-Fixture ($version.Count -eq 1 -and $version[0].Status -ceq 'Fail' -and
+                    $credential.Count -eq 1 -and $credential[0].Status -ceq 'Pass' -and
+                    [object]::Equals($false, $credential[0].Observed) -and
+                    [object]::Equals($false, $credential[0].Evidence.SecretPresent) -and
+                    $script:CompositionTrace.Count -eq 0) 'Supplied offline evidence changed scope or attempted acquisition.'
+            }
+        }
+        catch {
+            $failures.Add(('{0} supplied offline artifact: {1}' -f $route, $_.Exception.Message))
+        }
+    }
+    if ($failures.Count) {
+        throw ('GPO version coverage cases passed: {0}. Failures:{1}{2}' -f
+            $script:passed, [Environment]::NewLine, ($failures -join [Environment]::NewLine))
     }
 }
 
