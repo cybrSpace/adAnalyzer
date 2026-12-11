@@ -274,6 +274,17 @@ $scan.Results
 
 Plan displays the selected check and its exact request scope without directory I/O. The default is Password never expires. Scan corroborates the selected server and naming context, then requests a bounded user page from one level of the OU. The shipped C# evaluator reads the enabled and selected setting bits from the same account-control observation. For Password never expires, a scoped nonfinding requires an explicit clear setting from sufficient evidence. Incomplete or denied evidence stays Unknown.
 
+To inspect collection coverage before applying the selected rule, collect once and evaluate the same observation explicitly.
+
+```powershell
+$evidence = $analyzer.Assessment.Collect($plan, $credential)
+$evidence | Select-Object ObservedAt, ReaderViewVerified, TerminalPage
+$assessment = $analyzer.Assessment.Evaluate($plan, $evidence)
+$assessment.Results
+```
+
+Collect performs the same bounded reads as Scan. Evaluate performs no directory reads and accepts only evidence that matches the configured check, subject selection, reader and scope of the supplied plan. You can reuse the immutable evidence with an equivalent plan issued by another analyzer. A repeated evaluation retains the original observation time and coverage.
+
 To load the same flat assessment fields from a file, save the dictionary as restricted PowerShell data and pass its absolute local path to `New-ADAnalyzer -ProfilePath`. For example, run `New-ADAnalyzer -ProfilePath (Join-Path $PWD.Path 'scoped-profile.psd1')` from its local directory. Choose a nonempty ordinary file in a trusted local directory tree you control, on a fixed drive on Windows. Keep it and its ancestors stable through loading. The loader checks the drive and existing path components for links or reparse points before the restricted parser opens the file by path. File-backed and in-memory profiles share scoped validation and defaults, and Plan remains read-only. The general analysis profiles used by `Import-ADAnalyzerProfile` have a separate schema.
 
 Set the optional `RuleId` profile field to select one read-only check. `CheckId` identifies the configured check instance independently of the selected rule.
@@ -294,6 +305,18 @@ For `ACCOUNT.DISABLED_STATE` or `ACCOUNT.NONDELEGABLE_REQUIRED`, supply `Subject
 Use the nondelegable rule for a user designated by the operator. An explicit clear flag is a finding. A flag observed set supports a scoped nonfinding when the page is qualified. Backup role, usable delegation paths, and effective authentication require independent evidence.
 
 The shipped Windows adapter returns Limited for native scans. It supplies bounded rows and raw observations, while verified reader visibility and terminal-page evidence still require separate qualification. The standalone object loader, both packaged loaders, and the evaluator are exercised with synthetic I/O. Launch a fresh process when switching package versions so the runtime compiles the shipped C# sources for that version.
+
+### Prepare cold evidence from an issued evaluation
+
+From the typed Scan result or a result of Collect followed by Evaluate, select one unambiguous observed account for Password never expires. Prepare a bounded in-memory copy of the normalized facts and issued decision for a cold consumer:
+
+```powershell
+$content = [ADAnalyzer.Assessment.Documents]::Prepare($scan, $selectedSubjectGuid, $artifactId, $artifactVersion)
+$content.Sha256
+$bytes = $content.GetBytes()
+```
+
+The content binds the selected source, scope, reader view, original observation time and issued evaluation. It preserves unverified coverage and missing facts. The capture reference identifies a local collection and confers no provider or access authority. Preparation performs no new evaluation, directory read or file publication. The caller independently approves exact bytes and any local input handle before admission. This projection omits the reader principal and the restricted provenance needed for a fresh recheck.
 
 ### Read an approved local account-evidence file
 
@@ -319,6 +342,33 @@ $evaluation
 ```
 
 The cold evaluator supports version 1 of `ACCOUNT.PASSWORD_NEVER_EXPIRES`. Insufficient qualified facts produce `Unknown`. Reevaluation returns its own result and preserves the saved decision. The original observation time remains the evidence time. Authorization of the local bytes and qualification of their decision evidence are independent. The input contract is a pre-authorized local handle selected by the caller. The package does not open or resolve paths for this operation. This route is verified with synthetic fixture-backed inputs and does not create saved files.
+
+### Open and reevaluate an approved account observation
+
+When both approvals are already available, use the portable Class loader's `Open-ADAnalyzerAccountEvidence` to admit the exact bytes and explicitly reevaluate them in one call. Supply the approved assessment profile as a dictionary and take the other approval values from the independent decision context.
+
+```powershell
+. ./bin/ADAnalyzer.ps1
+
+$openArguments = @{
+    InputStream              = $approvedStream
+    SourcePath               = $approvedPath
+    Sha256                   = $approvedSha256
+    ArtifactId               = $approvedArtifactId
+    ArtifactVersion          = $approvedVersion
+    ApprovedProfile          = $approvedProfileData
+    ApprovedRuleVersion      = $approvedRuleVersion
+    ApprovedSubject          = $approvedSubjectGuid
+    ApprovedObservation      = $approvedObservation
+    ApprovedReaderView        = $approvedReaderView
+    ApprovedTerminalCoverage = $approvedTerminalCoverage
+}
+$opened = Open-ADAnalyzerAccountEvidence @openArguments
+$opened.Evidence.Recorded
+$opened.Evaluation
+```
+
+Open borrows the selected handle under the same bounded read contract. It preserves the original bytes and decision, leaves the handle open, and returns the separate offline evaluation. An invalid profile or rejected file selection fails admission. A mismatched or unqualified evaluation context yields `Unknown` under the existing evaluator. Older artifacts without `readerIdentity` remain usable offline. To display the selected evaluation, pass `$opened.Evidence` and `$opened.Evaluation` to the report owner.
 
 To display one selected cold result, use the report owner with the admitted record and either the recorded or explicitly reevaluated decision:
 
@@ -357,12 +407,14 @@ $selection = [ADAnalyzer.Assessment.AccountRecheckSelection]::new(
 $recheck = $analyzer.Assessment.PlanRecheck($record, $selection)
 $recheck.UserRequest
 $result = $analyzer.Assessment.ScanRecheck($recheck, $credential, $maximumEvidenceAge)
-$result
+[ADAnalyzer.Assessment.Reports]::Generate($result)
 ```
 
 Planning uses the retained original and performs no directory acquisition. An explicit scan performs at most one identity read and one bounded read for the same GUID, source, reader and scope. The linked outcome is `Persists` for a qualified later explicit set, `VerifiedAbsentWithinCheckedScope` for a qualified later explicit clear, or `Incomplete` when the evidence cannot establish either. The result retains the selected original identity and the observed account result. Only previously approved, bounded, comparable evidence can establish clearance. The package verifies qualified observations with synthetic provider replies. The native adapter continues to return limited evidence. The original artifact and its recorded decision remain available unchanged.
 
 The three-argument recheck checks the original approval before collection and evaluates freshness using the time collection finishes. It returns `Incomplete` if approval expires during collection or if the clock moves backward. Use the four-argument overload with an explicit `comparisonTime` only when you intend to compare against that fixed cutoff.
+
+The linked report shows the original and fresh observation references, requested scope, issued decision, and a next safe observation. Incomplete results show unconfirmed scope and omit decisive flags. Report generation uses the supplied result in memory and leaves acquisition and evaluation to the explicit recheck operation.
 
 ## Constructor API
 

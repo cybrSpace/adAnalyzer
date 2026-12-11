@@ -257,6 +257,7 @@ function Invoke-FreshAccountRecheckFixture {
             Partial = 'Incomplete|PageIncomplete|Unknown'
             WrongSource = 'Incomplete|DirectoryIdentityMismatch|Unknown'
         }
+        $reportSelections = [ordered]@{}
         foreach ($kind in $checks.Keys) {
             Reset-AssessmentFixtureObserver
             $Fixture.Response = if ($kind -ceq 'WrongSource') { 'DifferentDirectory' } else { 'RecheckObservation' }
@@ -275,6 +276,9 @@ function Invoke-FreshAccountRecheckFixture {
                     $rechecked.FreshObservationId -ceq "fresh-$kind" -and
                     $rechecked.FreshWindow.Latest -eq [datetimeoffset]'2030-01-02T10:05:08Z'
                 ) 'The linked verdict did not retain the independently observed identity and decisive window.'
+            }
+            if ($kind -in 'Persists', 'Clear', 'Earlier', 'Denied', 'WrongSource', 'NativeVisibility') {
+                $reportSelections[$kind] = $rechecked
             }
         }
 
@@ -391,6 +395,9 @@ function Invoke-FreshAccountRecheckFixture {
                 ($result.Outcome + '|' + $result.Reason) -ceq $timing.Result -and
                 $result.ObservedAt -eq [datetimeoffset]'2030-01-02T10:05:04Z'
             ) "The timed recheck returned an unexpected result or sampled the clock out of order for $($timing.Case)."
+            if ($timing.Case -in 'Clock reversal', 'Expiry during collection') {
+                $reportSelections[$timing.Case] = $result
+            }
         }
         Reset-AssessmentFixtureObserver
         $clockCallTrace.Clear()
@@ -403,6 +410,115 @@ function Invoke-FreshAccountRecheckFixture {
             ($clockCallTrace -join '|') -ceq '0' -and $clockTimes.Count -eq 0 -and $Fixture.Trace.Count -eq 0
         ) 'An expired original approval reached the provider or read the clock after refusal.'
         Write-Host 'PASS original reader binding and post-collection recheck freshness'
+
+        # Exhaust the fixture before reporting. Calibrate the recorder even for a caught attempt.
+        $Fixture.ResponseCount = $Fixture.Allowed.Count
+        $caught = $null
+        try { $null = $operations.ScanRecheck($plan, $Fixture.Credential, $reference, $maximumAge) }
+        catch { $caught = $_.Exception.GetBaseException() }
+        Assert-AccountFixture (
+            $null -ne $caught -and $caught.Message -like '*no more responses are allowed*' -and
+            $Fixture.Trace.Count -eq 1 -and $Fixture.Trace[0].Disposition -ceq 'Refused'
+        ) 'The report fixture did not detect an attempted acquisition.'
+        $Fixture.Trace.Clear()
+        $clockCallTrace.Clear()
+
+        $reportDecisions = [ordered]@{
+            Persists = 'Persists|PasswordNeverExpiresSet'
+            Clear = 'VerifiedAbsentWithinCheckedScope|PasswordNeverExpiresClear'
+            Earlier = 'Incomplete|FreshObservationNotComparable'
+            NativeVisibility = 'Incomplete|ReaderViewUnverified'
+            Denied = 'Incomplete|DirectoryReadDenied'
+            WrongSource = 'Incomplete|DirectoryIdentityMismatch'
+            'Clock reversal' = 'Incomplete|RecheckClockMovedBackward'
+            'Expiry during collection' = 'Incomplete|RecheckApprovalExpiredDuringCollection'
+        }
+        Assert-AccountFixture (
+            $reportSelections.Count -eq $reportDecisions.Count -and
+            (@($reportSelections.Keys) -join '|') -ceq (@($reportDecisions.Keys) -join '|')
+        ) 'The linked report fixture lost an expected scenario.'
+        foreach ($case in $reportDecisions.Keys) {
+            $report = [ADAnalyzer.Assessment.Reports]::Generate($reportSelections[$case])
+            Assert-AccountFixture (
+                $report.GetType().FullName -ceq 'ADAnalyzer.Assessment.AccountRecheckReport' -and
+                ($report.Outcome + '|' + $report.Reason) -ceq $reportDecisions[$case] -and
+                $report.ArtifactId -ceq 'package-original' -and $report.ArtifactVersion -ceq 'v1' -and
+                $report.OriginalEvidenceSha256 -ceq $digest -and
+                $report.OriginalEvaluationId -ceq 'evaluation-original' -and
+                $report.OriginalFindingId -ceq 'finding-original' -and
+                $report.OriginalObservationId -ceq 'run-original/collection-original/v1' -and
+                $report.OriginalObservedAt.EqualsExact($when) -and
+                $report.OriginalWindow.Earliest -eq [datetimeoffset]'2030-01-02T10:00:00Z' -and
+                $report.OriginalWindow.Latest -eq [datetimeoffset]'2030-01-02T10:00:08Z' -and
+                $report.RuleId -ceq 'ACCOUNT.PASSWORD_NEVER_EXPIRES' -and $report.RuleVersion -ceq '1' -and
+                $report.SubjectGuid -eq $subject -and
+                $report.RequestedDirectoryAuthority -ceq 'directory-fixture-a' -and
+                $report.RequestedSourceId -ceq 'source-fixture-a' -and
+                $report.RequestedScopeId -ceq 'scope-fixture-users' -and
+                $report.RequestedSearchBase -ceq 'OU=Fixture Users,DC=fixture,DC=invalid' -and
+                $report.RequestedSearchScope -ceq 'OneLevel' -and
+                $report.Uncertainty -and $report.NextSafeObservation
+            ) "Linked report $case lost exact selection, scope, reason or operator guidance."
+
+            if ($case -in 'Persists', 'Clear') {
+                Assert-AccountFixture (
+                    $report.Coverage -ceq 'Complete' -and $report.ScopeStatus -ceq 'Confirmed' -and
+                    $report.Enabled -eq $true -and
+                    $report.PasswordNeverExpires -eq ($case -ceq 'Persists')
+                ) "Linked report $case lost the qualified facts."
+            }
+            else {
+                Assert-AccountFixture (
+                    $report.Coverage -ceq 'Limited' -and $report.ScopeStatus -ceq 'Unconfirmed' -and
+                    $null -eq $report.Enabled -and $null -eq $report.PasswordNeverExpires
+                ) "Linked report $case presented incomplete evidence as qualified."
+            }
+            if ($case -ceq 'Clock reversal') {
+                Assert-AccountFixture ($report.NextSafeObservation -ceq
+                    'Establish trustworthy observation timing before explicitly rechecking.') (
+                    'The clock reversal report omitted the timing prerequisite.'
+                )
+            }
+            if ($case -ceq 'Expiry during collection') {
+                Assert-AccountFixture ($report.NextSafeObservation -ceq
+                    'Obtain current approval for the original finding before explicitly rechecking.') (
+                    'The expired report omitted the approval prerequisite.'
+                )
+            }
+
+            $expectedTime = switch -CaseSensitive ($case) {
+                'Earlier' { [datetimeoffset]'2030-01-02T09:55:04Z' }
+                'WrongSource' { $null }
+                default { [datetimeoffset]'2030-01-02T10:05:04Z' }
+            }
+            Assert-AccountFixture ($report.FreshObservedAt -eq $expectedTime) (
+                "Linked report $case changed the fresh observation time."
+            )
+            if ($case -in 'Persists', 'Clear', 'Earlier') {
+                Assert-AccountFixture (
+                    $report.FreshObservationId -ceq "fresh-$case" -and
+                    $report.FreshWindow.Earliest -eq $expectedTime.AddSeconds(-4) -and
+                    $report.FreshWindow.Latest -eq $expectedTime.AddSeconds(4)
+                ) "Linked report $case lost the issued fresh observation reference."
+            }
+            else {
+                Assert-AccountFixture ($null -eq $report.FreshObservationId -and $null -eq $report.FreshWindow) (
+                    "Linked report $case invented an unissued fresh observation reference."
+                )
+            }
+
+            $json = ConvertTo-Json -InputObject $report -Depth 4 -Compress
+            Assert-AccountFixture (
+                $json.IndexOf($configuration.ReaderIdentity, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
+                $json -cnotmatch '"(?:ReaderIdentity|Credential|Selection|ObservedAccount|Plan|UserRequest)"\s*:'
+            ) "Linked report $case serialized an unapproved reader or raw result."
+        }
+        Assert-AccountFixture (
+            $Fixture.Trace.Count -eq 0 -and $Fixture.ResponseCount -eq $Fixture.Allowed.Count -and
+            $Fixture.AmbientAttempts.Count -eq 0 -and $clockCallTrace.Count -eq 0
+        ) 'Linked report rendering performed acquisition or consulted the recheck clock.'
+        $reportLoader = if ($null -eq $CommandScope) { 'Class' } else { 'Command' }
+        Write-Host ('PASS unpacked linked account recheck report from the issued result via ' + $reportLoader)
 
         $restoreLeaves = {
             param([scriptblock]$Identity, [scriptblock]$Users)

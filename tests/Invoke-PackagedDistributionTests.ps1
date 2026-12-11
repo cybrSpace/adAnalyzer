@@ -150,6 +150,7 @@ try {
                 $markers = @(
                     'PASS unpacked fixture-backed account evidence admission and explicit offline evaluation via Class'
                     'PASS unpacked fixture-backed account evidence reporting without acquisition via Class'
+                    'PASS unpacked fixture-backed account evidence Open and offline evaluation via Class'
                 )
                 if ($coldExit -ne 0) {
                     throw 'The unpacked saved account evidence test did not execute successfully.'
@@ -173,6 +174,8 @@ try {
                 RawDirectoryPackaged = 'PASS unpacked package raw directory replies through Scan 12'
                 ProfileFilePackaged = 'PASS unpacked package scoped profile file planning'
                 FreshRecheckPackaged = 'PASS unpacked package exact-original fresh account recheck'
+                CollectedEvidencePackaged = 'PASS unpacked package bounded account evidence collection and reuse'
+                PreparedEvidencePackaged = 'PASS unpacked package prepared account evidence and borrowed cold admission'
             }
             foreach ($scopeCase in $assessmentCases.Keys) {
                 $childArguments = @(

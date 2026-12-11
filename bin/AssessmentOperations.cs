@@ -117,13 +117,13 @@ namespace ADAnalyzer.Assessment
             bool isContact = ContainsClass(row, "contact");
             // Computer records can include the inherited user class. A partial class list proves neither kind.
             if ((isComputer && !isPerson && !isContact) || (isContact && !isUser && !isComputer))
-                return new AccountResult("NotApplicable", "SubjectIsNotUser", guid);
+                return new AccountResult("NotApplicable", "SubjectIsNotUser", guid, eligible: false);
             if (!isUser || !isPerson || isComputer || isContact)
                 return new AccountResult("Unknown", "SubjectKindUnverified", guid);
             if (!row.UserAccountControl.HasValue)
             {
                 var reason = row.HasAccountControl ? "UserAccountControlInvalid" : "UserAccountControlMissing";
-                return new AccountResult("Unknown", reason, guid);
+                return new AccountResult("Unknown", reason, guid, eligible: true);
             }
 
             uint control = row.UserAccountControl.Value;
@@ -138,18 +138,18 @@ namespace ADAnalyzer.Assessment
             var rule = profile.AccountRule;
             bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
             if (!readerViewVerified)
-                return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires);
+                return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires, eligible: true);
             if (!rule.AppliesTo(enabled))
-                return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires);
+                return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires, eligible: true);
             bool isFinding = rule.IsFinding(flagSet);
             var observedReason = flagSet ? rule.SetReason : rule.ClearReason;
             bool allowedByProfile = rule.IsPasswordNeverExpires && profile.AllowPasswordNeverExpires;
             if (isFinding && !allowedByProfile)
-                return new AccountResult("Finding", observedReason, guid, enabled, neverExpires);
+                return new AccountResult("Finding", observedReason, guid, enabled, neverExpires, eligible: true);
             if (!terminalPage)
-                return new AccountResult("Unknown", "PageIncomplete", guid, enabled, neverExpires);
+                return new AccountResult("Unknown", "PageIncomplete", guid, enabled, neverExpires, eligible: true);
             return new AccountResult("ScopedNonfinding",
-                isFinding ? "AllowedByProfile" : observedReason, guid, enabled, neverExpires);
+                isFinding ? "AllowedByProfile" : observedReason, guid, enabled, neverExpires, eligible: true);
         }
 
         private static bool ContainsClass(UserRecord row, string name)
@@ -187,7 +187,7 @@ namespace ADAnalyzer.Assessment
                 StringComparer.OrdinalIgnoreCase.Equals(identity.Server, profile.Server) &&
                 StringComparer.OrdinalIgnoreCase.Equals(identity.NamingContext, profile.NamingContext);
             var page = sourceMatches ? readUsers(plan.UserRequest, credential) : null;
-            return new DirectoryEvidence(profile, identity, sourceMatches, plan.UserRequest.PageSize, page);
+            return new DirectoryEvidence(plan, identity, sourceMatches, page);
         }
     }
 
@@ -242,10 +242,31 @@ namespace ADAnalyzer.Assessment
 
         public ScanResult Scan(Plan plan, object credential)
         {
+            return EvaluateEvidence(plan, CollectEvidence(plan, credential, "Scan"));
+        }
+
+        public DirectoryEvidence Collect(Plan plan, object credential)
+        {
+            return CollectEvidence(plan, credential, "Collect");
+        }
+
+        private DirectoryEvidence CollectEvidence(Plan plan, object credential, string operation)
+        {
             if (plan == null || !ReferenceEquals(plan.Owner, owner))
-                throw new ArgumentException("Scan requires a plan issued by this assessment.", "plan");
-            ValidateCredential(credential);
-            return Evaluate(plan, collector.Collect(plan, credential));
+                throw new ArgumentException(operation + " requires a plan issued by this assessment.", "plan");
+            ValidateCredential(credential, operation);
+            return collector.Collect(plan, credential);
+        }
+
+        public ScanResult Evaluate(Plan plan, DirectoryEvidence evidence)
+        {
+            if (plan == null || !ReferenceEquals(plan.Owner, owner))
+                throw new ArgumentException("Evaluate requires a plan issued by this assessment.", "plan");
+            if (evidence == null)
+                throw new ArgumentNullException("evidence");
+            if (!evidence.Matches(plan))
+                throw new ArgumentException("The collected evidence does not match the selected assessment plan.", "evidence");
+            return EvaluateEvidence(plan, evidence);
         }
 
         public AccountRecheckPlan PlanRecheck(SavedAccountEvidence original, AccountRecheckSelection selection)
@@ -288,19 +309,19 @@ namespace ADAnalyzer.Assessment
             var plan = new Plan(profile, owner, recheck.Selection.SubjectGuid);
             var evidence = collector.Collect(plan, credential);
             var completedAt = clock();
-            var scan = Evaluate(plan, evidence);
+            var scan = EvaluateEvidence(plan, evidence);
             return AccountRecheckResult.FromObservation(recheck, plan.UserRequest, evidence.Page, scan,
                 startedAt, completedAt, maximumEvidenceAge);
         }
 
-        private void ValidateCredential(object credential)
+        private void ValidateCredential(object credential, string operation = "Scan")
         {
             if (credential == null ||
                 !StringComparer.OrdinalIgnoreCase.Equals(profile.ReaderIdentity, readerIdentity(credential)))
-                throw new ArgumentException("Scan requires the explicit credential selected by the plan.", "credential");
+                throw new ArgumentException(operation + " requires the explicit credential selected by the plan.", "credential");
         }
 
-        private ScanResult Evaluate(Plan plan, DirectoryEvidence evidence)
+        private ScanResult EvaluateEvidence(Plan plan, DirectoryEvidence evidence)
         {
             if (!evidence.SourceMatches)
             {
@@ -316,7 +337,7 @@ namespace ADAnalyzer.Assessment
                     "DirectoryReadUnavailable", page == null ? null : (DateTimeOffset?)page.ObservedAt);
             if (page.ObservedAt == DateTimeOffset.MinValue)
                 return Limited(plan, "ObservationTimeUnverified", null);
-            if (page.Rows.Count > evidence.PageLimit)
+            if (evidence.PageLimitExceeded)
                 return Limited(plan, "PageLimitExceeded", page.ObservedAt);
             if (page.Rows.Count == 0)
                 return Limited(plan, "NoSubjectsObserved", page.ObservedAt);
@@ -344,7 +365,7 @@ namespace ADAnalyzer.Assessment
                 limited = limited || result.Outcome == "Unknown";
                 results.Add(result);
             }
-            return new ScanResult(plan, limited ? "Limited" : "Complete", results, page.ObservedAt);
+            return new ScanResult(plan, limited ? "Limited" : "Complete", results, page.ObservedAt, evidence);
         }
 
         private static ScanResult Limited(Plan plan, string reason, DateTimeOffset? observedAt)

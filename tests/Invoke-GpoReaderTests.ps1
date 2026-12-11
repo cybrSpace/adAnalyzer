@@ -206,24 +206,51 @@ try {
             }
         }
     }
-    foreach ($mode in @('NullSuccess', 'Missing', 'Denied', 'Unexpected', 'Native')) {
-        Test-Gpo ('reader side path contract: ' + $mode) {
-            $childArguments = @(
-                '-NoLogo'
-                '-NoProfile'
-                '-NonInteractive'
-                '-File'
-                (Join-Path $RepositoryRoot 'tests/ReaderPathFixture.ps1')
-                '-RepositoryRoot'
-                $RepositoryRoot
-                '-Mode'
-                $mode
-            )
-            $output = @(& (Get-Process -Id $PID).Path @childArguments)
-            Assert-Equal 0 $LASTEXITCODE
-            if (($output -join ' ') -notmatch ('PASS reader side path ' + $mode)) {
-                throw 'Reader side-path child did not finish.'
+    $readerPathArguments = @(
+        '-NoLogo'
+        '-NoProfile'
+        '-NonInteractive'
+        '-File'
+        (Join-Path $RepositoryRoot 'tests/ReaderPathFixture.ps1')
+        '-RepositoryRoot'
+        $RepositoryRoot
+    )
+    $mockedModes = @('NullSuccess', 'Missing', 'Denied', 'Unexpected')
+    $mockedFailure = $null
+    try {
+        $readerPathErrorPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $mockedOutput = @(& (Get-Process -Id $PID).Path @readerPathArguments -Mode MockedBatch 2>&1)
+            $mockedExitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $readerPathErrorPreference
+        }
+        Assert-Equal 0 $mockedExitCode
+        Assert-Equal $mockedModes.Count $mockedOutput.Count
+        for ($index = 0; $index -lt $mockedModes.Count; $index++) {
+            if ($mockedOutput[$index] -cne ('PASS reader side path ' + $mockedModes[$index])) {
+                throw 'The mocked reader batch did not finish every case in order.'
             }
+        }
+    }
+    catch {
+        $mockedFailure = $_
+    }
+
+    foreach ($mode in $mockedModes) {
+        Test-Gpo ('reader side path contract: ' + $mode) {
+            if ($null -ne $mockedFailure) {
+                throw $mockedFailure
+            }
+        }
+    }
+    Test-Gpo 'reader side path contract: Native' {
+        $output = @(& (Get-Process -Id $PID).Path @readerPathArguments -Mode Native)
+        Assert-Equal 0 $LASTEXITCODE
+        if (($output -join ' ') -notmatch 'PASS reader side path Native') {
+            throw 'Reader side-path child did not finish.'
         }
     }
     $constructorCases = [ordered]@{

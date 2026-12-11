@@ -14,7 +14,9 @@ param(
         'NamedNondelegableDirect',
         'RawDirectoryPackaged',
         'ProfileFilePackaged',
-        'FreshRecheckPackaged'
+        'FreshRecheckPackaged',
+        'CollectedEvidencePackaged',
+        'PreparedEvidencePackaged'
     )]
     [string]$Case = 'PasswordExpiryPackaged',
 
@@ -359,6 +361,18 @@ function Invoke-AssessmentFixtureCalibration {
 if ($Case -ceq 'FreshRecheckPackaged') {
     . (Join-Path $PSScriptRoot 'FreshAccountRecheckFixture.ps1')
     Invoke-FreshAccountRecheckFixture $commandScope $script:AssessmentFixtureState $originalIdentity $originalUserPage $forbidden
+    return
+}
+
+if ($Case -ceq 'CollectedEvidencePackaged') {
+    . (Join-Path $PSScriptRoot 'CollectedAccountEvidenceFixture.ps1')
+    Invoke-CollectedAccountEvidenceFixture $script:AssessmentFixtureState
+    return
+}
+
+if ($Case -ceq 'PreparedEvidencePackaged') {
+    . (Join-Path $PSScriptRoot 'PreparedAccountEvidenceFixture.ps1')
+    Invoke-PreparedAccountEvidenceFixture -RepositoryRoot $RepositoryRoot -Fixture $script:AssessmentFixtureState
     return
 }
 

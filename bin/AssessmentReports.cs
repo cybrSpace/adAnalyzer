@@ -16,6 +16,13 @@ namespace ADAnalyzer.Assessment
 
             return new AccountEvidenceReport(evidence, selected);
         }
+
+        public static AccountRecheckReport Generate(AccountRecheckResult selected)
+        {
+            if (selected == null)
+                throw new ArgumentNullException("selected");
+            return new AccountRecheckReport(selected);
+        }
     }
 
     public sealed class AccountEvidenceReport
@@ -95,6 +102,90 @@ namespace ADAnalyzer.Assessment
         public bool? Enabled { get; private set; }
         public bool? PasswordNeverExpires { get; private set; }
         public string FactStatus { get; private set; }
+        public string Uncertainty { get; private set; }
+        public string NextSafeObservation { get; private set; }
+    }
+
+    public sealed class AccountRecheckReport
+    {
+        internal AccountRecheckReport(AccountRecheckResult selected)
+        {
+            var original = selected.Selection;
+            ArtifactId = original.ArtifactId;
+            ArtifactVersion = original.ArtifactVersion;
+            OriginalEvidenceSha256 = original.Sha256;
+            OriginalEvaluationId = original.EvaluationId;
+            OriginalFindingId = original.FindingId;
+            OriginalObservationId = original.ObservationId;
+            RuleId = selected.RuleId;
+            RuleVersion = original.RuleVersion;
+            SubjectGuid = original.SubjectGuid;
+            OriginalObservedAt = original.ObservedAt;
+            OriginalWindow = original.OriginalWindow;
+            FreshObservedAt = selected.ObservedAt;
+            FreshObservationId = selected.FreshObservationId;
+            FreshWindow = selected.FreshWindow;
+            RequestedDirectoryAuthority = selected.DirectoryAuthority;
+            RequestedSourceId = selected.SourceId;
+            RequestedScopeId = selected.ScopeId;
+            RequestedSearchBase = selected.SearchBase;
+            RequestedSearchScope = selected.SearchScope;
+            Outcome = selected.Outcome;
+            Reason = selected.Reason;
+
+            bool confirmed = selected.DirectoryAuthority != null &&
+                (Outcome == "Persists" || Outcome == "VerifiedAbsentWithinCheckedScope");
+            ScopeStatus = confirmed ? "Confirmed" : "Unconfirmed";
+            Coverage = confirmed ? "Complete" : "Limited";
+            if (confirmed)
+            {
+                Enabled = selected.ObservedAccount.Enabled;
+                PasswordNeverExpires = selected.ObservedAccount.PasswordNeverExpires;
+                Uncertainty = "The linked result applies to this account within the checked scope and observation window.";
+                NextSafeObservation = "If current state is needed, explicitly request another comparable observation of this account.";
+                return;
+            }
+
+            Uncertainty = "The fresh evidence does not establish comparable state for this account.";
+            switch (Reason)
+            {
+                case "RecheckClockMovedBackward":
+                    NextSafeObservation = "Establish trustworthy observation timing before explicitly rechecking.";
+                    break;
+                case "RecheckApprovalExpiredDuringCollection":
+                    NextSafeObservation = "Obtain current approval for the original finding before explicitly rechecking.";
+                    break;
+                default:
+                    NextSafeObservation = "Verify the selected account, directory source, reader visibility and observation timing before explicitly rechecking.";
+                    break;
+            }
+        }
+
+        public string ArtifactId { get; private set; }
+        public string ArtifactVersion { get; private set; }
+        public string OriginalEvidenceSha256 { get; private set; }
+        public string OriginalEvaluationId { get; private set; }
+        public string OriginalFindingId { get; private set; }
+        public string OriginalObservationId { get; private set; }
+        public string RuleId { get; private set; }
+        public string RuleVersion { get; private set; }
+        public Guid SubjectGuid { get; private set; }
+        public DateTimeOffset OriginalObservedAt { get; private set; }
+        public ObservationWindow OriginalWindow { get; private set; }
+        public DateTimeOffset? FreshObservedAt { get; private set; }
+        public string FreshObservationId { get; private set; }
+        public ObservationWindow FreshWindow { get; private set; }
+        public string RequestedDirectoryAuthority { get; private set; }
+        public string RequestedSourceId { get; private set; }
+        public string RequestedScopeId { get; private set; }
+        public string RequestedSearchBase { get; private set; }
+        public string RequestedSearchScope { get; private set; }
+        public string ScopeStatus { get; private set; }
+        public string Coverage { get; private set; }
+        public string Outcome { get; private set; }
+        public string Reason { get; private set; }
+        public bool? Enabled { get; private set; }
+        public bool? PasswordNeverExpires { get; private set; }
         public string Uncertainty { get; private set; }
         public string NextSafeObservation { get; private set; }
     }
