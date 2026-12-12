@@ -81,11 +81,19 @@ if ($Mode -in 'Regression', 'All') {
         Write-Host ('Running ' + $suite)
         if ($ReportSuiteEvidence) {
             Write-Host ('PILOT_SUITE_BEGIN ' + $suite)
+            $suiteTimer = [Diagnostics.Stopwatch]::StartNew()
         }
         & $engine -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot $suite) -RepositoryRoot $RepositoryRoot
         $suiteExit = $LASTEXITCODE
         if ($ReportSuiteEvidence) {
+            $suiteTimer.Stop()
             Write-Host ('PILOT_SUITE_END {0} {1}' -f $suite, $suiteExit)
+            if ($suiteExit -eq 0) {
+                $elapsedMilliseconds = $suiteTimer.ElapsedMilliseconds.ToString(
+                    [Globalization.CultureInfo]::InvariantCulture
+                )
+                Write-Host ('WINDOWS_SUITE_ELAPSED_MS {0} {1}' -f $suite, $elapsedMilliseconds)
+            }
         }
         if ($suiteExit -ne 0) {
             exit $suiteExit
@@ -110,11 +118,19 @@ if ($Mode -eq 'All' -and $SuiteGroup -ne 'OpsGpoAuxiliary') {
     if ($ReportSuiteEvidence) {
         $arguments += '-ReportSuiteEvidence'
         Write-Host 'PILOT_SUITE_BEGIN Quality'
+        $suiteTimer = [Diagnostics.Stopwatch]::StartNew()
     }
     & $engine @arguments
     $suiteExit = $LASTEXITCODE
     if ($ReportSuiteEvidence) {
+        $suiteTimer.Stop()
         Write-Host ('PILOT_SUITE_END Quality {0}' -f $suiteExit)
+        if ($suiteExit -eq 0) {
+            $elapsedMilliseconds = $suiteTimer.ElapsedMilliseconds.ToString(
+                [Globalization.CultureInfo]::InvariantCulture
+            )
+            Write-Host ('WINDOWS_SUITE_ELAPSED_MS Quality ' + $elapsedMilliseconds)
+        }
     }
     exit $suiteExit
 }

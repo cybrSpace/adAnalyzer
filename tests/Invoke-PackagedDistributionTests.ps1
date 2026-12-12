@@ -40,8 +40,16 @@ foreach ($line in (Invoke-PackageGit (@('ls-tree', '-r', '--full-tree', $SourceT
 [Array]::Sort($expectedPaths, [StringComparer]::Ordinal)
 
 function Get-VerifiedPackageInventory {
-    param([string]$PackageRoot)
+    param(
+        [string]$PackageRoot,
+        [ValidateRange(1, 16000)][int]$BatchArgumentLimit = 16000,
+        [string]$Phase
+    )
 
+    $hashCalls = 0
+    if ($Phase) {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+    }
     $files = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     foreach ($file in (Get-ChildItem -LiteralPath $PackageRoot -File -Recurse -Force)) {
         $relativePath = $file.FullName.Substring($PackageRoot.Length + 1).Replace('\', '/')
@@ -51,22 +59,71 @@ function Get-VerifiedPackageInventory {
         throw 'The package file count differs from the selected Git tree.'
     }
 
-    $records = foreach ($path in $expectedPaths) {
-        if (-not $files.ContainsKey($path)) {
-            throw ('Missing package file: ' + $path)
+    [string[]]$orderedFiles = @(
+        foreach ($path in $expectedPaths) {
+            if (-not $files.ContainsKey($path)) {
+                throw ('Missing package file: ' + $path)
+            }
+            $files[$path]
         }
-        $file = $files[$path]
-        $blob = Invoke-PackageGit @('hash-object', '--no-filters', '--', $file)
+    )
+    $hashArguments = @('hash-object', '--no-filters', '--')
+    # Bound UTF-16 command-line length, including executable, quoting and terminator.
+    $argumentCharacters = 1
+    $nativeArguments = @($git, '-c', 'core.autocrlf=false', '-C', $RepositoryRoot) + $hashArguments + $orderedFiles
+    foreach ($argument in $nativeArguments) {
+        $argumentCharacters += 2 * $argument.Length + 3
+    }
+    $useBatch = $orderedFiles.Count -gt 0 -and $argumentCharacters -lt $BatchArgumentLimit -and
+        [IO.Path]::GetExtension($git) -notin '.cmd', '.bat'
+    if ($useBatch) {
+        $hashCalls++
+        $blobIds = @(Invoke-PackageGit ($hashArguments + $orderedFiles))
+        if ($blobIds.Count -ne $expectedPaths.Count) {
+            throw 'Git returned an unexpected number of package blob IDs.'
+        }
+    }
+
+    $records = for ($index = 0; $index -lt $expectedPaths.Count; $index++) {
+        $path = $expectedPaths[$index]
+        $file = $orderedFiles[$index]
+        $blob = if ($useBatch) {
+            $blobIds[$index]
+        }
+        else {
+            $hashCalls++
+            $lines = @(Invoke-PackageGit ($hashArguments + @($file)))
+            if ($lines.Count -ne 1) {
+                throw 'Git returned an unexpected number of package blob IDs.'
+            }
+            $lines[0]
+        }
+        if ($blob -isnot [string] -or $blob -cnotmatch '\A[0-9a-f]{40}\z') {
+            throw 'Git returned an invalid package blob ID.'
+        }
         if ($blob -cne $expectedBlobs[$path]) {
             throw ('Package bytes differ from Git: ' + $path)
         }
         $digest = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
         $path + [char]9 + $digest
     }
-    $records -join [char]10
+    $inventoryText = $records -join [char]10
+    if ($Phase) {
+        $timer.Stop()
+        $work = [ordered]@{
+            Phase = $Phase
+            Batch = $useBatch
+            Files = $orderedFiles.Count
+            HashObjectCalls = $hashCalls
+            BatchUtf16Bound = $argumentCharacters
+            ElapsedMs = $timer.ElapsedMilliseconds
+        }
+        Write-Host ('PACKAGE_INVENTORY_WORK=' + (ConvertTo-Json -InputObject $work -Compress))
+    }
+    $inventoryText
 }
 
-$temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [Guid]::NewGuid().ToString('N'))
+$temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4E2D + ' ' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temporaryRoot)
 $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $cases = @('Class')
@@ -75,6 +132,8 @@ if ($windows) {
 }
 $encoding = [Text.UTF8Encoding]::new($false)
 try {
+    $hashFixture = Join-Path $PSScriptRoot 'PackageHashInventoryFixture.ps1'
+    & $hashFixture -Inventory ${function:Get-VerifiedPackageInventory} -OwnedRoot $temporaryRoot
     $inventoryHashes = foreach ($case in @('Class', 'Command')) {
         $zip = Join-Path $temporaryRoot ($case + '.zip')
         $package = Join-Path $temporaryRoot ($case + ' distribution')
@@ -82,7 +141,7 @@ try {
         $null = Invoke-PackageGit (@('archive', '--format=zip', ('--output=' + $zip), $SourceTree, '--') + $packageRoots)
         Expand-Archive -LiteralPath $zip -DestinationPath $package
 
-        $inventory = Get-VerifiedPackageInventory -PackageRoot $package
+        $inventory = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Initial')
         [IO.File]::WriteAllText($inventoryFile, $inventory + [char]10, $encoding)
         (Get-FileHash -LiteralPath $inventoryFile -Algorithm SHA256).Hash
 
@@ -320,7 +379,8 @@ try {
                 }
             }
 
-            if ((Get-VerifiedPackageInventory -PackageRoot $package) -cne $inventory) {
+            $rechecked = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Recheck')
+            if ($rechecked -cne $inventory) {
                 throw ('The unpacked ' + $case + ' test changed package bytes.')
             }
         }

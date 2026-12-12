@@ -1,0 +1,195 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][scriptblock]$Inventory,
+    [Parameter(Mandatory)][string]$OwnedRoot
+)
+
+$ErrorActionPreference = 'Stop'
+$package = Join-Path $OwnedRoot ('hash control ' + [char]0x4E2D)
+$null = [IO.Directory]::CreateDirectory($package)
+$expectedPaths = @('a.txt', 'b.txt', 'repeat.txt')
+$expectedBlobs = @{}
+$contents = @{
+    'a.txt' = 'alpha'
+    'b.txt' = 'beta'
+    'repeat.txt' = 'beta'
+}
+$encoding = [Text.UTF8Encoding]::new($false)
+$sha1 = [Security.Cryptography.SHA1]::Create()
+$sha256 = [Security.Cryptography.SHA256]::Create()
+try {
+    $expectedRows = foreach ($name in $expectedPaths) {
+        $payload = $encoding.GetBytes($contents[$name])
+        [IO.File]::WriteAllBytes((Join-Path $package $name), $payload)
+        $header = $encoding.GetBytes(('blob ' + $payload.Length) + [char]0)
+        $blob = $sha1.ComputeHash([byte[]]($header + $payload))
+        $expectedBlobs[$name] = [BitConverter]::ToString($blob).Replace('-', '').ToLowerInvariant()
+        $name + [char]9 + [BitConverter]::ToString($sha256.ComputeHash($payload)).Replace('-', '')
+    }
+}
+finally {
+    $sha256.Dispose()
+    $sha1.Dispose()
+}
+if ($expectedBlobs['a.txt'] -ceq $expectedBlobs['b.txt'] -or $expectedBlobs['b.txt'] -cne $expectedBlobs['repeat.txt']) {
+    throw 'The package hash fixture did not construct its distinct and repeated ID controls.'
+}
+$expectedInventory = $expectedRows -join [char]10
+$nativeGit = ${function:Invoke-PackageGit}
+$script:hashCalls = [Collections.Generic.List[int]]::new()
+$script:firstHashInputs = $null
+$script:response = 'Native'
+
+function Invoke-PackageGit {
+    param([string[]]$Arguments)
+
+    if ($Arguments.Count -lt 4 -or ($Arguments[0..2] -join '|') -cne 'hash-object|--no-filters|--') {
+        throw 'The inventory changed the native Git hash arguments.'
+    }
+    $paths = $Arguments[3..($Arguments.Count - 1)]
+    $script:hashCalls.Add($paths.Count)
+    if ($script:hashCalls.Count -eq 1) {
+        $script:firstHashInputs = $paths
+    }
+    if ($script:response -ceq 'Native') {
+        & $nativeGit $Arguments
+        return
+    }
+    if ($script:response -ceq 'GitFailure') {
+        $missing = Join-Path $package 'missing-git-input.txt'
+        $stderr = Join-Path $OwnedRoot 'fixture-git-hash-stderr.txt'
+        $ErrorActionPreference = 'Continue'
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $nativeGit @('hash-object', '--no-filters', '--', $missing) 2> $stderr
+        throw 'The Git failure control did not reach its expected failure.'
+    }
+    $ids = @($paths | ForEach-Object { $expectedBlobs[[IO.Path]::GetFileName($_)] })
+    switch -Exact ($script:response) {
+        'MissingLine' {
+            if ($ids.Count -gt 1) {
+                $ids[0..($ids.Count - 2)]
+            }
+        }
+        'ExtraLine' {
+            $ids
+            $ids[-1]
+        }
+        'Malformed' {
+            'not-a-blob-id'
+            if ($ids.Count -gt 1) {
+                $ids[1..($ids.Count - 1)]
+            }
+        }
+        'Reordered' {
+            $ids[1]
+            $ids[0]
+            $ids[2]
+        }
+        'Wrapper' { $ids }
+        'Oversized' { $ids }
+        default { throw 'Unexpected package hash fixture response mode.' }
+    }
+}
+
+function Assert-HashFailure {
+    param([string]$Message, [int]$BatchArgumentLimit = 16000, [switch]$BeforeGit)
+
+    $script:hashCalls.Clear()
+    $failure = $null
+    try {
+        $null = & $Inventory -PackageRoot $package -BatchArgumentLimit $BatchArgumentLimit
+    }
+    catch {
+        $failure = $_
+    }
+    $expectedCalls = if ($BeforeGit) { 0 } else { 1 }
+    if ($null -eq $failure -or $failure.Exception.Message -notlike $Message -or $script:hashCalls.Count -ne $expectedCalls) {
+        throw ('Expected one qualifying package hash failure for ' + $Message)
+    }
+}
+
+$nativeInventory = & $Inventory -PackageRoot $package
+$expectedNativeCalls = '3'
+$firstNativePaths = $expectedPaths
+if ([IO.Path]::GetExtension($git) -in '.cmd', '.bat') {
+    $expectedNativeCalls = '1|1|1'
+    $firstNativePaths = @($expectedPaths[0])
+}
+$expectedFirstPaths = @($firstNativePaths | ForEach-Object { Join-Path $package $_ })
+if ($nativeInventory -cne $expectedInventory -or ($script:hashCalls -join '|') -cne $expectedNativeCalls -or
+    ($script:firstHashInputs -join '|') -cne ($expectedFirstPaths -join '|')) {
+    throw 'Git did not bind ordinary Unicode extractor paths and return ordered raw hashes.'
+}
+$script:hashCalls.Clear()
+$fallback = & $Inventory -PackageRoot $package -BatchArgumentLimit 1
+if ($fallback -cne $nativeInventory -or ($script:hashCalls -join '|') -cne '1|1|1') {
+    throw 'Per-file Git did not preserve ordered IDs and SHA-256 when over the test argument budget.'
+}
+
+[IO.File]::WriteAllText((Join-Path $package 'a.txt'), 'changed', $encoding)
+Assert-HashFailure '*Package bytes differ from Git: a.txt'
+[IO.File]::Delete((Join-Path $package 'a.txt'))
+Assert-HashFailure '*package file count differs*' -BeforeGit
+[IO.File]::WriteAllText((Join-Path $package 'unexpected.txt'), 'alpha', $encoding)
+Assert-HashFailure '*Missing package file: a.txt' -BeforeGit
+[IO.File]::WriteAllText((Join-Path $package 'a.txt'), 'alpha', $encoding)
+Assert-HashFailure '*package file count differs*' -BeforeGit
+[IO.File]::Delete((Join-Path $package 'unexpected.txt'))
+
+$script:response = 'GitFailure'
+Assert-HashFailure '*Git command failed (hash-object), exit code*'
+
+# Inject exact protocol replies without depending on the actual Git launcher extension.
+$git = 'fixture.exe'
+$script:response = 'MissingLine'
+Assert-HashFailure '*unexpected number of package blob IDs*'
+Assert-HashFailure '*unexpected number of package blob IDs*' -BatchArgumentLimit 1
+$script:response = 'ExtraLine'
+Assert-HashFailure '*unexpected number of package blob IDs*'
+Assert-HashFailure '*unexpected number of package blob IDs*' -BatchArgumentLimit 1
+$script:response = 'Malformed'
+Assert-HashFailure '*invalid package blob ID*'
+Assert-HashFailure '*invalid package blob ID*' -BatchArgumentLimit 1
+$script:response = 'Reordered'
+Assert-HashFailure '*Package bytes differ from Git: a.txt'
+
+& {
+    $git = 'fixture.cmd'
+    $script:response = 'Wrapper'
+    $script:hashCalls.Clear()
+    $wrapper = & $Inventory -PackageRoot $package
+    if ($wrapper -cne $expectedInventory -or ($script:hashCalls -join '|') -cne '1|1|1') {
+        throw 'A shell wrapper bypassed the per-file argument limit.'
+    }
+}
+
+& {
+    # Force an oversized vector at the standard limit without writing or hashing another package.
+    $expectedPaths = @(0..127 | ForEach-Object { 'synthetic-package-argument-' + $_.ToString('D3') + '.txt' })
+    $expectedBlobs = @{}
+    $synthesizedFiles = foreach ($name in $expectedPaths) {
+        $expectedBlobs[$name] = '0123456789012345678901234567890123456789'
+        [pscustomobject]@{ FullName = Join-Path $package $name }
+    }
+    $pathCharacters = ($synthesizedFiles | ForEach-Object { 2 * $_.FullName.Length + 3 } | Measure-Object -Sum).Sum
+    if ($pathCharacters -lt 16000) {
+        throw 'The oversized package fixture did not reach the native argument budget.'
+    }
+    function Get-ChildItem {
+        param([string]$LiteralPath, [switch]$File, [switch]$Recurse, [switch]$Force)
+        $synthesizedFiles
+    }
+    function Get-FileHash {
+        param([string]$LiteralPath, [string]$Algorithm)
+        [pscustomobject]@{ Hash = 'A' * 64 }
+    }
+    $script:response = 'Oversized'
+    $script:hashCalls.Clear()
+    $over = & $Inventory -PackageRoot $package
+    if ($script:hashCalls.Count -ne $expectedPaths.Count -or $over.Split([char]10).Count -ne $expectedPaths.Count -or
+        @($script:hashCalls | Where-Object { $_ -ne 1 }).Count) {
+        throw 'An oversized package used batch Git or returned incomplete output.'
+    }
+}
+
+Write-Host 'PASS package Git batch, fallback and failure controls'
