@@ -343,19 +343,28 @@ $evaluation
 
 The cold evaluator supports version 1 of `ACCOUNT.PASSWORD_NEVER_EXPIRES`. Insufficient qualified facts produce `Unknown`. Reevaluation returns its own result and preserves the saved decision. The original observation time remains the evidence time. Authorization of the local bytes and qualification of their decision evidence are independent. The input contract is a pre-authorized local handle selected by the caller. The package does not open or resolve paths for this operation. This route is verified with synthetic fixture-backed inputs and does not create saved files.
 
-### Open and reevaluate an approved account observation
+### Open and report an approved account observation
 
-When both approvals are already available, use the portable Class loader's `Open-ADAnalyzerAccountEvidence` to admit the exact bytes and explicitly reevaluate them in one call. Supply the approved assessment profile as a dictionary and take the other approval values from the independent decision context.
+Use the portable Class loader's `Open-ADAnalyzerAccountEvidence` with the independent artifact selection to display the recorded decision without reevaluation.
 
 ```powershell
 . ./bin/ADAnalyzer.ps1
 
-$openArguments = @{
-    InputStream              = $approvedStream
-    SourcePath               = $approvedPath
-    Sha256                   = $approvedSha256
-    ArtifactId               = $approvedArtifactId
-    ArtifactVersion          = $approvedVersion
+$selection = @{
+    InputStream     = $approvedStream
+    SourcePath      = $approvedPath
+    Sha256          = $approvedSha256
+    ArtifactId      = $approvedArtifactId
+    ArtifactVersion = $approvedVersion
+}
+$opened = Open-ADAnalyzerAccountEvidence @selection
+[ADAnalyzer.Assessment.Reports]::ForOpened($opened)
+```
+
+To reevaluate explicitly, also supply the approved assessment profile as a dictionary and all the values from the independent decision context. Use a fresh approved handle at position zero for each new open.
+
+```powershell
+$decision = @{
     ApprovedProfile          = $approvedProfileData
     ApprovedRuleVersion      = $approvedRuleVersion
     ApprovedSubject          = $approvedSubjectGuid
@@ -363,12 +372,14 @@ $openArguments = @{
     ApprovedReaderView        = $approvedReaderView
     ApprovedTerminalCoverage = $approvedTerminalCoverage
 }
-$opened = Open-ADAnalyzerAccountEvidence @openArguments
+$selection.InputStream = $freshApprovedStream
+$opened = Open-ADAnalyzerAccountEvidence @selection @decision
 $opened.Evidence.Recorded
 $opened.Evaluation
+[ADAnalyzer.Assessment.Reports]::ForOpened($opened)
 ```
 
-Open borrows the selected handle under the same bounded read contract. It preserves the original bytes and decision, leaves the handle open, and returns the separate offline evaluation. An invalid profile or rejected file selection fails admission. A mismatched or unqualified evaluation context yields `Unknown` under the existing evaluator. Older artifacts without `readerIdentity` remain usable offline. To display the selected evaluation, pass `$opened.Evidence` and `$opened.Evaluation` to the report owner.
+Open preserves the original bytes and decision and leaves the borrowed handle open. `ForOpened` reports the recorded decision when reevaluation was omitted and reports the issued evaluation when explicitly requested, including Unknown or unsupported outcomes. An invalid profile or rejected file selection fails admission. Older artifacts without `readerIdentity` remain usable offline.
 
 To display one selected cold result, use the report owner with the admitted record and either the recorded or explicitly reevaluated decision:
 
@@ -610,6 +621,8 @@ finally {
 $executor = [ADAnalyzerRemediationExecutor]::new()
 $preview = $executor.Preview($plan, $scan.Context.Server, '.\journal.json')
 ```
+
+Call `ExplainPreview(plan, server, journalPath)` for the reviewed target and proposed change in one result. Supply a reviewed in-memory plan that records the selected server. Each row shows the exact action and object IDs, DN, server, action, recorded enabled state when available, and proposed disabled state. The explanation uses the reviewed plan only. Current state, postcondition verification and operational approval remain separate.
 
 Use the same executor to review and undo a previously journaled account disable. `PreviewUndo(journalPath, server)` reads the existing local journal and returns skipped rows for successful disables in journal order. It has no directory calls, lock acquisition, or file writes. `Undo(journalPath, server, approvedEntryIds)` takes the EntryIds you explicitly approve from that preview. A trailing `PSCredential` supplies optional credentials. An empty list skips every candidate. Duplicate, unknown, or ambiguous IDs fail before acquiring a lock.
 

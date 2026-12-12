@@ -4060,6 +4060,7 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
             $numericCount = 12
         }
         $expected = @(
+            'PASS inert preview explanations'
             'PASS passive plan controls 24'
             "PASS passive plan numeric controls $numericCount"
             'PASS passive plan uncaught Continue at capture'

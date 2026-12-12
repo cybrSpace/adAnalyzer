@@ -195,7 +195,9 @@ try {
             [datetimeoffset]$ApprovedTime = $observed,
             [string]$ApprovedRuleVersion = '1',
             [bool]$HasApprovedView = $true,
-            [bool]$HasTerminalCoverage = $true
+            [bool]$HasTerminalCoverage = $true,
+            [switch]$RecordedOnly,
+            [switch]$Direct
         )
 
         [IO.File]::WriteAllBytes($file, $Bytes)
@@ -207,14 +209,32 @@ try {
                 Sha256                   = $ExpectedHash
                 ArtifactId               = 'selected-opaque-artifact'
                 ArtifactVersion          = $ExpectedVersion
-                ApprovedProfile          = $profileData
-                ApprovedRuleVersion      = $ApprovedRuleVersion
-                ApprovedSubject          = $ApprovedSubject
-                ApprovedObservation      = $ApprovedTime
-                ApprovedReaderView       = $HasApprovedView
-                ApprovedTerminalCoverage = $HasTerminalCoverage
             }
-            $result = & $openCommand @selection
+            $result = if ($RecordedOnly -and $Direct) {
+                [ADAnalyzer.Assessment.Documents]::Open(
+                    $stream, $ExpectedPath, $ExpectedHash, $selection.ArtifactId, $ExpectedVersion
+                )
+            }
+            elseif ($RecordedOnly) {
+                & $openCommand @selection
+            }
+            elseif ($Direct) {
+                $typedApproval = [ADAnalyzer.Assessment.Profile]::new($profileData)
+                [ADAnalyzer.Assessment.Documents]::Open(
+                    $stream, $ExpectedPath, $ExpectedHash, $selection.ArtifactId, $ExpectedVersion,
+                    $typedApproval, $ApprovedRuleVersion, $ApprovedSubject, $ApprovedTime,
+                    $HasApprovedView, $HasTerminalCoverage
+                )
+            }
+            else {
+                $selection.ApprovedProfile = $profileData
+                $selection.ApprovedRuleVersion = $ApprovedRuleVersion
+                $selection.ApprovedSubject = $ApprovedSubject
+                $selection.ApprovedObservation = $ApprovedTime
+                $selection.ApprovedReaderView = $HasApprovedView
+                $selection.ApprovedTerminalCoverage = $HasTerminalCoverage
+                & $openCommand @selection
+            }
             Assert-ColdEvidence ($stream.Position -eq $Bytes.Length) 'Open did not consume exactly the selected handle.'
             return $result
         }
@@ -251,14 +271,92 @@ try {
         $openReport.Outcome -ceq 'ScopedNonfinding' -and $openReport.ObservedAt.EqualsExact($observed) -and
         -not [IO.File]::Exists($file)) 'The opened evaluation was unusable after the handle and file were released.'
 
+    $composedReport = [ADAnalyzer.Assessment.Reports]::ForOpened($opened)
+    $secondReport = [ADAnalyzer.Assessment.Reports]::ForOpened($opened)
+    Assert-ColdEvidence (
+        $composedReport.EvaluationId -ceq $openReport.EvaluationId -and
+        $secondReport.EvaluationId -ceq $openReport.EvaluationId -and
+        $composedReport.Execution -ceq 'Reevaluated' -and
+        $composedReport.EvidenceSha256 -ceq $openHash -and
+        $composedReport.Outcome -ceq 'ScopedNonfinding' -and
+        -not [IO.File]::Exists($file)
+    ) 'The Open-to-Report handoff did not preserve the issued reevaluation after source removal.'
+
+    foreach ($directRoute in $false, $true) {
+        $admitted = Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash -RecordedOnly -Direct:$directRoute
+        Assert-ColdEvidence (
+            $admitted.GetType().FullName -ceq 'ADAnalyzer.Assessment.OpenedAccountEvidence' -and
+            $null -eq $admitted.Evaluation -and $admitted.Evidence.Recorded.Execution -ceq 'Recorded' -and
+            (Get-FixtureDigest $admitted.Evidence.GetOriginalBytes()) -ceq $openHash -and
+            (Get-FixtureDigest ([IO.File]::ReadAllBytes($file))) -ceq $openHash
+        ) 'Recorded-only Open did not preserve exact bytes and the original decision.'
+        [IO.File]::Delete($file)
+        $preview = [ADAnalyzer.Assessment.Reports]::ForOpened($admitted)
+        Assert-ColdEvidence (
+            $preview.Execution -ceq 'Recorded' -and $preview.EvaluationId -ceq 'original-evaluation' -and
+            $preview.Outcome -ceq 'Finding' -and $preview.Coverage -ceq 'Limited' -and
+            $preview.EvidenceSha256 -ceq $openHash -and $preview.ObservedAt.EqualsExact($observed) -and
+            -not [IO.File]::Exists($file)
+        ) 'Recorded-only reporting changed the issued finding or reopened the selected file.'
+    }
+
+    $directOpened = Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash -Direct
+    $directReport = [ADAnalyzer.Assessment.Reports]::ForOpened($directOpened)
+    Assert-ColdEvidence (
+        $directReport.Execution -ceq 'Reevaluated' -and $directReport.Outcome -ceq 'ScopedNonfinding' -and
+        $directReport.EvaluationId -ceq $directOpened.Evaluation.EvaluationId -and
+        $directOpened.Evidence.Recorded.EvaluationId -ceq 'original-evaluation'
+    ) 'The direct typed owner did not preserve distinct recorded and reevaluated outcomes.'
+
+    $refusedStream = [IO.File]::OpenRead($file)
+    try {
+        $recordedSelection = @{
+            InputStream     = $refusedStream
+            SourcePath      = $file
+            Sha256          = $openHash
+            ArtifactId      = 'selected-opaque-artifact'
+            ArtifactVersion = 'version-one'
+        }
+        $bindingId = $null
+        try {
+            $null = & $openCommand @recordedSelection -ApprovedSubject $subject
+        }
+        catch {
+            $bindingId = $_.FullyQualifiedErrorId
+        }
+        Assert-ColdEvidence ($bindingId -like 'MissingMandatoryParameter*' -and $refusedStream.Position -eq 0) (
+            'Partial explicit approval did not fail binding before touching the selected bytes.'
+        )
+        $wrongPath = Join-Path $temporary 'different-selected-file.json'
+        $recordedSelection.SourcePath = $wrongPath
+        Assert-EvidenceRefusal {
+            & $openCommand @recordedSelection
+        } '*exact absolute local path*'
+        Assert-EvidenceRefusal {
+            [ADAnalyzer.Assessment.Documents]::Open(
+                $refusedStream, $wrongPath, $openHash, 'selected-opaque-artifact', 'version-one'
+            )
+        } '*exact absolute local path*'
+        Assert-ColdEvidence ($refusedStream.CanRead -and $refusedStream.Position -eq 0) (
+            'Refused recorded selection consumed or disposed the borrowed handle.'
+        )
+    }
+    finally {
+        $refusedStream.Dispose()
+    }
+
     $wrongContext = @(
         (Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash -ApprovedTime ($observed.AddSeconds(1)))
         (Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $openHash -ApprovedSubject ([guid]::Empty))
     )
     foreach ($mismatch in $wrongContext) {
+        $refusedReport = [ADAnalyzer.Assessment.Reports]::ForOpened($mismatch)
         Assert-ColdEvidence ($mismatch.Evidence.Recorded.Outcome -ceq 'Finding' -and
             $mismatch.Evaluation.Outcome -ceq 'Unknown' -and $mismatch.Evaluation.Coverage -ceq 'Limited' -and
-            $mismatch.Evaluation.Reason -ceq 'IndependentDecisionProvenanceUnavailable') (
+            $mismatch.Evaluation.Reason -ceq 'IndependentDecisionProvenanceUnavailable' -and
+            $refusedReport.Outcome -ceq 'Unknown' -and $refusedReport.Coverage -ceq 'Limited' -and
+            $refusedReport.Reason -ceq 'IndependentDecisionProvenanceUnavailable' -and
+            $refusedReport.EvaluationId -ceq $mismatch.Evaluation.EvaluationId) (
             'Open used document fields to fill mismatched independent decision approval.'
         )
     }
@@ -282,6 +380,16 @@ try {
     Assert-ColdEvidence ($openGap.Evaluation.Outcome -ceq 'Unknown' -and $openGap.Evaluation.Coverage -ceq 'Limited' -and
         $openGap.Evaluation.Reason -ceq 'DecisiveAccountFactUnavailable') 'Open qualified unavailable decisive facts.'
     $definition.flagSet = $true
+
+    $unsupportedOpenReport = [ADAnalyzer.Assessment.Reports]::ForOpened($openUnavailable)
+    $gapOpenReport = [ADAnalyzer.Assessment.Reports]::ForOpened($openGap)
+    Assert-ColdEvidence (
+        $unsupportedOpenReport.Execution -ceq 'UnsupportedImplementation' -and
+        $unsupportedOpenReport.Outcome -ceq 'Unknown' -and $null -eq $unsupportedOpenReport.EvaluationId -and
+        $gapOpenReport.Outcome -ceq 'Unknown' -and
+        $gapOpenReport.Reason -ceq 'DecisiveAccountFactUnavailable' -and
+        $gapOpenReport.EvaluationId -ceq $openGap.Evaluation.EvaluationId
+    ) 'Open-to-Report used the recorded finding in place of an issued unsupported or incomplete result.'
 
     Assert-EvidenceRefusal { Open-EvidenceFixture -Bytes $openBytes -ExpectedHash $hash } '*approved bytes*'
     Assert-EvidenceRefusal {
@@ -470,6 +578,7 @@ try {
     Write-Host 'PASS unpacked fixture-backed account evidence admission and explicit offline evaluation via Class'
     Write-Host 'PASS unpacked fixture-backed account evidence reporting without acquisition via Class'
     Write-Host 'PASS unpacked fixture-backed account evidence Open and offline evaluation via Class'
+    Write-Host 'PASS unpacked fixture-backed account evidence Open-to-Report handoff via Class'
 }
 finally {
     foreach ($guard in $guards) {

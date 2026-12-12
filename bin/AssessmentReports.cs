@@ -4,6 +4,14 @@ namespace ADAnalyzer.Assessment
 {
     public static class Reports
     {
+        public static AccountEvidenceReport ForOpened(OpenedAccountEvidence opened)
+        {
+            if (opened == null)
+                throw new ArgumentNullException("opened");
+
+            return Generate(opened.Evidence, opened.Evaluation ?? opened.Evidence.Recorded);
+        }
+
         public static AccountEvidenceReport Generate(SavedAccountEvidence evidence, SavedEvaluation selected)
         {
             if (evidence == null)

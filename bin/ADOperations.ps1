@@ -3150,6 +3150,44 @@ class ADAnalyzerRemediationExecutor {
         return $rows.ToArray()
     }
 
+    [object[]] ExplainPreview([object]$Plan, [string]$Server, [string]$JournalPath) {
+        $ErrorActionPreference = 'Stop'
+        if ($Plan -is [string]) {
+            throw 'The preview explanation requires a reviewed in-memory plan.'
+        }
+        $target = $this.PrepareApply($Plan, $Server, $JournalPath, [pscredential]::Empty)
+        $context = Get-ADAnalyzerOperationValue $target.Plan @('Context')
+        $reviewedServer = Get-ADAnalyzerOperationValue $context @('Server')
+        if ($reviewedServer -isnot [string] -or [string]::IsNullOrWhiteSpace($reviewedServer)) {
+            throw 'An exact server recorded in the reviewed assessment is required to explain the preview.'
+        }
+
+        $rowType = 'ADAnalyzer.Remediation.PreviewAction' -as [type]
+        if (-not $rowType) {
+            Microsoft.PowerShell.Utility\Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ADRemediationPreview.cs') -ErrorAction Stop
+            $rowType = 'ADAnalyzer.Remediation.PreviewAction' -as [type]
+        }
+
+        $rows = [Collections.Generic.List[object]]::new()
+        foreach ($action in @($target.Plan.Actions)) {
+            if ($null -eq $action) {
+                continue
+            }
+            $reviewedEnabled = Get-ADAnalyzerOperationValue $action.Preconditions @('Enabled')
+            if ($reviewedEnabled -isnot [bool]) {
+                $reviewedEnabled = $null
+            }
+            $rows.Add($rowType::new(
+                    [guid](ConvertTo-ADAnalyzerOperationGuid $action.ActionId),
+                    [guid](ConvertTo-ADAnalyzerOperationGuid $action.ObjectGuid),
+                    $action.DistinguishedName,
+                    $reviewedServer,
+                    $reviewedEnabled
+                ))
+        }
+        return $rows.ToArray()
+    }
+
     [object[]] Apply([object]$Plan, [string]$Server, [string]$JournalPath, [object[]]$ApprovedActionIds) {
         return $this.Apply($Plan, $Server, $JournalPath, $ApprovedActionIds, [pscredential]::Empty)
     }

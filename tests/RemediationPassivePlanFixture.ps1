@@ -1,32 +1,44 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RepositoryRoot,
+    [switch]$ExplainOnly,
     [switch]$ContinueChild,
     [switch]$StructuralFailure,
     [string]$FixtureJournalPath
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $RepositoryRoot 'bin/ADProfile.ps1')
-. (Join-Path $RepositoryRoot 'bin/ADOperations.ps1')
-
 $script:server = 'dc.fixture.invalid'
 $script:getterReads = 0
 $script:pathChecks = 0
 $script:effectCalls = [Collections.Generic.List[string]]::new()
 $script:allowPath = $false
-$script:resolveFixturePath = (Get-Command Resolve-ADAnalyzerOperationFilePath -CommandType Function).ScriptBlock
 
-foreach ($name in @(
-        'Get-ADAnalyzerRemediationAuthorityDirectory', 'Enter-ADAnalyzerJournalLease',
-        'Get-ADAnalyzerOperationJournal', 'Get-ADAnalyzerOperationCurrentObject',
-        'Write-ADAnalyzerOperationFile', 'Import-Module', 'Get-ADObject', 'Get-ADGroup', 'Disable-ADAccount'
-    )) {
-    Set-Item -LiteralPath ('Function:script:' + $name) -Value {
-        $script:effectCalls.Add($MyInvocation.MyCommand.Name)
-        throw 'UNEXPECTED_PASSIVE_PLAN_EFFECT'
+function Install-FixtureEffectGuards {
+    foreach ($name in @(
+            'Get-ADAnalyzerRemediationAuthorityDirectory', 'Enter-ADAnalyzerJournalLease',
+            'Get-ADAnalyzerOperationJournal', 'Get-ADAnalyzerOperationCurrentObject',
+            'Write-ADAnalyzerOperationFile', 'Import-Module', 'Get-ADObject', 'Get-ADGroup', 'Disable-ADAccount'
+        )) {
+        Set-Item -LiteralPath ('Function:script:' + $name) -Value {
+            $script:effectCalls.Add($MyInvocation.MyCommand.Name)
+            throw 'UNEXPECTED_PASSIVE_PLAN_EFFECT'
+        }
     }
 }
+if ($ExplainOnly) {
+    Install-FixtureEffectGuards
+    . (Join-Path $RepositoryRoot 'bin/ADAnalyzer.ps1')
+    if ($script:effectCalls.Count -ne 0) {
+        throw 'The packaged Class loader attempted a preview effect during startup.'
+    }
+}
+else {
+    . (Join-Path $RepositoryRoot 'bin/ADProfile.ps1')
+    . (Join-Path $RepositoryRoot 'bin/ADOperations.ps1')
+}
+$script:resolveFixturePath = (Get-Command Resolve-ADAnalyzerOperationFilePath -CommandType Function).ScriptBlock
+Install-FixtureEffectGuards
 
 function Resolve-ADAnalyzerOperationFilePath {
     param([string]$Path)
@@ -181,7 +193,110 @@ function Assert-FixtureSkippedRows(
     }
 }
 
+function Assert-FixtureExplainPreview {
+    $script:allowPath = $true
+    $script:effectCalls.Clear()
+    $plan = New-FixtureReviewedPlan
+    $plan.Actions[1].Preconditions.Enabled = $null
+    $before = ConvertTo-Json -InputObject $plan -Depth 30 -Compress
+    $expected = @($plan.Actions)
+    $rows = @($executor.ExplainPreview($plan, $script:server, $journal))
+    $fieldNames = @('ActionId', 'ObjectGuid', 'DistinguishedName', 'Server', 'Action', 'ReviewedEnabled',
+        'ProposedEnabled', 'CurrentStateVerified', 'PostconditionVerified', 'NextVerification')
+    if ($rows.Count -ne 2 -or
+        (($rows[0].PSObject.Properties.Name | Sort-Object) -join ',') -cne (($fieldNames | Sort-Object) -join ',')) {
+        throw 'The explanation must contain exactly two detached, bounded rows.'
+    }
+    for ($index = 0; $index -lt $rows.Count; $index++) {
+        $row = $rows[$index]
+        $action = $expected[$index]
+        $enabled = $action.Preconditions.Enabled
+        if ($row.GetType().FullName -cne 'ADAnalyzer.Remediation.PreviewAction' -or
+            $row.ActionId -isnot [guid] -or $row.ActionId -ne [guid]$action.ActionId -or
+            $row.ObjectGuid -isnot [guid] -or $row.ObjectGuid -ne [guid]$action.ObjectGuid -or
+            $row.DistinguishedName -cne $action.DistinguishedName -or $row.Server -cne $script:server -or
+            $row.Action -cne 'DisableAccount' -or [string]::IsNullOrWhiteSpace($row.NextVerification) -or
+            -not [object]::Equals($row.ReviewedEnabled, $enabled) -or
+            $row.ProposedEnabled -ne $false -or $row.CurrentStateVerified -ne $false -or
+            $row.PostconditionVerified -ne $false) {
+            throw "The explanation differs from the reviewed action at index $index."
+        }
+    }
+    $legacy = @($executor.Preview($plan, $script:server, $journal))
+    Assert-FixtureSkippedRows $legacy @($plan.Actions.ActionId) @($plan.Actions.ObjectGuid) 'Retained direct Preview'
+    if ((ConvertTo-Json -InputObject $plan -Depth 30 -Compress) -cne $before) {
+        throw 'The explanation changed the caller''s reviewed plan.'
+    }
+    $plan.Actions[0].DistinguishedName = 'CN=Unrelated,DC=fixture,DC=invalid'
+    if ($rows[0].DistinguishedName -cne 'CN=Fixture1,OU=People,DC=fixture,DC=invalid') {
+        throw 'The returned explanation aliases the plan.'
+    }
+
+    $empty = New-FixtureReviewedPlan
+    $empty.Actions = @()
+    if (@($executor.ExplainPreview($empty, $script:server, $journal)).Count -ne 0) {
+        throw 'An empty plan must produce no explanations.'
+    }
+    $withoutServer = New-FixtureReviewedPlan
+    $withoutServer.Context.Server = $null
+    $computed = New-FixtureReviewedPlan
+    Set-FixtureComputedMember $computed.Actions[1].Preconditions 'DistinguishedName'
+    $script:getterReads = 0
+    $cases = @(
+        @{ Plan = $plan; Server = $script:server; Message = $consentError }
+        @{ Plan = $withoutServer; Server = $script:server; Message = 'An exact server recorded in the reviewed assessment is required to explain the preview.' }
+        @{ Plan = $computed; Server = $script:server; Message = $consentError }
+        @{ Plan = $journal; Server = $script:server; Message = 'The preview explanation requires a reviewed in-memory plan.' }
+        @{ Plan = (New-FixtureReviewedPlan); Server = 'other.fixture.invalid'; Message = 'Server differs from the DC recorded in the reviewed assessment' }
+    )
+    foreach ($case in $cases) {
+        $observed = $null
+        try {
+            $null = $executor.ExplainPreview($case.Plan, $case.Server, $journal)
+        }
+        catch {
+            $observed = $_.Exception.GetBaseException().Message
+        }
+        if ($observed -cne $case.Message) {
+            throw "Expected '$($case.Message)'. Observed '$observed'."
+        }
+    }
+    if ($script:getterReads -ne 0 -or $script:effectCalls.Count -ne 0 -or
+        ([IO.Directory]::GetFileSystemEntries($root)).Count -ne 0) {
+        throw 'A preview explanation opened an integration or changed protected scratch state.'
+    }
+    [IO.File]::WriteAllText($journal, 'fixture sentinel')
+    try {
+        $handle = [IO.File]::Open($journal, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try {
+            $null = $executor.ExplainPreview((New-FixtureReviewedPlan), $script:server, $journal)
+        }
+        finally {
+            $handle.Dispose()
+        }
+        if ([IO.File]::ReadAllText($journal) -cne 'fixture sentinel' -or $script:effectCalls.Count -ne 0) {
+            throw 'The preview explanation touched an existing journal.'
+        }
+    }
+    finally {
+        [IO.File]::Delete($journal)
+    }
+    Write-Output 'PASS inert preview explanations'
+}
+
+if ($ExplainOnly) {
+    try {
+        Assert-FixtureExplainPreview
+    }
+    finally {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+    return
+}
+
 try {
+    Assert-FixtureExplainPreview
+    $script:allowPath = $false
     $negativeCount = 0
     foreach ($case in 'SchemaVersion', 'MaximumActions', 'LaterThreshold', 'LaterConsentDn') {
         $plan = New-FixtureReviewedPlan

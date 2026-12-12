@@ -119,6 +119,12 @@ namespace ADAnalyzer.Assessment
         }
 
         public static OpenedAccountEvidence Open(FileStream input, string sourcePath, string sha256,
+            string artifactId, string artifactVersion)
+        {
+            return new OpenedAccountEvidence(Read(input, sourcePath, sha256, artifactId, artifactVersion), null);
+        }
+
+        public static OpenedAccountEvidence Open(FileStream input, string sourcePath, string sha256,
             string artifactId, string artifactVersion, Profile approvedProfile, string approvedRuleVersion,
             Guid approvedSubject, DateTimeOffset approvedObservation, bool approvedReaderView,
             bool approvedTerminalCoverage)

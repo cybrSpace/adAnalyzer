@@ -35,22 +35,34 @@ function Read-ADAnalyzerAccountEvidence {
 }
 
 function Open-ADAnalyzerAccountEvidence {
-    [CmdletBinding(PositionalBinding = $false)]
+    [CmdletBinding(DefaultParameterSetName = 'Recorded', PositionalBinding = $false)]
     param(
         [Parameter(Mandatory)][IO.FileStream]$InputStream,
         [Parameter(Mandatory)][string]$SourcePath,
         [Parameter(Mandatory)][string]$Sha256,
         [Parameter(Mandatory)][string]$ArtifactId,
         [Parameter(Mandatory)][string]$ArtifactVersion,
-        [Parameter(Mandatory)][System.Collections.IDictionary]$ApprovedProfile,
-        [Parameter(Mandatory)][string]$ApprovedRuleVersion,
-        [Parameter(Mandatory)][guid]$ApprovedSubject,
-        [Parameter(Mandatory)][datetimeoffset]$ApprovedObservation,
-        [Parameter(Mandatory)][bool]$ApprovedReaderView,
-        [Parameter(Mandatory)][bool]$ApprovedTerminalCoverage
+        [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
+        [System.Collections.IDictionary]$ApprovedProfile,
+        [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
+        [string]$ApprovedRuleVersion,
+        [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
+        [guid]$ApprovedSubject,
+        [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
+        [datetimeoffset]$ApprovedObservation,
+        [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
+        [bool]$ApprovedReaderView,
+        [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
+        [bool]$ApprovedTerminalCoverage
     )
 
     Initialize-ADAnalyzerAssessmentTypes
+    if ($PSCmdlet.ParameterSetName -eq 'Recorded') {
+        return [ADAnalyzer.Assessment.Documents]::Open(
+            $InputStream, $SourcePath, $Sha256, $ArtifactId, $ArtifactVersion
+        )
+    }
+
     $typedProfile = [ADAnalyzer.Assessment.Profile]::new($ApprovedProfile)
     [ADAnalyzer.Assessment.Documents]::Open(
         $InputStream, $SourcePath, $Sha256, $ArtifactId, $ArtifactVersion,
