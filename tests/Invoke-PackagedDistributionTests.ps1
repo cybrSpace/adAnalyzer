@@ -186,6 +186,7 @@ try {
                 FreshRecheckPackaged = 'PASS unpacked package exact-original fresh account recheck'
                 CollectedEvidencePackaged = 'PASS unpacked package bounded account evidence collection and reuse'
                 PreparedEvidencePackaged = 'PASS unpacked package prepared account evidence and borrowed cold admission'
+                PreparedDisabledEvidencePackaged = 'PASS unpacked package prepared disabled-state evidence and borrowed Open-to-Report'
             }
             foreach ($scopeCase in $assessmentCases.Keys) {
                 $childArguments = @(

@@ -24,9 +24,16 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("Select an artifact ID and version.");
 
             var profile = scan.Plan.Profile;
-            if (!profile.AccountRule.IsPasswordNeverExpires || scan.CaptureId == Guid.Empty ||
+            string ruleVersion = SavedAccountEvidence.ColdRuleVersion(profile.RuleId);
+            if (ruleVersion == null || scan.CaptureId == Guid.Empty ||
                 scan.EvaluationId == Guid.Empty || !scan.ObservedAt.HasValue)
+            {
+                if (profile.AccountRule.IsDisabledState)
+                    throw new ArgumentException("Select an issued disabled-state evaluation with a bound observation.", "scan");
                 throw new ArgumentException("Select an issued Password never expires evaluation with a bound observation.", "scan");
+            }
+            if (profile.AccountRule.IsDisabledState && scan.Plan.SubjectGuid != subject)
+                throw new ArgumentException("Select the named subject bound to this evaluation.", "subject");
 
             AccountResult selected = null;
             foreach (var account in scan.Results)
@@ -51,7 +58,7 @@ namespace ADAnalyzer.Assessment
                     WriteText(writer, "artifactId", artifactId);
                     WriteText(writer, "artifactVersion", artifactVersion);
                     WriteText(writer, "ruleId", profile.RuleId);
-                    WriteText(writer, "ruleVersion", SavedAccountEvidence.PasswordExpiryRuleVersion);
+                    WriteText(writer, "ruleVersion", ruleVersion);
                     WriteText(writer, "profileId", profile.ProfileId);
                     WriteText(writer, "checkId", profile.CheckId);
                     WriteText(writer, "directoryAuthority", profile.DirectoryAuthority);
@@ -236,6 +243,8 @@ namespace ADAnalyzer.Assessment
     {
         private const string PasswordExpiryRule = "ACCOUNT.PASSWORD_NEVER_EXPIRES";
         internal const string PasswordExpiryRuleVersion = "1";
+        private const string DisabledStateRule = "ACCOUNT.DISABLED_STATE";
+        private const string DisabledStateRuleVersion = "disabled-state-v1";
 
         private readonly byte[] original;
         private readonly string recordedFindingId;
@@ -322,24 +331,40 @@ namespace ADAnalyzer.Assessment
         public SavedEvaluation Evaluate(Profile approvedProfile, string approvedRuleVersion, Guid approvedSubject,
             DateTimeOffset approvedObservation, bool approvedReaderView, bool approvedTerminalCoverage)
         {
-            if (RuleId != PasswordExpiryRule || RuleVersion != PasswordExpiryRuleVersion ||
-                approvedRuleVersion != PasswordExpiryRuleVersion)
+            string localRuleVersion = ColdRuleVersion(RuleId);
+            if (localRuleVersion == null || RuleVersion != localRuleVersion || approvedRuleVersion != localRuleVersion)
                 return new SavedEvaluation(this, null, "UnsupportedImplementation", "Unknown",
                     "CompatibleAccountRuleUnavailable", "Limited");
 
             // An admitted file authorizes viewing the record. A separately qualified context authorizes reevaluation.
+            bool disabledState = RuleId == DisabledStateRule;
             if (!MatchesApproval(approvedProfile, approvedSubject, approvedObservation) ||
-                !approvedReaderView || !readerViewVerified)
+                (disabledState && approvedProfile.SubjectGuid != ObjectGuid) || !approvedReaderView || !readerViewVerified)
                 return NewEvaluation("Unknown", "IndependentDecisionProvenanceUnavailable", "Limited");
             if (eligible != true)
                 return NewEvaluation("Unknown", "SubjectEligibilityUnverified", "Limited");
-            if (!enabled.HasValue || !flagSet.HasValue)
+            if (!enabled.HasValue || (disabledState ? flagSet.HasValue : !flagSet.HasValue))
                 return NewEvaluation("Unknown", "DecisiveAccountFactUnavailable", "Limited");
 
             bool terminal = approvedTerminalCoverage && terminalCoverageVerified;
+            // Disabled state comes from the issued Enabled fact. Its saved flag slot belongs to password expiry.
+            bool observedFlag = disabledState ? !enabled.Value : flagSet.Value;
             var result = new AccountSettingEvaluator().EvaluateSetting(
-                approvedProfile, ObjectGuid, enabled.Value, flagSet.Value, true, terminal);
+                approvedProfile, ObjectGuid, enabled.Value, observedFlag, true, terminal);
             return NewEvaluation(result.Outcome, result.Reason, terminal ? "Complete" : "Limited");
+        }
+
+        internal static string ColdRuleVersion(string ruleId)
+        {
+            switch (ruleId)
+            {
+                case PasswordExpiryRule:
+                    return PasswordExpiryRuleVersion;
+                case DisabledStateRule:
+                    return DisabledStateRuleVersion;
+                default:
+                    return null;
+            }
         }
 
         public AccountEvidenceComparison Compare(SavedAccountEvidence candidate, Profile approvedProfile,

@@ -16,7 +16,8 @@ param(
         'ProfileFilePackaged',
         'FreshRecheckPackaged',
         'CollectedEvidencePackaged',
-        'PreparedEvidencePackaged'
+        'PreparedEvidencePackaged',
+        'PreparedDisabledEvidencePackaged'
     )]
     [string]$Case = 'PasswordExpiryPackaged',
 
@@ -373,6 +374,12 @@ if ($Case -ceq 'CollectedEvidencePackaged') {
 if ($Case -ceq 'PreparedEvidencePackaged') {
     . (Join-Path $PSScriptRoot 'PreparedAccountEvidenceFixture.ps1')
     Invoke-PreparedAccountEvidenceFixture -RepositoryRoot $RepositoryRoot -Fixture $script:AssessmentFixtureState
+    return
+}
+
+if ($Case -ceq 'PreparedDisabledEvidencePackaged') {
+    . (Join-Path $PSScriptRoot 'PreparedDisabledEvidenceFixture.ps1')
+    Invoke-PreparedDisabledEvidenceFixture $RepositoryRoot $script:AssessmentFixtureState
     return
 }
 
