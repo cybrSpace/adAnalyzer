@@ -1822,6 +1822,12 @@ function Invoke-CompositionProvider([string]$Command, [Collections.IDictionary]$
         'Get-ADObject' {
             if ($Bound['LDAPFilter'] -ceq '(objectClass=groupPolicyContainer)') {
                 foreach ($id in $script:CompositionGpoIds) {
+                    $version = if ($script:CompositionMissingDirectoryVersion -and $id -eq $script:CompositionGpoIds[1]) {
+                        $null
+                    }
+                    else {
+                        64
+                    }
                     [pscustomobject]@{
                         Name = $id.ToString('B')
                         displayName = 'Composition policy ' + $id
@@ -1830,7 +1836,7 @@ function Invoke-CompositionProvider([string]$Command, [Collections.IDictionary]$
                         flags = 0
                         whenCreated = [datetime]'2021-01-01'
                         whenChanged = [datetime]'2021-02-01'
-                        versionNumber = 64
+                        versionNumber = $version
                         gPCWQLFilter = $null
                         gPCMachineExtensionNames = $null
                         gPCUserExtensionNames = $null
@@ -2224,7 +2230,9 @@ function Invoke-AssessmentCompositionFixture {
         [switch]$DisableGpoInProfile,
         [ValidateSet('Matching', 'Mismatch', 'UnavailableVersion', 'PresenceMismatch', 'Unreadable',
             'Trimmed', 'Duplicate', 'ConflictingDuplicate', 'CaseDuplicate', 'Coalesced', 'DuplicateMismatch',
-            'PresenceAmbiguous', 'MissingField', 'MalformedUnconvertible', 'InjectedSamePath')]
+            'PresenceAmbiguous', 'MissingField', 'MalformedUnconvertible', 'InjectedSamePath',
+            'NoDirectoryVersionValid', 'NoDirectoryVersionUnobserved', 'NoDirectoryVersionDuplicate',
+            'NoDirectoryVersionMalformed', 'NoDirectoryVersionPresence', 'NoDirectoryVersionReplay')]
         [string]$PolicyEvidence,
         [switch]$NativeGpoEvidence
     )
@@ -2235,6 +2243,7 @@ function Invoke-AssessmentCompositionFixture {
     $script:CompositionCallerPath = (Microsoft.PowerShell.Management\Get-Location).Path
     $script:CompositionSession = $null
     $script:CompositionNativeGpoEvidence = [bool]$NativeGpoEvidence
+    $script:CompositionMissingDirectoryVersion = $PolicyEvidence -clike 'NoDirectoryVersion*'
     $script:CompositionCimCleanupError = [bool]$CimCleanupError
     $script:CompositionRegistryTimeout = [bool]$CimRegistryTimeout
     $script:CompositionRegistryDenied = [bool]$CimRegistryDenied
@@ -2315,14 +2324,17 @@ function Invoke-AssessmentCompositionFixture {
             else {
                 64
             }
-            if (-not $evidencePolicy -or $PolicyEvidence -ne 'UnavailableVersion') {
+            if (-not $evidencePolicy -or $PolicyEvidence -notin 'UnavailableVersion', 'NoDirectoryVersionUnobserved') {
                 $versionEntries = if ($evidencePolicy) {
                     switch ($PolicyEvidence) {
                         'Trimmed' { "`t Version = 0064  " }
-                        { $_ -in 'Duplicate', 'PresenceAmbiguous', 'InjectedSamePath' } { "Version=64`nVersion=64" }
+                        { $_ -in 'Duplicate', 'PresenceAmbiguous', 'InjectedSamePath',
+                            'NoDirectoryVersionDuplicate', 'NoDirectoryVersionPresence', 'NoDirectoryVersionReplay' } {
+                            "Version=64`nVersion=64"
+                        }
                         'ConflictingDuplicate' { "Version=65`nVersion=64" }
                         'CaseDuplicate' { "Version=65`n[gEnErAl]`nvErSiOn=64" }
-                        'Coalesced' { 'Version=64.1' }
+                        { $_ -in 'Coalesced', 'NoDirectoryVersionMalformed' } { 'Version=64.1' }
                         'DuplicateMismatch' { "Version=64`nVersion=65" }
                         'MissingField' { 'Other=64' }
                         'MalformedUnconvertible' { 'Version=not-a-version' }
@@ -2334,7 +2346,7 @@ function Invoke-AssessmentCompositionFixture {
                 }
                 $metadataPath = Join-Path $path 'GPT.INI'
                 [IO.File]::WriteAllText($metadataPath, "[General]`n$versionEntries")
-                if ($evidencePolicy -and $PolicyEvidence -eq 'InjectedSamePath') {
+                if ($evidencePolicy -and $PolicyEvidence -in 'InjectedSamePath', 'NoDirectoryVersionReplay') {
                     $restoreIni = (Get-Command Read-AnalyzerPolicyIni -CommandType Function).ScriptBlock
                     $script:CompositionDefaultIni = $restoreIni
                     $script:CompositionReplayedPath = [IO.Path]::GetFullPath($metadataPath)
@@ -2355,7 +2367,9 @@ function Invoke-AssessmentCompositionFixture {
                 $preference = Join-Path $machine 'Preferences/Groups'
                 $null = [IO.Directory]::CreateDirectory($preference)
                 $xml = switch ($PolicyEvidence) {
-                    { $_ -in 'PresenceMismatch', 'PresenceAmbiguous' } { '<Groups><User cpasswordPresent="true" /></Groups>' }
+                    { $_ -in 'PresenceMismatch', 'PresenceAmbiguous', 'NoDirectoryVersionPresence' } {
+                        '<Groups><User cpasswordPresent="true" /></Groups>'
+                    }
                     'Unreadable' { '<Groups' }
                     default { '<Groups><User cpasswordPresent="false" /></Groups>' }
                 }
@@ -2657,12 +2671,30 @@ function Assert-CollectedGpoCredential([object[]]$Records, [string]$Scenario) {
         $expected = switch ($Scenario) {
             { $_ -in 'Matching', 'Trimmed', 'InjectedSamePath' } { @{ Version = 'Pass'; Credential = 'Pass'; Presence = $false } }
             { $_ -in 'Mismatch', 'DuplicateMismatch' } { @{ Version = 'Fail'; Credential = 'Unknown'; Presence = $null } }
-            { $_ -in 'UnavailableVersion', 'MissingField' } { @{ Version = 'Unknown'; Credential = 'Pass'; Presence = $false } }
-            { $_ -in 'Duplicate', 'ConflictingDuplicate', 'CaseDuplicate', 'Coalesced' } {
-                @{ Version = 'Unknown'; Credential = 'Unknown'; Presence = $null }
+            { $_ -in 'UnavailableVersion', 'MissingField', 'NoDirectoryVersionValid',
+                'NoDirectoryVersionUnobserved', 'NoDirectoryVersionReplay' } {
+                @{
+                    Version = 'Unknown'
+                    Credential = 'Pass'
+                    Presence = $false
+                }
+            }
+            { $_ -in 'Duplicate', 'ConflictingDuplicate', 'CaseDuplicate', 'Coalesced',
+                'NoDirectoryVersionDuplicate', 'NoDirectoryVersionMalformed' } {
+                @{
+                    Version = 'Unknown'
+                    Credential = 'Unknown'
+                    Presence = $null
+                }
             }
             'PresenceMismatch' { @{ Version = 'Fail'; Credential = 'Fail'; Presence = $true } }
-            'PresenceAmbiguous' { @{ Version = 'Unknown'; Credential = 'Fail'; Presence = $true } }
+            { $_ -in 'PresenceAmbiguous', 'NoDirectoryVersionPresence' } {
+                @{
+                    Version = 'Unknown'
+                    Credential = 'Fail'
+                    Presence = $true
+                }
+            }
         }
         Assert-Fixture ($version[0].Status -ceq $expected.Version -and
             $credential[0].Status -ceq $expected.Credential -and
@@ -2676,12 +2708,28 @@ function Assert-CollectedGpoCredential([object[]]$Records, [string]$Scenario) {
         Assert-Fixture ([array]::IndexOf($result.Checks, $unreadable[0]) -lt
             [array]::IndexOf($result.Checks, $version[0]) -and [array]::IndexOf($result.Checks, $version[0]) -lt
             [array]::IndexOf($result.Checks, $credential[0])) 'Policy checks were reordered.'
-        if ($Scenario -in 'Duplicate', 'ConflictingDuplicate', 'CaseDuplicate', 'Coalesced', 'PresenceAmbiguous') {
+        if ($Scenario -clike 'NoDirectoryVersion*') {
+            Assert-Fixture ($null -eq $version[0].Expected) 'The selected directory version was unexpectedly available.'
+        }
+        if ($Scenario -in 'Duplicate', 'ConflictingDuplicate', 'CaseDuplicate', 'Coalesced', 'PresenceAmbiguous',
+            'NoDirectoryVersionDuplicate', 'NoDirectoryVersionMalformed', 'NoDirectoryVersionPresence') {
             Assert-Fixture ($version[0].Observed -is [uint32] -and $version[0].Observed -eq 64 -and
                 $version[0].Message -ceq 'The collected SYSVOL version contains malformed or repeated metadata and cannot establish agreement.' -and
                 ($credential[0].Status -eq 'Fail' -or $credential[0].Message -ceq
                     'Credential absence could not be established because the collected SYSVOL version is ambiguous.')) (
-                'Ambiguous equality lost its coverage diagnostic or changed the normalized public value.'
+                'An observed ambiguous version lost its coverage diagnostic or changed the normalized public value.'
+            )
+        }
+        if ($Scenario -in 'NoDirectoryVersionValid', 'NoDirectoryVersionUnobserved', 'NoDirectoryVersionReplay') {
+            $correctObserved = if ($Scenario -eq 'NoDirectoryVersionUnobserved') {
+                $null -eq $version[0].Observed
+            }
+            else {
+                $version[0].Observed -is [uint32] -and $version[0].Observed -eq 64
+            }
+            Assert-Fixture ($correctObserved -and $version[0].Message -ceq
+                'Directory and SYSVOL versions should agree; missing versions or replication differences limit interpretation') (
+                'A missing directory version changed the existing unqualified-version result.'
             )
         }
     }
@@ -2694,7 +2742,7 @@ function Assert-CollectedGpoCredential([object[]]$Records, [string]$Scenario) {
         $script:CompositionOwned.Count -eq 0 -and $script:CompositionForeignCalls -eq 0 -and
         $null -eq $script:CompositionSession
     ) 'Credentials, source selection or owned I/O escaped the existing collection scope.'
-    if ($Scenario -eq 'InjectedSamePath') {
+    if ($Scenario -in 'InjectedSamePath', 'NoDirectoryVersionReplay') {
         $replays = @($script:CompositionTrace | Where-Object { $_ -clike 'IniReplay|*' })
         Assert-Fixture ($replays.Count -eq 1 -and $replays[0] -ceq ('IniReplay|' + $script:CompositionReplayedPath) -and
             $script:CompositionReplayedIni['General']['Version'] -ceq '64' -and
@@ -2729,10 +2777,11 @@ if ($Case -eq 'GpoVersionCoverage') {
         $scenarios = @(
             'Matching', 'Mismatch', 'Duplicate', 'ConflictingDuplicate', 'CaseDuplicate', 'Coalesced',
             'DuplicateMismatch', 'PresenceMismatch', 'PresenceAmbiguous', 'UnavailableVersion', 'MissingField',
-            'Unreadable', 'MalformedUnconvertible', 'Trimmed'
+            'Unreadable', 'MalformedUnconvertible', 'Trimmed', 'NoDirectoryVersionValid', 'NoDirectoryVersionUnobserved',
+            'NoDirectoryVersionDuplicate', 'NoDirectoryVersionMalformed', 'NoDirectoryVersionPresence'
         )
         if ($route -eq 'Command') {
-            $scenarios += 'InjectedSamePath'
+            $scenarios += 'InjectedSamePath', 'NoDirectoryVersionReplay'
         }
         foreach ($scenario in $scenarios) {
             try {

@@ -184,7 +184,7 @@ $policy.Files
 $policy.UnparsedFiles
 ```
 
-Parsed settings describe configured policy. Scope, link applicability, and effective policy need their own evidence. During live collection the reader uses the selected server and checks directory and SYSVOL version agreement when available. When normalized versions agree but the default collected `GPT.INI` read observes malformed or repeated version metadata, apparent agreement and credential absence remain Unknown. Known mismatches retain their diagnostic. Confirmed credential presence and offline parsing retain their behavior.
+Parsed settings describe configured policy. Scope, link applicability, and effective policy need their own evidence. During live collection the reader uses the selected server and checks directory and SYSVOL version agreement when available. When the default collected `GPT.INI` read observes malformed or repeated version metadata, it cannot establish agreement or credential absence, including when the directory version is unavailable. Known mismatches retain their diagnostic. Confirmed credential presence and offline parsing retain their behavior.
 
 The prerequisites command reports platform and package availability. Network checks require an explicit `-Online` request. The script's legacy `assess` and `report` modes collect. `plan` and `remediate` collect before producing a plan and can write it to an explicit output path. Neither applies an AD change. Legacy script exit `1` marks failure. Exit `2` covers a Partial result or failing or unreadable prerequisite checks. With `-FailOnFindings`, exit `3` indicates an unsuppressed Fail or Invalid finding after the earlier checks. The module function returns or throws without exiting its caller.
 

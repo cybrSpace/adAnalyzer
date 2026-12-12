@@ -74,16 +74,16 @@ if ($Stage -ceq 'GpoVersion') {
 
                 . $FixturePath -Case GpoVersionCoverage -RepositoryRoot $RepositoryRoot -GpoVersionRoute ManifestCommand
             } $fixture $package)
-        $expected = 'PASS assessment collector GpoVersionCoverage 16'
+        $expected = 'PASS assessment collector GpoVersionCoverage 22'
     }
     else {
         $fixtureOutput = @(& $fixture -Case GpoVersionCoverage -RepositoryRoot $package -GpoVersionRoute Class)
-        $expected = 'PASS assessment collector GpoVersionCoverage 15'
+        $expected = 'PASS assessment collector GpoVersionCoverage 20'
     }
     if (@($fixtureOutput | Where-Object { $_ -ceq $expected }).Count -ne 1) {
         throw 'The unpacked GPO version fixture did not report its exact scenario count.'
     }
-    'PASS unpacked package scoped GPO version evidence via ' + $Case
+    'PASS unpacked package scoped GPO version evidence with unavailable directory version via ' + $Case
     return
 }
 

@@ -163,7 +163,9 @@ try {
                     ('PASS unpacked package linked assessment comparison via ' + $case)
                     ('PASS unpacked package linked assessment evidence boundaries via ' + $case)
                 )
-                GpoVersion = @('PASS unpacked package scoped GPO version evidence via ' + $case)
+                GpoVersion = @(
+                    ('PASS unpacked package scoped GPO version evidence with unavailable directory version via ' + $case)
+                )
             }
             Push-Location -LiteralPath $temporaryRoot
             try {

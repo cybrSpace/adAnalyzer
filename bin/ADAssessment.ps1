@@ -186,7 +186,7 @@ class ADAnalyzerAssessmentEngine {
                 if ($versionStatus -eq 'Fail') {
                     $credentialCoverageMessage = 'Credential absence could not be established because the directory and SYSVOL versions differ.'
                 }
-                elseif ($versionStatus -eq 'Pass' -and $gpo.VersionAmbiguous) {
+                elseif ($gpo.VersionAmbiguous) {
                     $versionStatus = 'Unknown'
                     $versionMessage = 'The collected SYSVOL version contains malformed or repeated metadata and cannot establish agreement.'
                     $credentialCoverageMessage = 'Credential absence could not be established because the collected SYSVOL version is ambiguous.'
