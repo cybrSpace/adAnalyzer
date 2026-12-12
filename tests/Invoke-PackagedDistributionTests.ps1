@@ -162,6 +162,18 @@ try {
                     }
                 }
 
+                $recordedCliFixture = Join-Path $PSScriptRoot 'RecordedReportCliFixture.ps1'
+                $cliOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $recordedCliFixture -RepositoryRoot $package)
+                $cliExit = $LASTEXITCODE
+                $cliOutput | Write-Host
+                $cliMarker = 'PASS unpacked recorded-only account evidence launcher'
+                if (-not $windows) {
+                    $cliMarker += ' refuses unsupported platform'
+                }
+                if ($cliExit -ne 0 -or @($cliOutput | Where-Object { $_ -ceq $cliMarker }).Count -ne 1) {
+                    throw 'The unpacked recorded-only report launcher test did not execute successfully.'
+                }
+
                 $previewFixture = Join-Path $PSScriptRoot 'RemediationPassivePlanFixture.ps1'
                 $previewOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $previewFixture -RepositoryRoot $package -ExplainOnly)
                 $previewExit = $LASTEXITCODE

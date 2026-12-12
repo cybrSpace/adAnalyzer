@@ -6,6 +6,7 @@ param(
         'remediate',
         'apply',
         'undo',
+        'recorded-report',
         'prerequisites')][string]$CliOperation = 'assess',
     [Alias('Domain', 'FQDN')][string]$CliFQDN,
     [Alias('Server')][string]$CliServer,
@@ -16,6 +17,10 @@ param(
     [Alias('PlanPath')][string]$CliPlanPath,
     [Alias('JournalPath')][string]$CliJournalPath,
     [Alias('ReferencePath')][string]$CliReferencePath,
+    [Alias('ArtifactPath')][string]$CliArtifactPath,
+    [Alias('ArtifactId')][string]$CliArtifactId,
+    [Alias('ArtifactVersion')][string]$CliArtifactVersion,
+    [Alias('ArtifactSha256')][string]$CliArtifactSha256,
     [Alias('IncludeAcl')][switch]$CliIncludeAcl,
     [Alias('IncludeHostChecks')][switch]$CliIncludeHostChecks,
     [Alias('SkipGpo')][switch]$CliSkipGpo,
@@ -192,6 +197,91 @@ function Start-ADAnalyzer {
 # CLI with explicit exit semantics; it does not clear modules or change location.
 if ($MyInvocation.InvocationName -ne '.') {
     try {
+        $artifactParameters = @('CliArtifactPath', 'CliArtifactId', 'CliArtifactVersion', 'CliArtifactSha256')
+        if ($CliOperation -eq 'recorded-report') {
+            $incompatible = @(
+                'CliFQDN', 'CliServer', 'CliSearchBase', 'CliCredential', 'CliProfilePath',
+                'CliOutputPath', 'CliPlanPath', 'CliJournalPath', 'CliReferencePath', 'CliIncludeAcl',
+                'CliIncludeHostChecks', 'CliSkipGpo', 'CliOnline', 'CliFailOnFindings'
+            )
+            foreach ($name in $incompatible) {
+                if ($PSBoundParameters.ContainsKey($name)) {
+                    throw 'Recorded reporting accepts only the artifact selection and optional PassThru.'
+                }
+            }
+            foreach ($value in $CliArtifactId, $CliArtifactVersion) {
+                if ([string]::IsNullOrWhiteSpace($value) -or $value.Length -gt 1024 -or
+                    $value -cne $value.Trim() -or $value -match '\p{Cc}') {
+                    throw 'Supply an independently approved ArtifactId and ArtifactVersion.'
+                }
+            }
+            if ($CliArtifactSha256 -cnotmatch '\A[0-9a-fA-F]{64}\z') {
+                throw 'Supply an independently approved ArtifactSha256.'
+            }
+            if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+                throw 'The recorded-report launcher requires Windows. The Class loader accepts an independently approved local handle.'
+            }
+            if ($CliArtifactPath -cnotmatch '\A[A-Za-z]:\\[^\\].*\z') {
+                throw 'ArtifactPath must be an exact absolute path on a local fixed drive.'
+            }
+
+            # The caller controls a stable local tree; the independent digest binds the bytes from the single owned handle.
+            $root = $CliArtifactPath.Substring(0, 3)
+            if ([IO.DriveInfo]::new($root).DriveType -ne [IO.DriveType]::Fixed) {
+                throw 'ArtifactPath must select a local fixed drive.'
+            }
+            $component = $root
+            foreach ($part in $CliArtifactPath.Substring($root.Length).Split([IO.Path]::DirectorySeparatorChar)) {
+                if (-not $part -or $part -in '.', '..' -or $part -match '[ .]\z' -or
+                    $part.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or
+                    $part -match '\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])(?:\.|\z)') {
+                    throw 'ArtifactPath must select an ordinary local file by its exact path.'
+                }
+                $component = [IO.Path]::Combine($component, $part)
+                $attributes = [IO.File]::GetAttributes($component)
+                if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw 'ArtifactPath cannot traverse a symbolic link or reparse point.'
+                }
+            }
+            if ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::Device)) {
+                throw 'ArtifactPath must select an ordinary local file.'
+            }
+            # Windows can query the filesystem to expand short names. Establish locality first.
+            if ([IO.Path]::GetFullPath($CliArtifactPath) -cne $CliArtifactPath) {
+                throw 'ArtifactPath must be an exact absolute path on a local fixed drive.'
+            }
+
+            . (Join-Path $PSScriptRoot 'AssessmentHost.ps1')
+            Initialize-ADAnalyzerAssessmentTypes
+            $stream = [IO.File]::Open($CliArtifactPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try {
+                $opened = [ADAnalyzer.Assessment.Documents]::Open(
+                    $stream, $CliArtifactPath, $CliArtifactSha256, $CliArtifactId, $CliArtifactVersion
+                )
+            }
+            finally {
+                $stream.Dispose()
+            }
+
+            $report = [ADAnalyzer.Assessment.Reports]::ForOpened($opened)
+            if ($CliPassThru) {
+                $report
+            }
+            else {
+                $fields = @(
+                    'ArtifactId', 'ArtifactVersion', 'EvidenceSha256', 'RuleId', 'ObjectGuid', 'ObservedAt',
+                    'Execution', 'Outcome', 'Coverage', 'ScopeId', 'Reason', 'Uncertainty', 'NextSafeObservation'
+                )
+                $report | Format-List -Property $fields | Out-Host
+            }
+            exit 0
+        }
+        foreach ($name in $artifactParameters) {
+            if ($PSBoundParameters.ContainsKey($name)) {
+                throw 'Artifact selection parameters require the recorded-report operation.'
+            }
+        }
+
         $arguments = @{
             Operation = $CliOperation
             Credential = $CliCredential
