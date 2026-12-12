@@ -86,6 +86,63 @@ try {
         [IO.File]::WriteAllText($inventoryFile, $inventory + [char]10, $encoding)
         (Get-FileHash -LiteralPath $inventoryFile -Algorithm SHA256).Hash
 
+        if ($case -ceq 'Command' -and $windows) {
+            $bundle = @($inventory.Split([char]10) | Where-Object { $_ -clike "lib/Microsoft.ActiveDirectory.Management.dll`t*" })
+            if ($bundle.Count -ne 1) {
+                throw 'The archive inventory must have one bundled directory assembly.'
+            }
+            $expectedSha256 = $bundle[0].Split([char]9)[1]
+            $loaderFixture = Join-Path $PSScriptRoot 'PackageBundledLoaderFixture.ps1'
+            $loaderReceipts = @{}
+            foreach ($mode in 'Manifest', 'Binary') {
+                $previousCachePath = [Environment]::GetEnvironmentVariable('PSModuleAnalysisCachePath')
+                $previousModulePath = [Environment]::GetEnvironmentVariable('PSModulePath')
+                Push-Location -LiteralPath $temporaryRoot
+                try {
+                    $env:PSModuleAnalysisCachePath = Join-Path $temporaryRoot ('loader-' + $mode + '.cache')
+                    $env:PSModulePath = Join-Path $temporaryRoot 'loader-bootstrap-modules'
+                    $childArguments = @(
+                        '-NoLogo'
+                        '-NoProfile'
+                        '-NonInteractive'
+                        '-File'
+                        $loaderFixture
+                        '-PackageRoot'
+                        $package
+                        '-ExpectedSha256'
+                        $expectedSha256
+                        '-Mode'
+                        $mode
+                    )
+                    $loaderOutput = @(& $engine @childArguments)
+                    $loaderExit = $LASTEXITCODE
+                }
+                finally {
+                    [Environment]::SetEnvironmentVariable('PSModuleAnalysisCachePath', $previousCachePath)
+                    [Environment]::SetEnvironmentVariable('PSModulePath', $previousModulePath)
+                    Pop-Location
+                }
+                $loaderOutput | Write-Host
+                $marker = 'BUNDLED_AD_LOADER_RECEIPT='
+                $lines = @($loaderOutput | Where-Object { $_ -clike ($marker + '*') })
+                if ($loaderExit -ne 0 -or $lines.Count -ne 1) {
+                    throw ('The fresh bundled loader did not produce one receipt via ' + $mode)
+                }
+                $receipt = ConvertFrom-Json -InputObject ($lines[0].Substring($marker.Length))
+                if ($receipt.Mode -cne $mode -or $receipt.Sha256 -cne $expectedSha256 -or
+                    $receipt.PowerShellVersion -cne $PSVersionTable.PSVersion.ToString() -or
+                    $receipt.Edition -cne $PSVersionTable.PSEdition) {
+                    throw ('The bundled loader receipt differed from its package or runtime via ' + $mode)
+                }
+                $loaderReceipts[$mode] = $receipt
+            }
+            if ($loaderReceipts.Manifest.Mvid -cne $loaderReceipts.Binary.Mvid -or
+                $loaderReceipts.Manifest.FullName -cne $loaderReceipts.Binary.FullName) {
+                throw 'The manifest and direct binary selected different directory implementations.'
+            }
+            Write-Host 'PASS unpacked Windows bundled assembly identity via Manifest and Binary'
+        }
+
         if ($case -in $cases) {
             $output = Join-Path $temporaryRoot ($case + ' output')
             $linkedOutput = Join-Path $temporaryRoot ($case + ' linked output')
@@ -162,6 +219,18 @@ try {
                     }
                 }
 
+                $recordedCliFixture = Join-Path $PSScriptRoot 'RecordedReportCliFixture.ps1'
+                $cliOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $recordedCliFixture -RepositoryRoot $package)
+                $cliExit = $LASTEXITCODE
+                $cliOutput | Write-Host
+                $cliMarker = 'PASS unpacked recorded-only account evidence launcher'
+                if (-not $windows) {
+                    $cliMarker += ' refuses unsupported platform'
+                }
+                if ($cliExit -ne 0 -or @($cliOutput | Where-Object { $_ -ceq $cliMarker }).Count -ne 1) {
+                    throw 'The unpacked recorded-only report launcher test did not execute successfully.'
+                }
+
                 $previewFixture = Join-Path $PSScriptRoot 'RemediationPassivePlanFixture.ps1'
                 $previewOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $previewFixture -RepositoryRoot $package -ExplainOnly)
                 $previewExit = $LASTEXITCODE
@@ -186,6 +255,7 @@ try {
                 FreshRecheckPackaged = 'PASS unpacked package exact-original fresh account recheck'
                 CollectedEvidencePackaged = 'PASS unpacked package bounded account evidence collection and reuse'
                 PreparedEvidencePackaged = 'PASS unpacked package prepared account evidence and borrowed cold admission'
+                PreparedDisabledEvidencePackaged = 'PASS unpacked package prepared disabled-state evidence and borrowed Open-to-Report'
             }
             foreach ($scopeCase in $assessmentCases.Keys) {
                 $childArguments = @(
