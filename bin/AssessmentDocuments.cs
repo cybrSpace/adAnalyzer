@@ -88,7 +88,56 @@ namespace ADAnalyzer.Assessment
                 bytes = output.ToArray();
             }
 
-            return new PreparedAccountEvidence(artifactId, artifactVersion, ComputeSha256(bytes, bytes.Length), bytes);
+            return new PreparedAccountEvidence(artifactId, artifactVersion, ComputeSha256(bytes, bytes.Length), bytes,
+                scan.EvaluationId, subject);
+        }
+
+        public static PreparedAccountOrigin PrepareOrigin(ScanResult scan, PreparedAccountEvidence artifact)
+        {
+            if (scan == null)
+                throw new ArgumentNullException("scan");
+            if (artifact == null)
+                throw new ArgumentNullException("artifact");
+
+            var observation = scan.OriginalObservation;
+            if (observation == null || scan.OriginalFindingId == Guid.Empty)
+                throw new ArgumentException("Select an issued finding with a qualified original observation.", "scan");
+            if (artifact.EvaluationId != scan.EvaluationId || artifact.SubjectGuid != observation.SubjectGuid)
+                throw new ArgumentException("Select the artifact prepared from that exact issued finding.", "artifact");
+
+            var profile = scan.Plan.Profile;
+            byte[] bytes;
+            using (var output = new MemoryStream())
+            {
+                using (var writer = JsonReaderWriterFactory.CreateJsonWriter(output, new UTF8Encoding(false, true), false))
+                {
+                    writer.WriteStartElement("root");
+                    writer.WriteAttributeString("type", "object");
+                    WriteField(writer, "originSchemaVersion", "number", "1");
+                    WriteText(writer, "artifactId", artifact.ArtifactId);
+                    WriteText(writer, "artifactVersion", artifact.ArtifactVersion);
+                    WriteText(writer, "artifactSha256", artifact.Sha256);
+                    WriteText(writer, "ruleId", profile.RuleId);
+                    WriteText(writer, "ruleVersion", SavedAccountEvidence.PasswordExpiryRuleVersion);
+                    WriteText(writer, "evaluationId", scan.EvaluationId.ToString("D"));
+                    WriteText(writer, "findingId", scan.OriginalFindingId.ToString("D"));
+                    WriteText(writer, "observationId", observation.ObservationId);
+                    WriteText(writer, "subjectGuid", observation.SubjectGuid.ToString("D"));
+                    WriteText(writer, "directoryAuthority", profile.DirectoryAuthority);
+                    WriteText(writer, "sourceId", profile.SourceId);
+                    WriteText(writer, "scopeId", profile.ScopeId);
+                    WriteText(writer, "readerViewId", profile.ReaderViewId);
+                    WriteBoolean(writer, "selectedCoverageVerified", true);
+                    WriteText(writer, "observationEarliest", observation.Window.Earliest.ToString("o", CultureInfo.InvariantCulture));
+                    WriteText(writer, "observationLatest", observation.Window.Latest.ToString("o", CultureInfo.InvariantCulture));
+                    writer.WriteEndElement();
+                }
+                if (output.Length > MaximumBytes)
+                    throw new InvalidDataException("The selected account origin has an unsupported byte length.");
+                bytes = output.ToArray();
+            }
+
+            return new PreparedAccountOrigin(ComputeSha256(bytes, bytes.Length), bytes);
         }
 
         public static SavedAccountEvidence Read(FileStream input, string sourcePath, string sha256,
@@ -377,13 +426,16 @@ namespace ADAnalyzer.Assessment
             if (ArtifactId == candidate.ArtifactId && ArtifactVersion == candidate.ArtifactVersion &&
                 Sha256 != candidate.Sha256)
                 return new AccountEvidenceComparison(this, candidate, "Incomparable", "ArtifactVersionConflict");
-            if (RuleId != PasswordExpiryRule || candidate.RuleId != PasswordExpiryRule ||
-                RuleVersion != PasswordExpiryRuleVersion || candidate.RuleVersion != PasswordExpiryRuleVersion ||
-                approvedRuleVersion != PasswordExpiryRuleVersion)
+            bool disabledState = RuleId == DisabledStateRule;
+            string comparableRuleVersion = disabledState ? DisabledStateRuleVersion : PasswordExpiryRuleVersion;
+            if ((!disabledState && RuleId != PasswordExpiryRule) || candidate.RuleId != RuleId ||
+                RuleVersion != comparableRuleVersion || candidate.RuleVersion != comparableRuleVersion ||
+                approvedRuleVersion != comparableRuleVersion)
                 return new AccountEvidenceComparison(this, candidate, "Incomparable", "AccountRuleNotComparable");
             if (approvedProfile == null)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "IndependentComparisonContextUnavailable");
-            if (!MatchesApproval(approvedProfile, approvedSubject, approvedReferenceObservation) ||
+            if ((disabledState && approvedProfile.SubjectGuid != approvedSubject) ||
+                !MatchesApproval(approvedProfile, approvedSubject, approvedReferenceObservation) ||
                 !candidate.MatchesApproval(approvedProfile, approvedSubject, approvedCandidateObservation))
                 return new AccountEvidenceComparison(this, candidate, "Incomparable", "ComparisonProvenanceMismatch");
             if (candidate.ObservedAt <= ObservedAt)
@@ -396,12 +448,18 @@ namespace ADAnalyzer.Assessment
                 return new AccountEvidenceComparison(this, candidate, "Limited", "PageIncomplete");
             if (eligible != true || candidate.eligible != true)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "SubjectEligibilityUnverified");
-            if (!enabled.HasValue || !candidate.enabled.HasValue || !flagSet.HasValue || !candidate.flagSet.HasValue)
+            // Named disabled-state evidence records Enabled and carries no password-expiry fact.
+            bool comparableFlags = disabledState
+                ? !flagSet.HasValue && !candidate.flagSet.HasValue
+                : flagSet.HasValue && candidate.flagSet.HasValue;
+            if (!enabled.HasValue || !candidate.enabled.HasValue || !comparableFlags)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "DecisiveAccountFactUnavailable");
 
             bool enabledChanged = enabled.Value != candidate.enabled.Value;
-            bool flagChanged = flagSet.Value != candidate.flagSet.Value;
-            bool changed = enabledChanged || flagChanged;
+            bool? flagChanged = null;
+            if (!disabledState)
+                flagChanged = flagSet.Value != candidate.flagSet.Value;
+            bool changed = enabledChanged || flagChanged == true;
             return new AccountEvidenceComparison(this, candidate, changed ? "Changed" : "Unchanged",
                 changed ? "DecisiveAccountFactsChanged" : "DecisiveAccountFactsUnchanged", enabledChanged, flagChanged);
         }
@@ -497,16 +555,39 @@ namespace ADAnalyzer.Assessment
     {
         private readonly byte[] bytes;
 
-        internal PreparedAccountEvidence(string artifactId, string artifactVersion, string sha256, byte[] bytes)
+        internal PreparedAccountEvidence(string artifactId, string artifactVersion, string sha256, byte[] bytes,
+            Guid evaluationId, Guid subjectGuid)
         {
             ArtifactId = artifactId;
             ArtifactVersion = artifactVersion;
             Sha256 = sha256;
+            EvaluationId = evaluationId;
+            SubjectGuid = subjectGuid;
             this.bytes = bytes;
         }
 
         public string ArtifactId { get; private set; }
         public string ArtifactVersion { get; private set; }
+        public string Sha256 { get; private set; }
+        internal Guid EvaluationId { get; private set; }
+        internal Guid SubjectGuid { get; private set; }
+
+        public byte[] GetBytes()
+        {
+            return (byte[])bytes.Clone();
+        }
+    }
+
+    public sealed class PreparedAccountOrigin
+    {
+        private readonly byte[] bytes;
+
+        internal PreparedAccountOrigin(string sha256, byte[] bytes)
+        {
+            Sha256 = sha256;
+            this.bytes = bytes;
+        }
+
         public string Sha256 { get; private set; }
 
         public byte[] GetBytes()

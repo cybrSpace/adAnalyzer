@@ -94,7 +94,9 @@ try {
             [string]$Name,
             [datetimeoffset]$Time,
             [hashtable]$Overrides,
-            [switch]$RejectDigest
+            [switch]$RejectDigest,
+            [switch]$OmitPasswordFlag,
+            [switch]$DirectAdmission
         )
 
         $fields = [ordered]@{}
@@ -107,6 +109,9 @@ try {
             foreach ($key in $Overrides.Keys) {
                 $fields[$key] = $Overrides[$key]
             }
+        }
+        if ($OmitPasswordFlag) {
+            $fields.Remove('flagSet')
         }
         $file = Join-Path $temporary ($Name + '.json')
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $fields -Compress))
@@ -123,7 +128,14 @@ try {
                 ArtifactId = $fields.artifactId
                 ArtifactVersion = $fields.artifactVersion
             }
-            $record = & $read @arguments
+            if ($DirectAdmission) {
+                $record = [ADAnalyzer.Assessment.Documents]::Read(
+                    $stream, $file, $approvalDigest, $fields.artifactId, $fields.artifactVersion
+                )
+            }
+            else {
+                $record = & $read @arguments
+            }
             Assert-AccountComparison ($stream.CanRead -and $stream.Position -eq $bytes.Length -and
                 $record.Sha256 -ceq $digest) 'The independently approved original was not admitted exactly once.'
             return $record
@@ -137,7 +149,7 @@ try {
     $reference = Read-ComparisonFixture 'reference' $earlier
     $referenceDecision = $reference.Recorded
     # The trusted caller supplies its own scope rather than copying values out of either original.
-    $scope = [ADAnalyzer.Assessment.Profile]::new(@{
+    $approvedProfileFields = @{
         ProfileId = 'comparison-profile'
         CheckId = 'fixture-password-expiry'
         DirectoryAuthority = 'fixture.example.invalid'
@@ -148,7 +160,8 @@ try {
         ReaderIdentity = 'fixture-reader'
         ScopeId = 'fixture-people'
         SearchBase = 'OU=People,DC=fixture,DC=example,DC=invalid'
-    })
+    }
+    $scope = [ADAnalyzer.Assessment.Profile]::new($approvedProfileFields)
     $probes = [ordered]@{
         SameFacts = @{
             Fields = @{
@@ -276,6 +289,199 @@ try {
         )
     }
 
+    $namedRule = 'ACCOUNT.DISABLED_STATE'
+    $namedVersion = 'disabled-state-v1'
+    $otherSubject = [guid]'22222222-2222-4222-8222-222222222222'
+    $namedFields = @{
+        artifactId = 'named-comparison-fixture'
+        ruleId = $namedRule
+        ruleVersion = $namedVersion
+        flagSet = $null
+        recordedOutcome = 'Finding'
+        recordedReason = 'AccountDisabledSet'
+    }
+    $namedProfileFields = $approvedProfileFields.Clone()
+    $namedProfileFields.RuleId = $namedRule
+    $namedProfileFields.SubjectGuid = $subject
+    $namedScope = [ADAnalyzer.Assessment.Profile]::new($namedProfileFields)
+    $namedProfileFields.SubjectGuid = $otherSubject
+    $otherNamedScope = [ADAnalyzer.Assessment.Profile]::new($namedProfileFields)
+    $disabledReference = Read-ComparisonFixture 'named-reference' $earlier $namedFields
+    $namedProbes = [ordered]@{
+        EnabledChange = @{
+            Fields = @{
+                enabled = $true
+                recordedOutcome = 'ScopedNonfinding'
+                recordedReason = 'AccountDisabledClear'
+            }
+            Status = 'Changed'
+            Reason = 'DecisiveAccountFactsChanged'
+            Enabled = $true
+        }
+        SameFactWithoutPasswordFlag = @{
+            Fields = @{
+                recordedOutcome = 'Unknown'
+                recordedReason = 'SavedDecisionDiffers'
+            }
+            OmitPasswordFlag = $true
+            DirectAdmission = $true
+            Status = 'Unchanged'
+            Reason = 'DecisiveAccountFactsUnchanged'
+            Enabled = $false
+        }
+        WrongProfileSubject = @{
+            WrongProfile = $true
+            Status = 'Incomparable'
+            Reason = 'ComparisonProvenanceMismatch'
+        }
+        WrongApprovedSubject = @{
+            WrongSubject = $true
+            Status = 'Incomparable'
+            Reason = 'ComparisonProvenanceMismatch'
+        }
+        WrongCandidateSubject = @{
+            Fields = @{ subjectGuid = $otherSubject.ToString('D') }
+            Status = 'Incomparable'
+            Reason = 'ComparisonProvenanceMismatch'
+        }
+        WrongSource = @{
+            Fields = @{ sourceId = 'different-directory-source' }
+            Status = 'Incomparable'
+            Reason = 'ComparisonProvenanceMismatch'
+        }
+        WrongReaderView = @{
+            Fields = @{ readerViewId = 'different-reader-view' }
+            Status = 'Incomparable'
+            Reason = 'ComparisonProvenanceMismatch'
+        }
+        WrongApprovedObservation = @{
+            WrongTime = $true
+            Status = 'Incomparable'
+            Reason = 'ComparisonProvenanceMismatch'
+        }
+        SameObservation = @{
+            SameTime = $true
+            Status = 'Incomparable'
+            Reason = 'CandidateObservationNotNewer'
+        }
+        UnknownReader = @{
+            Fields = @{ readerViewVerified = $false }
+            Status = 'Limited'
+            Reason = 'ReaderViewUnverified'
+        }
+        DeclinedReader = @{
+            DeclineReader = $true
+            Status = 'Limited'
+            Reason = 'ReaderViewUnverified'
+        }
+        Nonterminal = @{
+            Fields = @{ terminalCoverageVerified = $false }
+            Status = 'Limited'
+            Reason = 'PageIncomplete'
+        }
+        DeclinedCoverage = @{
+            DeclineCoverage = $true
+            Status = 'Limited'
+            Reason = 'PageIncomplete'
+        }
+        UnqualifiedSubject = @{
+            Fields = @{ eligible = $null }
+            Status = 'Limited'
+            Reason = 'SubjectEligibilityUnverified'
+        }
+        MissingEnabled = @{
+            Fields = @{ enabled = $null }
+            Status = 'Limited'
+            Reason = 'DecisiveAccountFactUnavailable'
+        }
+        ForeignFlagFalse = @{
+            Fields = @{ flagSet = $false }
+            Status = 'Limited'
+            Reason = 'DecisiveAccountFactUnavailable'
+        }
+        ForeignFlagTrue = @{
+            Fields = @{ flagSet = $true }
+            Status = 'Limited'
+            Reason = 'DecisiveAccountFactUnavailable'
+        }
+        WrongRuleVersion = @{
+            Fields = @{ ruleVersion = '1' }
+            Status = 'Incomparable'
+            Reason = 'AccountRuleNotComparable'
+        }
+        WrongApprovedVersion = @{
+            WrongVersion = $true
+            Status = 'Incomparable'
+            Reason = 'AccountRuleNotComparable'
+        }
+        CrossRule = @{
+            Fields = @{
+                ruleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+                ruleVersion = '1'
+                flagSet = $true
+            }
+            Status = 'Incomparable'
+            Reason = 'AccountRuleNotComparable'
+        }
+        ConflictingVersion = @{
+            Fields = @{
+                artifactVersion = 'named-reference'
+                ruleVersion = '1'
+                sourceId = 'different-directory-source'
+            }
+            Status = 'Incomparable'
+            Reason = 'ArtifactVersionConflict'
+        }
+    }
+    foreach ($name in $namedProbes.Keys) {
+        $probe = $namedProbes[$name]
+        $fields = $namedFields.Clone()
+        if ($probe.Fields) {
+            foreach ($field in $probe.Fields.Keys) {
+                $fields[$field] = $probe.Fields[$field]
+            }
+        }
+        $observed = if ($probe.SameTime) { $earlier } else { $later }
+        $approvedTime = if ($probe.WrongTime) { $observed.AddTicks(1) } else { $observed }
+        $approvedScope = if ($probe.WrongProfile) { $otherNamedScope } else { $namedScope }
+        $approvedSubject = if ($probe.WrongSubject) { $otherSubject } else { $subject }
+        $approvedVersion = if ($probe.WrongVersion) { '1' } else { $namedVersion }
+        $selection = @{
+            Name = "named-$name"
+            Time = $observed
+            Overrides = $fields
+            OmitPasswordFlag = [bool]$probe.OmitPasswordFlag
+            DirectAdmission = [bool]$probe.DirectAdmission
+        }
+        $candidate = Read-ComparisonFixture @selection
+        $originalDecision = $disabledReference.Recorded
+        $candidateDecision = $candidate.Recorded
+        Assert-AccountComparison ([IO.Directory]::GetFileSystemEntries($temporary).Length -eq 0) (
+            'Named comparison started before both approved files were closed and removed.'
+        )
+        $compared = $disabledReference.Compare(
+            $candidate, $approvedScope, $approvedVersion, $approvedSubject, $earlier, $approvedTime,
+            -not $probe.DeclineReader, -not $probe.DeclineCoverage
+        )
+        $expectedSubject = if ($null -ne $probe.Enabled) { $subject }
+        Assert-AccountComparison ($compared -is [ADAnalyzer.Assessment.AccountEvidenceComparison] -and
+            $compared.Status -ceq $probe.Status -and $compared.Reason -ceq $probe.Reason -and
+            [object]::Equals($compared.ObjectGuid, $expectedSubject) -and
+            [object]::Equals($compared.EnabledChanged, $probe.Enabled) -and $null -eq $compared.PasswordNeverExpiresChanged -and
+            $compared.ReferenceSha256 -ceq $disabledReference.Sha256 -and $compared.CandidateSha256 -ceq $candidate.Sha256 -and
+            $compared.ReferenceObservedAt.EqualsExact($earlier) -and $compared.CandidateObservedAt.EqualsExact($observed)) (
+            "Unexpected named evidence comparison for $name. Expected $($probe.Status)/$($probe.Reason), received $($compared.Status)/$($compared.Reason)."
+        )
+        Assert-AccountComparison ([object]::ReferenceEquals($disabledReference.Recorded, $originalDecision) -and
+            [object]::ReferenceEquals($candidate.Recorded, $candidateDecision) -and
+            (Get-AccountComparisonDigest $disabledReference.GetOriginalBytes()) -ceq $disabledReference.Sha256 -and
+            (Get-AccountComparisonDigest $candidate.GetOriginalBytes()) -ceq $candidate.Sha256 -and
+            [IO.Directory]::GetFileSystemEntries($temporary).Length -eq 0 -and
+            $script:ForbiddenComparisonAttempts.Count -eq 0) (
+            "Named comparison changed a decision or artifact, or attempted acquisition for $name."
+        )
+    }
+
     $refusals = 0
     try {
         $unadmitted = Read-ComparisonFixture 'invalid-second' $later -RejectDigest
@@ -298,6 +504,7 @@ try {
             }
         ).Count -eq 0) 'Invalid second evidence escaped refusal or the cold route reached an unexpected effect.'
     Write-Host 'PASS unpacked fixture-backed account evidence-only comparison via Class'
+    Write-Host ('PASS bounded disabled-state account comparison ' + $namedProbes.Count + ' cases')
 }
 finally {
     [IO.Directory]::Delete($temporary, $true)

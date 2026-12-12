@@ -76,10 +76,46 @@ namespace ADAnalyzer.Assessment
             Window = window;
         }
 
+        public DecisiveAccountObservation(DirectoryRequest request, Guid observationId,
+            string readerViewId, ObservationWindow window, Guid subjectGuid)
+            : this(request, observationId.ToString("D"), readerViewId, window)
+        {
+            if (observationId == Guid.Empty || subjectGuid == Guid.Empty)
+                throw new ArgumentException("Original evidence requires opaque observation and subject identifiers.");
+
+            SubjectGuid = subjectGuid;
+        }
+
         internal DirectoryRequest Request { get; private set; }
+        internal Guid? SubjectGuid { get; private set; }
         public string ObservationId { get; private set; }
         public string ReaderViewId { get; private set; }
         public ObservationWindow Window { get; private set; }
+
+        internal QualifiedAccountObservation QualifyOriginal(DirectoryRequest dispatch, Guid subjectGuid,
+            DateTimeOffset observedAt, DateTimeOffset startedAt, DateTimeOffset completedAt)
+        {
+            if (!ReferenceEquals(Request, dispatch) || SubjectGuid != subjectGuid ||
+                ReaderViewId != dispatch.ReaderViewId || startedAt == DateTimeOffset.MinValue ||
+                !Window.Contains(observedAt) || Window.Earliest < startedAt || Window.Latest > completedAt)
+                return null;
+
+            return new QualifiedAccountObservation(subjectGuid, ObservationId, Window);
+        }
+    }
+
+    internal sealed class QualifiedAccountObservation
+    {
+        internal QualifiedAccountObservation(Guid subjectGuid, string observationId, ObservationWindow window)
+        {
+            SubjectGuid = subjectGuid;
+            ObservationId = observationId;
+            Window = window;
+        }
+
+        internal Guid SubjectGuid { get; private set; }
+        internal string ObservationId { get; private set; }
+        internal ObservationWindow Window { get; private set; }
     }
 
     public sealed class AccountRecheckPlan

@@ -35,7 +35,8 @@ function Invoke-RawAccountAssessmentFixture {
         $CommandScope,
         [hashtable]$Fixture,
         [string[]]$ForbiddenNames,
-        [hashtable]$Recheck
+        [hashtable]$Recheck,
+        [hashtable]$Original
     )
 
     $state = @{
@@ -158,6 +159,32 @@ function Invoke-RawAccountAssessmentFixture {
     $named = [guid]'00112233-4455-4677-8899-aabbccddeeff'
     $set = New-RawAccountFixtureRow $subject 'Mapped flag' 66048
     $clear = New-RawAccountFixtureRow ([string]$subject) 'Mapped flag' ([uint32]512)
+    if ($null -ne $Original) {
+        $state.Probe = @{ Identity = $identity; Rows = @($clear) }
+        $state.ExpectedCalls = @('Get-ADRootDSE', 'Get-ADUser')
+        $state.ExpectedFilter = '(&(objectClass=user)(objectCategory=person))'
+        $operations = $Original.Operations
+        $plan = $operations.PlanForOriginal($subject)
+        $scan = $operations.Scan($plan, $state.Credential)
+        $artifact = [ADAnalyzer.Assessment.Documents]::Prepare($scan, $subject, 'raw-original', 'v1')
+        $refusal = $null
+        try {
+            $null = [ADAnalyzer.Assessment.Documents]::PrepareOrigin($scan, $artifact)
+        }
+        catch {
+            $refusal = $_.Exception.GetBaseException()
+        }
+        $calls = $state.ExpectedCalls -join '|'
+        Assert-AccountFixture (($state.Lookups -join '|') -ceq $calls -and ($state.Calls -join '|') -ceq $calls -and
+            $state.Refused.Count -eq 0 -and $state.AmbientAttempts.Count -eq 0 -and
+            $scan.Status -ceq 'Limited' -and $scan.Results[0].Reason -ceq 'ReaderViewUnverified' -and
+            $scan.Results[0].PasswordNeverExpires -eq $false -and
+            $refusal -is [ArgumentException] -and $refusal.ParamName -ceq 'scan') (
+            'A clear raw reply without reader or terminal coverage supplied an origin.'
+        )
+        return
+    }
+
     if ($null -ne $Recheck) {
         $state.Probe = @{ Identity = $identity; Rows = @($clear) }
         $state.ExpectedCalls = @('Get-ADRootDSE', 'Get-ADUser')

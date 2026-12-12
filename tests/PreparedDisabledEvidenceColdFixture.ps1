@@ -101,11 +101,16 @@ $cases = [ordered]@{
 }
 $digests = $ApprovedDigests.Split(',')
 Assert-DisabledEvidence ($digests.Length -eq ($cases.Count + 2)) 'The cold fixture lacks independent digest selections.'
+$admitted = @{}
 $index = 0
 foreach ($name in $cases.Keys) {
     $outcome, $reason, $coverage, $enabled = $cases[$name]
     $recorded = Open-FixtureEvidence $name $digests[$index] @{}
-    $explicit = Open-FixtureEvidence $name $digests[$index] $decision
+    $caseDecision = $decision.Clone()
+    if ($name -ceq 'Enabled') {
+        $caseDecision.ApprovedObservation = $observed.AddMinutes(1)
+    }
+    $explicit = Open-FixtureEvidence $name $digests[$index] $caseDecision
     $recordedReport = [ADAnalyzer.Assessment.Reports]::ForOpened($recorded)
     $explicitReport = [ADAnalyzer.Assessment.Reports]::ForOpened($explicit)
     Assert-DisabledEvidence ($null -eq $recorded.Evaluation -and $recordedReport.Execution -ceq 'Recorded' -and
@@ -116,9 +121,10 @@ foreach ($name in $cases.Keys) {
         $explicitReport.EvaluationId -ceq $explicit.Evaluation.EvaluationId -and
         $explicitReport.EvaluationId -cne $recordedReport.EvaluationId -and
         [object]::Equals($explicitReport.Enabled, $enabled) -and $null -eq $explicitReport.PasswordNeverExpires -and
-        $explicitReport.ObjectGuid -eq $subject -and $explicitReport.ObservedAt.EqualsExact($observed)) (
+        $explicitReport.ObjectGuid -eq $subject -and $explicitReport.ObservedAt.EqualsExact($caseDecision.ApprovedObservation)) (
         "Recorded and explicit Open-to-Report decisions were not independently preserved for $name."
     )
+    $admitted.Add($name, $recorded.Evidence)
     $index++
 }
 
@@ -154,6 +160,16 @@ Assert-DisabledEvidence ($wrongVersion.Evidence.Recorded.Outcome -ceq 'Finding' 
 )
 
 $typed = [ADAnalyzer.Assessment.Profile]::new($profile)
+$compared = $admitted.Disabled.Compare(
+    $admitted.Enabled, $typed, 'disabled-state-v1', $subject, $observed, $observed.AddMinutes(1), $true, $true
+)
+Assert-DisabledEvidence ($compared.Status -ceq 'Changed' -and $compared.Reason -ceq 'DecisiveAccountFactsChanged' -and
+    $compared.ObjectGuid -eq $subject -and $compared.EnabledChanged -eq $true -and
+    $null -eq $compared.PasswordNeverExpiresChanged -and $compared.ReferenceSha256 -ceq $admitted.Disabled.Sha256 -and
+    $compared.CandidateSha256 -ceq $admitted.Enabled.Sha256 -and $admitted.Disabled.Recorded.Outcome -ceq 'Finding' -and
+    $admitted.Enabled.Recorded.Outcome -ceq 'ScopedNonfinding') (
+    'The two independently admitted prepared artifacts did not preserve the named Enabled change and original decisions.'
+)
 $path = Join-Path $Directory 'Disabled.json'
 $stream = [IO.File]::OpenRead($path)
 try {
@@ -165,7 +181,7 @@ try {
     $comparison = $direct.Evidence.Compare($direct.Evidence, $typed, 'disabled-state-v1', $subject, $observed, $observed, $true, $true)
     Assert-DisabledEvidence ($stream.CanRead -and $directReport.Outcome -ceq 'Finding' -and
         $directReport.Enabled -eq $false -and $comparison.Status -ceq 'Incomparable' -and
-        $comparison.Reason -ceq 'AccountRuleNotComparable') 'Direct C# admission changed named reporting or widened comparison.'
+        $comparison.Reason -ceq 'CandidateObservationNotNewer') 'Direct C# admission changed named reporting or allowed a non-later comparison.'
 }
 finally {
     $stream.Dispose()
