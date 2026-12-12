@@ -272,7 +272,9 @@ if ($MyInvocation.InvocationName -ne '.') {
                     'ArtifactId', 'ArtifactVersion', 'EvidenceSha256', 'RuleId', 'ObjectGuid', 'ObservedAt',
                     'Execution', 'Outcome', 'Coverage', 'ScopeId', 'Reason', 'Uncertainty', 'NextSafeObservation'
                 )
-                $report | Format-List -Property $fields | Out-Host
+                foreach ($name in $fields) {
+                    '{0}: {1}' -f $name, $report.$name
+                }
             }
             exit 0
         }
