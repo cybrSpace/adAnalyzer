@@ -8,6 +8,7 @@ class ADAnalyzerCollectedPolicy {
     [object]$Gpo
     [object]$Policy
     [object]$Error
+    hidden [bool]$VersionAmbiguous
 
     ADAnalyzerCollectedPolicy([object]$Gpo, [object]$Policy) {
         $this.Gpo = $Gpo
@@ -89,7 +90,7 @@ class ADAnalyzerAssessmentEngine {
         return $values.ToArray()
     }
 
-    hidden [object] QualifyMismatchedCredentialAbsence([object]$Check) {
+    hidden [object] QualifyCredentialAbsence([object]$Check, [string]$Message) {
         if ($Check.RuleId -cne 'GPO.Preferences.CPassword' -or
             $Check.Status -cne 'Pass' -or $Check.Observed -isnot [bool] -or $Check.Observed) {
             return $Check
@@ -106,7 +107,7 @@ class ADAnalyzerAssessmentEngine {
         $qualified.Evidence['SecretPresent'] = $null
         $qualified.Observed = $null
         $qualified.Status = 'Unknown'
-        $qualified.Message = 'Credential absence could not be established because the directory and SYSVOL versions differ.'
+        $qualified.Message = $Message
         return $qualified
     }
 
@@ -179,6 +180,18 @@ class ADAnalyzerAssessmentEngine {
                     'Fail'
                 }
             }
+            $versionMessage = 'Directory and SYSVOL versions should agree; missing versions or replication differences limit interpretation'
+            $credentialCoverageMessage = $null
+            if ($gpo -is [ADAnalyzerCollectedPolicy]) {
+                if ($versionStatus -eq 'Fail') {
+                    $credentialCoverageMessage = 'Credential absence could not be established because the directory and SYSVOL versions differ.'
+                }
+                elseif ($versionStatus -eq 'Pass' -and $gpo.VersionAmbiguous) {
+                    $versionStatus = 'Unknown'
+                    $versionMessage = 'The collected SYSVOL version contains malformed or repeated metadata and cannot establish agreement.'
+                    $credentialCoverageMessage = 'Credential absence could not be established because the collected SYSVOL version is ambiguous.'
+                }
+            }
             $null = $checks.Add((New-ADAnalyzerCheck `
                         -RuleId 'GPO.VERSION_CONSISTENCY' `
                         -Status $versionStatus `
@@ -187,7 +200,7 @@ class ADAnalyzerAssessmentEngine {
                         -Target ([string]$gpo.Gpo.Id + '/Version') `
                         -Observed $gpo.Policy.SysvolVersion `
                         -Expected $gpo.Gpo.Version `
-                        -Message 'Directory and SYSVOL versions should agree; missing versions or replication differences limit interpretation'))
+                        -Message $versionMessage))
             $policyArguments = @{
                 Gpo = $gpo.Gpo
                 Policy = $gpo.Policy
@@ -200,8 +213,8 @@ class ADAnalyzerAssessmentEngine {
                 $ErrorPreference
             )
             foreach ($check in $policyChecks) {
-                if ($versionStatus -eq 'Fail' -and $gpo -is [ADAnalyzerCollectedPolicy]) {
-                    $check = $this.QualifyMismatchedCredentialAbsence($check)
+                if ($credentialCoverageMessage) {
+                    $check = $this.QualifyCredentialAbsence($check, $credentialCoverageMessage)
                 }
                 $null = $checks.Add($check)
             }
@@ -428,8 +441,12 @@ class ADAnalyzerAssessmentCollector {
                 $gpos = $catalog.GetAll($resolvedDomain, $context.Server, $Credential)
                 foreach ($gpo in $gpos) {
                     try {
-                        $report = $reportService.Read($gpo, $Credential)
-                        $null = $policies.Add([ADAnalyzerCollectedPolicy]::new($gpo, $report.Policy))
+                        $versionRead = [ADAnalyzerGpoVersionRead]::new()
+                        $report = $reportService.ReadWithVersion($gpo, $Credential, $versionRead)
+                        $collectedPolicy = [ADAnalyzerCollectedPolicy]::new($gpo, $report.Policy)
+                        $collectedPolicy.VersionAmbiguous = $versionRead.Returned($report) -and
+                            $versionRead.State -in 'Malformed', 'Duplicate'
+                        $null = $policies.Add($collectedPolicy)
                     }
                     catch {
                         $null = $policies.Add($this.NewPolicyOutcome($gpo, $null, $_.Exception.Message))
@@ -634,12 +651,19 @@ function Get-ADAnalyzerAssessment {
             $gpos = @(Get-ADAnalyzerGpo -All -Domain $resolvedDomain -Server $context.Server -Credential $Credential)
             foreach ($gpo in $gpos) {
                 try {
+                    $adAnalyzerGpoVersionReceipt = [ADAnalyzerGpoVersionRead]::new()
                     $report = Get-ADAnalyzerGpoReport -Gpo $gpo -Credential $Credential -AsObject
                     $policy = $report.Policy
-                    $null = $policies.Add([ADAnalyzerCollectedPolicy]::new($gpo, $policy))
+                    $collectedPolicy = [ADAnalyzerCollectedPolicy]::new($gpo, $policy)
+                    $collectedPolicy.VersionAmbiguous = $adAnalyzerGpoVersionReceipt.Returned($report) -and
+                        $adAnalyzerGpoVersionReceipt.State -in 'Malformed', 'Duplicate'
+                    $null = $policies.Add($collectedPolicy)
                 }
                 catch {
                     $null = $policies.Add($collector.NewPolicyOutcome($gpo, $null, $_.Exception.Message))
+                }
+                finally {
+                    $adAnalyzerGpoVersionReceipt = $null
                 }
             }
         }

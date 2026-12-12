@@ -146,8 +146,10 @@ try {
         if ($case -in $cases) {
             $output = Join-Path $temporaryRoot ($case + ' output')
             $linkedOutput = Join-Path $temporaryRoot ($case + ' linked output')
+            $gpoOutput = Join-Path $temporaryRoot ($case + ' GPO output')
             [void][IO.Directory]::CreateDirectory($output)
             [void][IO.Directory]::CreateDirectory($linkedOutput)
+            [void][IO.Directory]::CreateDirectory($gpoOutput)
             $stages = [ordered]@{
                 Smoke = @(
                     ('PASS unpacked package deferred host coverage via ' + $case)
@@ -161,12 +163,17 @@ try {
                     ('PASS unpacked package linked assessment comparison via ' + $case)
                     ('PASS unpacked package linked assessment evidence boundaries via ' + $case)
                 )
+                GpoVersion = @('PASS unpacked package scoped GPO version evidence via ' + $case)
             }
             Push-Location -LiteralPath $temporaryRoot
             try {
                 # Comparison starts in a fresh process with only the saved reports.
                 foreach ($stage in $stages.Keys) {
-                    $stageOutput = if ($stage -ceq 'Smoke') { $output } else { $linkedOutput }
+                    $stageOutput = switch ($stage) {
+                        'Smoke' { $output }
+                        'GpoVersion' { $gpoOutput }
+                        default { $linkedOutput }
+                    }
                     $childArguments = @(
                         '-NoLogo'
                         '-NoProfile'
