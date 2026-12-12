@@ -4061,7 +4061,7 @@ $assessmentCollectorCases = [ordered]@{
     Direct = 11
     Isolation = 2
     Composition = 8
-    GpoVersionCoverage = 12
+    GpoVersionCoverage = 42
     HostRegistryCoverage = 1
     HostRegistryReturnCodes = 10
 }

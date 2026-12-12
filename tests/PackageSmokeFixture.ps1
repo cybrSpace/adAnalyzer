@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)]
     [ValidateSet('Command', 'Class')]
     [string]$Case,
-    [ValidateSet('Smoke', 'CollectLinked', 'CompareLinked')]
+    [ValidateSet('Smoke', 'CollectLinked', 'CompareLinked', 'GpoVersion')]
     [string]$Stage = 'Smoke'
 )
 
@@ -64,6 +64,27 @@ if ($Case -ceq 'Command') {
     if (Get-PSDrive -Name AD -ErrorAction SilentlyContinue) {
         throw 'Manifest import created a default AD drive.'
     }
+}
+
+if ($Stage -ceq 'GpoVersion') {
+    $fixture = Join-Path $PSScriptRoot 'AssessmentCollectorClassFixture.ps1'
+    if ($null -ne $commandScope) {
+        $fixtureOutput = @(& $commandScope {
+                param($FixturePath, $RepositoryRoot)
+
+                . $FixturePath -Case GpoVersionCoverage -RepositoryRoot $RepositoryRoot -GpoVersionRoute ManifestCommand
+            } $fixture $package)
+        $expected = 'PASS assessment collector GpoVersionCoverage 22'
+    }
+    else {
+        $fixtureOutput = @(& $fixture -Case GpoVersionCoverage -RepositoryRoot $package -GpoVersionRoute Class)
+        $expected = 'PASS assessment collector GpoVersionCoverage 20'
+    }
+    if (@($fixtureOutput | Where-Object { $_ -ceq $expected }).Count -ne 1) {
+        throw 'The unpacked GPO version fixture did not report its exact scenario count.'
+    }
+    'PASS unpacked package scoped GPO version evidence with unavailable directory version via ' + $Case
+    return
 }
 
 $forbidden = @(

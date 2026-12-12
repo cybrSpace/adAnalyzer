@@ -105,6 +105,17 @@ try {
         throw 'Cold admission, selected reporting, or offline evaluation changed the bound observation or decision.'
     }
 
+    $expectedExplanation = switch ($Case) {
+        'Unavailable' { 'The saved evidence has no usable account-control fact for the selected account.' }
+        'Partial' { 'The saved capture did not establish complete coverage of the selected scope.' }
+        'Unverified' { 'The saved observation lacks a verified reader view.' }
+        default { 'This is the decision preserved in the saved account evidence.' }
+    }
+    if ($report.Uncertainty -cne $expectedExplanation -or $report.Reason -cne 'RecordedDecision' -or
+        $report.Outcome -cne $outcome -or $report.FactStatus -cne 'Retained') {
+        throw 'The recorded password-expiry report did not explain the issued evidence limit without changing the decision.'
+    }
+
     $tampered = $admitted.GetOriginalBytes()
     $tampered[0] = 0
     [IO.File]::WriteAllBytes($tamperedPath, $tampered)

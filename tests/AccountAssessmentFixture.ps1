@@ -12,10 +12,13 @@ param(
         'NamedDisabledUserDirect',
         'NamedNondelegablePackaged',
         'NamedNondelegableDirect',
+        'NextLogonPasswordChange',
         'RawDirectoryPackaged',
         'ProfileFilePackaged',
         'FreshRecheckPackaged',
         'CollectedEvidencePackaged',
+        'OriginalEvidencePackaged',
+        'PairedOriginPackaged',
         'PreparedEvidencePackaged',
         'PreparedDisabledEvidencePackaged'
     )]
@@ -275,7 +278,7 @@ $reject = {
 }
 $originalUserPage = $null
 $originalIdentity = $null
-if ($Case -in 'PasswordExpiryDirect', 'FreshRecheckPackaged') {
+if ($Case -in 'PasswordExpiryDirect', 'FreshRecheckPackaged', 'OriginalEvidencePackaged', 'PairedOriginPackaged') {
     if ($null -ne $commandScope) {
         $originalIdentity = & $commandScope {
             (Get-Command -Name Read-ADAnalyzerDirectoryIdentity -CommandType Function -ErrorAction Stop).ScriptBlock
@@ -371,6 +374,18 @@ if ($Case -ceq 'CollectedEvidencePackaged') {
     return
 }
 
+if ($Case -ceq 'OriginalEvidencePackaged') {
+    . (Join-Path $PSScriptRoot 'OriginalAccountEvidenceFixture.ps1')
+    Invoke-OriginalAccountEvidenceFixture $commandScope $script:AssessmentFixtureState $originalIdentity $originalUserPage $forbidden
+    return
+}
+
+if ($Case -ceq 'PairedOriginPackaged') {
+    . (Join-Path $PSScriptRoot 'PairedAccountOriginFixture.ps1')
+    Invoke-PairedAccountOriginFixture $commandScope $script:AssessmentFixtureState $originalIdentity $originalUserPage $forbidden
+    return
+}
+
 if ($Case -ceq 'PreparedEvidencePackaged') {
     . (Join-Path $PSScriptRoot 'PreparedAccountEvidenceFixture.ps1')
     Invoke-PreparedAccountEvidenceFixture -RepositoryRoot $RepositoryRoot -Fixture $script:AssessmentFixtureState
@@ -380,6 +395,12 @@ if ($Case -ceq 'PreparedEvidencePackaged') {
 if ($Case -ceq 'PreparedDisabledEvidencePackaged') {
     . (Join-Path $PSScriptRoot 'PreparedDisabledEvidenceFixture.ps1')
     Invoke-PreparedDisabledEvidenceFixture $RepositoryRoot $script:AssessmentFixtureState
+    return
+}
+
+if ($Case -ceq 'NextLogonPasswordChange') {
+    . (Join-Path $PSScriptRoot 'NextLogonPasswordChangeFixture.ps1')
+    Invoke-NextLogonPasswordChangeFixture $script:AssessmentFixtureState
     return
 }
 

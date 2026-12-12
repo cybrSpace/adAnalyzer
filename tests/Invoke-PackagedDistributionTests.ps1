@@ -146,8 +146,10 @@ try {
         if ($case -in $cases) {
             $output = Join-Path $temporaryRoot ($case + ' output')
             $linkedOutput = Join-Path $temporaryRoot ($case + ' linked output')
+            $gpoOutput = Join-Path $temporaryRoot ($case + ' GPO output')
             [void][IO.Directory]::CreateDirectory($output)
             [void][IO.Directory]::CreateDirectory($linkedOutput)
+            [void][IO.Directory]::CreateDirectory($gpoOutput)
             $stages = [ordered]@{
                 Smoke = @(
                     ('PASS unpacked package deferred host coverage via ' + $case)
@@ -161,12 +163,19 @@ try {
                     ('PASS unpacked package linked assessment comparison via ' + $case)
                     ('PASS unpacked package linked assessment evidence boundaries via ' + $case)
                 )
+                GpoVersion = @(
+                    ('PASS unpacked package scoped GPO version evidence with unavailable directory version via ' + $case)
+                )
             }
             Push-Location -LiteralPath $temporaryRoot
             try {
                 # Comparison starts in a fresh process with only the saved reports.
                 foreach ($stage in $stages.Keys) {
-                    $stageOutput = if ($stage -ceq 'Smoke') { $output } else { $linkedOutput }
+                    $stageOutput = switch ($stage) {
+                        'Smoke' { $output }
+                        'GpoVersion' { $gpoOutput }
+                        default { $linkedOutput }
+                    }
                     $childArguments = @(
                         '-NoLogo'
                         '-NoProfile'
@@ -250,12 +259,18 @@ try {
                 NamedDisabledUserDirect = 'PASS unpacked package named disabled-user direct C# evaluator 9'
                 NamedNondelegablePackaged = 'PASS unpacked package named nondelegable Plan and Scan 11'
                 NamedNondelegableDirect = 'PASS unpacked package named nondelegable direct C# evaluator 10'
+                NextLogonPasswordChange = 'PASS unpacked package named next-logon change Scan and direct evaluator 18'
                 RawDirectoryPackaged = 'PASS unpacked package raw directory replies through Scan 12'
                 ProfileFilePackaged = 'PASS unpacked package scoped profile file planning'
                 FreshRecheckPackaged = 'PASS unpacked package exact-original fresh account recheck'
                 CollectedEvidencePackaged = 'PASS unpacked package bounded account evidence collection and reuse'
+                OriginalEvidencePackaged = 'PASS unpacked package exact-dispatch original account preparation'
+                PairedOriginPackaged = 'PASS unpacked package paired original recheck refuses unsupported platform'
                 PreparedEvidencePackaged = 'PASS unpacked package prepared account evidence and borrowed cold admission'
                 PreparedDisabledEvidencePackaged = 'PASS unpacked package prepared disabled-state evidence and borrowed Open-to-Report'
+            }
+            if ($windows) {
+                $assessmentCases.PairedOriginPackaged = 'PASS unpacked package paired approved origin and targeted recheck'
             }
             foreach ($scopeCase in $assessmentCases.Keys) {
                 $childArguments = @(
@@ -285,6 +300,11 @@ try {
                     if ($diagnostics.Count -ne 1) {
                         throw ('The unpacked account provider diagnostic test via ' + $case + ' did not execute.')
                     }
+                }
+                if ($scopeCase -ceq 'RawDirectoryPackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS unpacked package next-logon and legacy raw directory controls 5'
+                        }).Count -ne 1) {
+                    throw ('The unpacked next-logon and legacy raw directory controls via ' + $case + ' did not execute.')
                 }
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
             }

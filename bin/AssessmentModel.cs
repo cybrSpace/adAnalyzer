@@ -98,7 +98,8 @@ namespace ADAnalyzer.Assessment
             }
             if (guid == Guid.Empty)
             {
-                string ruleDescription = rule.IsDisabledState ? "The named disabled-state rule" : "The nondelegable-required rule";
+                string ruleDescription = rule.IsDisabledState ? "The named disabled-state rule" :
+                    rule.ReadsPasswordLastSet ? "The next-logon password-change rule" : "The nondelegable-required rule";
                 throw new ArgumentException(ruleDescription + " requires a nonempty SubjectGuid.", "SubjectGuid");
             }
             return guid;
@@ -131,17 +132,21 @@ namespace ADAnalyzer.Assessment
 
         internal object Owner { get; private set; }
         internal Guid? SubjectGuid { get; private set; }
+        internal Guid? OriginalSubjectGuid { get; private set; }
 
-        internal Plan(Profile profile, object owner, Guid? subjectGuid = null)
+        internal Plan(Profile profile, object owner, Guid? subjectGuid = null, Guid? originalSubjectGuid = null)
         {
             Profile = profile;
             Owner = owner;
             SubjectGuid = subjectGuid ?? profile.SubjectGuid;
+            OriginalSubjectGuid = originalSubjectGuid;
             IdentityRequest = new DirectoryRequest(profile, false, null);
             UserRequest = new DirectoryRequest(profile, true, SubjectGuid);
             EvidenceBoundary = "One selected source and reader, one OU level, one bounded user page. ";
             if (SubjectGuid.HasValue)
                 EvidenceBoundary += "The selected subject is " + SubjectGuid.Value.ToString("D") + ". ";
+            if (OriginalSubjectGuid.HasValue)
+                EvidenceBoundary += "Origin preparation is scoped to " + OriginalSubjectGuid.Value.ToString("D") + ". ";
             EvidenceBoundary += "The observed account setting does not establish resultant policy or directory-wide visibility.";
         }
     }
@@ -178,9 +183,15 @@ namespace ADAnalyzer.Assessment
                 const string userClauses = "(objectClass=user)(objectCategory=person)";
                 var guidClause = subjectGuid.HasValue ? FormatGuidClause(subjectGuid.Value) : string.Empty;
                 PopulationFilter = "(&" + userClauses + guidClause + ")";
-                Properties = Array.AsReadOnly(new[] {
+                var properties = new[] {
                     "objectGUID", "userAccountControl", "objectClass", "objectCategory", "distinguishedName"
-                });
+                };
+                if (profile.AccountRule.ReadsPasswordLastSet)
+                {
+                    Array.Resize(ref properties, properties.Length + 1);
+                    properties[properties.Length - 1] = "pwdLastSet";
+                }
+                Properties = Array.AsReadOnly(properties);
                 PageSize = 4;
             }
             else
@@ -188,6 +199,11 @@ namespace ADAnalyzer.Assessment
                 Operation = "ReadBoundDirectoryIdentity";
                 Properties = Array.AsReadOnly(new[] { "dnsHostName", "defaultNamingContext" });
             }
+        }
+
+        internal DirectoryRequest ForDispatch()
+        {
+            return (DirectoryRequest)MemberwiseClone();
         }
 
         private static string FormatGuidClause(Guid guid)
@@ -214,16 +230,32 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    internal enum PasswordLastSetState
+    {
+        Missing,
+        Invalid,
+        Zero,
+        Dated
+    }
+
     public sealed class UserRecord
     {
+        private static readonly long LatestFileTime = DateTimeOffset.MaxValue.ToFileTime();
+
         public Guid? ObjectGuid { get; private set; }
         public string DistinguishedName { get; private set; }
         public ReadOnlyCollection<string> ObjectClasses { get; private set; }
         public string ObjectCategory { get; private set; }
         public uint? UserAccountControl { get; private set; }
         internal bool HasAccountControl { get; private set; }
+        internal PasswordLastSetState PasswordLastSet { get; private set; }
 
         public UserRecord(object guid, string dn, string[] classes, string category, object uac)
+            : this(guid, dn, classes, category, uac, null)
+        {
+        }
+
+        public UserRecord(object guid, string dn, string[] classes, string category, object uac, object passwordLastSet)
         {
             Guid identity;
             if (guid is Guid)
@@ -243,6 +275,27 @@ namespace ADAnalyzer.Assessment
                 UserAccountControl = (uint)(int)uac;
             else if (uac is long && (long)uac >= 0 && (long)uac <= uint.MaxValue)
                 UserAccountControl = (uint)(long)uac;
+
+            PasswordLastSet = ClassifyPasswordLastSet(passwordLastSet);
+        }
+
+        private static PasswordLastSetState ClassifyPasswordLastSet(object value)
+        {
+            if (value == null)
+                return PasswordLastSetState.Missing;
+
+            long ticks;
+            if (value is ulong && (ulong)value <= (ulong)long.MaxValue)
+                ticks = (long)(ulong)value;
+            else if (value is long || value is int || value is uint ||
+                value is short || value is ushort || value is byte || value is sbyte)
+                ticks = Convert.ToInt64(value);
+            else
+                return PasswordLastSetState.Invalid;
+
+            if (ticks == 0)
+                return PasswordLastSetState.Zero;
+            return ticks > 0 && ticks <= LatestFileTime ? PasswordLastSetState.Dated : PasswordLastSetState.Invalid;
         }
     }
 
@@ -282,6 +335,27 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    internal sealed class CollectionExecution
+    {
+        internal const int Version = 1;
+
+        internal CollectionExecution(Guid runId, Guid id, DateTimeOffset? userReadStartedAt,
+            DateTimeOffset? userReadCompletedAt, string readRefusal)
+        {
+            RunId = runId;
+            Id = id;
+            UserReadStartedAt = userReadStartedAt;
+            UserReadCompletedAt = userReadCompletedAt;
+            ReadRefusal = readRefusal;
+        }
+
+        internal Guid RunId { get; private set; }
+        internal Guid Id { get; private set; }
+        internal DateTimeOffset? UserReadStartedAt { get; private set; }
+        internal DateTimeOffset? UserReadCompletedAt { get; private set; }
+        internal string ReadRefusal { get; private set; }
+    }
+
     // Captured inputs remain immutable and carry no credential or plan owner.
     public sealed class DirectoryEvidence
     {
@@ -292,6 +366,9 @@ namespace ADAnalyzer.Assessment
         internal bool PageLimitExceeded { get; private set; }
         internal UserPage Page { get; private set; }
         internal Guid CaptureId { get; private set; }
+        internal Guid? OriginalSubjectGuid { get; private set; }
+        internal QualifiedAccountObservation OriginalObservation { get; private set; }
+        internal CollectionExecution Collection { get; private set; }
 
         public DateTimeOffset? ObservedAt
         {
@@ -308,10 +385,12 @@ namespace ADAnalyzer.Assessment
             get { return Page != null && Page.Available && !PageLimitExceeded && Page.Terminal; }
         }
 
-        internal DirectoryEvidence(Plan plan, DirectoryIdentity identity, bool sourceMatches, UserPage page)
+        internal DirectoryEvidence(Plan plan, DirectoryIdentity identity, bool sourceMatches, UserPage page,
+            QualifiedAccountObservation originalObservation, CollectionExecution collection)
         {
             Profile = plan.Profile;
             SubjectGuid = plan.SubjectGuid;
+            OriginalSubjectGuid = plan.OriginalSubjectGuid;
             Identity = identity;
             SourceMatches = sourceMatches;
             PageLimitExceeded = page != null && page.Rows.Count > plan.UserRequest.PageSize;
@@ -323,12 +402,15 @@ namespace ADAnalyzer.Assessment
             // A local reference identifies this capture, independently of any provider receipt.
             if (SourceMatches && !PageLimitExceeded && Page != null && Page.Available && ObservedAt.HasValue)
                 CaptureId = Guid.NewGuid();
+            OriginalObservation = originalObservation;
+            Collection = collection;
         }
 
         internal bool Matches(Plan plan)
         {
             var candidate = plan.Profile;
-            return SubjectGuid == plan.SubjectGuid && Profile.ProfileId == candidate.ProfileId &&
+            return SubjectGuid == plan.SubjectGuid && OriginalSubjectGuid == plan.OriginalSubjectGuid &&
+                Profile.ProfileId == candidate.ProfileId &&
                 Profile.CheckId == candidate.CheckId && Profile.RuleId == candidate.RuleId &&
                 Profile.DirectoryAuthority == candidate.DirectoryAuthority && Profile.SourceId == candidate.SourceId &&
                 Profile.Server == candidate.Server && Profile.NamingContext == candidate.NamingContext &&
@@ -371,20 +453,41 @@ namespace ADAnalyzer.Assessment
         internal Guid EvaluationId { get; private set; }
         internal bool ReaderViewVerified { get; private set; }
         internal bool TerminalPage { get; private set; }
+        internal Guid OriginalFindingId { get; private set; }
+        internal QualifiedAccountObservation OriginalObservation { get; private set; }
+        internal CollectionExecution Collection { get; private set; }
 
         internal ScanResult(Plan plan, string status,
-            IList<AccountResult> results, DateTimeOffset? observedAt, DirectoryEvidence evidence = null)
+            IList<AccountResult> results, DateTimeOffset? observedAt, DirectoryEvidence evidence = null,
+            CollectionExecution collection = null)
         {
             Plan = plan;
             Status = status;
             Results = new List<AccountResult>(results).AsReadOnly();
             ObservedAt = observedAt;
+            Collection = evidence == null ? collection : evidence.Collection;
+            if (evidence != null || Collection != null)
+                EvaluationId = Guid.NewGuid();
             if (evidence != null)
             {
                 CaptureId = evidence.CaptureId;
-                EvaluationId = Guid.NewGuid();
                 ReaderViewVerified = evidence.ReaderViewVerified;
                 TerminalPage = evidence.TerminalPage;
+                var observation = evidence.OriginalObservation;
+                if (observation != null)
+                {
+                    foreach (var result in Results)
+                    {
+                        if (result.ObjectGuid == observation.SubjectGuid && result.Eligible == true &&
+                            result.Enabled == true && result.PasswordNeverExpires == true &&
+                            result.Outcome == "Finding")
+                        {
+                            OriginalObservation = observation;
+                            OriginalFindingId = Guid.NewGuid();
+                            break;
+                        }
+                    }
+                }
             }
         }
     }

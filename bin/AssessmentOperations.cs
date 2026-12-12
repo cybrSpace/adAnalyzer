@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 
 namespace ADAnalyzer.Assessment
 {
@@ -15,9 +16,14 @@ namespace ADAnalyzer.Assessment
             new AccountRule("ACCOUNT.DISABLED_STATE", AccountDisabled,
                 "AccountDisabledSet", "AccountDisabledClear", requiresSubjectGuid: true, includeDisabledAccounts: true);
 
+        private static readonly AccountRule NextLogonPasswordChange =
+            new AccountRule("ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING", 0x00010000U,
+                "PasswordChangePendingAtNextLogon", "PasswordLastSetDated", requiresSubjectGuid: true);
+
         private static readonly AccountRule[] Supported = {
             PasswordNeverExpires,
             DisabledState,
+            NextLogonPasswordChange,
             new AccountRule("ACCOUNT.NONDELEGABLE_REQUIRED", 0x00100000U,
                 "NondelegableFlagSet", "NondelegableFlagClear", requiresSubjectGuid: true,
                 includeDisabledAccounts: true, findingWhenSet: false),
@@ -60,6 +66,11 @@ namespace ADAnalyzer.Assessment
         internal bool IsDisabledState
         {
             get { return ReferenceEquals(this, DisabledState); }
+        }
+
+        internal bool ReadsPasswordLastSet
+        {
+            get { return ReferenceEquals(this, NextLogonPasswordChange); }
         }
 
         internal static AccountRule Select(string ruleId)
@@ -128,8 +139,32 @@ namespace ADAnalyzer.Assessment
 
             uint control = row.UserAccountControl.Value;
             bool enabled = (control & AccountRule.AccountDisabled) == 0;
-            bool flagSet = profile.AccountRule.IsSet(control);
+            var rule = profile.AccountRule;
+            bool flagSet = rule.IsSet(control);
+            if (rule.ReadsPasswordLastSet)
+                return EvaluateNextLogonPasswordChange(rule, row, enabled, flagSet, readerViewVerified, terminalPage);
             return EvaluateSetting(profile, guid.Value, enabled, flagSet, readerViewVerified, terminalPage);
+        }
+
+        private static AccountResult EvaluateNextLogonPasswordChange(AccountRule rule, UserRecord row, bool enabled,
+            bool neverExpires, bool readerViewVerified, bool terminalPage)
+        {
+            var guid = row.ObjectGuid;
+            if (row.PasswordLastSet == PasswordLastSetState.Missing)
+                return new AccountResult("Unknown", "PasswordLastSetMissing", guid, enabled, eligible: true);
+            if (row.PasswordLastSet == PasswordLastSetState.Invalid)
+                return new AccountResult("Unknown", "PasswordLastSetInvalid", guid, enabled, eligible: true);
+            if (!readerViewVerified)
+                return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, eligible: true);
+            if (!terminalPage)
+                return new AccountResult("Unknown", "PageIncomplete", guid, enabled, eligible: true);
+            if (!enabled)
+                return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, eligible: true);
+            if (row.PasswordLastSet == PasswordLastSetState.Dated)
+                return new AccountResult("ScopedNonfinding", rule.ClearReason, guid, enabled, eligible: true);
+            if (neverExpires)
+                return new AccountResult("ScopedNonfinding", "PasswordNeverExpiresOverridesNextLogonChange", guid, enabled, eligible: true);
+            return new AccountResult("Finding", rule.SetReason, guid, enabled, eligible: true);
         }
 
         internal AccountResult EvaluateSetting(Profile profile, Guid guid, bool enabled, bool flagSet,
@@ -167,9 +202,10 @@ namespace ADAnalyzer.Assessment
     {
         private readonly Func<DirectoryRequest, object, DirectoryIdentity> readIdentity;
         private readonly Func<DirectoryRequest, object, UserPage> readUsers;
+        private readonly Func<DateTimeOffset> readTime;
 
         internal DirectoryCollector(Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
-            Func<DirectoryRequest, object, UserPage> readUsers)
+            Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime)
         {
             if (readIdentity == null)
                 throw new ArgumentNullException("readIdentity");
@@ -177,17 +213,53 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentNullException("readUsers");
             this.readIdentity = readIdentity;
             this.readUsers = readUsers;
+            this.readTime = readTime;
         }
 
-        internal DirectoryEvidence Collect(Plan plan, object credential)
+        internal DirectoryEvidence Collect(Plan plan, object credential, Guid? recheckRunId = null,
+            ObservationWindow approvedDispatch = null)
         {
             var profile = plan.Profile;
+            var collectionId = recheckRunId.HasValue ? Guid.NewGuid() : Guid.Empty;
             var identity = readIdentity(plan.IdentityRequest, credential);
             bool sourceMatches = identity != null && identity.Available &&
                 StringComparer.OrdinalIgnoreCase.Equals(identity.Server, profile.Server) &&
                 StringComparer.OrdinalIgnoreCase.Equals(identity.NamingContext, profile.NamingContext);
-            var page = sourceMatches ? readUsers(plan.UserRequest, credential) : null;
-            return new DirectoryEvidence(plan, identity, sourceMatches, page);
+            UserPage page = null;
+            QualifiedAccountObservation original = null;
+            DateTimeOffset? userReadStartedAt = null;
+            DateTimeOffset? userReadCompletedAt = null;
+            string readRefusal = null;
+            if (sourceMatches)
+            {
+                bool captureOriginal = plan.OriginalSubjectGuid.HasValue;
+                bool recordUserInterval = captureOriginal || recheckRunId.HasValue;
+                // Only the opt-in path needs an identity that cannot survive a later dispatch.
+                var request = captureOriginal ? plan.UserRequest.ForDispatch() : plan.UserRequest;
+                DateTimeOffset? readTimeBeforeDispatch = recordUserInterval ? (DateTimeOffset?)readTime() : null;
+                if (approvedDispatch != null && !approvedDispatch.Contains(readTimeBeforeDispatch.Value))
+                {
+                    readRefusal = readTimeBeforeDispatch.Value < approvedDispatch.Earliest
+                        ? "RecheckClockMovedBackward" : "OriginalApprovalUnavailableBeforeTargetedRead";
+                }
+                else
+                {
+                    userReadStartedAt = readTimeBeforeDispatch;
+                    page = readUsers(request, credential);
+                    if (recordUserInterval)
+                        userReadCompletedAt = readTime();
+                    if (captureOriginal && page != null && page.Available && page.Terminal && page.ReaderViewVerified &&
+                        page.Rows.Count <= request.PageSize && page.DecisiveObservation != null)
+                    {
+                        original = page.DecisiveObservation.QualifyOriginal(request, plan.OriginalSubjectGuid.Value,
+                            page.ObservedAt, userReadStartedAt.Value, userReadCompletedAt.Value);
+                    }
+                }
+            }
+            var collection = recheckRunId.HasValue
+                ? new CollectionExecution(recheckRunId.Value, collectionId, userReadStartedAt, userReadCompletedAt, readRefusal)
+                : null;
+            return new DirectoryEvidence(plan, identity, sourceMatches, page, original, collection);
         }
     }
 
@@ -229,7 +301,7 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentNullException("readerIdentity");
             this.profile = profile;
             this.readerIdentity = readerIdentity;
-            collector = new DirectoryCollector(readIdentity, readUsers);
+            collector = new DirectoryCollector(readIdentity, readUsers, readTime);
             if (readTime == null)
                 throw new ArgumentNullException("readTime");
             this.readTime = readTime;
@@ -238,6 +310,16 @@ namespace ADAnalyzer.Assessment
         public Plan Plan()
         {
             return new Plan(profile, owner);
+        }
+
+        public Plan PlanForOriginal(Guid subjectGuid)
+        {
+            if (subjectGuid == Guid.Empty)
+                throw new ArgumentException("Select one nonempty account subject GUID.", "subjectGuid");
+            if (!profile.AccountRule.IsPasswordNeverExpires)
+                throw new InvalidOperationException("Original evidence preparation requires the Password never expires rule.");
+
+            return new Plan(profile, owner, originalSubjectGuid: subjectGuid);
         }
 
         public ScanResult Scan(Plan plan, object credential)
@@ -281,6 +363,67 @@ namespace ADAnalyzer.Assessment
             return new AccountRecheckPlan(new Plan(profile, owner, selection.SubjectGuid), selection);
         }
 
+        public AccountOriginPlan PlanOriginRecheck(AccountOriginSelection selection)
+        {
+            if (selection == null)
+                throw new ArgumentNullException("selection");
+            if (!profile.AccountRule.IsPasswordNeverExpires ||
+                selection.Finding.RuleVersion != SavedAccountEvidence.PasswordExpiryRuleVersion)
+                throw new ArgumentException("Select the supported Password never expires original rule.", "selection");
+
+            var recheck = new AccountRecheckPlan(new Plan(profile, owner, selection.Finding.SubjectGuid), selection.Finding);
+            return new AccountOriginPlan(recheck, selection);
+        }
+
+        public AccountOriginRecheckResult ScanOriginRecheck(AccountOriginPlan plan, AccountOriginSelection currentApproval,
+            byte[] readerBindingKey, object credential, TimeSpan maximumEvidenceAge)
+        {
+            return ScanOriginRecheck(plan, currentApproval, readerBindingKey, credential, maximumEvidenceAge, false);
+        }
+
+        public AccountOriginRecheckResult ScanOriginRecheck(AccountOriginPlan plan, AccountOriginSelection currentApproval,
+            byte[] readerBindingKey, object credential, TimeSpan maximumEvidenceAge, bool includeStandaloneObservation)
+        {
+            if (plan == null || !ReferenceEquals(plan.Recheck.CollectionPlan.Owner, owner))
+                throw new ArgumentException("Select an original plan issued by this assessment.", "plan");
+            if (!plan.Selection.Matches(currentApproval))
+                throw new ArgumentException("The current approval must match both selections exactly.", "currentApproval");
+            if (maximumEvidenceAge <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException("maximumEvidenceAge");
+
+            var beforeAdmission = readTime();
+            var selected = plan.Recheck.Selection;
+            if (beforeAdmission <= selected.OriginalWindow.Latest || beforeAdmission > selected.ValidThrough)
+                throw new ArgumentException("The approved original selection is unavailable at admission.", "currentApproval");
+            ValidateCredential(credential);
+            OriginAdmission admission;
+            try
+            {
+                var binding = readerBindingKey == null ? null : ReaderBinding.Compute(profile, readerBindingKey);
+                admission = Documents.AdmitOrigin(currentApproval, profile, binding);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                throw new UnauthorizedAccessException("Access to the exact approved original was denied.");
+            }
+            catch (IOException)
+            {
+                throw new IOException("The exact approved original could not be captured.");
+            }
+            if (admission.PinnedOrigin == null)
+                return new AccountOriginRecheckResult(admission, null);
+
+            // The immutable pair remains available after the underlying reads have been released.
+            var dispatchTime = readTime();
+            if (dispatchTime < beforeAdmission || dispatchTime > selected.ValidThrough)
+                return new AccountOriginRecheckResult(admission, null, "OriginalApprovalUnavailableBeforeDispatch");
+
+            var runId = Guid.NewGuid();
+            var linked = CollectRecheck(plan.Recheck, credential, maximumEvidenceAge, readTime, dispatchTime, runId,
+                includeStandaloneObservation);
+            return new AccountOriginRecheckResult(admission, linked);
+        }
+
         public AccountRecheckResult ScanRecheck(AccountRecheckPlan recheck, object credential, TimeSpan maximumEvidenceAge)
         {
             return ScanRecheck(recheck, credential, maximumEvidenceAge, readTime);
@@ -305,13 +448,22 @@ namespace ADAnalyzer.Assessment
                     "comparisonTime");
 
             ValidateCredential(credential);
+            return CollectRecheck(recheck, credential, maximumEvidenceAge, clock, startedAt);
+        }
+
+        private AccountRecheckResult CollectRecheck(AccountRecheckPlan recheck, object credential,
+            TimeSpan maximumEvidenceAge, Func<DateTimeOffset> clock, DateTimeOffset startedAt, Guid? recheckRunId = null,
+            bool includeStandaloneObservation = false)
+        {
             // A decisive receipt belongs to this execution's request, even when reusing a recheck plan.
             var plan = new Plan(profile, owner, recheck.Selection.SubjectGuid);
-            var evidence = collector.Collect(plan, credential);
+            var approvedDispatch = recheckRunId.HasValue
+                ? new ObservationWindow(startedAt, recheck.Selection.ValidThrough) : null;
+            var evidence = collector.Collect(plan, credential, recheckRunId, approvedDispatch);
             var completedAt = clock();
             var scan = EvaluateEvidence(plan, evidence);
             return AccountRecheckResult.FromObservation(recheck, plan.UserRequest, evidence.Page, scan,
-                startedAt, completedAt, maximumEvidenceAge);
+                startedAt, completedAt, maximumEvidenceAge, includeStandaloneObservation);
         }
 
         private void ValidateCredential(object credential, string operation = "Scan")
@@ -328,21 +480,23 @@ namespace ADAnalyzer.Assessment
                 var reason = evidence.Identity == null || !evidence.Identity.Available
                     ? "DirectoryIdentityUnavailable"
                     : "DirectoryIdentityMismatch";
-                return Limited(plan, reason, null);
+                return Limited(plan, reason, null, evidence.Collection);
             }
 
             var page = evidence.Page;
+            if (evidence.Collection != null && evidence.Collection.ReadRefusal != null)
+                return Limited(plan, evidence.Collection.ReadRefusal, null, evidence.Collection);
             if (page == null || !page.Available)
                 return Limited(plan, page != null && page.Denied ? "DirectoryReadDenied" :
-                    "DirectoryReadUnavailable", page == null ? null : (DateTimeOffset?)page.ObservedAt);
+                    "DirectoryReadUnavailable", page == null ? null : (DateTimeOffset?)page.ObservedAt, evidence.Collection);
             if (page.ObservedAt == DateTimeOffset.MinValue)
-                return Limited(plan, "ObservationTimeUnverified", null);
+                return Limited(plan, "ObservationTimeUnverified", null, evidence.Collection);
             if (evidence.PageLimitExceeded)
-                return Limited(plan, "PageLimitExceeded", page.ObservedAt);
+                return Limited(plan, "PageLimitExceeded", page.ObservedAt, evidence.Collection);
             if (page.Rows.Count == 0)
-                return Limited(plan, "NoSubjectsObserved", page.ObservedAt);
+                return Limited(plan, "NoSubjectsObserved", page.ObservedAt, evidence.Collection);
             if (plan.SubjectGuid.HasValue && page.Rows.Count > 1)
-                return Limited(plan, "SubjectIdentityAmbiguous", page.ObservedAt);
+                return Limited(plan, "SubjectIdentityAmbiguous", page.ObservedAt, evidence.Collection);
 
             var counts = new Dictionary<Guid, int>();
             foreach (var row in page.Rows)
@@ -368,10 +522,10 @@ namespace ADAnalyzer.Assessment
             return new ScanResult(plan, limited ? "Limited" : "Complete", results, page.ObservedAt, evidence);
         }
 
-        private static ScanResult Limited(Plan plan, string reason, DateTimeOffset? observedAt)
+        private static ScanResult Limited(Plan plan, string reason, DateTimeOffset? observedAt, CollectionExecution collection)
         {
             return new ScanResult(plan, "Limited",
-                new[] { new AccountResult("Unknown", reason) }, observedAt);
+                new[] { new AccountResult("Unknown", reason) }, observedAt, collection: collection);
         }
     }
 }

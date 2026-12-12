@@ -1,6 +1,39 @@
 # Package-owned GPO collection. No GroupPolicy module or GPMC COM objects.
 . (Join-Path $PSScriptRoot 'ADSecret.ps1')
 
+class ADAnalyzerGpoVersionRead {
+    hidden [string]$Path
+    hidden [string]$State = 'Unobserved'
+    hidden [object]$Result
+
+    ADAnalyzerGpoVersionRead() {
+    }
+
+    ADAnalyzerGpoVersionRead([string]$Path) {
+        $this.Path = $Path
+    }
+
+    hidden [void] Observe([string]$Value) {
+        if ($this.State -ne 'Missing') {
+            $this.State = 'Duplicate'
+            return
+        }
+        [uint32]$validated = 0
+        $this.State = if ($Value -cmatch '\A[0-9]+\z' -and [uint32]::TryParse(
+                $Value, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$validated
+            )) {
+            'Valid'
+        }
+        else {
+            'Malformed'
+        }
+    }
+
+    hidden [bool] Returned([object]$Value) {
+        return $null -ne $this.Result -and [object]::ReferenceEquals($this.Result, $Value)
+    }
+}
+
 class ADAnalyzerGpoReader {
     ADAnalyzerGpoReader() {
     }
@@ -12,11 +45,18 @@ class ADAnalyzerGpoReader {
     }
 
     hidden [Collections.Specialized.OrderedDictionary] ReadIni([string]$Path) {
+        return $this.ReadIni($Path, $null)
+    }
+
+    hidden [Collections.Specialized.OrderedDictionary] ReadIni([string]$Path, [ADAnalyzerGpoVersionRead]$VersionRead) {
         $this.ValidatePath($Path)
         $sections = [ordered]@{}
         $section = ''
         $reader = [IO.StreamReader]::new($Path, [Text.Encoding]::UTF8, $true)
         try {
+            if ($null -ne $VersionRead) {
+                $VersionRead.State = 'Missing'
+            }
             while ($null -ne ($line = $reader.ReadLine())) {
                 $line = $line.Trim()
                 if (-not $line -or $line.StartsWith(';')) {
@@ -31,12 +71,20 @@ class ADAnalyzerGpoReader {
                 }
                 $split = $line.IndexOf('=')
                 if ($split -gt 0 -and $section) {
-                    $sections[$section][$line.Substring(0, $split).Trim()] = $line.Substring($split + 1).Trim()
+                    $key = $line.Substring(0, $split).Trim()
+                    $value = $line.Substring($split + 1).Trim()
+                    if ($null -ne $VersionRead -and $section -ieq 'General' -and $key -ieq 'Version') {
+                        $VersionRead.Observe($value)
+                    }
+                    $sections[$section][$key] = $value
                 }
             }
         }
         finally {
             $reader.Dispose()
+        }
+        if ($null -ne $VersionRead) {
+            $VersionRead.Result = $sections
         }
         return $sections
     }
@@ -338,7 +386,11 @@ class ADAnalyzerGpoReader {
     }
 
     [object] Read([string]$Path) {
-        return $this.ReadCore($Path, $null, $null)
+        return $this.ReadCore($Path, $null, $null, $null)
+    }
+
+    hidden [object] ReadWithVersion([string]$Path, [ADAnalyzerGpoVersionRead]$VersionRead) {
+        return $this.ReadCore($Path, $null, $null, $VersionRead)
     }
 
     hidden [object] ReadForCommand(
@@ -346,13 +398,23 @@ class ADAnalyzerGpoReader {
         [Management.Automation.CommandInfo]$IniReader,
         [Management.Automation.CommandInfo]$XmlReader
     ) {
-        return $this.ReadCore($Path, $IniReader, $XmlReader)
+        return $this.ReadCore($Path, $IniReader, $XmlReader, $null)
+    }
+
+    hidden [object] ReadForCommand(
+        [string]$Path,
+        [Management.Automation.CommandInfo]$IniReader,
+        [Management.Automation.CommandInfo]$XmlReader,
+        [ADAnalyzerGpoVersionRead]$VersionRead
+    ) {
+        return $this.ReadCore($Path, $IniReader, $XmlReader, $VersionRead)
     }
 
     hidden [object] ReadCore(
         [string]$Path,
         [Management.Automation.CommandInfo]$IniReader,
-        [Management.Automation.CommandInfo]$XmlReader
+        [Management.Automation.CommandInfo]$XmlReader,
+        [ADAnalyzerGpoVersionRead]$VersionRead
     ) {
         $this.ValidatePath($Path)
         $root = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
@@ -365,6 +427,10 @@ class ADAnalyzerGpoReader {
         $files = [Collections.ArrayList]::new()
         $iniSettings = [Collections.ArrayList]::new()
         $sysvolVersion = $null
+        $adAnalyzerGpoVersionReceipt = $null
+        if ($null -ne $VersionRead) {
+            $VersionRead.State = 'Missing'
+        }
         # MS-GPSB assigns these keys to distinct client-side stores by section.
         $accountKeys = @{
             'System Access' = @('MinimumPasswordAge',
@@ -389,15 +455,29 @@ class ADAnalyzerGpoReader {
             $kind = 'Unparsed'
             if ($file.Name -ieq 'GPT.INI') {
                 $kind = 'Metadata'
+                $iniPath = $file.FullName
+                if ($null -ne $VersionRead) {
+                    $adAnalyzerGpoVersionReceipt = [ADAnalyzerGpoVersionRead]::new($iniPath)
+                }
                 $ini = if ($IniReader) {
-                    & $IniReader $file.FullName
+                    & $IniReader $iniPath
                 }
                 else {
-                    $this.ReadIni($file.FullName)
+                    $this.ReadIni($iniPath, $adAnalyzerGpoVersionReceipt)
                 }
-                if ($ini.Contains('General') -and $ini['General'].Contains('Version')) {
+                $hasVersion = $ini.Contains('General') -and $ini['General'].Contains('Version')
+                if ($hasVersion) {
                     $sysvolVersion = [uint32]$ini['General']['Version']
                 }
+                if ($null -ne $VersionRead -and ($hasVersion -or $null -eq $sysvolVersion)) {
+                    $VersionRead.State = if ($adAnalyzerGpoVersionReceipt.Returned($ini)) {
+                        $adAnalyzerGpoVersionReceipt.State
+                    }
+                    else {
+                        'Unobserved'
+                    }
+                }
+                $adAnalyzerGpoVersionReceipt = $null
             }
             $null = $files.Add([pscustomobject]@{
                     Scope = 'Gpo'
@@ -589,7 +669,7 @@ class ADAnalyzerGpoReader {
                     })
             }
         }
-        return [pscustomobject]@{
+        $policy = [pscustomobject]@{
             Path = $root.FullName
             SysvolVersion = $sysvolVersion
             SecuritySettings = @($security | ForEach-Object { ConvertTo-ADAnalyzerSecretRecord $_ })
@@ -599,13 +679,23 @@ class ADAnalyzerGpoReader {
             Files = $files.ToArray()
             UnparsedFiles = @($files | Where-Object Kind -eq 'Unparsed')
         }
+        if ($null -ne $VersionRead) {
+            $VersionRead.Result = $policy
+        }
+        return $policy
     }
 
 }
 
 function Read-AnalyzerPolicyIni {
     param([Parameter(Mandatory)][string]$Path)
-    return [ADAnalyzerGpoReader]::new().ReadIni($Path)
+    # Consult only the immediate caller's private read, leaving the one-path callback contract intact.
+    $versionRead = Microsoft.PowerShell.Utility\Get-Variable -Name adAnalyzerGpoVersionReceipt -Scope 1 -ValueOnly -ErrorAction Ignore
+    if ($versionRead -isnot [ADAnalyzerGpoVersionRead] -or
+        -not [StringComparer]::Ordinal.Equals($versionRead.Path, $Path)) {
+        $versionRead = $null
+    }
+    return [ADAnalyzerGpoReader]::new().ReadIni($Path, $versionRead)
 }
 
 function Split-AnalyzerPolicyCsv {
@@ -650,10 +740,15 @@ function Read-ADAnalyzerGpo {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path)
     $reader = [ADAnalyzerGpoReader]::new()
+    $versionRead = Microsoft.PowerShell.Utility\Get-Variable -Name adAnalyzerGpoVersionReceipt -Scope 1 -ValueOnly -ErrorAction Ignore
+    if ($versionRead -isnot [ADAnalyzerGpoVersionRead]) {
+        $versionRead = $null
+    }
     return $reader.ReadForCommand(
         $Path,
         (Get-Command Read-AnalyzerPolicyIni),
-        (Get-Command Read-AnalyzerPolicyXml)
+        (Get-Command Read-AnalyzerPolicyXml),
+        $versionRead
     )
 }
 
@@ -1707,7 +1802,11 @@ class ADAnalyzerGpoReportService {
     }
 
     [object] Read([object]$Gpo, [pscredential]$Credential) {
-        return $this.ReadReport($Gpo, $Credential, $false, $null)
+        return $this.ReadReport($Gpo, $Credential, $false, $null, $null)
+    }
+
+    hidden [object] ReadWithVersion([object]$Gpo, [pscredential]$Credential, [ADAnalyzerGpoVersionRead]$VersionRead) {
+        return $this.ReadReport($Gpo, $Credential, $false, $null, $VersionRead)
     }
 
     [object] ReadById([guid]$Guid, [string]$Domain) {
@@ -1731,7 +1830,7 @@ class ADAnalyzerGpoReportService {
     }
 
     [string] RenderXml([object]$Gpo, [pscredential]$Credential, [hashtable]$SidNames) {
-        return $this.ReadReport($Gpo, $Credential, $true, $SidNames)
+        return $this.ReadReport($Gpo, $Credential, $true, $SidNames, $null)
     }
 
     [string] RenderXmlById([guid]$Guid, [string]$Domain) {
@@ -1864,7 +1963,8 @@ class ADAnalyzerGpoReportService {
         [object]$Gpo,
         [pscredential]$Credential,
         [bool]$AsXml,
-        [hashtable]$SidNames
+        [hashtable]$SidNames,
+        [ADAnalyzerGpoVersionRead]$VersionRead
     ) {
         $ErrorActionPreference = 'Stop'
         $report = $this
@@ -1900,7 +2000,11 @@ class ADAnalyzerGpoReportService {
                 $path = Join-Path ($drive.Name + ':\') $paths.Relative
             }
             $reader = [ADAnalyzerGpoReader]::new()
-            $parsed = $reader.Read($path)
+            $policyVersionRead = $null
+            if ($null -ne $VersionRead) {
+                $policyVersionRead = [ADAnalyzerGpoVersionRead]::new()
+            }
+            $parsed = $reader.ReadWithVersion($path, $policyVersionRead)
             $mismatch = $null -ne $parsed.SysvolVersion -and
                 $null -ne $Gpo.Version -and
                 $report.VersionsDiffer(@{
@@ -1919,6 +2023,10 @@ class ADAnalyzerGpoReportService {
                         Policy = $parsed
                         VersionMismatch = $mismatch
                     })
+                if ($null -ne $policyVersionRead -and $policyVersionRead.Returned($parsed)) {
+                    $VersionRead.State = $policyVersionRead.State
+                    $VersionRead.Result = $result
+                }
             }
             $completed = $true
             return $result
@@ -1988,6 +2096,11 @@ function Get-ADAnalyzerGpoReport {
         else {
             $path = $paths.Unc
         }
+        $versionRead = Microsoft.PowerShell.Utility\Get-Variable -Name adAnalyzerGpoVersionReceipt -Scope 1 -ValueOnly -ErrorAction Ignore
+        $adAnalyzerGpoVersionReceipt = $null
+        if ($AsObject -and $versionRead -is [ADAnalyzerGpoVersionRead]) {
+            $adAnalyzerGpoVersionReceipt = [ADAnalyzerGpoVersionRead]::new()
+        }
         $parsed = Read-ADAnalyzerGpo -Path $path
         $mismatch = $null -ne $parsed.SysvolVersion -and
             $null -ne $Gpo.Version -and
@@ -1999,11 +2112,16 @@ function Get-ADAnalyzerGpoReport {
             Write-Warning ($report.MismatchMessage(@{ Id = $Gpo.Id }))
         }
         if ($AsObject) {
-            $report.BuildReport(@{
+            $policyReport = $report.BuildReport(@{
                     Gpo = $Gpo
                     Policy = $parsed
                     VersionMismatch = $mismatch
                 })
+            if ($null -ne $adAnalyzerGpoVersionReceipt -and $adAnalyzerGpoVersionReceipt.Returned($parsed)) {
+                $versionRead.State = $adAnalyzerGpoVersionReceipt.State
+                $versionRead.Result = $policyReport
+            }
+            $policyReport
         }
         else {
             # Keep the caller's map clone in the native command error scope.

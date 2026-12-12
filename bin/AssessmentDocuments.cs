@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Xml;
+using Microsoft.Win32.SafeHandles;
 
 namespace ADAnalyzer.Assessment
 {
@@ -88,7 +90,72 @@ namespace ADAnalyzer.Assessment
                 bytes = output.ToArray();
             }
 
-            return new PreparedAccountEvidence(artifactId, artifactVersion, ComputeSha256(bytes, bytes.Length), bytes);
+            return new PreparedAccountEvidence(artifactId, artifactVersion, ComputeSha256(bytes, bytes.Length), bytes,
+                scan.EvaluationId, subject);
+        }
+
+        public static PreparedAccountOrigin PrepareOrigin(ScanResult scan, PreparedAccountEvidence artifact)
+        {
+            return PrepareOriginRecord(scan, artifact, null);
+        }
+
+        public static PreparedAccountOrigin PrepareOrigin(ScanResult scan, PreparedAccountEvidence artifact,
+            byte[] readerBindingKey)
+        {
+            if (scan == null)
+                throw new ArgumentNullException("scan");
+            return PrepareOriginRecord(scan, artifact, ReaderBinding.Compute(scan.Plan.Profile, readerBindingKey));
+        }
+
+        private static PreparedAccountOrigin PrepareOriginRecord(ScanResult scan, PreparedAccountEvidence artifact,
+            string readerBinding)
+        {
+            if (scan == null)
+                throw new ArgumentNullException("scan");
+            if (artifact == null)
+                throw new ArgumentNullException("artifact");
+
+            var observation = scan.OriginalObservation;
+            if (observation == null || scan.OriginalFindingId == Guid.Empty)
+                throw new ArgumentException("Select an issued finding with a qualified original observation.", "scan");
+            if (artifact.EvaluationId != scan.EvaluationId || artifact.SubjectGuid != observation.SubjectGuid)
+                throw new ArgumentException("Select the artifact prepared from that exact issued finding.", "artifact");
+
+            var profile = scan.Plan.Profile;
+            byte[] bytes;
+            using (var output = new MemoryStream())
+            {
+                using (var writer = JsonReaderWriterFactory.CreateJsonWriter(output, new UTF8Encoding(false, true), false))
+                {
+                    writer.WriteStartElement("root");
+                    writer.WriteAttributeString("type", "object");
+                    WriteField(writer, "originSchemaVersion", "number", "1");
+                    WriteText(writer, "artifactId", artifact.ArtifactId);
+                    WriteText(writer, "artifactVersion", artifact.ArtifactVersion);
+                    WriteText(writer, "artifactSha256", artifact.Sha256);
+                    WriteText(writer, "ruleId", profile.RuleId);
+                    WriteText(writer, "ruleVersion", SavedAccountEvidence.PasswordExpiryRuleVersion);
+                    WriteText(writer, "evaluationId", scan.EvaluationId.ToString("D"));
+                    WriteText(writer, "findingId", scan.OriginalFindingId.ToString("D"));
+                    WriteText(writer, "observationId", observation.ObservationId);
+                    WriteText(writer, "subjectGuid", observation.SubjectGuid.ToString("D"));
+                    WriteText(writer, "directoryAuthority", profile.DirectoryAuthority);
+                    WriteText(writer, "sourceId", profile.SourceId);
+                    WriteText(writer, "scopeId", profile.ScopeId);
+                    WriteText(writer, "readerViewId", profile.ReaderViewId);
+                    if (readerBinding != null)
+                        WriteText(writer, "readerBinding", readerBinding);
+                    WriteBoolean(writer, "selectedCoverageVerified", true);
+                    WriteText(writer, "observationEarliest", observation.Window.Earliest.ToString("o", CultureInfo.InvariantCulture));
+                    WriteText(writer, "observationLatest", observation.Window.Latest.ToString("o", CultureInfo.InvariantCulture));
+                    writer.WriteEndElement();
+                }
+                if (output.Length > MaximumBytes)
+                    throw new InvalidDataException("The selected account origin has an unsupported byte length.");
+                bytes = output.ToArray();
+            }
+
+            return new PreparedAccountOrigin(ComputeSha256(bytes, bytes.Length), bytes);
         }
 
         public static SavedAccountEvidence Read(FileStream input, string sourcePath, string sha256,
@@ -97,6 +164,11 @@ namespace ADAnalyzer.Assessment
             ValidateSelection(input, sourcePath, sha256, artifactId, artifactVersion);
 
             // Borrow one independently authorized local handle. Never resolve a path or reopen it.
+            return ReadEvidence(ReadApprovedBytes(input, sha256), sha256, artifactId, artifactVersion);
+        }
+
+        private static byte[] ReadApprovedBytes(FileStream input, string sha256)
+        {
             var buffer = new byte[MaximumBytes + 1];
             int count = 0;
             while (count < buffer.Length)
@@ -114,6 +186,11 @@ namespace ADAnalyzer.Assessment
 
             var bytes = new byte[count];
             Buffer.BlockCopy(buffer, 0, bytes, 0, count);
+            return bytes;
+        }
+
+        private static SavedAccountEvidence ReadEvidence(byte[] bytes, string sha256, string artifactId, string artifactVersion)
+        {
             var fields = SavedFields.Parse(bytes);
             fields.RequireNumber("schemaVersion", "1");
             if (!StringComparer.Ordinal.Equals(fields.ReadText("artifactId"), artifactId) ||
@@ -123,6 +200,72 @@ namespace ADAnalyzer.Assessment
             var evidence = new SavedAccountEvidence(bytes, sha256.ToLowerInvariant(), artifactId, artifactVersion, fields);
             fields.RequireConsumed();
             return evidence;
+        }
+
+        internal static OriginAdmission AdmitOrigin(AccountOriginSelection approval, Profile profile, string readerBinding)
+        {
+            // Hold the original handle until both approved byte selections have been captured.
+            using (var artifactHandle = ApprovedLocalFile.Open(approval.ArtifactPath))
+            {
+                var selected = approval.Finding;
+                var original = Read(artifactHandle, approval.ArtifactPath, selected.Sha256,
+                    selected.ArtifactId, selected.ArtifactVersion);
+                if (!original.MatchesOriginalSelection(selected))
+                    throw new InvalidDataException("The approved selection does not identify the admitted original.");
+
+                byte[] originBytes;
+                try
+                {
+                    using (var originHandle = ApprovedLocalFile.Open(approval.OriginPath))
+                        originBytes = ReadApprovedBytes(originHandle, approval.OriginSha256);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return new OriginAdmission(original, "OriginalOriginUnavailable");
+                }
+                catch (IOException)
+                {
+                    return new OriginAdmission(original, "OriginalOriginUnavailable");
+                }
+
+                // Compare selectors before interpreting evidence from the independently approved origin.
+                var fields = SavedFields.Parse(originBytes);
+                fields.RequireNumber("originSchemaVersion", "1");
+                string artifactId = fields.ReadText("artifactId");
+                string artifactVersion = fields.ReadText("artifactVersion");
+                string artifactDigest = fields.ReadText("artifactSha256");
+                string rule = fields.ReadText("ruleId");
+                string ruleVersion = fields.ReadText("ruleVersion");
+                string evaluation = fields.ReadText("evaluationId");
+                string finding = fields.ReadText("findingId");
+                string observation = fields.ReadText("observationId");
+                Guid subject = fields.ReadGuid("subjectGuid");
+                string authority = fields.ReadText("directoryAuthority");
+                string source = fields.ReadText("sourceId");
+                string scope = fields.ReadText("scopeId");
+                string readerView = fields.ReadText("readerViewId");
+                string actualReaderBinding = fields.ReadOptionalText("readerBinding", allowNull: false);
+                bool coverage = fields.ReadBoolean("selectedCoverageVerified", false) == true;
+                var earliest = fields.ReadTime("observationEarliest");
+                var latest = fields.ReadTime("observationLatest");
+                fields.RequireConsumed();
+
+                if (artifactId != selected.ArtifactId || artifactVersion != selected.ArtifactVersion ||
+                    !StringComparer.OrdinalIgnoreCase.Equals(artifactDigest, selected.Sha256) || rule != original.RuleId ||
+                    ruleVersion != selected.RuleVersion || evaluation != selected.EvaluationId ||
+                    finding != selected.FindingId || observation != selected.ObservationId || subject != selected.SubjectGuid ||
+                    authority != original.DirectoryAuthority || source != original.SourceId || scope != original.ScopeId ||
+                    !earliest.EqualsExact(selected.OriginalWindow.Earliest) || !latest.EqualsExact(selected.OriginalWindow.Latest))
+                    throw new InvalidDataException("The approved origin does not bind the selected original finding and observation.");
+                if (!original.HasOriginalFindingFacts(profile))
+                    return new OriginAdmission(original, "OriginalFindingEvidenceUnverified");
+                if (readerView != original.ReaderViewId || !ReaderBinding.Matches(actualReaderBinding, readerBinding))
+                    return new OriginAdmission(original, "OriginalReaderBindingUnverified");
+                if (!coverage)
+                    return new OriginAdmission(original, "OriginalSelectedCoverageUnverified");
+
+                return new OriginAdmission(original, null, approval);
+            }
         }
 
         public static OpenedAccountEvidence Open(FileStream input, string sourcePath, string sha256,
@@ -187,7 +330,7 @@ namespace ADAnalyzer.Assessment
                 return BitConverter.ToString(hash.ComputeHash(bytes, 0, count)).Replace("-", string.Empty).ToLowerInvariant();
         }
 
-        private static bool IsExactLocalPathShape(string value)
+        internal static bool IsExactLocalPathShape(string value)
         {
             if (string.IsNullOrWhiteSpace(value) || value != value.Trim())
                 return false;
@@ -322,6 +465,8 @@ namespace ADAnalyzer.Assessment
         internal string SearchBase { get { return searchBase; } }
         internal bool? Enabled { get { return enabled; } }
         internal bool? FlagSet { get { return flagSet; } }
+        internal bool ReaderViewVerified { get { return readerViewVerified; } }
+        internal bool TerminalCoverageVerified { get { return terminalCoverageVerified; } }
 
         public byte[] GetOriginalBytes()
         {
@@ -377,13 +522,16 @@ namespace ADAnalyzer.Assessment
             if (ArtifactId == candidate.ArtifactId && ArtifactVersion == candidate.ArtifactVersion &&
                 Sha256 != candidate.Sha256)
                 return new AccountEvidenceComparison(this, candidate, "Incomparable", "ArtifactVersionConflict");
-            if (RuleId != PasswordExpiryRule || candidate.RuleId != PasswordExpiryRule ||
-                RuleVersion != PasswordExpiryRuleVersion || candidate.RuleVersion != PasswordExpiryRuleVersion ||
-                approvedRuleVersion != PasswordExpiryRuleVersion)
+            bool disabledState = RuleId == DisabledStateRule;
+            string comparableRuleVersion = disabledState ? DisabledStateRuleVersion : PasswordExpiryRuleVersion;
+            if ((!disabledState && RuleId != PasswordExpiryRule) || candidate.RuleId != RuleId ||
+                RuleVersion != comparableRuleVersion || candidate.RuleVersion != comparableRuleVersion ||
+                approvedRuleVersion != comparableRuleVersion)
                 return new AccountEvidenceComparison(this, candidate, "Incomparable", "AccountRuleNotComparable");
             if (approvedProfile == null)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "IndependentComparisonContextUnavailable");
-            if (!MatchesApproval(approvedProfile, approvedSubject, approvedReferenceObservation) ||
+            if ((disabledState && approvedProfile.SubjectGuid != approvedSubject) ||
+                !MatchesApproval(approvedProfile, approvedSubject, approvedReferenceObservation) ||
                 !candidate.MatchesApproval(approvedProfile, approvedSubject, approvedCandidateObservation))
                 return new AccountEvidenceComparison(this, candidate, "Incomparable", "ComparisonProvenanceMismatch");
             if (candidate.ObservedAt <= ObservedAt)
@@ -396,27 +544,46 @@ namespace ADAnalyzer.Assessment
                 return new AccountEvidenceComparison(this, candidate, "Limited", "PageIncomplete");
             if (eligible != true || candidate.eligible != true)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "SubjectEligibilityUnverified");
-            if (!enabled.HasValue || !candidate.enabled.HasValue || !flagSet.HasValue || !candidate.flagSet.HasValue)
+            // Named disabled-state evidence records Enabled and carries no password-expiry fact.
+            bool comparableFlags = disabledState
+                ? !flagSet.HasValue && !candidate.flagSet.HasValue
+                : flagSet.HasValue && candidate.flagSet.HasValue;
+            if (!enabled.HasValue || !candidate.enabled.HasValue || !comparableFlags)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "DecisiveAccountFactUnavailable");
 
             bool enabledChanged = enabled.Value != candidate.enabled.Value;
-            bool flagChanged = flagSet.Value != candidate.flagSet.Value;
-            bool changed = enabledChanged || flagChanged;
+            bool? flagChanged = null;
+            if (!disabledState)
+                flagChanged = flagSet.Value != candidate.flagSet.Value;
+            bool changed = enabledChanged || flagChanged == true;
             return new AccountEvidenceComparison(this, candidate, changed ? "Changed" : "Unchanged",
                 changed ? "DecisiveAccountFactsChanged" : "DecisiveAccountFactsUnchanged", enabledChanged, flagChanged);
         }
 
         internal bool IsSelectedFinding(Profile profile, AccountRecheckSelection selection)
         {
-            if (ArtifactId != selection.ArtifactId || ArtifactVersion != selection.ArtifactVersion ||
-                !StringComparer.OrdinalIgnoreCase.Equals(Sha256, selection.Sha256) ||
-                Recorded.EvaluationId != selection.EvaluationId || recordedFindingId != selection.FindingId ||
-                collectionObservationId != selection.ObservationId || Recorded.Outcome != "Finding" ||
-                Recorded.Reason != AccountRule.PasswordNeverExpires.SetReason || Recorded.Coverage != "Complete" ||
-                RuleId != PasswordExpiryRule || RuleVersion != PasswordExpiryRuleVersion ||
-                selection.RuleVersion != RuleVersion || !selection.OriginalWindow.Contains(ObservedAt) ||
-                !MatchesApproval(profile, selection.SubjectGuid, selection.ObservedAt) ||
-                !StringComparer.OrdinalIgnoreCase.Equals(originalReaderIdentity, profile.ReaderIdentity) ||
+            return Recorded.Coverage == "Complete" && recordedFindingId == selection.FindingId &&
+                collectionObservationId == selection.ObservationId &&
+                StringComparer.OrdinalIgnoreCase.Equals(originalReaderIdentity, profile.ReaderIdentity) &&
+                MatchesOriginalSelection(selection) && HasOriginalFindingFacts(profile);
+        }
+
+        internal bool MatchesOriginalSelection(AccountRecheckSelection selection)
+        {
+            return ArtifactId == selection.ArtifactId && ArtifactVersion == selection.ArtifactVersion &&
+                StringComparer.OrdinalIgnoreCase.Equals(Sha256, selection.Sha256) &&
+                Recorded.EvaluationId == selection.EvaluationId && ObjectGuid == selection.SubjectGuid &&
+                RuleId == PasswordExpiryRule && RuleVersion == PasswordExpiryRuleVersion &&
+                selection.RuleVersion == RuleVersion && ObservedAt.EqualsExact(selection.ObservedAt) &&
+                selection.OriginalWindow.Contains(ObservedAt) &&
+                (recordedFindingId == null || recordedFindingId == selection.FindingId) &&
+                (collectionObservationId == null || collectionObservationId == selection.ObservationId);
+        }
+
+        internal bool HasOriginalFindingFacts(Profile profile)
+        {
+            if (Recorded.Outcome != "Finding" || Recorded.Reason != AccountRule.PasswordNeverExpires.SetReason ||
+                !MatchesApproval(profile, ObjectGuid, ObservedAt) ||
                 eligible != true || enabled != true || flagSet != true || !readerViewVerified || !terminalCoverageVerified)
                 return false;
 
@@ -437,6 +604,96 @@ namespace ADAnalyzer.Assessment
         private SavedEvaluation NewEvaluation(string outcome, string reason, string coverage)
         {
             return new SavedEvaluation(this, Guid.NewGuid().ToString("D"), "Reevaluated", outcome, reason, coverage);
+        }
+    }
+
+    internal static class ReaderBinding
+    {
+        internal static string Compute(Profile profile, byte[] key)
+        {
+            if (key == null || key.Length != 32)
+                throw new ArgumentException("Supply the independently authorized 32-byte reader binding key.", "readerBindingKey");
+            byte[] identity;
+            try
+            {
+                identity = new UTF8Encoding(false, true).GetBytes(
+                    "ADAnalyzer account-origin reader v1\0" + profile.ReaderIdentity);
+            }
+            catch (EncoderFallbackException)
+            {
+                throw new ArgumentException("The selected reader identity is not valid Unicode.");
+            }
+
+            // Preserve the exact effective identity without serializing it or using an enumerable unkeyed digest.
+            using (var hmac = new HMACSHA256(key))
+            {
+                return BitConverter.ToString(hmac.ComputeHash(identity)).Replace("-", string.Empty).ToLowerInvariant();
+            }
+        }
+
+        internal static bool Matches(string actual, string expected)
+        {
+            if (actual == null || expected == null || actual.Length != expected.Length)
+                return false;
+            int difference = 0;
+            for (int i = 0; i < actual.Length; i++)
+                difference |= actual[i] ^ expected[i];
+            return difference == 0;
+        }
+    }
+
+    internal static class ApprovedLocalFile
+    {
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint length, uint flags);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern uint GetFileType(SafeFileHandle file);
+
+        internal static FileStream Open(string path)
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+                throw new PlatformNotSupportedException("Protected origin recheck requires Windows local file admission.");
+
+            string root = Path.GetPathRoot(path);
+            if (new DriveInfo(root).DriveType != DriveType.Fixed)
+                throw new IOException("The approved file must be on a fixed local drive.");
+            string component = root;
+            FileAttributes attributes = 0;
+            foreach (string part in path.Substring(root.Length).Split(Path.DirectorySeparatorChar))
+            {
+                if (part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                    part.EndsWith(".", StringComparison.Ordinal) || part.EndsWith(" ", StringComparison.Ordinal))
+                    throw new IOException("The approved file must use its exact ordinary local name.");
+                string device = part.Split('.')[0].ToUpperInvariant();
+                if (device == "CON" || device == "PRN" || device == "AUX" || device == "NUL" ||
+                    device == "CONIN$" || device == "CONOUT$" ||
+                    (device.Length == 4 && (device.StartsWith("COM", StringComparison.Ordinal) ||
+                     device.StartsWith("LPT", StringComparison.Ordinal)) && "123456789\u00b9\u00b2\u00b3".IndexOf(device[3]) >= 0))
+                    throw new IOException("The approved source cannot name a device.");
+                component = Path.Combine(component, part);
+                attributes = File.GetAttributes(component);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("The approved file cannot traverse a symbolic link or reparse point.");
+            }
+            if ((attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0)
+                throw new IOException("The approved source must be an ordinary file.");
+
+            var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            try
+            {
+                var resolved = new StringBuilder(path.Length + 6);
+                uint length = GetFinalPathNameByHandleW(stream.SafeFileHandle, resolved, (uint)resolved.Capacity, 0);
+                if (GetFileType(stream.SafeFileHandle) != 1 || length == 0 || length >= resolved.Capacity ||
+                    !StringComparer.Ordinal.Equals(resolved.ToString(), @"\\?\" + path))
+                    throw new IOException("The opened file does not match the exact approved local source.");
+                return stream;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
         }
     }
 
@@ -497,16 +754,39 @@ namespace ADAnalyzer.Assessment
     {
         private readonly byte[] bytes;
 
-        internal PreparedAccountEvidence(string artifactId, string artifactVersion, string sha256, byte[] bytes)
+        internal PreparedAccountEvidence(string artifactId, string artifactVersion, string sha256, byte[] bytes,
+            Guid evaluationId, Guid subjectGuid)
         {
             ArtifactId = artifactId;
             ArtifactVersion = artifactVersion;
             Sha256 = sha256;
+            EvaluationId = evaluationId;
+            SubjectGuid = subjectGuid;
             this.bytes = bytes;
         }
 
         public string ArtifactId { get; private set; }
         public string ArtifactVersion { get; private set; }
+        public string Sha256 { get; private set; }
+        internal Guid EvaluationId { get; private set; }
+        internal Guid SubjectGuid { get; private set; }
+
+        public byte[] GetBytes()
+        {
+            return (byte[])bytes.Clone();
+        }
+    }
+
+    public sealed class PreparedAccountOrigin
+    {
+        private readonly byte[] bytes;
+
+        internal PreparedAccountOrigin(string sha256, byte[] bytes)
+        {
+            Sha256 = sha256;
+            this.bytes = bytes;
+        }
+
         public string Sha256 { get; private set; }
 
         public byte[] GetBytes()
