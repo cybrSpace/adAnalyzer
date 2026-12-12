@@ -16,6 +16,7 @@ param(
         'ProfileFilePackaged',
         'FreshRecheckPackaged',
         'CollectedEvidencePackaged',
+        'OriginalEvidencePackaged',
         'PreparedEvidencePackaged',
         'PreparedDisabledEvidencePackaged'
     )]
@@ -275,7 +276,7 @@ $reject = {
 }
 $originalUserPage = $null
 $originalIdentity = $null
-if ($Case -in 'PasswordExpiryDirect', 'FreshRecheckPackaged') {
+if ($Case -in 'PasswordExpiryDirect', 'FreshRecheckPackaged', 'OriginalEvidencePackaged') {
     if ($null -ne $commandScope) {
         $originalIdentity = & $commandScope {
             (Get-Command -Name Read-ADAnalyzerDirectoryIdentity -CommandType Function -ErrorAction Stop).ScriptBlock
@@ -368,6 +369,12 @@ if ($Case -ceq 'FreshRecheckPackaged') {
 if ($Case -ceq 'CollectedEvidencePackaged') {
     . (Join-Path $PSScriptRoot 'CollectedAccountEvidenceFixture.ps1')
     Invoke-CollectedAccountEvidenceFixture $script:AssessmentFixtureState
+    return
+}
+
+if ($Case -ceq 'OriginalEvidencePackaged') {
+    . (Join-Path $PSScriptRoot 'OriginalAccountEvidenceFixture.ps1')
+    Invoke-OriginalAccountEvidenceFixture $commandScope $script:AssessmentFixtureState $originalIdentity $originalUserPage $forbidden
     return
 }
 

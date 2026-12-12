@@ -131,17 +131,21 @@ namespace ADAnalyzer.Assessment
 
         internal object Owner { get; private set; }
         internal Guid? SubjectGuid { get; private set; }
+        internal Guid? OriginalSubjectGuid { get; private set; }
 
-        internal Plan(Profile profile, object owner, Guid? subjectGuid = null)
+        internal Plan(Profile profile, object owner, Guid? subjectGuid = null, Guid? originalSubjectGuid = null)
         {
             Profile = profile;
             Owner = owner;
             SubjectGuid = subjectGuid ?? profile.SubjectGuid;
+            OriginalSubjectGuid = originalSubjectGuid;
             IdentityRequest = new DirectoryRequest(profile, false, null);
             UserRequest = new DirectoryRequest(profile, true, SubjectGuid);
             EvidenceBoundary = "One selected source and reader, one OU level, one bounded user page. ";
             if (SubjectGuid.HasValue)
                 EvidenceBoundary += "The selected subject is " + SubjectGuid.Value.ToString("D") + ". ";
+            if (OriginalSubjectGuid.HasValue)
+                EvidenceBoundary += "Origin preparation is scoped to " + OriginalSubjectGuid.Value.ToString("D") + ". ";
             EvidenceBoundary += "The observed account setting does not establish resultant policy or directory-wide visibility.";
         }
     }
@@ -188,6 +192,11 @@ namespace ADAnalyzer.Assessment
                 Operation = "ReadBoundDirectoryIdentity";
                 Properties = Array.AsReadOnly(new[] { "dnsHostName", "defaultNamingContext" });
             }
+        }
+
+        internal DirectoryRequest ForDispatch()
+        {
+            return (DirectoryRequest)MemberwiseClone();
         }
 
         private static string FormatGuidClause(Guid guid)
@@ -292,6 +301,8 @@ namespace ADAnalyzer.Assessment
         internal bool PageLimitExceeded { get; private set; }
         internal UserPage Page { get; private set; }
         internal Guid CaptureId { get; private set; }
+        internal Guid? OriginalSubjectGuid { get; private set; }
+        internal QualifiedAccountObservation OriginalObservation { get; private set; }
 
         public DateTimeOffset? ObservedAt
         {
@@ -308,10 +319,12 @@ namespace ADAnalyzer.Assessment
             get { return Page != null && Page.Available && !PageLimitExceeded && Page.Terminal; }
         }
 
-        internal DirectoryEvidence(Plan plan, DirectoryIdentity identity, bool sourceMatches, UserPage page)
+        internal DirectoryEvidence(Plan plan, DirectoryIdentity identity, bool sourceMatches, UserPage page,
+            QualifiedAccountObservation originalObservation)
         {
             Profile = plan.Profile;
             SubjectGuid = plan.SubjectGuid;
+            OriginalSubjectGuid = plan.OriginalSubjectGuid;
             Identity = identity;
             SourceMatches = sourceMatches;
             PageLimitExceeded = page != null && page.Rows.Count > plan.UserRequest.PageSize;
@@ -323,12 +336,14 @@ namespace ADAnalyzer.Assessment
             // A local reference identifies this capture, independently of any provider receipt.
             if (SourceMatches && !PageLimitExceeded && Page != null && Page.Available && ObservedAt.HasValue)
                 CaptureId = Guid.NewGuid();
+            OriginalObservation = originalObservation;
         }
 
         internal bool Matches(Plan plan)
         {
             var candidate = plan.Profile;
-            return SubjectGuid == plan.SubjectGuid && Profile.ProfileId == candidate.ProfileId &&
+            return SubjectGuid == plan.SubjectGuid && OriginalSubjectGuid == plan.OriginalSubjectGuid &&
+                Profile.ProfileId == candidate.ProfileId &&
                 Profile.CheckId == candidate.CheckId && Profile.RuleId == candidate.RuleId &&
                 Profile.DirectoryAuthority == candidate.DirectoryAuthority && Profile.SourceId == candidate.SourceId &&
                 Profile.Server == candidate.Server && Profile.NamingContext == candidate.NamingContext &&
@@ -371,6 +386,8 @@ namespace ADAnalyzer.Assessment
         internal Guid EvaluationId { get; private set; }
         internal bool ReaderViewVerified { get; private set; }
         internal bool TerminalPage { get; private set; }
+        internal Guid OriginalFindingId { get; private set; }
+        internal QualifiedAccountObservation OriginalObservation { get; private set; }
 
         internal ScanResult(Plan plan, string status,
             IList<AccountResult> results, DateTimeOffset? observedAt, DirectoryEvidence evidence = null)
@@ -385,6 +402,21 @@ namespace ADAnalyzer.Assessment
                 EvaluationId = Guid.NewGuid();
                 ReaderViewVerified = evidence.ReaderViewVerified;
                 TerminalPage = evidence.TerminalPage;
+                var observation = evidence.OriginalObservation;
+                if (observation != null)
+                {
+                    foreach (var result in Results)
+                    {
+                        if (result.ObjectGuid == observation.SubjectGuid && result.Eligible == true &&
+                            result.Enabled == true && result.PasswordNeverExpires == true &&
+                            result.Outcome == "Finding")
+                        {
+                            OriginalObservation = observation;
+                            OriginalFindingId = Guid.NewGuid();
+                            break;
+                        }
+                    }
+                }
             }
         }
     }

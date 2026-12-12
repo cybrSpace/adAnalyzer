@@ -167,9 +167,10 @@ namespace ADAnalyzer.Assessment
     {
         private readonly Func<DirectoryRequest, object, DirectoryIdentity> readIdentity;
         private readonly Func<DirectoryRequest, object, UserPage> readUsers;
+        private readonly Func<DateTimeOffset> readTime;
 
         internal DirectoryCollector(Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
-            Func<DirectoryRequest, object, UserPage> readUsers)
+            Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime)
         {
             if (readIdentity == null)
                 throw new ArgumentNullException("readIdentity");
@@ -177,6 +178,7 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentNullException("readUsers");
             this.readIdentity = readIdentity;
             this.readUsers = readUsers;
+            this.readTime = readTime;
         }
 
         internal DirectoryEvidence Collect(Plan plan, object credential)
@@ -186,8 +188,27 @@ namespace ADAnalyzer.Assessment
             bool sourceMatches = identity != null && identity.Available &&
                 StringComparer.OrdinalIgnoreCase.Equals(identity.Server, profile.Server) &&
                 StringComparer.OrdinalIgnoreCase.Equals(identity.NamingContext, profile.NamingContext);
-            var page = sourceMatches ? readUsers(plan.UserRequest, credential) : null;
-            return new DirectoryEvidence(plan, identity, sourceMatches, page);
+            UserPage page = null;
+            QualifiedAccountObservation original = null;
+            if (sourceMatches)
+            {
+                bool captureOriginal = plan.OriginalSubjectGuid.HasValue;
+                // Only the opt-in path needs an identity that cannot survive a later dispatch.
+                var request = captureOriginal ? plan.UserRequest.ForDispatch() : plan.UserRequest;
+                var startedAt = captureOriginal ? readTime() : DateTimeOffset.MinValue;
+                page = readUsers(request, credential);
+                if (captureOriginal)
+                {
+                    var completedAt = readTime();
+                    if (page != null && page.Available && page.Terminal && page.ReaderViewVerified &&
+                        page.Rows.Count <= request.PageSize && page.DecisiveObservation != null)
+                    {
+                        original = page.DecisiveObservation.QualifyOriginal(request, plan.OriginalSubjectGuid.Value,
+                            page.ObservedAt, startedAt, completedAt);
+                    }
+                }
+            }
+            return new DirectoryEvidence(plan, identity, sourceMatches, page, original);
         }
     }
 
@@ -229,7 +250,7 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentNullException("readerIdentity");
             this.profile = profile;
             this.readerIdentity = readerIdentity;
-            collector = new DirectoryCollector(readIdentity, readUsers);
+            collector = new DirectoryCollector(readIdentity, readUsers, readTime);
             if (readTime == null)
                 throw new ArgumentNullException("readTime");
             this.readTime = readTime;
@@ -238,6 +259,16 @@ namespace ADAnalyzer.Assessment
         public Plan Plan()
         {
             return new Plan(profile, owner);
+        }
+
+        public Plan PlanForOriginal(Guid subjectGuid)
+        {
+            if (subjectGuid == Guid.Empty)
+                throw new ArgumentException("Select one nonempty account subject GUID.", "subjectGuid");
+            if (!profile.AccountRule.IsPasswordNeverExpires)
+                throw new InvalidOperationException("Original evidence preparation requires the Password never expires rule.");
+
+            return new Plan(profile, owner, originalSubjectGuid: subjectGuid);
         }
 
         public ScanResult Scan(Plan plan, object credential)
