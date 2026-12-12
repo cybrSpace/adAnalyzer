@@ -161,6 +161,15 @@ try {
                         throw ('The unpacked saved account evidence test did not report ' + $marker)
                     }
                 }
+
+                $previewFixture = Join-Path $PSScriptRoot 'RemediationPassivePlanFixture.ps1'
+                $previewOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $previewFixture -RepositoryRoot $package -ExplainOnly)
+                $previewExit = $LASTEXITCODE
+                $previewOutput | Write-Host
+                if ($previewExit -ne 0 -or @($previewOutput | Where-Object { $_ -ceq 'PASS inert preview explanations' }).Count -ne 1) {
+                    throw 'The unpacked inert preview explanation did not execute successfully.'
+                }
+                Write-Host 'PASS unpacked package inert preview explanations via Class'
             }
 
             $assessmentCases = [ordered]@{

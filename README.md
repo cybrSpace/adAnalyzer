@@ -622,6 +622,8 @@ $executor = [ADAnalyzerRemediationExecutor]::new()
 $preview = $executor.Preview($plan, $scan.Context.Server, '.\journal.json')
 ```
 
+Call `ExplainPreview(plan, server, journalPath)` for the reviewed target and proposed change in one result. Supply a reviewed in-memory plan that records the selected server. Each row shows the exact action and object IDs, DN, server, action, recorded enabled state when available, and proposed disabled state. The explanation uses the reviewed plan only. Current state, postcondition verification and operational approval remain separate.
+
 Use the same executor to review and undo a previously journaled account disable. `PreviewUndo(journalPath, server)` reads the existing local journal and returns skipped rows for successful disables in journal order. It has no directory calls, lock acquisition, or file writes. `Undo(journalPath, server, approvedEntryIds)` takes the EntryIds you explicitly approve from that preview. A trailing `PSCredential` supplies optional credentials. An empty list skips every candidate. Duplicate, unknown, or ambiguous IDs fail before acquiring a lock.
 
 ```powershell
