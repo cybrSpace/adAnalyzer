@@ -99,6 +99,8 @@ namespace ADAnalyzer.Assessment
                 Reason = "RecordedDecision";
                 Uncertainty = "This is the decision preserved in the saved account evidence.";
                 NextSafeObservation = "Explicitly reevaluate only with qualified retained facts and a trusted local rule.";
+                if (Outcome == "Unknown" && Coverage == "Limited")
+                    ExplainRecordedEvidenceLimit(evidence, selected.Reason);
             }
             else if (Execution == "UnsupportedImplementation")
             {
@@ -122,6 +124,43 @@ namespace ADAnalyzer.Assessment
                     ? "This decision applies at the recorded observation time within the checked scope."
                     : "This decision applies to the observed account. Broader coverage is unverified.";
                 NextSafeObservation = "If current state is needed, explicitly request a comparable account observation.";
+            }
+        }
+
+        private void ExplainRecordedEvidenceLimit(SavedAccountEvidence evidence, string recordedReason)
+        {
+            if (SavedAccountEvidence.ColdRuleVersion(evidence.RuleId) != evidence.RuleVersion)
+            {
+                Uncertainty = "A compatible local rule version is unavailable for this saved decision.";
+                NextSafeObservation = "Select a compatible trusted local rule before considering explicit reevaluation.";
+                return;
+            }
+
+            // Explain only recognized causes supported by the retained facts.
+            switch (recordedReason)
+            {
+                case "UserAccountControlMissing":
+                case "UserAccountControlInvalid":
+                    if (!evidence.Enabled.HasValue && !evidence.FlagSet.HasValue)
+                    {
+                        Uncertainty = "The saved evidence has no usable account-control fact for the selected account.";
+                        NextSafeObservation = "Obtain an independently qualified observation of the selected account setting.";
+                    }
+                    break;
+                case "ReaderViewUnverified":
+                    if (!evidence.ReaderViewVerified && evidence.Enabled.HasValue)
+                    {
+                        Uncertainty = "The saved observation lacks a verified reader view.";
+                        NextSafeObservation = "Verify the reader view before obtaining another observation of the selected account.";
+                    }
+                    break;
+                case "PageIncomplete":
+                    if (evidence.ReaderViewVerified && !evidence.TerminalCoverageVerified && evidence.Enabled.HasValue)
+                    {
+                        Uncertainty = "The saved capture did not establish complete coverage of the selected scope.";
+                        NextSafeObservation = "Obtain a complete observation of the same scope before drawing an absence conclusion.";
+                    }
+                    break;
             }
         }
 

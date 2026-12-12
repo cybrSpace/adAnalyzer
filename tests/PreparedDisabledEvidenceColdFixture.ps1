@@ -125,6 +125,17 @@ foreach ($name in $cases.Keys) {
         "Recorded and explicit Open-to-Report decisions were not independently preserved for $name."
     )
     $admitted.Add($name, $recorded.Evidence)
+    $expectedExplanation = switch ($name) {
+        'Missing' { 'The saved evidence has no usable account-control fact for the selected account.' }
+        'PartialClear' { 'The saved capture did not establish complete coverage of the selected scope.' }
+        'Unverified' { 'The saved observation lacks a verified reader view.' }
+        default { 'This is the decision preserved in the saved account evidence.' }
+    }
+    Assert-DisabledEvidence ($recordedReport.Uncertainty -ceq $expectedExplanation -and
+        $recordedReport.Reason -ceq 'RecordedDecision' -and $recordedReport.Coverage -ceq $coverage -and
+        $recordedReport.FactStatus -ceq 'Retained' -and $null -eq $recordedReport.PasswordNeverExpires) (
+        "The recorded disabled-state report did not retain the decision and explain its evidence limit for $name."
+    )
     $index++
 }
 

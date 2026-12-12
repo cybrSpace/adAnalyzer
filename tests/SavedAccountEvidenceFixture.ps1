@@ -570,6 +570,44 @@ try {
         'Generating a report leaked non-report data or changed a selected result or fixture file.'
     )
 
+    $recordedUnknown = $encoding.GetString($bytes) | ConvertFrom-Json
+    $recordedUnknown.observedAt = $observed.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+    $recordedUnknown.recordedOutcome = 'Unknown'
+    $recordedUnknown.recordedCoverage = 'Limited'
+    $foreignReason = 'fixture-recorded-reason-must-not-be-displayed'
+    foreach ($case in @(
+            @('future-fixture-rule-version', $foreignReason,
+                'A compatible local rule version is unavailable for this saved decision.',
+                'Select a compatible trusted local rule before considering explicit reevaluation.'),
+            @('1', $foreignReason, 'This is the decision preserved in the saved account evidence.',
+                'Explicitly reevaluate only with qualified retained facts and a trusted local rule.'),
+            @('1', 'PageIncomplete', 'This is the decision preserved in the saved account evidence.',
+                'Explicitly reevaluate only with qualified retained facts and a trusted local rule.')
+        )) {
+        $recordedUnknown.ruleVersion, $recordedUnknown.recordedReason, $expectedUncertainty, $expectedNext = $case
+        $recordedBytes = $encoding.GetBytes((ConvertTo-Json -InputObject $recordedUnknown -Compress))
+        $recordedDigest = Get-FixtureDigest $recordedBytes
+        foreach ($directRoute in $false, $true) {
+            $admitted = Open-EvidenceFixture -Bytes $recordedBytes -ExpectedHash $recordedDigest -RecordedOnly -Direct:$directRoute
+            [IO.File]::Delete($file)
+            $preview = [ADAnalyzer.Assessment.Reports]::ForOpened($admitted)
+            Assert-ColdEvidence ($null -eq $admitted.Evaluation -and $preview.Execution -ceq 'Recorded' -and
+                $preview.EvaluationId -ceq 'original-evaluation' -and $preview.Reason -ceq 'RecordedDecision' -and
+                $preview.Outcome -ceq 'Unknown' -and $preview.Coverage -ceq 'Limited' -and
+                $preview.Uncertainty -ceq $expectedUncertainty -and $preview.NextSafeObservation -ceq $expectedNext -and
+                (ConvertTo-Json -InputObject $preview -Compress) -cnotlike "*$foreignReason*" -and
+                (Get-FixtureDigest $admitted.Evidence.GetOriginalBytes()) -ceq $recordedDigest -and
+                -not [IO.File]::Exists($file)) (
+                'The cold explanation changed the recorded decision, disclosed unsupported text, or reopened the source.'
+            )
+        }
+    }
+    $recordedUnknown.schemaVersion = 2
+    $unsupportedSchema = $encoding.GetBytes((ConvertTo-Json -InputObject $recordedUnknown -Compress))
+    Assert-EvidenceRefusal {
+        Open-EvidenceFixture -Bytes $unsupportedSchema -ExpectedHash (Get-FixtureDigest $unsupportedSchema) -RecordedOnly
+    } '*invalid or unsupported format*'
+
     Assert-ColdEvidence ($script:ForbiddenColdAttempts.Count -eq 0 -and @(
             [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object {
                 $_.GetName().Name -ceq 'Microsoft.ActiveDirectory.Management'

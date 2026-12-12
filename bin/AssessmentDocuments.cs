@@ -463,6 +463,8 @@ namespace ADAnalyzer.Assessment
         internal string SearchBase { get { return searchBase; } }
         internal bool? Enabled { get { return enabled; } }
         internal bool? FlagSet { get { return flagSet; } }
+        internal bool ReaderViewVerified { get { return readerViewVerified; } }
+        internal bool TerminalCoverageVerified { get { return terminalCoverageVerified; } }
 
         public byte[] GetOriginalBytes()
         {
