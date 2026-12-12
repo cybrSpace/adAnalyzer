@@ -36,7 +36,8 @@ function Invoke-RawAccountAssessmentFixture {
         [hashtable]$Fixture,
         [string[]]$ForbiddenNames,
         [hashtable]$Recheck,
-        [hashtable]$Original
+        [hashtable]$Original,
+        [hashtable]$Paired
     )
 
     $state = @{
@@ -159,6 +160,26 @@ function Invoke-RawAccountAssessmentFixture {
     $named = [guid]'00112233-4455-4677-8899-aabbccddeeff'
     $set = New-RawAccountFixtureRow $subject 'Mapped flag' 66048
     $clear = New-RawAccountFixtureRow ([string]$subject) 'Mapped flag' ([uint32]512)
+    if ($null -ne $Paired) {
+        $state.Probe = @{ Identity = $identity; Rows = @($clear) }
+        $state.ExpectedCalls = @('Get-ADRootDSE', 'Get-ADUser')
+        $state.ExpectedFilter = $Paired.ExpectedFilter
+        $operations = $Paired.Operations
+        $fresh = $operations.ScanOriginRecheck(
+            $Paired.Plan, $Paired.Approval, $Paired.Key, $state.Credential, $Paired.MaximumAge
+        )
+        $calls = $state.ExpectedCalls -join '|'
+        Assert-AccountFixture (($state.Lookups -join '|') -ceq $calls -and ($state.Calls -join '|') -ceq $calls -and
+            $state.Refused.Count -eq 0 -and $state.AmbientAttempts.Count -eq 0 -and
+            $fresh.Outcome -ceq 'Incomplete' -and $fresh.Reason -ceq 'ReaderViewUnverified' -and
+            $null -ne $fresh.FreshRunId -and $null -ne $fresh.FreshCollectionId -and
+            $null -ne $fresh.FreshEvaluationId -and $null -eq $fresh.Linked.FreshObservationId -and
+            $fresh.Linked.ObservedAccount.PasswordNeverExpires -eq $false) (
+            'The actual raw mapper asserted linked absence for a clear flag without reader visibility or coverage.'
+        )
+        return
+    }
+
     if ($null -ne $Original) {
         $state.Probe = @{ Identity = $identity; Rows = @($clear) }
         $state.ExpectedCalls = @('Get-ADRootDSE', 'Get-ADUser')

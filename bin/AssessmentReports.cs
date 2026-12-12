@@ -31,6 +31,40 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentNullException("selected");
             return new AccountRecheckReport(selected);
         }
+
+        public static AccountOriginRecheckReport ForOriginRecheck(AccountOriginRecheckResult selected)
+        {
+            if (selected == null)
+                throw new ArgumentNullException("selected");
+            return new AccountOriginRecheckReport(selected);
+        }
+    }
+
+    public sealed class AccountOriginRecheckReport
+    {
+        internal AccountOriginRecheckReport(AccountOriginRecheckResult selected)
+        {
+            Original = selected.Original;
+            OriginalOriginSha256 = selected.OriginalOriginSha256;
+            Outcome = selected.Outcome;
+            Reason = selected.Reason;
+            FreshRunId = selected.FreshRunId;
+            FreshCollectionId = selected.FreshCollectionId;
+            FreshCollectionVersion = selected.FreshCollectionVersion;
+            FreshEvaluationId = selected.FreshEvaluationId;
+            if (selected.Linked != null)
+                Linked = new AccountRecheckReport(selected.Linked);
+        }
+
+        public SavedEvaluation Original { get; private set; }
+        public string OriginalOriginSha256 { get; private set; }
+        public string Outcome { get; private set; }
+        public string Reason { get; private set; }
+        public Guid? FreshRunId { get; private set; }
+        public Guid? FreshCollectionId { get; private set; }
+        public int? FreshCollectionVersion { get; private set; }
+        public Guid? FreshEvaluationId { get; private set; }
+        public AccountRecheckReport Linked { get; private set; }
     }
 
     public sealed class AccountEvidenceReport
@@ -162,6 +196,9 @@ namespace ADAnalyzer.Assessment
                     break;
                 case "RecheckApprovalExpiredDuringCollection":
                     NextSafeObservation = "Obtain current approval for the original finding before explicitly rechecking.";
+                    break;
+                case "FreshObservationOutsideDispatch":
+                    NextSafeObservation = "Verify when the provider observed this account within the requested read before explicitly rechecking.";
                     break;
                 default:
                     NextSafeObservation = "Verify the selected account, directory source, reader visibility and observation timing before explicitly rechecking.";

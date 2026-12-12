@@ -291,6 +291,24 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    internal sealed class CollectionExecution
+    {
+        internal const int Version = 1;
+
+        internal CollectionExecution(Guid runId, Guid id, DateTimeOffset? userReadStartedAt, DateTimeOffset? userReadCompletedAt)
+        {
+            RunId = runId;
+            Id = id;
+            UserReadStartedAt = userReadStartedAt;
+            UserReadCompletedAt = userReadCompletedAt;
+        }
+
+        internal Guid RunId { get; private set; }
+        internal Guid Id { get; private set; }
+        internal DateTimeOffset? UserReadStartedAt { get; private set; }
+        internal DateTimeOffset? UserReadCompletedAt { get; private set; }
+    }
+
     // Captured inputs remain immutable and carry no credential or plan owner.
     public sealed class DirectoryEvidence
     {
@@ -303,6 +321,7 @@ namespace ADAnalyzer.Assessment
         internal Guid CaptureId { get; private set; }
         internal Guid? OriginalSubjectGuid { get; private set; }
         internal QualifiedAccountObservation OriginalObservation { get; private set; }
+        internal CollectionExecution Collection { get; private set; }
 
         public DateTimeOffset? ObservedAt
         {
@@ -320,7 +339,7 @@ namespace ADAnalyzer.Assessment
         }
 
         internal DirectoryEvidence(Plan plan, DirectoryIdentity identity, bool sourceMatches, UserPage page,
-            QualifiedAccountObservation originalObservation)
+            QualifiedAccountObservation originalObservation, CollectionExecution collection)
         {
             Profile = plan.Profile;
             SubjectGuid = plan.SubjectGuid;
@@ -337,6 +356,7 @@ namespace ADAnalyzer.Assessment
             if (SourceMatches && !PageLimitExceeded && Page != null && Page.Available && ObservedAt.HasValue)
                 CaptureId = Guid.NewGuid();
             OriginalObservation = originalObservation;
+            Collection = collection;
         }
 
         internal bool Matches(Plan plan)
@@ -388,18 +408,22 @@ namespace ADAnalyzer.Assessment
         internal bool TerminalPage { get; private set; }
         internal Guid OriginalFindingId { get; private set; }
         internal QualifiedAccountObservation OriginalObservation { get; private set; }
+        internal CollectionExecution Collection { get; private set; }
 
         internal ScanResult(Plan plan, string status,
-            IList<AccountResult> results, DateTimeOffset? observedAt, DirectoryEvidence evidence = null)
+            IList<AccountResult> results, DateTimeOffset? observedAt, DirectoryEvidence evidence = null,
+            CollectionExecution collection = null)
         {
             Plan = plan;
             Status = status;
             Results = new List<AccountResult>(results).AsReadOnly();
             ObservedAt = observedAt;
+            Collection = evidence == null ? collection : evidence.Collection;
+            if (evidence != null || Collection != null)
+                EvaluationId = Guid.NewGuid();
             if (evidence != null)
             {
                 CaptureId = evidence.CaptureId;
-                EvaluationId = Guid.NewGuid();
                 ReaderViewVerified = evidence.ReaderViewVerified;
                 TerminalPage = evidence.TerminalPage;
                 var observation = evidence.OriginalObservation;

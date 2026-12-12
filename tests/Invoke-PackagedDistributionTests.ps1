@@ -255,8 +255,12 @@ try {
                 FreshRecheckPackaged = 'PASS unpacked package exact-original fresh account recheck'
                 CollectedEvidencePackaged = 'PASS unpacked package bounded account evidence collection and reuse'
                 OriginalEvidencePackaged = 'PASS unpacked package exact-dispatch original account preparation'
+                PairedOriginPackaged = 'PASS unpacked package paired original recheck refuses unsupported platform'
                 PreparedEvidencePackaged = 'PASS unpacked package prepared account evidence and borrowed cold admission'
                 PreparedDisabledEvidencePackaged = 'PASS unpacked package prepared disabled-state evidence and borrowed Open-to-Report'
+            }
+            if ($windows) {
+                $assessmentCases.PairedOriginPackaged = 'PASS unpacked package paired approved origin and targeted recheck'
             }
             foreach ($scopeCase in $assessmentCases.Keys) {
                 $childArguments = @(

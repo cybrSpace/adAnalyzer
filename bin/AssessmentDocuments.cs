@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Xml;
+using Microsoft.Win32.SafeHandles;
 
 namespace ADAnalyzer.Assessment
 {
@@ -94,6 +96,20 @@ namespace ADAnalyzer.Assessment
 
         public static PreparedAccountOrigin PrepareOrigin(ScanResult scan, PreparedAccountEvidence artifact)
         {
+            return PrepareOriginRecord(scan, artifact, null);
+        }
+
+        public static PreparedAccountOrigin PrepareOrigin(ScanResult scan, PreparedAccountEvidence artifact,
+            byte[] readerBindingKey)
+        {
+            if (scan == null)
+                throw new ArgumentNullException("scan");
+            return PrepareOriginRecord(scan, artifact, ReaderBinding.Compute(scan.Plan.Profile, readerBindingKey));
+        }
+
+        private static PreparedAccountOrigin PrepareOriginRecord(ScanResult scan, PreparedAccountEvidence artifact,
+            string readerBinding)
+        {
             if (scan == null)
                 throw new ArgumentNullException("scan");
             if (artifact == null)
@@ -127,6 +143,8 @@ namespace ADAnalyzer.Assessment
                     WriteText(writer, "sourceId", profile.SourceId);
                     WriteText(writer, "scopeId", profile.ScopeId);
                     WriteText(writer, "readerViewId", profile.ReaderViewId);
+                    if (readerBinding != null)
+                        WriteText(writer, "readerBinding", readerBinding);
                     WriteBoolean(writer, "selectedCoverageVerified", true);
                     WriteText(writer, "observationEarliest", observation.Window.Earliest.ToString("o", CultureInfo.InvariantCulture));
                     WriteText(writer, "observationLatest", observation.Window.Latest.ToString("o", CultureInfo.InvariantCulture));
@@ -146,6 +164,11 @@ namespace ADAnalyzer.Assessment
             ValidateSelection(input, sourcePath, sha256, artifactId, artifactVersion);
 
             // Borrow one independently authorized local handle. Never resolve a path or reopen it.
+            return ReadEvidence(ReadApprovedBytes(input, sha256), sha256, artifactId, artifactVersion);
+        }
+
+        private static byte[] ReadApprovedBytes(FileStream input, string sha256)
+        {
             var buffer = new byte[MaximumBytes + 1];
             int count = 0;
             while (count < buffer.Length)
@@ -163,6 +186,11 @@ namespace ADAnalyzer.Assessment
 
             var bytes = new byte[count];
             Buffer.BlockCopy(buffer, 0, bytes, 0, count);
+            return bytes;
+        }
+
+        private static SavedAccountEvidence ReadEvidence(byte[] bytes, string sha256, string artifactId, string artifactVersion)
+        {
             var fields = SavedFields.Parse(bytes);
             fields.RequireNumber("schemaVersion", "1");
             if (!StringComparer.Ordinal.Equals(fields.ReadText("artifactId"), artifactId) ||
@@ -172,6 +200,70 @@ namespace ADAnalyzer.Assessment
             var evidence = new SavedAccountEvidence(bytes, sha256.ToLowerInvariant(), artifactId, artifactVersion, fields);
             fields.RequireConsumed();
             return evidence;
+        }
+
+        internal static OriginAdmission AdmitOrigin(AccountOriginSelection approval, Profile profile, string readerBinding)
+        {
+            // Hold the original handle until both approved byte selections have been captured.
+            using (var artifactHandle = ApprovedLocalFile.Open(approval.ArtifactPath))
+            {
+                var selected = approval.Finding;
+                var original = Read(artifactHandle, approval.ArtifactPath, selected.Sha256,
+                    selected.ArtifactId, selected.ArtifactVersion);
+                if (!original.HasOriginalFindingFacts(profile, selected))
+                    return new OriginAdmission(original, "OriginalFindingEvidenceUnverified");
+
+                byte[] originBytes;
+                try
+                {
+                    using (var originHandle = ApprovedLocalFile.Open(approval.OriginPath))
+                        originBytes = ReadApprovedBytes(originHandle, approval.OriginSha256);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return new OriginAdmission(original, "OriginalOriginUnavailable");
+                }
+                catch (IOException)
+                {
+                    return new OriginAdmission(original, "OriginalOriginUnavailable");
+                }
+
+                // Compare selectors before interpreting evidence from the independently approved origin.
+                var fields = SavedFields.Parse(originBytes);
+                fields.RequireNumber("originSchemaVersion", "1");
+                string artifactId = fields.ReadText("artifactId");
+                string artifactVersion = fields.ReadText("artifactVersion");
+                string artifactDigest = fields.ReadText("artifactSha256");
+                string rule = fields.ReadText("ruleId");
+                string ruleVersion = fields.ReadText("ruleVersion");
+                string evaluation = fields.ReadText("evaluationId");
+                string finding = fields.ReadText("findingId");
+                string observation = fields.ReadText("observationId");
+                Guid subject = fields.ReadGuid("subjectGuid");
+                string authority = fields.ReadText("directoryAuthority");
+                string source = fields.ReadText("sourceId");
+                string scope = fields.ReadText("scopeId");
+                string readerView = fields.ReadText("readerViewId");
+                string actualReaderBinding = fields.ReadOptionalText("readerBinding", allowNull: false);
+                bool coverage = fields.ReadBoolean("selectedCoverageVerified", false) == true;
+                var earliest = fields.ReadTime("observationEarliest");
+                var latest = fields.ReadTime("observationLatest");
+                fields.RequireConsumed();
+
+                if (artifactId != selected.ArtifactId || artifactVersion != selected.ArtifactVersion ||
+                    !StringComparer.OrdinalIgnoreCase.Equals(artifactDigest, selected.Sha256) || rule != original.RuleId ||
+                    ruleVersion != selected.RuleVersion || evaluation != selected.EvaluationId ||
+                    finding != selected.FindingId || observation != selected.ObservationId || subject != selected.SubjectGuid ||
+                    authority != original.DirectoryAuthority || source != original.SourceId || scope != original.ScopeId ||
+                    !earliest.EqualsExact(selected.OriginalWindow.Earliest) || !latest.EqualsExact(selected.OriginalWindow.Latest))
+                    throw new InvalidDataException("The approved origin does not bind the selected original finding and observation.");
+                if (readerView != original.ReaderViewId || !ReaderBinding.Matches(actualReaderBinding, readerBinding))
+                    return new OriginAdmission(original, "OriginalReaderBindingUnverified");
+                if (!coverage)
+                    return new OriginAdmission(original, "OriginalSelectedCoverageUnverified");
+
+                return new OriginAdmission(original, null, approval);
+            }
         }
 
         public static OpenedAccountEvidence Open(FileStream input, string sourcePath, string sha256,
@@ -236,7 +328,7 @@ namespace ADAnalyzer.Assessment
                 return BitConverter.ToString(hash.ComputeHash(bytes, 0, count)).Replace("-", string.Empty).ToLowerInvariant();
         }
 
-        private static bool IsExactLocalPathShape(string value)
+        internal static bool IsExactLocalPathShape(string value)
         {
             if (string.IsNullOrWhiteSpace(value) || value != value.Trim())
                 return false;
@@ -466,15 +558,21 @@ namespace ADAnalyzer.Assessment
 
         internal bool IsSelectedFinding(Profile profile, AccountRecheckSelection selection)
         {
+            return Recorded.Coverage == "Complete" && recordedFindingId == selection.FindingId &&
+                collectionObservationId == selection.ObservationId &&
+                StringComparer.OrdinalIgnoreCase.Equals(originalReaderIdentity, profile.ReaderIdentity) &&
+                HasOriginalFindingFacts(profile, selection);
+        }
+
+        internal bool HasOriginalFindingFacts(Profile profile, AccountRecheckSelection selection)
+        {
             if (ArtifactId != selection.ArtifactId || ArtifactVersion != selection.ArtifactVersion ||
                 !StringComparer.OrdinalIgnoreCase.Equals(Sha256, selection.Sha256) ||
-                Recorded.EvaluationId != selection.EvaluationId || recordedFindingId != selection.FindingId ||
-                collectionObservationId != selection.ObservationId || Recorded.Outcome != "Finding" ||
-                Recorded.Reason != AccountRule.PasswordNeverExpires.SetReason || Recorded.Coverage != "Complete" ||
+                Recorded.EvaluationId != selection.EvaluationId || Recorded.Outcome != "Finding" ||
+                Recorded.Reason != AccountRule.PasswordNeverExpires.SetReason ||
                 RuleId != PasswordExpiryRule || RuleVersion != PasswordExpiryRuleVersion ||
                 selection.RuleVersion != RuleVersion || !selection.OriginalWindow.Contains(ObservedAt) ||
                 !MatchesApproval(profile, selection.SubjectGuid, selection.ObservedAt) ||
-                !StringComparer.OrdinalIgnoreCase.Equals(originalReaderIdentity, profile.ReaderIdentity) ||
                 eligible != true || enabled != true || flagSet != true || !readerViewVerified || !terminalCoverageVerified)
                 return false;
 
@@ -495,6 +593,96 @@ namespace ADAnalyzer.Assessment
         private SavedEvaluation NewEvaluation(string outcome, string reason, string coverage)
         {
             return new SavedEvaluation(this, Guid.NewGuid().ToString("D"), "Reevaluated", outcome, reason, coverage);
+        }
+    }
+
+    internal static class ReaderBinding
+    {
+        internal static string Compute(Profile profile, byte[] key)
+        {
+            if (key == null || key.Length != 32)
+                throw new ArgumentException("Supply the independently authorized 32-byte reader binding key.", "readerBindingKey");
+            byte[] identity;
+            try
+            {
+                identity = new UTF8Encoding(false, true).GetBytes(
+                    "ADAnalyzer account-origin reader v1\0" + profile.ReaderIdentity);
+            }
+            catch (EncoderFallbackException)
+            {
+                throw new ArgumentException("The selected reader identity is not valid Unicode.");
+            }
+
+            // Preserve the exact effective identity without serializing it or using an enumerable unkeyed digest.
+            using (var hmac = new HMACSHA256(key))
+            {
+                return BitConverter.ToString(hmac.ComputeHash(identity)).Replace("-", string.Empty).ToLowerInvariant();
+            }
+        }
+
+        internal static bool Matches(string actual, string expected)
+        {
+            if (actual == null || expected == null || actual.Length != expected.Length)
+                return false;
+            int difference = 0;
+            for (int i = 0; i < actual.Length; i++)
+                difference |= actual[i] ^ expected[i];
+            return difference == 0;
+        }
+    }
+
+    internal static class ApprovedLocalFile
+    {
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint length, uint flags);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern uint GetFileType(SafeFileHandle file);
+
+        internal static FileStream Open(string path)
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+                throw new PlatformNotSupportedException("Protected origin recheck requires Windows local file admission.");
+
+            string root = Path.GetPathRoot(path);
+            if (new DriveInfo(root).DriveType != DriveType.Fixed)
+                throw new IOException("The approved file must be on a fixed local drive.");
+            string component = root;
+            FileAttributes attributes = 0;
+            foreach (string part in path.Substring(root.Length).Split(Path.DirectorySeparatorChar))
+            {
+                if (part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                    part.EndsWith(".", StringComparison.Ordinal) || part.EndsWith(" ", StringComparison.Ordinal))
+                    throw new IOException("The approved file must use its exact ordinary local name.");
+                string device = part.Split('.')[0].ToUpperInvariant();
+                if (device == "CON" || device == "PRN" || device == "AUX" || device == "NUL" ||
+                    device == "CONIN$" || device == "CONOUT$" ||
+                    (device.Length == 4 && (device.StartsWith("COM", StringComparison.Ordinal) ||
+                     device.StartsWith("LPT", StringComparison.Ordinal)) && "123456789\u00b9\u00b2\u00b3".IndexOf(device[3]) >= 0))
+                    throw new IOException("The approved source cannot name a device.");
+                component = Path.Combine(component, part);
+                attributes = File.GetAttributes(component);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("The approved file cannot traverse a symbolic link or reparse point.");
+            }
+            if ((attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0)
+                throw new IOException("The approved source must be an ordinary file.");
+
+            var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            try
+            {
+                var resolved = new StringBuilder(path.Length + 6);
+                uint length = GetFinalPathNameByHandleW(stream.SafeFileHandle, resolved, (uint)resolved.Capacity, 0);
+                if (GetFileType(stream.SafeFileHandle) != 1 || length == 0 || length >= resolved.Capacity ||
+                    !StringComparer.Ordinal.Equals(resolved.ToString(), @"\\?\" + path))
+                    throw new IOException("The opened file does not match the exact approved local source.");
+                return stream;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
         }
     }
 
