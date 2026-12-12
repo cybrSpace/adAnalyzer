@@ -377,13 +377,16 @@ namespace ADAnalyzer.Assessment
             if (ArtifactId == candidate.ArtifactId && ArtifactVersion == candidate.ArtifactVersion &&
                 Sha256 != candidate.Sha256)
                 return new AccountEvidenceComparison(this, candidate, "Incomparable", "ArtifactVersionConflict");
-            if (RuleId != PasswordExpiryRule || candidate.RuleId != PasswordExpiryRule ||
-                RuleVersion != PasswordExpiryRuleVersion || candidate.RuleVersion != PasswordExpiryRuleVersion ||
-                approvedRuleVersion != PasswordExpiryRuleVersion)
+            bool disabledState = RuleId == DisabledStateRule;
+            string comparableRuleVersion = disabledState ? DisabledStateRuleVersion : PasswordExpiryRuleVersion;
+            if ((!disabledState && RuleId != PasswordExpiryRule) || candidate.RuleId != RuleId ||
+                RuleVersion != comparableRuleVersion || candidate.RuleVersion != comparableRuleVersion ||
+                approvedRuleVersion != comparableRuleVersion)
                 return new AccountEvidenceComparison(this, candidate, "Incomparable", "AccountRuleNotComparable");
             if (approvedProfile == null)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "IndependentComparisonContextUnavailable");
-            if (!MatchesApproval(approvedProfile, approvedSubject, approvedReferenceObservation) ||
+            if ((disabledState && approvedProfile.SubjectGuid != approvedSubject) ||
+                !MatchesApproval(approvedProfile, approvedSubject, approvedReferenceObservation) ||
                 !candidate.MatchesApproval(approvedProfile, approvedSubject, approvedCandidateObservation))
                 return new AccountEvidenceComparison(this, candidate, "Incomparable", "ComparisonProvenanceMismatch");
             if (candidate.ObservedAt <= ObservedAt)
@@ -396,12 +399,18 @@ namespace ADAnalyzer.Assessment
                 return new AccountEvidenceComparison(this, candidate, "Limited", "PageIncomplete");
             if (eligible != true || candidate.eligible != true)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "SubjectEligibilityUnverified");
-            if (!enabled.HasValue || !candidate.enabled.HasValue || !flagSet.HasValue || !candidate.flagSet.HasValue)
+            // Named disabled-state evidence records Enabled and carries no password-expiry fact.
+            bool comparableFlags = disabledState
+                ? !flagSet.HasValue && !candidate.flagSet.HasValue
+                : flagSet.HasValue && candidate.flagSet.HasValue;
+            if (!enabled.HasValue || !candidate.enabled.HasValue || !comparableFlags)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "DecisiveAccountFactUnavailable");
 
             bool enabledChanged = enabled.Value != candidate.enabled.Value;
-            bool flagChanged = flagSet.Value != candidate.flagSet.Value;
-            bool changed = enabledChanged || flagChanged;
+            bool? flagChanged = null;
+            if (!disabledState)
+                flagChanged = flagSet.Value != candidate.flagSet.Value;
+            bool changed = enabledChanged || flagChanged == true;
             return new AccountEvidenceComparison(this, candidate, changed ? "Changed" : "Unchanged",
                 changed ? "DecisiveAccountFactsChanged" : "DecisiveAccountFactsUnchanged", enabledChanged, flagChanged);
         }

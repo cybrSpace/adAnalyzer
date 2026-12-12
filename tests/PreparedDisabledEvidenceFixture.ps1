@@ -32,8 +32,9 @@ function Invoke-PreparedDisabledEvidenceFixture([string]$RepositoryRoot, [hashta
             $row = [ADAnalyzer.Assessment.UserRecord]::new(
                 $subject, $Fixture.UserDn, $Fixture.ObjectClasses, 'person', $expected.Control
             )
+            $caseObservation = if ($name -ceq 'Enabled') { $observed.AddMinutes(1) } else { $observed }
             $Fixture.SelectedPage = [ADAnalyzer.Assessment.UserPage]::new(
-                [ADAnalyzer.Assessment.UserRecord[]]@($row), $true, $expected.Terminal, $expected.Reader, $observed
+                [ADAnalyzer.Assessment.UserRecord[]]@($row), $true, $expected.Terminal, $expected.Reader, $caseObservation
             )
             $scan = $operations.Scan($plan, $Fixture.Credential)
             $result = $scan.Results[0]
