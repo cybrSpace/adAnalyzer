@@ -257,6 +257,7 @@ try {
                 NamedDisabledUserDirect = 'PASS unpacked package named disabled-user direct C# evaluator 9'
                 NamedNondelegablePackaged = 'PASS unpacked package named nondelegable Plan and Scan 11'
                 NamedNondelegableDirect = 'PASS unpacked package named nondelegable direct C# evaluator 10'
+                NextLogonPasswordChange = 'PASS unpacked package named next-logon change Scan and direct evaluator 18'
                 RawDirectoryPackaged = 'PASS unpacked package raw directory replies through Scan 12'
                 ProfileFilePackaged = 'PASS unpacked package scoped profile file planning'
                 FreshRecheckPackaged = 'PASS unpacked package exact-original fresh account recheck'
@@ -297,6 +298,11 @@ try {
                     if ($diagnostics.Count -ne 1) {
                         throw ('The unpacked account provider diagnostic test via ' + $case + ' did not execute.')
                     }
+                }
+                if ($scopeCase -ceq 'RawDirectoryPackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS unpacked package next-logon and legacy raw directory controls 5'
+                        }).Count -ne 1) {
+                    throw ('The unpacked next-logon and legacy raw directory controls via ' + $case + ' did not execute.')
                 }
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
             }

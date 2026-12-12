@@ -98,7 +98,8 @@ namespace ADAnalyzer.Assessment
             }
             if (guid == Guid.Empty)
             {
-                string ruleDescription = rule.IsDisabledState ? "The named disabled-state rule" : "The nondelegable-required rule";
+                string ruleDescription = rule.IsDisabledState ? "The named disabled-state rule" :
+                    rule.ReadsPasswordLastSet ? "The next-logon password-change rule" : "The nondelegable-required rule";
                 throw new ArgumentException(ruleDescription + " requires a nonempty SubjectGuid.", "SubjectGuid");
             }
             return guid;
@@ -182,9 +183,15 @@ namespace ADAnalyzer.Assessment
                 const string userClauses = "(objectClass=user)(objectCategory=person)";
                 var guidClause = subjectGuid.HasValue ? FormatGuidClause(subjectGuid.Value) : string.Empty;
                 PopulationFilter = "(&" + userClauses + guidClause + ")";
-                Properties = Array.AsReadOnly(new[] {
+                var properties = new[] {
                     "objectGUID", "userAccountControl", "objectClass", "objectCategory", "distinguishedName"
-                });
+                };
+                if (profile.AccountRule.ReadsPasswordLastSet)
+                {
+                    Array.Resize(ref properties, properties.Length + 1);
+                    properties[properties.Length - 1] = "pwdLastSet";
+                }
+                Properties = Array.AsReadOnly(properties);
                 PageSize = 4;
             }
             else
@@ -223,16 +230,32 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    internal enum PasswordLastSetState
+    {
+        Missing,
+        Invalid,
+        Zero,
+        Dated
+    }
+
     public sealed class UserRecord
     {
+        private static readonly long LatestFileTime = DateTimeOffset.MaxValue.ToFileTime();
+
         public Guid? ObjectGuid { get; private set; }
         public string DistinguishedName { get; private set; }
         public ReadOnlyCollection<string> ObjectClasses { get; private set; }
         public string ObjectCategory { get; private set; }
         public uint? UserAccountControl { get; private set; }
         internal bool HasAccountControl { get; private set; }
+        internal PasswordLastSetState PasswordLastSet { get; private set; }
 
         public UserRecord(object guid, string dn, string[] classes, string category, object uac)
+            : this(guid, dn, classes, category, uac, null)
+        {
+        }
+
+        public UserRecord(object guid, string dn, string[] classes, string category, object uac, object passwordLastSet)
         {
             Guid identity;
             if (guid is Guid)
@@ -252,6 +275,27 @@ namespace ADAnalyzer.Assessment
                 UserAccountControl = (uint)(int)uac;
             else if (uac is long && (long)uac >= 0 && (long)uac <= uint.MaxValue)
                 UserAccountControl = (uint)(long)uac;
+
+            PasswordLastSet = ClassifyPasswordLastSet(passwordLastSet);
+        }
+
+        private static PasswordLastSetState ClassifyPasswordLastSet(object value)
+        {
+            if (value == null)
+                return PasswordLastSetState.Missing;
+
+            long ticks;
+            if (value is ulong && (ulong)value <= (ulong)long.MaxValue)
+                ticks = (long)(ulong)value;
+            else if (value is long || value is int || value is uint ||
+                value is short || value is ushort || value is byte || value is sbyte)
+                ticks = Convert.ToInt64(value);
+            else
+                return PasswordLastSetState.Invalid;
+
+            if (ticks == 0)
+                return PasswordLastSetState.Zero;
+            return ticks > 0 && ticks <= LatestFileTime ? PasswordLastSetState.Dated : PasswordLastSetState.Invalid;
         }
     }
 

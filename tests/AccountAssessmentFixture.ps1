@@ -12,6 +12,7 @@ param(
         'NamedDisabledUserDirect',
         'NamedNondelegablePackaged',
         'NamedNondelegableDirect',
+        'NextLogonPasswordChange',
         'RawDirectoryPackaged',
         'ProfileFilePackaged',
         'FreshRecheckPackaged',
@@ -394,6 +395,12 @@ if ($Case -ceq 'PreparedEvidencePackaged') {
 if ($Case -ceq 'PreparedDisabledEvidencePackaged') {
     . (Join-Path $PSScriptRoot 'PreparedDisabledEvidenceFixture.ps1')
     Invoke-PreparedDisabledEvidenceFixture $RepositoryRoot $script:AssessmentFixtureState
+    return
+}
+
+if ($Case -ceq 'NextLogonPasswordChange') {
+    . (Join-Path $PSScriptRoot 'NextLogonPasswordChangeFixture.ps1')
+    Invoke-NextLogonPasswordChangeFixture $script:AssessmentFixtureState
     return
 }
 

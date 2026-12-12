@@ -16,9 +16,14 @@ namespace ADAnalyzer.Assessment
             new AccountRule("ACCOUNT.DISABLED_STATE", AccountDisabled,
                 "AccountDisabledSet", "AccountDisabledClear", requiresSubjectGuid: true, includeDisabledAccounts: true);
 
+        private static readonly AccountRule NextLogonPasswordChange =
+            new AccountRule("ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING", 0x00010000U,
+                "PasswordChangePendingAtNextLogon", "PasswordLastSetDated", requiresSubjectGuid: true);
+
         private static readonly AccountRule[] Supported = {
             PasswordNeverExpires,
             DisabledState,
+            NextLogonPasswordChange,
             new AccountRule("ACCOUNT.NONDELEGABLE_REQUIRED", 0x00100000U,
                 "NondelegableFlagSet", "NondelegableFlagClear", requiresSubjectGuid: true,
                 includeDisabledAccounts: true, findingWhenSet: false),
@@ -61,6 +66,11 @@ namespace ADAnalyzer.Assessment
         internal bool IsDisabledState
         {
             get { return ReferenceEquals(this, DisabledState); }
+        }
+
+        internal bool ReadsPasswordLastSet
+        {
+            get { return ReferenceEquals(this, NextLogonPasswordChange); }
         }
 
         internal static AccountRule Select(string ruleId)
@@ -129,8 +139,32 @@ namespace ADAnalyzer.Assessment
 
             uint control = row.UserAccountControl.Value;
             bool enabled = (control & AccountRule.AccountDisabled) == 0;
-            bool flagSet = profile.AccountRule.IsSet(control);
+            var rule = profile.AccountRule;
+            bool flagSet = rule.IsSet(control);
+            if (rule.ReadsPasswordLastSet)
+                return EvaluateNextLogonPasswordChange(rule, row, enabled, flagSet, readerViewVerified, terminalPage);
             return EvaluateSetting(profile, guid.Value, enabled, flagSet, readerViewVerified, terminalPage);
+        }
+
+        private static AccountResult EvaluateNextLogonPasswordChange(AccountRule rule, UserRecord row, bool enabled,
+            bool neverExpires, bool readerViewVerified, bool terminalPage)
+        {
+            var guid = row.ObjectGuid;
+            if (row.PasswordLastSet == PasswordLastSetState.Missing)
+                return new AccountResult("Unknown", "PasswordLastSetMissing", guid, enabled, eligible: true);
+            if (row.PasswordLastSet == PasswordLastSetState.Invalid)
+                return new AccountResult("Unknown", "PasswordLastSetInvalid", guid, enabled, eligible: true);
+            if (!readerViewVerified)
+                return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, eligible: true);
+            if (!terminalPage)
+                return new AccountResult("Unknown", "PageIncomplete", guid, enabled, eligible: true);
+            if (!enabled)
+                return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, eligible: true);
+            if (row.PasswordLastSet == PasswordLastSetState.Dated)
+                return new AccountResult("ScopedNonfinding", rule.ClearReason, guid, enabled, eligible: true);
+            if (neverExpires)
+                return new AccountResult("ScopedNonfinding", "PasswordNeverExpiresOverridesNextLogonChange", guid, enabled, eligible: true);
+            return new AccountResult("Finding", rule.SetReason, guid, enabled, eligible: true);
         }
 
         internal AccountResult EvaluateSetting(Profile profile, Guid guid, bool enabled, bool flagSet,

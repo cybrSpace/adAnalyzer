@@ -30,6 +30,25 @@ function New-RawAccountFixtureResult {
     }
 }
 
+function New-ObservedRawAccountFixtureRow($Fields, [Collections.Generic.List[string]]$ObservedFields) {
+    $row = [pscustomobject]@{
+        Fields = $Fields
+        ObservedFields = $ObservedFields
+    }
+    foreach ($name in $Fields.Keys) {
+        $getter = {
+            $this.ObservedFields.Add($name)
+            $value = $this.Fields[$name]
+            if ($value -is [array]) {
+                return ,$value
+            }
+            return $value
+        }.GetNewClosure()
+        $row | Add-Member -MemberType ScriptProperty -Name $name -Value $getter
+    }
+    $row
+}
+
 function Invoke-RawAccountAssessmentFixture {
     param(
         $CommandScope,
@@ -46,6 +65,7 @@ function Invoke-RawAccountAssessmentFixture {
         Calls = [Collections.Generic.List[string]]::new()
         Refused = [Collections.Generic.List[string]]::new()
         AmbientAttempts = $Fixture.AmbientAttempts
+        ExpectedProperties = 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName'
     }
     $install = {
         param($State, [string[]]$ForbiddenNames)
@@ -95,7 +115,7 @@ function Invoke-RawAccountAssessmentFixture {
                 $valid = $valid -and $Arguments.Count -eq 9 -and
                     $Arguments.SearchBase -ceq 'OU=Fixture Users,DC=fixture,DC=invalid' -and
                     $Arguments.SearchScope -ceq 'OneLevel' -and $Arguments.LDAPFilter -ceq $state.ExpectedFilter -and
-                    ($Arguments.Properties -join '|') -ceq 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName' -and
+                    ($Arguments.Properties -join '|') -ceq $state.ExpectedProperties -and
                     $Arguments.ResultPageSize -eq 4 -and $Arguments.ResultSetSize -eq 4
             }
 
@@ -360,4 +380,55 @@ function Invoke-RawAccountAssessmentFixture {
         'The raw fixture failed to identify an incorrect binding caught by the adapter.'
     )
     Write-Host ('PASS unpacked package raw directory replies through Scan ' + $cases.Count)
+
+    $cases = [ordered]@{
+        Legacy = @{ Value = [long]0; Reason = 'ReaderViewUnverified' }
+        NextLogonZero = @{ Value = [long]0; Reason = 'ReaderViewUnverified' }
+        NextLogonDated = @{ Value = [long]133485408000000000; Reason = 'ReaderViewUnverified' }
+        NextLogonArray = @{ Value = [long[]]@(0); Reason = 'PasswordLastSetInvalid' }
+        NextLogonMissing = @{ Missing = $true; Reason = 'PasswordLastSetMissing' }
+    }
+    foreach ($caseName in $cases.Keys) {
+        $expected = $cases[$caseName]
+        $state.Lookups.Clear()
+        $state.Calls.Clear()
+        $state.Refused.Clear()
+        $profile = New-AccountFixtureProfile
+        $state.ExpectedFilter = '(&(objectClass=user)(objectCategory=person))'
+        $state.ExpectedProperties = 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName'
+        $expectedReadOrder = 'ObjectGUID|DistinguishedName|ObjectClass|ObjectCategory|UserAccountControl'
+        if ($caseName -cne 'Legacy') {
+            $profile.Remove('AllowPasswordNeverExpires')
+            $profile.RuleId = 'ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
+            $profile.SubjectGuid = $named
+            $state.ExpectedFilter = '(&(objectClass=user)(objectCategory=person)(objectGUID=\33\22\11\00\55\44\77\46\88\99\AA\BB\CC\DD\EE\FF))'
+            $state.ExpectedProperties += '|pwdLastSet'
+            if (-not $expected.Missing) {
+                $expectedReadOrder += '|pwdLastSet'
+            }
+        }
+        $fields = New-RawAccountFixtureRow $named 'Observed field order' 512
+        if (-not $expected.Missing) {
+            $fields.pwdLastSet = $expected.Value
+        }
+        $fieldReads = [Collections.Generic.List[string]]::new()
+        $row = New-ObservedRawAccountFixtureRow $fields $fieldReads
+        $state.Probe = @{ Identity = $identity; Rows = @($row) }
+        $state.ExpectedCalls = @('Get-ADRootDSE', 'Get-ADUser')
+        $analyzer = New-ADAnalyzer -DirectoryProfile $profile
+        $plan = $analyzer.Assessment.Plan()
+        Assert-AccountFixture ($state.Lookups.Count -eq 0 -and $state.Calls.Count -eq 0 -and $fieldReads.Count -eq 0) (
+            "Raw next-logon control $caseName read before Scan."
+        )
+        $scan = $analyzer.Assessment.Scan($plan, $state.Credential)
+        $result = $scan.Results[0]
+        Assert-AccountFixture (($state.Lookups -join '|') -ceq 'Get-ADRootDSE|Get-ADUser' -and
+            ($state.Calls -join '|') -ceq 'Get-ADRootDSE|Get-ADUser' -and $state.Refused.Count -eq 0 -and
+            $state.AmbientAttempts.Count -eq 0 -and ($fieldReads -join '|') -ceq $expectedReadOrder -and
+            $scan.Status -ceq 'Limited' -and $scan.Results.Count -eq 1 -and $result.ObjectGuid -eq $named -and
+            $result.Outcome -ceq 'Unknown' -and $result.Reason -ceq $expected.Reason) (
+            "Raw next-logon control $caseName altered field observation order, widened acquisition, or qualified insufficient evidence."
+        )
+    }
+    Write-Host ('PASS unpacked package next-logon and legacy raw directory controls ' + $cases.Count)
 }

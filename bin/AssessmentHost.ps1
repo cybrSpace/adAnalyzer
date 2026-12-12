@@ -214,15 +214,22 @@ function Read-ADAnalyzerUserPage {
         ErrorAction = 'Stop'
     }
     try {
+        $readPasswordLastSet = $arguments.Properties -ccontains 'pwdLastSet'
         $rows = @(
             foreach ($entry in @(& $command @arguments)) {
-                [ADAnalyzer.Assessment.UserRecord]::new(
-                    $entry.ObjectGUID,
-                    $entry.DistinguishedName,
-                    [string[]]@($entry.ObjectClass),
-                    $entry.ObjectCategory,
-                    $entry.UserAccountControl
-                )
+                $guid = $entry.ObjectGUID
+                $dn = $entry.DistinguishedName
+                $classes = [string[]]@($entry.ObjectClass)
+                $category = $entry.ObjectCategory
+                $control = $entry.UserAccountControl
+                $passwordLastSet = $null
+                if ($readPasswordLastSet) {
+                    $attribute = $entry.PSObject.Properties['pwdLastSet']
+                    if ($null -ne $attribute) {
+                        $passwordLastSet = $attribute.Value
+                    }
+                }
+                [ADAnalyzer.Assessment.UserRecord]::new($guid, $dn, $classes, $category, $control, $passwordLastSet)
             }
         )
         # The cmdlet exposes neither verified reader visibility nor terminal-page evidence.
