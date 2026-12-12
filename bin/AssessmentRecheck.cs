@@ -166,6 +166,11 @@ namespace ADAnalyzer.Assessment
         public Guid? FreshCollectionId { get; private set; }
         public int? FreshCollectionVersion { get; private set; }
         public Guid? FreshEvaluationId { get; private set; }
+
+        public FreshAccountObservation GetStandaloneObservation()
+        {
+            return Linked == null ? null : Linked.StandaloneObservation;
+        }
     }
 
     public sealed class DecisiveAccountObservation
@@ -242,7 +247,7 @@ namespace ADAnalyzer.Assessment
     public sealed class AccountRecheckResult
     {
         private AccountRecheckResult(AccountRecheckPlan plan, ScanResult scan, string outcome,
-            string reason, DecisiveAccountObservation observation = null)
+            string reason, DecisiveAccountObservation observation = null, FreshAccountObservation standalone = null)
         {
             Selection = plan.Selection;
             ObservedAccount = scan.Results[0];
@@ -253,6 +258,7 @@ namespace ADAnalyzer.Assessment
             FreshWindow = observation == null ? null : observation.Window;
             Collection = scan.Collection;
             EvaluationId = scan.EvaluationId;
+            StandaloneObservation = standalone;
 
             // Retain only the reportable scope of the bound scan, never its reader or request.
             if (ReferenceEquals(plan.CollectionPlan.Owner, scan.Plan.Owner) &&
@@ -285,10 +291,11 @@ namespace ADAnalyzer.Assessment
         internal string SearchScope { get; private set; }
         internal CollectionExecution Collection { get; private set; }
         internal Guid EvaluationId { get; private set; }
+        internal FreshAccountObservation StandaloneObservation { get; private set; }
 
         internal static AccountRecheckResult FromObservation(AccountRecheckPlan approved, DirectoryRequest actualRequest,
             UserPage page, ScanResult scan, DateTimeOffset startedAt, DateTimeOffset completedAt,
-            TimeSpan maximumEvidenceAge)
+            TimeSpan maximumEvidenceAge, bool includeStandaloneObservation)
         {
             var account = scan.Results[0];
             var collection = scan.Collection;
@@ -300,14 +307,19 @@ namespace ADAnalyzer.Assessment
                 (collection.UserReadStartedAt.Value < startedAt ||
                  collection.UserReadCompletedAt.Value < collection.UserReadStartedAt.Value ||
                  completedAt < collection.UserReadCompletedAt.Value);
+            if (collection != null && collection.ReadRefusal != null)
+                return new AccountRecheckResult(approved, scan, "Incomplete", collection.ReadRefusal);
             if (completedAt < startedAt || userClockMovedBackward)
                 return new AccountRecheckResult(approved, scan, "Incomplete", "RecheckClockMovedBackward", observation);
             if (completedAt > approved.Selection.ValidThrough)
                 return new AccountRecheckResult(approved, scan, "Incomplete", "RecheckApprovalExpiredDuringCollection", observation);
+            var standalone = includeStandaloneObservation
+                ? QualifyStandalone(approved, actualRequest, page, scan, completedAt, maximumEvidenceAge)
+                : null;
             if (scan.Status != "Complete" && account.Outcome != "Unknown")
                 return new AccountRecheckResult(approved, scan, "Incomplete", "FreshCoverageUnverified");
             if (scan.Status != "Complete" || account.Enabled != true || !account.PasswordNeverExpires.HasValue)
-                return new AccountRecheckResult(approved, scan, "Incomplete", account.Reason);
+                return new AccountRecheckResult(approved, scan, "Incomplete", account.Reason, standalone: standalone);
 
             if (collection == null)
                 observation = FindBoundObservation(approved, actualRequest, page, false);
@@ -324,7 +336,28 @@ namespace ADAnalyzer.Assessment
 
             return new AccountRecheckResult(approved, scan,
                 account.PasswordNeverExpires.Value ? "Persists" : "VerifiedAbsentWithinCheckedScope",
-                account.Reason, observation);
+                account.Reason, observation, standalone);
+        }
+
+        private static FreshAccountObservation QualifyStandalone(AccountRecheckPlan approved, DirectoryRequest request,
+            UserPage page, ScanResult scan, DateTimeOffset completedAt, TimeSpan maximumEvidenceAge)
+        {
+            var account = scan.Results[0];
+            var collection = scan.Collection;
+            if (collection == null || scan.Status != "Complete" || account.Eligible != true ||
+                account.ObjectGuid != approved.Selection.SubjectGuid || !account.Enabled.HasValue ||
+                !account.PasswordNeverExpires.HasValue)
+                return null;
+
+            var observation = FindBoundObservation(approved, request, page, true);
+            if (observation == null || !collection.UserReadStartedAt.HasValue || !collection.UserReadCompletedAt.HasValue ||
+                observation.Window.Earliest < collection.UserReadStartedAt.Value ||
+                observation.Window.Latest > collection.UserReadCompletedAt.Value ||
+                completedAt - observation.Window.Earliest > maximumEvidenceAge ||
+                !observation.Window.Contains(page.ObservedAt))
+                return null;
+
+            return new FreshAccountObservation(request, observation, scan);
         }
 
         private static DecisiveAccountObservation FindBoundObservation(AccountRecheckPlan approved,
@@ -342,5 +375,46 @@ namespace ADAnalyzer.Assessment
 
             return observation;
         }
+    }
+
+    public sealed class FreshAccountObservation
+    {
+        internal FreshAccountObservation(DirectoryRequest request, DecisiveAccountObservation observation, ScanResult scan)
+        {
+            var account = scan.Results[0];
+            SubjectGuid = account.ObjectGuid.Value;
+            Outcome = account.Outcome;
+            Reason = account.Reason;
+            Enabled = account.Enabled.Value;
+            PasswordNeverExpires = account.PasswordNeverExpires.Value;
+            ObservedAt = scan.ObservedAt.Value;
+            ObservationId = observation.ObservationId;
+            Window = observation.Window;
+            RuleId = scan.Plan.Profile.RuleId;
+            DirectoryAuthority = request.DirectoryAuthority;
+            SourceId = request.SourceId;
+            ScopeId = request.ScopeId;
+            RunId = scan.Collection.RunId;
+            CollectionId = scan.Collection.Id;
+            CollectionVersion = CollectionExecution.Version;
+            EvaluationId = scan.EvaluationId;
+        }
+
+        public Guid SubjectGuid { get; private set; }
+        public string Outcome { get; private set; }
+        public string Reason { get; private set; }
+        public bool Enabled { get; private set; }
+        public bool PasswordNeverExpires { get; private set; }
+        public DateTimeOffset ObservedAt { get; private set; }
+        public string ObservationId { get; private set; }
+        public ObservationWindow Window { get; private set; }
+        public string RuleId { get; private set; }
+        public string DirectoryAuthority { get; private set; }
+        public string SourceId { get; private set; }
+        public string ScopeId { get; private set; }
+        public Guid RunId { get; private set; }
+        public Guid CollectionId { get; private set; }
+        public int CollectionVersion { get; private set; }
+        public Guid EvaluationId { get; private set; }
     }
 }

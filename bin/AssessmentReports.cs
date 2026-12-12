@@ -42,6 +42,8 @@ namespace ADAnalyzer.Assessment
 
     public sealed class AccountOriginRecheckReport
     {
+        private readonly FreshAccountObservation standaloneObservation;
+
         internal AccountOriginRecheckReport(AccountOriginRecheckResult selected)
         {
             Original = selected.Original;
@@ -52,6 +54,7 @@ namespace ADAnalyzer.Assessment
             FreshCollectionId = selected.FreshCollectionId;
             FreshCollectionVersion = selected.FreshCollectionVersion;
             FreshEvaluationId = selected.FreshEvaluationId;
+            standaloneObservation = selected.GetStandaloneObservation();
             if (selected.Linked != null)
                 Linked = new AccountRecheckReport(selected.Linked);
         }
@@ -65,6 +68,11 @@ namespace ADAnalyzer.Assessment
         public int? FreshCollectionVersion { get; private set; }
         public Guid? FreshEvaluationId { get; private set; }
         public AccountRecheckReport Linked { get; private set; }
+
+        public FreshAccountObservation GetStandaloneObservation()
+        {
+            return standaloneObservation;
+        }
     }
 
     public sealed class AccountEvidenceReport
@@ -234,6 +242,7 @@ namespace ADAnalyzer.Assessment
                     NextSafeObservation = "Establish trustworthy observation timing before explicitly rechecking.";
                     break;
                 case "RecheckApprovalExpiredDuringCollection":
+                case "OriginalApprovalUnavailableBeforeTargetedRead":
                     NextSafeObservation = "Obtain current approval for the original finding before explicitly rechecking.";
                     break;
                 case "FreshObservationOutsideDispatch":

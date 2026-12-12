@@ -210,8 +210,8 @@ namespace ADAnalyzer.Assessment
                 var selected = approval.Finding;
                 var original = Read(artifactHandle, approval.ArtifactPath, selected.Sha256,
                     selected.ArtifactId, selected.ArtifactVersion);
-                if (!original.HasOriginalFindingFacts(profile, selected))
-                    return new OriginAdmission(original, "OriginalFindingEvidenceUnverified");
+                if (!original.MatchesOriginalSelection(selected))
+                    throw new InvalidDataException("The approved selection does not identify the admitted original.");
 
                 byte[] originBytes;
                 try
@@ -257,6 +257,8 @@ namespace ADAnalyzer.Assessment
                     authority != original.DirectoryAuthority || source != original.SourceId || scope != original.ScopeId ||
                     !earliest.EqualsExact(selected.OriginalWindow.Earliest) || !latest.EqualsExact(selected.OriginalWindow.Latest))
                     throw new InvalidDataException("The approved origin does not bind the selected original finding and observation.");
+                if (!original.HasOriginalFindingFacts(profile))
+                    return new OriginAdmission(original, "OriginalFindingEvidenceUnverified");
                 if (readerView != original.ReaderViewId || !ReaderBinding.Matches(actualReaderBinding, readerBinding))
                     return new OriginAdmission(original, "OriginalReaderBindingUnverified");
                 if (!coverage)
@@ -563,18 +565,25 @@ namespace ADAnalyzer.Assessment
             return Recorded.Coverage == "Complete" && recordedFindingId == selection.FindingId &&
                 collectionObservationId == selection.ObservationId &&
                 StringComparer.OrdinalIgnoreCase.Equals(originalReaderIdentity, profile.ReaderIdentity) &&
-                HasOriginalFindingFacts(profile, selection);
+                MatchesOriginalSelection(selection) && HasOriginalFindingFacts(profile);
         }
 
-        internal bool HasOriginalFindingFacts(Profile profile, AccountRecheckSelection selection)
+        internal bool MatchesOriginalSelection(AccountRecheckSelection selection)
         {
-            if (ArtifactId != selection.ArtifactId || ArtifactVersion != selection.ArtifactVersion ||
-                !StringComparer.OrdinalIgnoreCase.Equals(Sha256, selection.Sha256) ||
-                Recorded.EvaluationId != selection.EvaluationId || Recorded.Outcome != "Finding" ||
-                Recorded.Reason != AccountRule.PasswordNeverExpires.SetReason ||
-                RuleId != PasswordExpiryRule || RuleVersion != PasswordExpiryRuleVersion ||
-                selection.RuleVersion != RuleVersion || !selection.OriginalWindow.Contains(ObservedAt) ||
-                !MatchesApproval(profile, selection.SubjectGuid, selection.ObservedAt) ||
+            return ArtifactId == selection.ArtifactId && ArtifactVersion == selection.ArtifactVersion &&
+                StringComparer.OrdinalIgnoreCase.Equals(Sha256, selection.Sha256) &&
+                Recorded.EvaluationId == selection.EvaluationId && ObjectGuid == selection.SubjectGuid &&
+                RuleId == PasswordExpiryRule && RuleVersion == PasswordExpiryRuleVersion &&
+                selection.RuleVersion == RuleVersion && ObservedAt.EqualsExact(selection.ObservedAt) &&
+                selection.OriginalWindow.Contains(ObservedAt) &&
+                (recordedFindingId == null || recordedFindingId == selection.FindingId) &&
+                (collectionObservationId == null || collectionObservationId == selection.ObservationId);
+        }
+
+        internal bool HasOriginalFindingFacts(Profile profile)
+        {
+            if (Recorded.Outcome != "Finding" || Recorded.Reason != AccountRule.PasswordNeverExpires.SetReason ||
+                !MatchesApproval(profile, ObjectGuid, ObservedAt) ||
                 eligible != true || enabled != true || flagSet != true || !readerViewVerified || !terminalCoverageVerified)
                 return false;
 

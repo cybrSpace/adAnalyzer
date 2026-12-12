@@ -216,7 +216,8 @@ namespace ADAnalyzer.Assessment
             this.readTime = readTime;
         }
 
-        internal DirectoryEvidence Collect(Plan plan, object credential, Guid? recheckRunId = null)
+        internal DirectoryEvidence Collect(Plan plan, object credential, Guid? recheckRunId = null,
+            ObservationWindow approvedDispatch = null)
         {
             var profile = plan.Profile;
             var collectionId = recheckRunId.HasValue ? Guid.NewGuid() : Guid.Empty;
@@ -228,20 +229,26 @@ namespace ADAnalyzer.Assessment
             QualifiedAccountObservation original = null;
             DateTimeOffset? userReadStartedAt = null;
             DateTimeOffset? userReadCompletedAt = null;
+            string readRefusal = null;
             if (sourceMatches)
             {
                 bool captureOriginal = plan.OriginalSubjectGuid.HasValue;
                 bool recordUserInterval = captureOriginal || recheckRunId.HasValue;
                 // Only the opt-in path needs an identity that cannot survive a later dispatch.
                 var request = captureOriginal ? plan.UserRequest.ForDispatch() : plan.UserRequest;
-                if (recordUserInterval)
-                    userReadStartedAt = readTime();
-                page = readUsers(request, credential);
-                if (recordUserInterval)
-                    userReadCompletedAt = readTime();
-                if (captureOriginal)
+                DateTimeOffset? readTimeBeforeDispatch = recordUserInterval ? (DateTimeOffset?)readTime() : null;
+                if (approvedDispatch != null && !approvedDispatch.Contains(readTimeBeforeDispatch.Value))
                 {
-                    if (page != null && page.Available && page.Terminal && page.ReaderViewVerified &&
+                    readRefusal = readTimeBeforeDispatch.Value < approvedDispatch.Earliest
+                        ? "RecheckClockMovedBackward" : "OriginalApprovalUnavailableBeforeTargetedRead";
+                }
+                else
+                {
+                    userReadStartedAt = readTimeBeforeDispatch;
+                    page = readUsers(request, credential);
+                    if (recordUserInterval)
+                        userReadCompletedAt = readTime();
+                    if (captureOriginal && page != null && page.Available && page.Terminal && page.ReaderViewVerified &&
                         page.Rows.Count <= request.PageSize && page.DecisiveObservation != null)
                     {
                         original = page.DecisiveObservation.QualifyOriginal(request, plan.OriginalSubjectGuid.Value,
@@ -250,7 +257,7 @@ namespace ADAnalyzer.Assessment
                 }
             }
             var collection = recheckRunId.HasValue
-                ? new CollectionExecution(recheckRunId.Value, collectionId, userReadStartedAt, userReadCompletedAt)
+                ? new CollectionExecution(recheckRunId.Value, collectionId, userReadStartedAt, userReadCompletedAt, readRefusal)
                 : null;
             return new DirectoryEvidence(plan, identity, sourceMatches, page, original, collection);
         }
@@ -371,6 +378,12 @@ namespace ADAnalyzer.Assessment
         public AccountOriginRecheckResult ScanOriginRecheck(AccountOriginPlan plan, AccountOriginSelection currentApproval,
             byte[] readerBindingKey, object credential, TimeSpan maximumEvidenceAge)
         {
+            return ScanOriginRecheck(plan, currentApproval, readerBindingKey, credential, maximumEvidenceAge, false);
+        }
+
+        public AccountOriginRecheckResult ScanOriginRecheck(AccountOriginPlan plan, AccountOriginSelection currentApproval,
+            byte[] readerBindingKey, object credential, TimeSpan maximumEvidenceAge, bool includeStandaloneObservation)
+        {
             if (plan == null || !ReferenceEquals(plan.Recheck.CollectionPlan.Owner, owner))
                 throw new ArgumentException("Select an original plan issued by this assessment.", "plan");
             if (!plan.Selection.Matches(currentApproval))
@@ -406,7 +419,8 @@ namespace ADAnalyzer.Assessment
                 return new AccountOriginRecheckResult(admission, null, "OriginalApprovalUnavailableBeforeDispatch");
 
             var runId = Guid.NewGuid();
-            var linked = CollectRecheck(plan.Recheck, credential, maximumEvidenceAge, readTime, dispatchTime, runId);
+            var linked = CollectRecheck(plan.Recheck, credential, maximumEvidenceAge, readTime, dispatchTime, runId,
+                includeStandaloneObservation);
             return new AccountOriginRecheckResult(admission, linked);
         }
 
@@ -438,15 +452,18 @@ namespace ADAnalyzer.Assessment
         }
 
         private AccountRecheckResult CollectRecheck(AccountRecheckPlan recheck, object credential,
-            TimeSpan maximumEvidenceAge, Func<DateTimeOffset> clock, DateTimeOffset startedAt, Guid? recheckRunId = null)
+            TimeSpan maximumEvidenceAge, Func<DateTimeOffset> clock, DateTimeOffset startedAt, Guid? recheckRunId = null,
+            bool includeStandaloneObservation = false)
         {
             // A decisive receipt belongs to this execution's request, even when reusing a recheck plan.
             var plan = new Plan(profile, owner, recheck.Selection.SubjectGuid);
-            var evidence = collector.Collect(plan, credential, recheckRunId);
+            var approvedDispatch = recheckRunId.HasValue
+                ? new ObservationWindow(startedAt, recheck.Selection.ValidThrough) : null;
+            var evidence = collector.Collect(plan, credential, recheckRunId, approvedDispatch);
             var completedAt = clock();
             var scan = EvaluateEvidence(plan, evidence);
             return AccountRecheckResult.FromObservation(recheck, plan.UserRequest, evidence.Page, scan,
-                startedAt, completedAt, maximumEvidenceAge);
+                startedAt, completedAt, maximumEvidenceAge, includeStandaloneObservation);
         }
 
         private void ValidateCredential(object credential, string operation = "Scan")
@@ -467,6 +484,8 @@ namespace ADAnalyzer.Assessment
             }
 
             var page = evidence.Page;
+            if (evidence.Collection != null && evidence.Collection.ReadRefusal != null)
+                return Limited(plan, evidence.Collection.ReadRefusal, null, evidence.Collection);
             if (page == null || !page.Available)
                 return Limited(plan, page != null && page.Denied ? "DirectoryReadDenied" :
                     "DirectoryReadUnavailable", page == null ? null : (DateTimeOffset?)page.ObservedAt, evidence.Collection);

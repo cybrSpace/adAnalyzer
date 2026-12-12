@@ -339,18 +339,21 @@ namespace ADAnalyzer.Assessment
     {
         internal const int Version = 1;
 
-        internal CollectionExecution(Guid runId, Guid id, DateTimeOffset? userReadStartedAt, DateTimeOffset? userReadCompletedAt)
+        internal CollectionExecution(Guid runId, Guid id, DateTimeOffset? userReadStartedAt,
+            DateTimeOffset? userReadCompletedAt, string readRefusal)
         {
             RunId = runId;
             Id = id;
             UserReadStartedAt = userReadStartedAt;
             UserReadCompletedAt = userReadCompletedAt;
+            ReadRefusal = readRefusal;
         }
 
         internal Guid RunId { get; private set; }
         internal Guid Id { get; private set; }
         internal DateTimeOffset? UserReadStartedAt { get; private set; }
         internal DateTimeOffset? UserReadCompletedAt { get; private set; }
+        internal string ReadRefusal { get; private set; }
     }
 
     // Captured inputs remain immutable and carry no credential or plan owner.

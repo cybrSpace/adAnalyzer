@@ -33,6 +33,7 @@ function Invoke-PairedAccountOriginFixture {
         $control = switch -CaseSensitive ($State.PairCase) {
             Original { 66048 }
             Set { 66048 }
+            Disabled { 66050 }
             MissingFact { $null }
             default { 512 }
         }
@@ -135,7 +136,7 @@ function Invoke-PairedAccountOriginFixture {
 
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
         $caught = $null
-        try { $null = $operations.ScanOriginRecheck($recheck, $approval, $key, $Fixture.Credential, $age) }
+        try { $null = $operations.ScanOriginRecheck($recheck, $approval, $key, $Fixture.Credential, $age, $true) }
         catch { $caught = $_.Exception.GetBaseException() }
         Assert-AccountFixture ($caught -is [PlatformNotSupportedException] -and $Fixture.Trace.Count -eq 0) (
             'Unsupported protected local source admission reached the provider.'
@@ -226,14 +227,44 @@ function Invoke-PairedWindowsProof {
     $persists = $operations.ScanOriginRecheck($recheck, $approval, $key, $Fixture.Credential, $age)
     $persistReport = [ADAnalyzer.Assessment.Reports]::ForOriginRecheck($persists)
     Assert-AccountFixture ($Fixture.Trace.Count -eq 2 -and $persistReport.Outcome -ceq 'Persists' -and
-        $persistReport.Linked.PasswordNeverExpires -eq $true -and $persistReport.Linked.FreshObservationId) (
+        $persistReport.Linked.PasswordNeverExpires -eq $true -and $persistReport.Linked.FreshObservationId -and
+        $null -eq $persistReport.GetStandaloneObservation() -and $null -eq $persists.GetStandaloneObservation()) (
         'A comparable set reply did not preserve the linked finding.'
+    )
+
+    Reset-AssessmentFixtureObserver
+    $Fixture.PairCase = 'Disabled'
+    $disabled = $operations.ScanOriginRecheck($recheck, $approval, $key, $Fixture.Credential, $age, $true)
+    $disabledReport = [ADAnalyzer.Assessment.Reports]::ForOriginRecheck($disabled)
+    $standalone = $disabledReport.GetStandaloneObservation()
+    $standaloneJson = $standalone | ConvertTo-Json -Depth 6 -Compress
+    Assert-AccountFixture ($Fixture.Trace.Count -eq 2 -and $Fixture.ResponseCount -eq 2 -and
+        $Fixture.AmbientAttempts.Count -eq 0 -and
+        $disabledReport.Outcome -ceq 'Incomplete' -and $disabledReport.Reason -ceq 'AccountDisabled' -and
+        $disabledReport.Original.Outcome -ceq 'Finding' -and
+        $disabledReport.Original.EvaluationId -ceq $finding.EvaluationId -and
+        $disabledReport.Linked.ScopeStatus -ceq 'Unconfirmed' -and
+        $null -eq $disabledReport.Linked.Enabled -and $null -eq $disabledReport.Linked.PasswordNeverExpires -and
+        $null -eq $disabledReport.Linked.FreshObservationId -and
+        [object]::ReferenceEquals($standalone, $disabled.GetStandaloneObservation()) -and
+        $standalone.SubjectGuid -eq $Fixture.UserId -and $standalone.ScopeId -ceq $recheck.ScopeId -and
+        $standalone.Enabled -eq $false -and $standalone.PasswordNeverExpires -eq $true -and
+        $standalone.Outcome -ceq 'NotApplicable' -and $standalone.Reason -ceq 'AccountDisabled' -and
+        $standalone.ObservationId -and
+        $standalone.RunId -eq $disabledReport.FreshRunId -and
+        $standalone.CollectionId -eq $disabledReport.FreshCollectionId -and
+        $standalone.CollectionVersion -eq $disabledReport.FreshCollectionVersion -and
+        $standalone.EvaluationId -eq $disabledReport.FreshEvaluationId -and
+        $standalone.ObservedAt.EqualsExact($disabledReport.Linked.FreshObservedAt) -and
+        -not $standaloneJson.Contains($Fixture.Credential.UserName) -and
+        -not $standaloneJson.Contains('readerBinding') -and -not $standaloneJson.Contains('ArtifactPath')) (
+        'Explicit independently usable fresh facts lost their standalone status or changed the linked claim.'
     )
 
     foreach ($freshCase in 'Earlier', 'MissingFact', 'Denied') {
         Reset-AssessmentFixtureObserver
         $Fixture.PairCase = $freshCase
-        $result = $operations.ScanOriginRecheck($recheck, $approval, $key, $Fixture.Credential, $age)
+        $result = $operations.ScanOriginRecheck($recheck, $approval, $key, $Fixture.Credential, $age, $true)
         $report = [ADAnalyzer.Assessment.Reports]::ForOriginRecheck($result)
         $expectedReason = switch -CaseSensitive ($freshCase) {
             Earlier { 'FreshObservationNotComparable' }
@@ -245,7 +276,9 @@ function Invoke-PairedWindowsProof {
             $report.Reason -ceq $expectedReason -and $null -ne $report.FreshRunId -and
             $null -ne $report.FreshCollectionId -and $null -ne $report.FreshEvaluationId -and
             $hasReference -eq ($freshCase -ceq 'Earlier') -and
-            $null -eq $report.Linked.PasswordNeverExpires) 'The incomplete recheck lost actual execution or decisive evidence scope.'
+            $null -eq $report.Linked.PasswordNeverExpires -and $null -eq $report.GetStandaloneObservation()) (
+            'The incomplete recheck lost actual execution or reported unqualified standalone evidence.'
+        )
     }
 
     Reset-AssessmentFixtureObserver
@@ -254,10 +287,10 @@ function Invoke-PairedWindowsProof {
     $otherReader = (New-ADAnalyzer -DirectoryProfile $configOtherReader).Assessment
     $otherCredential = [pscredential]::new($configOtherReader.ReaderIdentity, [Security.SecureString]::new())
     $otherPlan = $otherReader.PlanOriginRecheck($approval)
-    $result = $otherReader.ScanOriginRecheck($otherPlan, $approval, $key, $otherCredential, $age)
+    $result = $otherReader.ScanOriginRecheck($otherPlan, $approval, $key, $otherCredential, $age, $true)
     Assert-AccountFixture ($Fixture.Trace.Count -eq 0 -and $result.Outcome -ceq 'Incomplete' -and
         $result.Reason -ceq 'OriginalReaderBindingUnverified' -and $result.Original.Outcome -ceq 'Finding' -and
-        $null -eq $result.FreshRunId -and $null -eq $result.Linked) (
+        $null -eq $result.FreshRunId -and $null -eq $result.Linked -and $null -eq $result.GetStandaloneObservation()) (
         'An exact recorded original with incompatible effective reader claimed linked evidence or fell back to acquisition.'
     )
     $unbound = $operations.ScanOriginRecheck($recheck, $approval, $null, $Fixture.Credential, $age)
@@ -283,8 +316,107 @@ function Invoke-PairedWindowsProof {
     )
     [IO.File]::WriteAllBytes($originPath, $originBytes)
 
+    Test-PairedExactSelection
     Test-PairedTimestamps
+    Test-PairedExpiryBeforeTargetedRead
     Test-PairedLocalAccess
+    'PASS paired admission selection, standalone observation and targeted read expiry'
+}
+
+function Test-PairedExactSelection {
+    $artifactText = [Text.Encoding]::UTF8.GetString($artifact.GetBytes())
+    $limitedText = $artifactText.Replace('"eligible":true', '"eligible":false')
+    Assert-AccountFixture ($limitedText -cne $artifactText) 'The fixture did not remove selected decision evidence.'
+    $limitedBytes = [Text.Encoding]::UTF8.GetBytes($limitedText)
+    $limitedDigest = Get-PairedFixtureHash $limitedBytes
+    $limitedOrigin = $originText.Replace($artifact.Sha256, $limitedDigest)
+    Assert-AccountFixture ($limitedOrigin -cne $originText) 'The fixture did not bind the alternate exact original digest.'
+
+    try {
+        [IO.File]::WriteAllBytes($artifactPath, $limitedBytes)
+        $cases = @(
+            'ExactButInsufficient'
+            'WrongEvaluation'
+            'WrongSubject'
+            'WrongObservedTime'
+            'WrongOrigin'
+            'LegacyWrongFinding'
+            'LegacyWrongObservation'
+        )
+        foreach ($name in $cases) {
+            Reset-AssessmentFixtureObserver
+            $evaluationId = $finding.EvaluationId
+            $subject = $finding.SubjectGuid
+            $observationTime = $finding.ObservedAt
+            $selectionWindow = $finding.OriginalWindow
+            $sidecarText = $limitedOrigin
+            $artifactDigest = $limitedDigest
+            switch ($name) {
+                WrongEvaluation { $evaluationId = 'independently-approved-other-evaluation' }
+                WrongSubject { $subject = [guid]'55555555-5555-4555-8555-555555555555' }
+                WrongObservedTime {
+                    $observationTime = $observationTime.AddTicks(-1)
+                    $selectionWindow = [ADAnalyzer.Assessment.ObservationWindow]::new($observationTime, $observationTime)
+                }
+                WrongOrigin {
+                    $sidecarText = $sidecarText.Replace($finding.FindingId, '55555555-5555-4555-8555-555555555555')
+                    Assert-AccountFixture ($sidecarText -cne $limitedOrigin) 'The fixture did not change the origin identity.'
+                }
+            }
+
+            $sidecarBytes = [Text.Encoding]::UTF8.GetBytes($sidecarText)
+            if ($name -in 'LegacyWrongFinding', 'LegacyWrongObservation') {
+                $field = if ($name -ceq 'LegacyWrongFinding') { 'recordedFindingId' } else { 'collectionObservationId' }
+                $recorded = $limitedText.TrimEnd()
+                $recorded = $recorded.Substring(0, $recorded.Length - 1) +
+                    (',"'+ $field + '":"independently-recorded-other"}')
+                $bytes = [Text.Encoding]::UTF8.GetBytes($recorded)
+                $artifactDigest = Get-PairedFixtureHash $bytes
+                [IO.File]::WriteAllBytes($artifactPath, $bytes)
+                [IO.File]::Delete($originPath)
+            }
+            else {
+                [IO.File]::WriteAllBytes($originPath, $sidecarBytes)
+            }
+
+            $currentFinding = [ADAnalyzer.Assessment.AccountRecheckSelection]::new(
+                $finding.ArtifactId, $finding.ArtifactVersion, $artifactDigest, $evaluationId,
+                $finding.FindingId, $finding.ObservationId, $finding.RuleVersion, $subject,
+                $observationTime, $selectionWindow, $finding.ValidThrough
+            )
+            $current = [ADAnalyzer.Assessment.AccountOriginSelection]::new(
+                $currentFinding, $artifactPath, $originPath, (Get-PairedFixtureHash $sidecarBytes)
+            )
+            $plan = $operations.PlanOriginRecheck($current)
+            $returned = $null
+            $caught = $null
+            try {
+                $returned = $operations.ScanOriginRecheck($plan, $current, $key, $Fixture.Credential, $age, $true)
+            }
+            catch {
+                $caught = $_.Exception.GetBaseException()
+            }
+            Assert-AccountFixture ($Fixture.Trace.Count -eq 0 -and $Fixture.ResponseCount -eq 0 -and
+                $Fixture.AmbientAttempts.Count -eq 0) "Exact selection probe made a fresh provider attempt for $name."
+            if ($name -ceq 'ExactButInsufficient') {
+                Assert-AccountFixture ($null -eq $caught -and $returned.Outcome -ceq 'Incomplete' -and
+                    $returned.Reason -ceq 'OriginalFindingEvidenceUnverified' -and $null -eq $returned.Linked -and
+                    $returned.Original.EvaluationId -ceq $finding.EvaluationId -and
+                    $returned.Original.Outcome -ceq 'Finding' -and $null -eq $returned.GetStandaloneObservation()) (
+                    'The exact separately approved record lost its historical decision when proof was insufficient.'
+                )
+            }
+            else {
+                Assert-AccountFixture ($null -eq $returned -and $caught -is [IO.InvalidDataException]) (
+                    "Exact selection mismatch $name exposed a recorded decision or was misclassified as insufficiency."
+                )
+            }
+        }
+    }
+    finally {
+        [IO.File]::WriteAllBytes($artifactPath, $artifact.GetBytes())
+        [IO.File]::WriteAllBytes($originPath, $originBytes)
+    }
 }
 
 function Test-PairedTimestamps {
@@ -360,7 +492,7 @@ function Test-PairedTimestamps {
             }.GetNewClosure())
         $clockOperations = [ADAnalyzer.Assessment.Analyzer]::new($profile, $reader, $identity, $readUsers, $clock).Assessment
         $clockPlan = $clockOperations.PlanOriginRecheck($approval)
-        $result = $clockOperations.ScanOriginRecheck($clockPlan, $approval, $key, $Fixture.Credential, $age)
+        $result = $clockOperations.ScanOriginRecheck($clockPlan, $approval, $key, $Fixture.Credential, $age, $true)
         $report = [ADAnalyzer.Assessment.Reports]::ForOriginRecheck($result)
         $hidden = [Reflection.BindingFlags]::Instance -bor [Reflection.BindingFlags]::NonPublic
         $linkedType = $result.Linked.GetType()
@@ -381,6 +513,7 @@ function Test-PairedTimestamps {
             $report.Linked.FreshWindow.Earliest.EqualsExact($case.ObservedAt) -and
             $report.Linked.FreshWindow.Latest.EqualsExact($case.ObservedAt) -and
             $null -eq $report.Linked.PasswordNeverExpires -and $report.Linked.ScopeStatus -ceq 'Unconfirmed' -and
+            $null -eq $report.GetStandaloneObservation() -and
             $issuedRunId -ne [guid]::Empty -and $report.FreshRunId -eq $issuedRunId -and
             $issuedCollectionId -ne [guid]::Empty -and $report.FreshCollectionId -eq $issuedCollectionId -and
             $userStartedAt.EqualsExact($case.Clock[2]) -and $userCompletedAt.EqualsExact($case.Clock[3]) -and
@@ -389,6 +522,38 @@ function Test-PairedTimestamps {
             'The ' + $entry.Key + ' case lost the real fresh evidence or treated an unqualified interval as clearance.'
         )
     }
+}
+
+function Test-PairedExpiryBeforeTargetedRead {
+    $expires = $finding.ValidThrough
+    $times = [Collections.Generic.Queue[datetimeoffset]]::new()
+    foreach ($time in $expires.AddSeconds(-10), $expires.AddSeconds(-9), $expires.AddSeconds(1), $expires.AddSeconds(2)) {
+        $times.Enqueue($time)
+    }
+    $trace = [Collections.Generic.List[string]]::new()
+    $profile = [ADAnalyzer.Assessment.Profile]::new($configuration)
+    $clock = [Func[datetimeoffset]]({ $times.Dequeue() }.GetNewClosure())
+    $reader = [Func[object, string]] { param($Credential) $Credential.UserName }
+    $identity = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryIdentity]]({
+            param($Request, $Credential)
+            $trace.Add($Request.Operation)
+            [ADAnalyzer.Assessment.DirectoryIdentity]::new($profile.Server, $profile.NamingContext, $true)
+        }.GetNewClosure())
+    $readUsers = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.UserPage]]({
+            $trace.Add('ForbiddenTargetedRead')
+            throw 'Original approval expired before the targeted read.'
+        }.GetNewClosure())
+    $clockOperations = [ADAnalyzer.Assessment.Analyzer]::new($profile, $reader, $identity, $readUsers, $clock).Assessment
+    $plan = $clockOperations.PlanOriginRecheck($approval)
+    $result = $clockOperations.ScanOriginRecheck($plan, $approval, $key, $Fixture.Credential, $age, $true)
+    $report = [ADAnalyzer.Assessment.Reports]::ForOriginRecheck($result)
+    Assert-AccountFixture ($times.Count -eq 0 -and $trace.Count -eq 1 -and $trace[0] -ceq 'ReadBoundDirectoryIdentity' -and
+        $report.Outcome -ceq 'Incomplete' -and $report.Reason -ceq 'OriginalApprovalUnavailableBeforeTargetedRead' -and
+        $report.Original.EvaluationId -ceq $finding.EvaluationId -and $report.Linked.ScopeStatus -ceq 'Unconfirmed' -and
+        $null -ne $report.FreshRunId -and $null -ne $report.FreshCollectionId -and $null -ne $report.FreshEvaluationId -and
+        $null -eq $report.Linked.FreshObservationId -and $null -eq $report.GetStandaloneObservation()) (
+        'Expired approval after the directory identity read reached targeted acquisition or produced a fresh fact.'
+    )
 }
 
 function Test-PairedLocalAccess {
