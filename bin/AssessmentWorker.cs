@@ -15,21 +15,32 @@ namespace ADAnalyzer.Assessment
         public int DirectoryReadAttempts { get; private set; }
         public bool CancellationRequested { get; private set; }
         public bool Settled { get; private set; }
+        public bool ResultAvailable { get; private set; }
+        public string CleanupState { get; private set; }
+        public int Admissions { get { return 1; } }
 
-        internal ScanProgress(string phase, int attempts, bool cancelled, bool settled)
+        internal ScanProgress(string phase, int attempts, bool cancelled, bool settled,
+            bool resultAvailable, string cleanupState)
         {
             Phase = phase;
             DirectoryReadAttempts = attempts;
             CancellationRequested = cancelled;
             Settled = settled;
+            ResultAvailable = resultAvailable;
+            CleanupState = cleanupState;
         }
     }
 
-    public sealed class ScanOperation
+    public sealed class ScanOperation : IDisposable
     {
         private readonly object gate = new object();
+        private readonly Plan callerPlan;
         private readonly TaskCompletionSource<WorkerCompletion> completion = new TaskCompletionSource<WorkerCompletion>();
+        private readonly List<KeyValuePair<string, string>> diagnostics = new List<KeyValuePair<string, string>>();
         private string phase = "Preparing";
+        private string cleanupState = "NotStarted";
+        private Guid workerRunspace;
+        private ScanResult result;
         private int attempts;
         private bool cancelled;
         private bool settled;
@@ -37,23 +48,66 @@ namespace ADAnalyzer.Assessment
         public Guid Id { get; private set; }
         internal object Owner { get; private set; }
 
-        internal ScanOperation(object owner)
+        internal ScanOperation(object owner, Plan plan)
         {
             Owner = owner;
+            callerPlan = plan;
             Id = Guid.NewGuid();
         }
 
         internal ScanProgress Snapshot()
         {
             lock (gate)
-                return new ScanProgress(phase, attempts, cancelled, settled);
+                return new ScanProgress(phase, attempts, cancelled, settled, result != null, cleanupState);
+        }
+
+        internal void BindRunspace(Runspace runspace)
+        {
+            lock (gate)
+                workerRunspace = runspace.InstanceId;
+        }
+
+        private void RequireIndependentCaller()
+        {
+            var caller = Runspace.DefaultRunspace;
+            lock (gate)
+            {
+                if (caller != null && caller.InstanceId == workerRunspace)
+                    throw new InvalidOperationException("The scan worker cannot wait for or dispose of its own operation.");
+            }
+        }
+
+        public void Dispose()
+        {
+            RequireIndependentCaller();
+            lock (gate)
+            {
+                if (!settled)
+                    throw new InvalidOperationException("The scan operation still owns unsettled work.");
+            }
+        }
+
+        internal ScanProgress Shutdown(TimeSpan timeout)
+        {
+            RequireIndependentCaller();
+            if (timeout < TimeSpan.Zero || timeout > TimeSpan.FromSeconds(30))
+                throw new ArgumentOutOfRangeException("timeout", "Select a shutdown timeout of zero to 30 seconds.");
+            RequestCancellation();
+            completion.Task.Wait(timeout);
+            return Snapshot();
+        }
+
+        internal ScanResult GetAvailableResult()
+        {
+            lock (gate)
+                return result;
         }
 
         internal bool RequestCancellation()
         {
             lock (gate)
             {
-                if (settled || cancelled || phase == "CleanupPending")
+                if (settled || cancelled || result != null || cleanupState == "Pending")
                     return false;
                 cancelled = true;
                 phase = "Cancelling";
@@ -94,8 +148,51 @@ namespace ADAnalyzer.Assessment
         {
             lock (gate)
             {
+                cleanupState = "Running";
                 if (!cancelled)
                     phase = "Settling";
+            }
+        }
+
+        internal ScanResult PublishResult(ScanResult evaluation)
+        {
+            lock (gate)
+            {
+                RequireActive();
+                result = evaluation.WithPlan(callerPlan);
+                return result;
+            }
+        }
+
+        internal void RecordDiagnostic(string stream, string message)
+        {
+            lock (gate)
+                diagnostics.Add(new KeyValuePair<string, string>(stream, message));
+        }
+
+        private bool ReadDiagnostic(int position, out KeyValuePair<string, string> diagnostic)
+        {
+            lock (gate)
+            {
+                if (position < diagnostics.Count)
+                {
+                    diagnostic = diagnostics[position];
+                    return true;
+                }
+            }
+            diagnostic = default(KeyValuePair<string, string>);
+            return false;
+        }
+
+        private void EmitDiagnostics(Action<string, string> emit, ref int position)
+        {
+            if (emit == null)
+                return;
+            KeyValuePair<string, string> diagnostic;
+            while (ReadDiagnostic(position, out diagnostic))
+            {
+                emit(diagnostic.Key, diagnostic.Value);
+                position++;
             }
         }
 
@@ -106,10 +203,12 @@ namespace ADAnalyzer.Assessment
                 if (outcome.CleanupPending)
                 {
                     phase = "CleanupPending";
+                    cleanupState = "Pending";
                 }
                 else
                 {
                     settled = true;
+                    cleanupState = "Complete";
                     if (cancelled)
                     {
                         outcome.Result = null;
@@ -124,29 +223,33 @@ namespace ADAnalyzer.Assessment
 
         internal ScanResult GetResult(Action observeCaller, Action<string, string> emit)
         {
+            RequireIndependentCaller();
+            WorkerCompletion outcome;
+            int position = 0;
             try
             {
                 if (observeCaller != null)
                 {
-                    while (!completion.Task.Wait(50))
+                    do
+                    {
                         observeCaller();
+                        EmitDiagnostics(emit, ref position);
+                    }
+                    while (!completion.Task.Wait(50));
                     observeCaller();
                 }
-                var outcome = completion.Task.GetAwaiter().GetResult();
-                if (emit != null)
-                {
-                    foreach (var message in outcome.Messages)
-                        emit(message.Key, message.Value);
-                }
-                if (outcome.Error != null)
-                    throw outcome.Error;
-                return outcome.Result;
+                outcome = completion.Task.GetAwaiter().GetResult();
+                EmitDiagnostics(emit, ref position);
             }
-            catch (PipelineStoppedException)
+            catch
             {
                 RequestCancellation();
                 throw;
             }
+
+            if (outcome.Error != null)
+                throw outcome.Error;
+            return outcome.Result;
         }
     }
 
@@ -159,6 +262,7 @@ namespace ADAnalyzer.Assessment
         private int executed;
 
         public Profile Profile { get; private set; }
+        internal bool ModuleCleanupPending { get; private set; }
 
         internal ScanWork(Plan plan, ScanOperation operation)
         {
@@ -174,12 +278,19 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("The worker requires one new assessment execution.");
 
             operation.RequireActive();
-            return assessment.ScanInWorker(Profile, subject, originalSubject, credential, operation);
+            var result = assessment.ScanInWorker(Profile, subject, originalSubject, credential, operation);
+            return operation.PublishResult(result);
         }
 
         public void BeginCleanup()
         {
+            ModuleCleanupPending = true;
             operation.BeginCleanup();
+        }
+
+        public void CompleteModuleCleanup()
+        {
+            ModuleCleanupPending = false;
         }
     }
 
@@ -188,20 +299,18 @@ namespace ADAnalyzer.Assessment
         internal ScanResult Result;
         internal Exception Error;
         internal bool CleanupPending;
-        internal readonly List<KeyValuePair<string, string>> Messages = new List<KeyValuePair<string, string>>();
-
-        internal void Capture(PSObject item)
+        internal void Capture(PSObject item, ScanOperation operation)
         {
             var value = item.BaseObject;
             var verbose = value as VerboseRecord;
             var warning = value as WarningRecord;
             var debug = value as DebugRecord;
             if (verbose != null)
-                Messages.Add(new KeyValuePair<string, string>("Verbose", verbose.Message));
+                operation.RecordDiagnostic("Verbose", verbose.Message);
             else if (warning != null)
-                Messages.Add(new KeyValuePair<string, string>("Warning", warning.Message));
+                operation.RecordDiagnostic("Warning", warning.Message);
             else if (debug != null)
-                Messages.Add(new KeyValuePair<string, string>("Debug", debug.Message));
+                operation.RecordDiagnostic("Debug", debug.Message);
             else if (Result == null && value is ScanResult)
                 Result = (ScanResult)value;
             else
@@ -237,26 +346,36 @@ namespace ADAnalyzer.Assessment
         internal ScanOperation Start(Plan plan, PSCredential credential, object owner)
         {
             RequireStartupPolicy();
-            if (Volatile.Read(ref retainedCleanup) != null)
-                throw new InvalidOperationException("A packaged scan worker is holding capacity for pending cleanup.");
-            if (!Capacity.Wait(0))
-                throw new InvalidOperationException("The packaged scan worker is at capacity.");
-
             SecureString password = null;
+            bool ownsCapacity = false;
             try
             {
-                password = credential.Password.Copy();
+                try
+                {
+                    password = credential.Password.Copy();
+                }
+                catch (ObjectDisposedException error)
+                {
+                    throw new ArgumentException("The worker requires a usable PowerShell credential.", "credential", error);
+                }
                 password.MakeReadOnly();
+                if (Volatile.Read(ref retainedCleanup) != null)
+                    throw new InvalidOperationException("A packaged scan worker is holding capacity for pending cleanup.");
+                ownsCapacity = Capacity.Wait(0);
+                if (!ownsCapacity)
+                    throw new InvalidOperationException("The packaged scan worker is at capacity.");
+
                 var workerCredential = new PSCredential(credential.UserName, password);
-                var operation = new ScanOperation(owner);
+                var operation = new ScanOperation(owner, plan);
                 var work = new ScanWork(plan, operation);
                 var task = new Task<WorkerCompletion>(() => Execute(work, workerCredential, operation));
                 task.ContinueWith(ended =>
                 {
-                    var outcome = ended.Status == TaskStatus.RanToCompletion ? ended.Result :
-                        new WorkerCompletion { Error = new InvalidOperationException("The scan worker did not complete.") };
-                    if (outcome.Result != null)
-                        outcome.Result = outcome.Result.WithPlan(plan);
+                    var outcome = ended.Status == TaskStatus.RanToCompletion ? ended.Result : new WorkerCompletion
+                    {
+                        Error = new InvalidOperationException("The scan worker ended without confirming cleanup.", ended.Exception),
+                        CleanupPending = true
+                    };
                     operation.Complete(outcome, () => Capacity.Release());
                 }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 task.Start(TaskScheduler.Default);
@@ -266,7 +385,8 @@ namespace ADAnalyzer.Assessment
             {
                 if (password != null)
                     password.Dispose();
-                Capacity.Release();
+                if (ownsCapacity)
+                    Capacity.Release();
                 throw;
             }
         }
@@ -289,12 +409,17 @@ namespace ADAnalyzer.Assessment
                 RequireStartupPolicy();
                 runspace = RunspaceFactory.CreateRunspace(InitialSessionState.CreateDefault2());
                 runspace.ThreadOptions = PSThreadOptions.ReuseThread;
+                operation.BindRunspace(runspace);
                 runspace.Open();
                 shell = PowerShell.Create();
                 shell.Runspace = runspace;
                 shell.AddScript(InvokeScan).AddArgument(manifest).AddArgument(work).AddArgument(credential);
-                foreach (var item in shell.Invoke())
-                    outcome.Capture(item);
+                using (var output = new PSDataCollection<PSObject>())
+                {
+                    // Capture diagnostics while the provider and cleanup still belong to this operation.
+                    output.DataAdded += (sender, added) => outcome.Capture(output[added.Index], operation);
+                    shell.Invoke<PSObject, PSObject>(null, output, null);
+                }
                 if (shell.HadErrors || outcome.Result == null)
                     throw new InvalidOperationException("The scan worker did not return a successful assessment.");
             }
@@ -305,8 +430,13 @@ namespace ADAnalyzer.Assessment
             finally
             {
                 operation.BeginCleanup();
-                bool clean = TryDispose(shell);
-                clean = TryDispose(runspace) && clean;
+                bool clean = TryDispose(ref shell);
+                clean = TryDispose(ref runspace) && clean && !work.ModuleCleanupPending;
+                if (clean)
+                {
+                    var password = credential.Password;
+                    clean = TryDispose(ref password);
+                }
                 if (!clean)
                 {
                     // A failed cleanup retains the charge and resources.
@@ -315,21 +445,18 @@ namespace ADAnalyzer.Assessment
                     if (outcome.Error == null)
                         outcome.Error = new InvalidOperationException("Packaged scan worker cleanup remains pending.");
                 }
-                else
-                {
-                    credential.Password.Dispose();
-                }
             }
             return outcome;
         }
 
-        private static bool TryDispose(IDisposable resource)
+        private static bool TryDispose<T>(ref T resource) where T : class, IDisposable
         {
             if (resource == null)
                 return true;
             try
             {
                 resource.Dispose();
+                resource = null;
                 return true;
             }
             catch
@@ -344,7 +471,7 @@ $ErrorActionPreference = 'Stop'
 $VerbosePreference = 'Continue'
 $DebugPreference = 'Continue'
 & {
-    $module = Microsoft.PowerShell.Core\Import-Module -Name $Manifest -PassThru -DisableNameChecking
+    $module = Microsoft.PowerShell.Core\Import-Module -Name $Manifest -PassThru -DisableNameChecking -Verbose:$false -Debug:$false
     try {
         & $module {
             param($Work, $Credential)
@@ -355,7 +482,8 @@ $DebugPreference = 'Continue'
     }
     finally {
         $Work.BeginCleanup()
-        Microsoft.PowerShell.Core\Remove-Module -ModuleInfo $module -ErrorAction Stop
+        Microsoft.PowerShell.Core\Remove-Module -ModuleInfo $module -ErrorAction Stop -Verbose:$false -Debug:$false
+        $Work.CompleteModuleCleanup()
     }
 } 3>&1 4>&1 5>&1
 ";

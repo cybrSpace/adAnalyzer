@@ -291,6 +291,9 @@ namespace ADAnalyzer.Assessment
             Func<DirectoryRequest, object, UserPage> readUsers, string manifest,
             Action observeCaller, Action<string, string> emit)
         {
+            if (profile == null)
+                throw new ArgumentNullException("profile");
+            profile.RequireWorkerProfile();
             return new Analyzer(profile, readerIdentity, readIdentity, readUsers, manifest, observeCaller, emit);
         }
 
@@ -374,6 +377,16 @@ namespace ADAnalyzer.Assessment
             return worker.GetResult(operation);
         }
 
+        public ScanResult GetAvailableResult(ScanOperation operation)
+        {
+            return RequireOperation(operation).GetAvailableResult();
+        }
+
+        public ScanProgress Shutdown(ScanOperation operation, TimeSpan timeout)
+        {
+            return RequireOperation(operation).Shutdown(timeout);
+        }
+
         private ScanOperation RequireOperation(ScanOperation operation)
         {
             if (operation == null || !ReferenceEquals(operation.Owner, owner))
@@ -387,10 +400,9 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("Start requires an assessment configured for the packaged scan worker.");
 
             ValidatePlan(plan, operation);
-            ValidateCredential(credential, operation);
             var selected = credential as PSCredential;
-            if (selected == null)
-                throw new ArgumentException(operation + " requires an explicit PowerShell credential.", "credential");
+            if (selected == null || !StringComparer.OrdinalIgnoreCase.Equals(profile.ReaderIdentity, selected.UserName))
+                throw new ArgumentException(operation + " requires the explicit credential selected by the plan.", "credential");
             return worker.Start(plan, selected, owner);
         }
 

@@ -2,13 +2,20 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.Globalization;
+using System.Management.Automation;
 using System.Text;
 
 namespace ADAnalyzer.Assessment
 {
     public sealed class Profile
     {
+        private const int MaximumWorkerFields = 12;
+        private const int MaximumWorkerKeyLength = 32;
+        private const int MaximumWorkerTextLength = 4096;
+        private readonly bool workerAdmitted;
+
         public string ProfileId { get; private set; }
         public string CheckId { get; private set; }
         public string RuleId { get { return AccountRule.RuleId; } }
@@ -26,6 +33,11 @@ namespace ADAnalyzer.Assessment
         internal Guid? SubjectGuid { get; private set; }
 
         public Profile(IDictionary definition)
+            : this(definition, false)
+        {
+        }
+
+        private Profile(IDictionary definition, bool workerAdmitted)
         {
             if (definition == null)
                 throw new ArgumentNullException("definition");
@@ -83,6 +95,45 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("Server must identify an explicit directory host by DNS name.");
             if (!DirectoryName.IsOuInContext(SearchBase, NamingContext))
                 throw new ArgumentException("SearchBase must be a bounded OU in the named directory context.");
+            this.workerAdmitted = workerAdmitted;
+        }
+
+        public static Profile FromWorkerProfile(object definition)
+        {
+            if (definition != null && definition.GetType() == typeof(PSObject))
+                definition = ((PSObject)definition).ImmediateBaseObject;
+            if (definition == null ||
+                (definition.GetType() != typeof(Hashtable) && definition.GetType() != typeof(OrderedDictionary)))
+                throw new ArgumentException("The worker profile must be a native Hashtable or OrderedDictionary.", "definition");
+
+            var source = (IDictionary)definition;
+            if (source.Count > MaximumWorkerFields)
+                throw new ArgumentException("The worker profile has too many fields.", "definition");
+
+            // Read stored entries without calling the caller's comparer or coercing values.
+            var fields = new Hashtable(StringComparer.OrdinalIgnoreCase);
+            foreach (DictionaryEntry entry in source)
+            {
+                if (fields.Count >= MaximumWorkerFields)
+                    throw new ArgumentException("The worker profile has too many fields.", "definition");
+                var name = entry.Key as string;
+                if (string.IsNullOrEmpty(name) || name.Length > MaximumWorkerKeyLength || fields.ContainsKey(name))
+                    throw new ArgumentException("The worker profile contains an invalid or duplicate field.", "definition");
+                var value = entry.Value;
+                var text = value as string;
+                if (text != null && text.Length > MaximumWorkerTextLength)
+                    throw new ArgumentException("The worker profile contains text beyond the allowed length.", "definition");
+                if (text == null && !(value is Guid) && !(value is bool))
+                    throw new ArgumentException("The worker profile contains an unsupported field value.", "definition");
+                fields.Add(name, value);
+            }
+            return new Profile(fields, true);
+        }
+
+        internal void RequireWorkerProfile()
+        {
+            if (!workerAdmitted)
+                throw new ArgumentException("The packaged scan worker requires a bounded worker profile.", "profile");
         }
 
         private static Guid ReadSubjectGuid(object value, AccountRule rule)

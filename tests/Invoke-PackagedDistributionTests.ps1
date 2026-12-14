@@ -370,8 +370,16 @@ try {
 
             if ($case -ceq 'Command' -and $windows) {
                 $workerWitnesses = [ordered]@{
-                    'PackagedScanWorkerFixture.ps1' = 'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
-                    'PackagedScanWorkerStopFixture.ps1' = 'PASS unpacked package scan worker foreground Stop and provider settlement'
+                    'PackagedScanWorkerFixture.ps1' = @(
+                        'PASS packaged worker bounded admission and detached intent'
+                        'PASS packaged worker self-dependent wait and disposal refusal'
+                        'PASS packaged worker usable result while cleanup owns capacity'
+                        'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
+                    )
+                    'PackagedScanWorkerStopFixture.ps1' = @(
+                        'PASS packaged worker foreground values, diagnostics and downstream cutoff'
+                        'PASS unpacked package scan worker foreground Stop and provider settlement'
+                    )
                 }
                 foreach ($fixtureName in $workerWitnesses.Keys) {
                     $workerFixture = Join-Path $PSScriptRoot $fixtureName
@@ -391,9 +399,13 @@ try {
                     $workerOutput = @(& $engine @workerArguments)
                     $workerExit = $LASTEXITCODE
                     $workerOutput | Write-Host
-                    $marker = $workerWitnesses[$fixtureName]
-                    if ($workerExit -ne 0 -or @($workerOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    if ($workerExit -ne 0) {
                         throw ('The unpacked scan worker fixture did not execute successfully: ' + $fixtureName)
+                    }
+                    foreach ($marker in $workerWitnesses[$fixtureName]) {
+                        if (@($workerOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                            throw ('Missing or repeated scan worker proof in {0}: {1}' -f $fixtureName, $marker)
+                        }
                     }
                 }
             }

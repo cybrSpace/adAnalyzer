@@ -91,9 +91,11 @@ Evaluate reuses the immutable captured observation and makes no directory reads.
 
 ### Run a scan on the packaged worker
 
-Set `ADPS_LoadDefaultDrive=0` before importing the Windows manifest. Add `-UseScanWorker` to the packaged `New-ADAnalyzer` call and create a new Plan from that analyzer. `Scan(plan, credential)` waits for the same typed result and keeps the caller's Plan reference. Batch hosts can call `Start(plan, credential)`, then use the returned operation with `Status(operation)`, `Cancel(operation)`, or `GetResult(operation)`.
+Set `ADPS_LoadDefaultDrive=0` before importing the Windows manifest. Use `New-ADAnalyzer -UseScanWorker -WorkerProfile $profile` and create a Plan from that analyzer. The worker accepts a native hashtable or ordered dictionary containing the scoped profile fields. It accepts at most 12 fields with keys up to 32 characters and scalar strings up to 4,096 characters.
 
-The process admits one worker scan at a time. Cancellation prevents subsequent application-controlled reads and holds the slot while in-flight work and cleanup settle. `Status` reports the phase and how many directory reads the application handed off. A cancelled scan returns no assessment result. The worker keeps the same bounded source and credential selection. The native evidence limits described above still apply.
+`Scan(plan, credential)` emits provider diagnostics as they arrive, waits for cleanup, and returns the typed result with the caller's Plan. PowerShell Stop ends the foreground wait while the worker retains ownership of any outstanding read and cleanup. To start a worker operation without waiting, call `Start(plan, credential)`. Use `Status(operation)` to see the phase, the number of directory handoffs, and the state of owned cleanup. `GetAvailableResult(operation)` returns the published typed result or null immediately. `GetResult(operation)` waits for the terminal outcome, including cleanup.
+
+The process admits one worker scan at a time. Cancellation prevents subsequent application-controlled reads. A result already published stays available during cleanup and the slot remains charged until cleanup settles. `Shutdown(operation, timeout)` requests cancellation if the work is still active and waits up to the supplied `TimeSpan` between zero and 30 seconds. Check `Settled` even after shutdown returns. Dispose the operation handle after settlement. The worker keeps the bounded source and explicit credential selection. The native evidence limits described above still apply.
 
 ## Prepare, open, and compare cold evidence
 

@@ -128,16 +128,17 @@ function New-ADAnalyzer {
         [Parameter(Mandatory, ParameterSetName = 'File')]
         [string]$ProfilePath,
 
+        [Parameter(ParameterSetName = 'Worker')]
+        [object]$WorkerProfile,
+
+        [Parameter(ParameterSetName = 'Worker')]
         [switch]$UseScanWorker
     )
 
-    if ($PSCmdlet.ParameterSetName -eq 'File') {
-        $DirectoryProfile = Read-ADAnalyzerAssessmentProfileFile $ProfilePath
-    }
-    Initialize-ADAnalyzerAssessmentTypes
-
-    $configuration = [ADAnalyzer.Assessment.Profile]::new($DirectoryProfile)
-    if ($UseScanWorker) {
+    if ($PSCmdlet.ParameterSetName -eq 'Worker') {
+        if (-not $UseScanWorker -or -not $PSBoundParameters.ContainsKey('WorkerProfile')) {
+            throw 'The packaged scan worker requires -UseScanWorker and -WorkerProfile.'
+        }
         $owner = $ExecutionContext.SessionState.Module
         $modulePath = Join-Path $PSScriptRoot 'ADEnvironment.psm1'
         if ($null -eq $owner -or -not [string]::Equals($owner.Path, $modulePath, [StringComparison]::OrdinalIgnoreCase)) {
@@ -146,8 +147,17 @@ function New-ADAnalyzer {
         if ($env:ADPS_LoadDefaultDrive -cne '0') {
             throw 'Set ADPS_LoadDefaultDrive to 0 before using the packaged scan worker.'
         }
+        Initialize-ADAnalyzerAssessmentTypes
+        $configuration = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($WorkerProfile)
+        return New-ADAnalyzerAssessmentInstance -Configuration $configuration -UseScanWorker
     }
-    New-ADAnalyzerAssessmentInstance -Configuration $configuration -UseScanWorker:$UseScanWorker
+    if ($PSCmdlet.ParameterSetName -eq 'File') {
+        $DirectoryProfile = Read-ADAnalyzerAssessmentProfileFile $ProfilePath
+    }
+    Initialize-ADAnalyzerAssessmentTypes
+
+    $configuration = [ADAnalyzer.Assessment.Profile]::new($DirectoryProfile)
+    New-ADAnalyzerAssessmentInstance -Configuration $configuration
 }
 
 function New-ADAnalyzerAssessmentInstance {
