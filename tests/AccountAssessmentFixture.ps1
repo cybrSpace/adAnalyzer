@@ -405,7 +405,7 @@ if ($Case -ceq 'PreparedDisabledEvidencePackaged') {
 
 if ($Case -ceq 'NextLogonPasswordChange') {
     . (Join-Path $PSScriptRoot 'NextLogonPasswordChangeFixture.ps1')
-    Invoke-NextLogonPasswordChangeFixture $script:AssessmentFixtureState
+    Invoke-NextLogonPasswordChangeFixture $script:AssessmentFixtureState $RepositoryRoot
     return
 }
 

@@ -370,6 +370,11 @@ try {
                         }).Count -ne 1) {
                     throw ('The unpacked bounded raw directory controls via ' + $case + ' did not execute.')
                 }
+                if ($scopeCase -ceq 'NextLogonPasswordChange' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS cold recorded next-logon admission and reporting 8'
+                        }).Count -ne 1) {
+                    throw ('The fresh next-logon recorded evidence controls via ' + $case + ' did not execute.')
+                }
                 if ($scopeCase -ceq 'ProfileFilePackaged') {
                     $readmeMarkers = @('PASS unpacked README Plan profiles 9 and SubjectGuid refusals 30 without acquisition')
                     if ($case -ceq 'Command') {

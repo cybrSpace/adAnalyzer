@@ -178,7 +178,9 @@ The request selects one subject and at most one account row. The qualified synth
 
 ## Prepare, open, and compare cold evidence
 
-Use `[ADAnalyzer.Assessment.Documents]::Prepare($scan, $approvedSubjectGuid, $artifactId, $artifactVersion)` on an issued Password never expires or named disabled-state evaluation. It returns bounded in-memory bytes and their SHA-256. It neither performs a new read nor publishes a file. The ordinary cold content omits reader identity and fresh-recheck linkage.
+Use `[ADAnalyzer.Assessment.Documents]::Prepare($scan, $approvedSubjectGuid, $artifactId, $artifactVersion)` on an issued Password never expires, named disabled-state, or named next-logon password-change evaluation. It returns bounded in-memory bytes and their SHA-256. It neither performs a new read nor publishes a file. The ordinary cold content omits reader identity and fresh-recheck linkage.
+
+The `next-logon-recorded-v1` format preserves the issued decision for the selected account without retaining the password timestamp. It supports cold opening and recorded reporting. If current status is needed, explicitly request a comparable next-logon observation. Offline reevaluation, comparison, and linked fresh recheck remain outside this format's scope.
 
 In a fresh process, obtain an independently approved read-only seekable local `FileStream` positioned at zero, and use the exact approved path, SHA-256, ID, and version:
 
@@ -221,7 +223,7 @@ finally {
 }
 ```
 
-The supported versions are `1` for Password never expires and `disabled-state-v1` for named disabled-state. An unavailable or unqualified fact remains Unknown. Reporting uses the issued decision already on the result.
+The versions supported for explicit offline reevaluation are `1` for Password never expires and `disabled-state-v1` for named disabled-state. An unavailable or unqualified fact remains Unknown. Reporting uses the issued decision already on the result.
 
 Typed Compare takes two separately admitted originals, an independently approved shared context, and the approved timestamp for each.
 

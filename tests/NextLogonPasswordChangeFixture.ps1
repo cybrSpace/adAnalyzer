@@ -1,4 +1,4 @@
-function Invoke-NextLogonPasswordChangeFixture([hashtable]$Fixture) {
+function Invoke-NextLogonPasswordChangeFixture([hashtable]$Fixture, [string]$RepositoryRoot) {
     $rule = 'ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
     $subject = [guid]'01234567-89ab-4def-8080-28292a5cff00'
     $other = [guid]'12345678-90ab-4cde-8790-123456789abc'
@@ -57,6 +57,16 @@ function Invoke-NextLogonPasswordChangeFixture([hashtable]$Fixture) {
         WrongSubject = @{ Value = [long]0; WrongSubject = $true; Outcome = 'Unknown'; Reason = 'SubjectIdentityMismatch' }
     }
     $evaluator = [ADAnalyzer.Assessment.AccountSettingEvaluator]::new()
+    $recorded = [ordered]@{
+        Zero = $null
+        Dated = $null
+        NoExpiry = $null
+        Disabled = $null
+        PartialZero = $null
+        UnverifiedZero = $null
+        Missing = $null
+        NumericText = $null
+    }
     foreach ($name in $cases.Keys) {
         Reset-AssessmentFixtureObserver
         $expected = $cases[$name]
@@ -92,6 +102,9 @@ function Invoke-NextLogonPasswordChangeFixture([hashtable]$Fixture) {
                 "The qualified next-logon outcome or reason differed for $name."
             )
         }
+        if ($recorded.Contains($name)) {
+            $recorded[$name] = $scan
+        }
     }
 
     $row = [ADAnalyzer.Assessment.UserRecord]::new(
@@ -115,6 +128,101 @@ function Invoke-NextLogonPasswordChangeFixture([hashtable]$Fixture) {
             $Fixture.AmbientAttempts.Count -eq 0) (
             "The next-logon Scan accepted or exceeded incomplete evidence from $($check.Provider)."
         )
+        $failure = $null
+        try {
+            $null = [ADAnalyzer.Assessment.Documents]::Prepare($scan, $subject, 'unobserved-subject', 'evidence-v1')
+        }
+        catch {
+            $failure = $_.Exception.GetBaseException()
+        }
+        Assert-AccountFixture ($failure -is [ArgumentException] -and
+            $Fixture.Trace.Count -eq $check.Reads -and $Fixture.AmbientAttempts.Count -eq 0
+        ) "Next-logon preparation admitted missing subject evidence or retried $($check.Provider)."
     }
     'PASS unpacked package named next-logon change Scan and direct evaluator ' + ($cases.Count + $checks.Count)
+
+    Test-PreparedNextLogonEvidence $RepositoryRoot $Fixture $recorded $other
+}
+
+function Test-PreparedNextLogonEvidence {
+    param($RepositoryRoot, $Fixture, $Scans, [guid]$WrongSubject)
+
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('next-logon-evidence-' + [guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory($root)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        Reset-AssessmentFixtureObserver
+        $digests = [Collections.Generic.List[string]]::new()
+        foreach ($name in $Scans.Keys) {
+            $scan = $Scans[$name]
+            $account = $scan.Results[0]
+            $document = [ADAnalyzer.Assessment.Documents]::Prepare($scan, $account.ObjectGuid, 'next-logon-' + $name, 'evidence-v1')
+            $repeated = [ADAnalyzer.Assessment.Documents]::Prepare($scan, $account.ObjectGuid, 'next-logon-' + $name, 'evidence-v1')
+            $bytes = $document.GetBytes()
+            $json = [Text.Encoding]::UTF8.GetString($bytes)
+            $fields = ConvertFrom-Json $json
+            $digest = [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+            Assert-AccountFixture ($document.Sha256 -ceq $digest -and $repeated.Sha256 -ceq $digest -and
+                $fields.ruleId -ceq 'ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING' -and
+                $fields.ruleVersion -ceq 'next-logon-recorded-v1' -and
+                $fields.subjectGuid -ceq $account.ObjectGuid.ToString('D') -and
+                [guid]$fields.recordedEvaluationId -ne [guid]::Empty -and
+                $fields.recordedOutcome -ceq $account.Outcome -and $fields.recordedReason -ceq $account.Reason -and
+                $fields.recordedCoverage -ceq $scan.Status -and [object]::Equals($fields.enabled, $account.Enabled) -and
+                $null -eq $fields.flagSet -and $json -cnotmatch '(?i)"(?:pwdLastSet|passwordLastSet|userAccountControl|readerIdentity)"\s*:' -and
+                $json -cnotmatch '133485408000000000|reader-fixture-a@'
+            ) "The recorded bytes did not preserve the issued decision or excluded facts for $name."
+            [IO.File]::WriteAllBytes((Join-Path $root ($name + '.json')), $bytes)
+            $digests.Add($digest)
+            if ($name -ceq 'Zero') {
+                $changed = $json.Replace('"ruleVersion":"next-logon-recorded-v1"', '"ruleVersion":"foreign-recorded-v1"')
+                Assert-AccountFixture ($changed -cne $json) 'The conflict control did not replace the record version.'
+                $conflict = [Text.Encoding]::UTF8.GetBytes($changed)
+                [IO.File]::WriteAllBytes((Join-Path $root 'ConflictingVersion.json'), $conflict)
+                $conflictDigest = [BitConverter]::ToString($hash.ComputeHash($conflict)).Replace('-', '').ToLowerInvariant()
+            }
+        }
+        $failure = $null
+        try {
+            $null = [ADAnalyzer.Assessment.Documents]::Prepare($Scans.Zero, $WrongSubject, 'foreign-subject', 'evidence-v1')
+        }
+        catch {
+            $failure = $_.Exception.GetBaseException()
+        }
+        Assert-AccountFixture ($failure -is [ArgumentException] -and $failure.ParamName -ceq 'subject' -and
+            $Fixture.Trace.Count -eq 0 -and $Fixture.AmbientAttempts.Count -eq 0) (
+            'Recorded preparation accepted an unissued subject or attempted additional collection.'
+        )
+        $digests.Add($conflictDigest)
+
+        $cold = Join-Path $PSScriptRoot 'PreparedNextLogonEvidenceColdFixture.ps1'
+        $engine = (Get-Process -Id $PID).Path
+        $arguments = @(
+            '-NoLogo'
+            '-NoProfile'
+            '-NonInteractive'
+            '-File'
+            $cold
+            '-RepositoryRoot'
+            $RepositoryRoot
+            '-Directory'
+            $root
+            '-ApprovedDigests'
+            ($digests -join ',')
+        )
+        $output = @(& $engine @arguments)
+        Assert-AccountFixture ($LASTEXITCODE -eq 0 -and
+            @($output | Where-Object { $_ -ceq 'PASS cold recorded next-logon admission and reporting 8' }).Count -eq 1
+        ) 'Fresh package evidence did not prove recorded-only next-logon reporting.'
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+            Assert-AccountFixture (@($output | Where-Object {
+                        $_ -ceq 'PASS Windows recorded-report launcher for issued next-logon evidence'
+                    }).Count -eq 1) 'The supported Windows recorded-report launcher did not read the next-logon artifact.'
+        }
+        $output
+    }
+    finally {
+        $hash.Dispose()
+        [IO.Directory]::Delete($root, $true)
+    }
 }

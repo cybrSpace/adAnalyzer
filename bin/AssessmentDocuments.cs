@@ -26,15 +26,17 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("Select an artifact ID and version.");
 
             var profile = scan.Plan.Profile;
-            string ruleVersion = SavedAccountEvidence.ColdRuleVersion(profile.RuleId);
+            string ruleVersion = SavedAccountEvidence.RecordableRuleVersion(profile.RuleId);
             if (ruleVersion == null || scan.CaptureId == Guid.Empty ||
                 scan.EvaluationId == Guid.Empty || !scan.ObservedAt.HasValue)
             {
                 if (profile.AccountRule.IsDisabledState)
                     throw new ArgumentException("Select an issued disabled-state evaluation with a bound observation.", "scan");
+                if (profile.AccountRule.ReadsPasswordLastSet)
+                    throw new ArgumentException("Select an issued next-logon evaluation with a bound observation.", "scan");
                 throw new ArgumentException("Select an issued Password never expires evaluation with a bound observation.", "scan");
             }
-            if (profile.AccountRule.IsDisabledState && scan.Plan.SubjectGuid != subject)
+            if (profile.AccountRule.RequiresSubjectGuid && scan.Plan.SubjectGuid != subject)
                 throw new ArgumentException("Select the named subject bound to this evaluation.", "subject");
 
             AccountResult selected = null;
@@ -388,6 +390,8 @@ namespace ADAnalyzer.Assessment
         internal const string PasswordExpiryRuleVersion = "1";
         private const string DisabledStateRule = "ACCOUNT.DISABLED_STATE";
         private const string DisabledStateRuleVersion = "disabled-state-v1";
+        private const string NextLogonRule = "ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING";
+        private const string NextLogonRecordedVersion = "next-logon-recorded-v1";
 
         private readonly byte[] original;
         private readonly string recordedFindingId;
@@ -467,6 +471,7 @@ namespace ADAnalyzer.Assessment
         internal bool? FlagSet { get { return flagSet; } }
         internal bool ReaderViewVerified { get { return readerViewVerified; } }
         internal bool TerminalCoverageVerified { get { return terminalCoverageVerified; } }
+        internal bool IsRecordedNextLogon { get { return RuleId == NextLogonRule && RuleVersion == NextLogonRecordedVersion; } }
 
         public byte[] GetOriginalBytes()
         {
@@ -497,6 +502,12 @@ namespace ADAnalyzer.Assessment
             var result = new AccountSettingEvaluator().EvaluateSetting(
                 approvedProfile, ObjectGuid, enabled.Value, observedFlag, true, terminal);
             return NewEvaluation(result.Outcome, result.Reason, terminal ? "Complete" : "Limited");
+        }
+
+        internal static string RecordableRuleVersion(string ruleId)
+        {
+            // A next-logon record preserves an issued decision without retaining its decisive password timestamp.
+            return ruleId == NextLogonRule ? NextLogonRecordedVersion : ColdRuleVersion(ruleId);
         }
 
         internal static string ColdRuleVersion(string ruleId)
