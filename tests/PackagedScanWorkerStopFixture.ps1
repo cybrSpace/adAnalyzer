@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$PackageRoot)
+param(
+    [Parameter(Mandatory)][string]$PackageRoot,
+    [Parameter(Mandatory)][string]$FixtureRoot
+)
 
 $ErrorActionPreference = 'Stop'
 $env:ADPS_LoadDefaultDrive = '0'
@@ -17,8 +20,10 @@ public static class PackagedScanStopProbe
 }
 '@
 
-$root = Join-Path ([IO.Path]::GetTempPath()) ('ad worker stop ' + [guid]::NewGuid().ToString('N'))
-[void][IO.Directory]::CreateDirectory($root)
+if (Test-Path -LiteralPath $FixtureRoot) {
+    throw 'The foreground Stop fixture requires a fresh parent-owned directory.'
+}
+$root = [IO.Directory]::CreateDirectory($FixtureRoot).FullName
 $outer = $null
 try {
     foreach ($entry in Get-ChildItem -LiteralPath $PackageRoot -Force) {
@@ -130,5 +135,4 @@ finally {
     if ($null -ne $outer) {
         $outer.Dispose()
     }
-    Remove-Item -LiteralPath $root -Recurse -Force
 }

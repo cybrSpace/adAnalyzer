@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$PackageRoot,
+    [Parameter(Mandatory)][string]$FixtureRoot,
     [switch]$Measure
 )
 
@@ -139,9 +140,10 @@ function Assert-WorkerCredentialReleased([pscredential]$Caller) {
     )
 }
 
-$temporary = [IO.Directory]::CreateDirectory(
-    (Join-Path ([IO.Path]::GetTempPath()) ('scan-worker-' + [guid]::NewGuid().ToString('N')))
-).FullName
+if (Test-Path -LiteralPath $FixtureRoot) {
+    throw 'The worker fixture requires a fresh parent-owned directory.'
+}
+$temporary = [IO.Directory]::CreateDirectory($FixtureRoot).FullName
 $manifest = Join-Path $temporary 'ADEnvironment.psd1'
 $hostSource = Join-Path $temporary 'bin/AssessmentHost.ps1'
 $module = $null
@@ -416,5 +418,4 @@ finally {
     }
     $env:ADPS_LoadDefaultDrive = $previousDrive
     $env:PSModulePath = $previousModulePath
-    [IO.Directory]::Delete($temporary, $true)
 }

@@ -375,6 +375,8 @@ try {
                 }
                 foreach ($fixtureName in $workerWitnesses.Keys) {
                     $workerFixture = Join-Path $PSScriptRoot $fixtureName
+                    # The child can keep a Windows DLL mapped until process exit.
+                    $fixtureRoot = Join-Path $temporaryRoot ([IO.Path]::GetFileNameWithoutExtension($fixtureName))
                     $workerArguments = @(
                         '-NoLogo'
                         '-NoProfile'
@@ -383,6 +385,8 @@ try {
                         $workerFixture
                         '-PackageRoot'
                         $package
+                        '-FixtureRoot'
+                        $fixtureRoot
                     )
                     $workerOutput = @(& $engine @workerArguments)
                     $workerExit = $LASTEXITCODE
