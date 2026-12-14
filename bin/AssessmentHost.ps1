@@ -12,6 +12,7 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'AssessmentReports.cs'
             Join-Path $PSScriptRoot 'AssessmentRecheck.cs'
             Join-Path $PSScriptRoot 'AssessmentWorker.cs'
+            Join-Path $PSScriptRoot 'AuthorizedDirectoryReader.cs'
         )
         ErrorAction = 'Stop'
     }
@@ -132,7 +133,12 @@ function New-ADAnalyzer {
         [object]$WorkerProfile,
 
         [Parameter(ParameterSetName = 'Worker')]
-        [switch]$UseScanWorker
+        [switch]$UseScanWorker,
+
+        [Parameter(ParameterSetName = 'Dictionary')]
+        [Parameter(ParameterSetName = 'File')]
+        [ValidateNotNull()]
+        [object]$DirectoryReadApproval
     )
 
     if ($PSCmdlet.ParameterSetName -eq 'Worker') {
@@ -156,12 +162,25 @@ function New-ADAnalyzer {
     }
     Initialize-ADAnalyzerAssessmentTypes
 
+    $approval = $null
+    if ($PSBoundParameters.ContainsKey('DirectoryReadApproval')) {
+        $approval = [ADAnalyzer.Assessment.DirectoryReadApproval]::new($DirectoryReadApproval)
+    }
+
     $configuration = [ADAnalyzer.Assessment.Profile]::new($DirectoryProfile)
+    if ($null -ne $approval) {
+        return New-ADAnalyzerAssessmentInstance -Configuration $configuration -ReadApproval $approval
+    }
     New-ADAnalyzerAssessmentInstance -Configuration $configuration
 }
 
 function New-ADAnalyzerAssessmentInstance {
-    param($Configuration, [switch]$UseScanWorker)
+    [CmdletBinding(DefaultParameterSetName = 'Standard')]
+    param(
+        $Configuration,
+        [Parameter(ParameterSetName = 'Standard')][switch]$UseScanWorker,
+        [Parameter(Mandatory, ParameterSetName = 'Authorized')]$ReadApproval
+    )
 
     $reader = [Func[object, string]] {
         param($InputObject)
@@ -169,6 +188,14 @@ function New-ADAnalyzerAssessmentInstance {
         if ($InputObject -is [pscredential]) {
             $InputObject.UserName
         }
+    }
+    if ($null -ne $ReadApproval) {
+        $dispatch = [Action[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryReadResponse]] {
+            param($Request, [pscredential]$Credential, $Response)
+
+            Invoke-ADAnalyzerAuthorizedDirectoryRead -Request $Request -Credential $Credential -Response $Response
+        }
+        return [ADAnalyzer.Assessment.Analyzer]::CreateAuthorizedReader($Configuration, $reader, $ReadApproval, $dispatch)
     }
     $identity = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryIdentity]] {
         param($Request, [pscredential]$Credential)
@@ -200,7 +227,12 @@ function New-ADAnalyzerAssessmentInstance {
 }
 
 function Get-ADAnalyzerDirectoryCommand {
-    param([string]$Name)
+    param([string]$Name, [switch]$AuthorizedReader)
+
+    if ($AuthorizedReader) {
+        # Native dispatch needs a separately qualified reader and operating profile.
+        return
+    }
 
     # The manifest loads the bundle. Looking up an imported cmdlet cannot auto-load RSAT or bind a default drive.
     $assembly = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../lib/Microsoft.ActiveDirectory.Management.dll'))
@@ -213,6 +245,61 @@ function Get-ADAnalyzerDirectoryCommand {
     )
     if ($commands.Count -eq 1) {
         $commands[0]
+    }
+}
+
+function Invoke-ADAnalyzerAuthorizedDirectoryRead {
+    param(
+        [ADAnalyzer.Assessment.DirectoryRequest]$Request,
+        [pscredential]$Credential,
+        [ADAnalyzer.Assessment.DirectoryReadResponse]$Response
+    )
+
+    $identity = $Request.Operation -ceq 'ReadBoundDirectoryIdentity'
+    $commandName = if ($identity) { 'Get-ADRootDSE' } else { 'Get-ADUser' }
+    $command = Get-ADAnalyzerDirectoryCommand -Name $commandName -AuthorizedReader
+    if ($null -eq $command) {
+        $Response.MarkUnqualifiedTransport()
+        return
+    }
+
+    $arguments = @{
+        Server = $Request.Server
+        Credential = $Credential
+        Properties = [string[]]@($Request.Properties)
+        ErrorAction = 'Stop'
+    }
+    if (-not $identity) {
+        $arguments.SearchBase = $Request.SearchBase
+        $arguments.SearchScope = $Request.SearchScope
+        $arguments.LDAPFilter = $Request.PopulationFilter
+        $arguments.ResultPageSize = $Request.PageSize
+        $arguments.ResultSetSize = $Request.PageSize
+    }
+
+    try {
+        $reply = [Collections.Generic.List[object]]::new(1)
+        if ($Response.CanDispatch()) {
+            & $command @arguments | ForEach-Object {
+                if ($Response.TryAcceptRow()) {
+                    $reply.Add($_)
+                }
+            }
+        }
+        if ($reply.Count -eq 1 -and $Response.CanDispatch()) {
+            # Read raw fields after the provider settles so a late failure discards the held row.
+            $entry = $reply[0]
+            if ($identity) {
+                $Response.ObserveIdentity($entry.DnsHostName, $entry.DefaultNamingContext)
+            }
+            elseif ($Response.TryObserveAccountIdentity($entry.ObjectGUID) -and
+                $Response.TryObserveAccountScope($entry.DistinguishedName)) {
+                $Response.ObserveAccount($entry.ObjectClass, $entry.ObjectCategory, $entry.UserAccountControl)
+            }
+        }
+    }
+    catch {
+        $Response.MarkUnavailable($_.CategoryInfo.Category -eq 'PermissionDenied')
     }
 }
 

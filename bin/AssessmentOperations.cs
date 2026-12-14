@@ -2,6 +2,7 @@ using System;
 using System.Management.Automation;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 
 namespace ADAnalyzer.Assessment
 {
@@ -286,6 +287,18 @@ namespace ADAnalyzer.Assessment
             Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers, readTime);
         }
 
+        public static Analyzer CreateAuthorizedReader(Profile profile, Func<object, string> readerIdentity,
+            DirectoryReadApproval approval, Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
+        {
+            return new Analyzer(profile, readerIdentity, approval, dispatch);
+        }
+
+        private Analyzer(Profile profile, Func<object, string> readerIdentity, DirectoryReadApproval approval,
+            Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
+        {
+            Assessment = new Operations(profile, readerIdentity, approval, dispatch);
+        }
+
         public static Analyzer CreatePackagedWorker(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
             Func<DirectoryRequest, object, UserPage> readUsers, string manifest,
@@ -312,6 +325,7 @@ namespace ADAnalyzer.Assessment
         private readonly Profile profile;
         private readonly Func<object, string> readerIdentity;
         private readonly DirectoryCollector collector;
+        private readonly AuthorizedDirectoryReader authorizedReader;
         private readonly Func<DateTimeOffset> readTime;
         private readonly object owner = new object();
         private readonly AccountSettingEvaluator evaluator = new AccountSettingEvaluator();
@@ -320,13 +334,8 @@ namespace ADAnalyzer.Assessment
         internal Operations(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
             Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime, ScanWorker worker = null)
+            : this(profile, readerIdentity)
         {
-            if (profile == null)
-                throw new ArgumentNullException("profile");
-            if (readerIdentity == null)
-                throw new ArgumentNullException("readerIdentity");
-            this.profile = profile;
-            this.readerIdentity = readerIdentity;
             collector = new DirectoryCollector(readIdentity, readUsers, readTime);
             if (readTime == null)
                 throw new ArgumentNullException("readTime");
@@ -334,9 +343,27 @@ namespace ADAnalyzer.Assessment
             this.worker = worker;
         }
 
+        internal Operations(Profile profile, Func<object, string> readerIdentity, DirectoryReadApproval approval,
+            Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
+            : this(profile, readerIdentity)
+        {
+            readTime = () => DateTimeOffset.UtcNow;
+            authorizedReader = new AuthorizedDirectoryReader(profile, approval, dispatch);
+        }
+
+        private Operations(Profile profile, Func<object, string> readerIdentity)
+        {
+            if (profile == null)
+                throw new ArgumentNullException("profile");
+            if (readerIdentity == null)
+                throw new ArgumentNullException("readerIdentity");
+            this.profile = profile;
+            this.readerIdentity = readerIdentity;
+        }
+
         public Plan Plan()
         {
-            return new Plan(profile, owner);
+            return new Plan(profile, owner, authorizedRead: authorizedReader != null);
         }
 
         public Plan PlanForOriginal(Guid subjectGuid)
@@ -351,9 +378,33 @@ namespace ADAnalyzer.Assessment
 
         public ScanResult Scan(Plan plan, object credential)
         {
+            if (authorizedReader != null)
+                return Scan(plan, credential, CancellationToken.None);
             if (worker == null)
                 return EvaluateEvidence(plan, CollectEvidence(plan, credential, "Scan"));
             return worker.GetResult(StartScan(plan, credential, "Scan"));
+        }
+
+        public ScanResult Scan(Plan plan, object credential, CancellationToken cancellation)
+        {
+            if (authorizedReader == null)
+                throw new InvalidOperationException("The cancellation-token Scan requires a foreground authorized reader.");
+            ValidatePlan(plan, "Scan");
+            ValidateCredential(credential);
+            var presented = credential as PSCredential;
+            if (presented != null)
+            {
+                try
+                {
+                    presented.Password.Copy().Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                    throw new ArgumentException("Scan requires a usable explicit credential selected by the plan.",
+                        "credential");
+                }
+            }
+            return EvaluateEvidence(plan, authorizedReader.Collect(plan, credential, cancellation));
         }
 
         public ScanOperation Start(Plan plan, object credential)
@@ -420,6 +471,7 @@ namespace ADAnalyzer.Assessment
 
         public DirectoryEvidence Collect(Plan plan, object credential)
         {
+            RequireExistingCollectionRoute();
             return CollectEvidence(plan, credential, "Collect");
         }
 
@@ -436,6 +488,12 @@ namespace ADAnalyzer.Assessment
             return collector.Collect(plan, credential);
         }
 
+        private void RequireExistingCollectionRoute()
+        {
+            if (authorizedReader != null)
+                throw new InvalidOperationException("This directory approval applies only to its exact Scan.");
+        }
+
         public ScanResult Evaluate(Plan plan, DirectoryEvidence evidence)
         {
             if (plan == null || !ReferenceEquals(plan.Owner, owner))
@@ -449,6 +507,7 @@ namespace ADAnalyzer.Assessment
 
         public AccountRecheckPlan PlanRecheck(SavedAccountEvidence original, AccountRecheckSelection selection)
         {
+            RequireExistingCollectionRoute();
             if (original == null)
                 throw new ArgumentNullException("original");
             if (selection == null)
@@ -571,6 +630,8 @@ namespace ADAnalyzer.Assessment
 
         private ScanResult EvaluateEvidence(Plan plan, DirectoryEvidence evidence)
         {
+            if (evidence.ReadRefusal != null)
+                return Limited(plan, evidence.ReadRefusal, null, null);
             if (!evidence.SourceMatches)
             {
                 var reason = evidence.Identity == null || !evidence.Identity.Available

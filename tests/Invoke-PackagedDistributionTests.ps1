@@ -425,6 +425,16 @@ try {
                     throw 'The unpacked account evidence-only comparison did not execute successfully.'
                 }
             }
+            else {
+                $readerFixture = Join-Path $PSScriptRoot 'AuthorizedDirectoryReaderFixture.ps1'
+                $readerOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $readerFixture -RepositoryRoot $package)
+                $readerExit = $LASTEXITCODE
+                $readerOutput | Write-Host
+                $marker = 'PASS unpacked manifest bounded authorized directory reader'
+                if ($readerExit -ne 0 -or @($readerOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw 'The unpacked manifest authorized directory reader did not execute successfully.'
+                }
+            }
 
             $rechecked = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Recheck')
             if ($rechecked -cne $inventory) {
