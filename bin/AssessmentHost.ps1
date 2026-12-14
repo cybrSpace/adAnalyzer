@@ -256,7 +256,16 @@ function Invoke-ADAnalyzerAuthorizedDirectoryRead {
     )
 
     $identity = $Request.Operation -ceq 'ReadBoundDirectoryIdentity'
-    $commandName = if ($identity) { 'Get-ADRootDSE' } else { 'Get-ADUser' }
+    $commandName = switch -CaseSensitive ($Request.Operation) {
+        'ReadBoundDirectoryIdentity' { 'Get-ADRootDSE' }
+        'ReadScopedUserPage' { 'Get-ADUser' }
+        'ReadScopedComputerPage' { 'Get-ADComputer' }
+        default { $null }
+    }
+    if ($null -eq $commandName) {
+        $Response.MarkUnqualifiedTransport()
+        return
+    }
     $command = Get-ADAnalyzerDirectoryCommand -Name $commandName -AuthorizedReader
     if ($null -eq $command) {
         $Response.MarkUnqualifiedTransport()

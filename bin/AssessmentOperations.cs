@@ -18,6 +18,10 @@ namespace ADAnalyzer.Assessment
             new AccountRule("ACCOUNT.DISABLED_STATE", AccountDisabled,
                 "AccountDisabledSet", "AccountDisabledClear", requiresSubjectGuid: true, includeDisabledAccounts: true);
 
+        private static readonly AccountRule ComputerDisabledState =
+            new AccountRule("COMPUTER.DISABLED_STATE", AccountDisabled,
+                "ComputerDisabledSet", "ComputerDisabledClear", requiresSubjectGuid: true, includeDisabledAccounts: true);
+
         private static readonly AccountRule NextLogonPasswordChange =
             new AccountRule("ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING", 0x00010000U,
                 "PasswordChangePendingAtNextLogon", "PasswordLastSetDated", requiresSubjectGuid: true);
@@ -25,6 +29,7 @@ namespace ADAnalyzer.Assessment
         private static readonly AccountRule[] Supported = {
             PasswordNeverExpires,
             DisabledState,
+            ComputerDisabledState,
             NextLogonPasswordChange,
             new AccountRule("ACCOUNT.NONDELEGABLE_REQUIRED", 0x00100000U,
                 "NondelegableFlagSet", "NondelegableFlagClear", requiresSubjectGuid: true,
@@ -68,6 +73,11 @@ namespace ADAnalyzer.Assessment
         internal bool IsDisabledState
         {
             get { return ReferenceEquals(this, DisabledState); }
+        }
+
+        internal bool TargetsComputer
+        {
+            get { return ReferenceEquals(this, ComputerDisabledState); }
         }
 
         internal bool ReadsPasswordLastSet
@@ -128,11 +138,22 @@ namespace ADAnalyzer.Assessment
             bool isPerson = DirectoryName.IsPersonCategory(row.ObjectCategory);
             bool isComputer = ContainsClass(row, "computer");
             bool isContact = ContainsClass(row, "contact");
-            // Computer records can include the inherited user class. A partial class list proves neither kind.
-            if ((isComputer && !isPerson && !isContact) || (isContact && !isUser && !isComputer))
-                return new AccountResult("NotApplicable", "SubjectIsNotUser", guid, eligible: false);
-            if (!isUser || !isPerson || isComputer || isContact)
-                return new AccountResult("Unknown", "SubjectKindUnverified", guid);
+            var rule = profile.AccountRule;
+            if (rule.TargetsComputer)
+            {
+                if (!isComputer && isUser && isPerson && !isContact && readerViewVerified && terminalPage)
+                    return new AccountResult("NotApplicable", "SubjectIsNotComputer", guid, eligible: false);
+                if (!isComputer || isContact || !DirectoryName.IsComputerCategory(row.ObjectCategory))
+                    return new AccountResult("Unknown", "SubjectKindUnverified", guid);
+            }
+            else
+            {
+                // Computer records can include the inherited user class. A partial class list proves neither kind.
+                if ((isComputer && !isPerson && !isContact) || (isContact && !isUser && !isComputer))
+                    return new AccountResult("NotApplicable", "SubjectIsNotUser", guid, eligible: false);
+                if (!isUser || !isPerson || isComputer || isContact)
+                    return new AccountResult("Unknown", "SubjectKindUnverified", guid);
+            }
             if (!row.UserAccountControl.HasValue)
             {
                 var reason = row.HasAccountControl ? "UserAccountControlInvalid" : "UserAccountControlMissing";
@@ -141,7 +162,6 @@ namespace ADAnalyzer.Assessment
 
             uint control = row.UserAccountControl.Value;
             bool enabled = (control & AccountRule.AccountDisabled) == 0;
-            var rule = profile.AccountRule;
             bool flagSet = rule.IsSet(control);
             if (rule.ReadsPasswordLastSet)
                 return EvaluateNextLogonPasswordChange(rule, row, enabled, flagSet, readerViewVerified, terminalPage);
@@ -176,6 +196,8 @@ namespace ADAnalyzer.Assessment
             bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
             if (!readerViewVerified)
                 return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires, eligible: true);
+            if (rule.TargetsComputer && !terminalPage)
+                return new AccountResult("Unknown", "PageIncomplete", guid, enabled, eligible: true);
             if (!rule.AppliesTo(enabled))
                 return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires, eligible: true);
             bool isFinding = rule.IsFinding(flagSet);
@@ -336,6 +358,8 @@ namespace ADAnalyzer.Assessment
             Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime, ScanWorker worker = null)
             : this(profile, readerIdentity)
         {
+            if (profile.AccountRule.TargetsComputer)
+                throw new ArgumentException("The selected computer requires a foreground authorized directory reader.", "profile");
             collector = new DirectoryCollector(readIdentity, readUsers, readTime);
             if (readTime == null)
                 throw new ArgumentNullException("readTime");

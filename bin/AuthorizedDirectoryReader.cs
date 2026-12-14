@@ -30,7 +30,7 @@ namespace ADAnalyzer.Assessment
 
         internal void Validate(Profile requested)
         {
-            if (!requested.AccountRule.IsDisabledState || !profile.Matches(requested) ||
+            if ((!requested.AccountRule.IsDisabledState && !requested.AccountRule.TargetsComputer) || !profile.Matches(requested) ||
                 profile.SubjectGuid != requested.SubjectGuid)
                 throw new ArgumentException("The approval must select this exact named disabled-state profile.",
                     "approval");

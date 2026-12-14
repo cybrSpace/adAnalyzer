@@ -451,6 +451,15 @@ try {
                 }
             }
 
+            $computerFixture = Join-Path $PSScriptRoot 'SelectedDisabledComputerFixture.ps1'
+            $computerOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $computerFixture -RepositoryRoot $package -Loader $case)
+            $computerExit = $LASTEXITCODE
+            $computerOutput | Write-Host
+            $marker = "PASS unpacked selected disabled computer via $case"
+            if ($computerExit -ne 0 -or @($computerOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                throw ('The unpacked selected disabled computer fixture did not execute via ' + $case + '.')
+            }
+
             $rechecked = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Recheck')
             if ($rechecked -cne $inventory) {
                 throw ('The unpacked ' + $case + ' test changed package bytes.')

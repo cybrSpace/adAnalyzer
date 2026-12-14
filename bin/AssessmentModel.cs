@@ -165,7 +165,7 @@ namespace ADAnalyzer.Assessment
             }
             if (guid == Guid.Empty)
             {
-                string ruleDescription = rule.IsDisabledState ? "The named disabled-state rule" :
+                string ruleDescription = rule.IsDisabledState || rule.TargetsComputer ? "The named disabled-state rule" :
                     rule.ReadsPasswordLastSet ? "The next-logon password-change rule" : "The nondelegable-required rule";
                 throw new ArgumentException(ruleDescription + " requires a nonempty SubjectGuid.", "SubjectGuid");
             }
@@ -222,8 +222,10 @@ namespace ADAnalyzer.Assessment
             OriginalSubjectGuid = originalSubjectGuid;
             AuthorizedRead = authorizedRead;
             IdentityRequest = new DirectoryRequest(profile, false, null);
-            UserRequest = new DirectoryRequest(profile, true, SubjectGuid, authorizedRead ? 1 : 4);
-            EvidenceBoundary = "One selected source and reader, one OU level, one bounded user page. ";
+            UserRequest = new DirectoryRequest(profile, true, SubjectGuid, authorizedRead || profile.AccountRule.TargetsComputer ? 1 : 4);
+            EvidenceBoundary = profile.AccountRule.TargetsComputer
+                ? "One selected source and reader, one OU level, one bounded computer page. "
+                : "One selected source and reader, one OU level, one bounded user page. ";
             if (SubjectGuid.HasValue)
                 EvidenceBoundary += "The selected subject is " + SubjectGuid.Value.ToString("D") + ". ";
             if (OriginalSubjectGuid.HasValue)
@@ -257,13 +259,16 @@ namespace ADAnalyzer.Assessment
             ReaderIdentity = profile.ReaderIdentity;
             if (users)
             {
-                Operation = "ReadScopedUserPage";
+                bool computer = profile.AccountRule.TargetsComputer;
+                Operation = computer ? "ReadScopedComputerPage" : "ReadScopedUserPage";
                 ScopeId = profile.ScopeId;
                 SearchBase = profile.SearchBase;
                 SearchScope = "OneLevel";
-                const string userClauses = "(objectClass=user)(objectCategory=person)";
+                var classClauses = computer
+                    ? "(objectClass=computer)(objectCategory=computer)"
+                    : "(objectClass=user)(objectCategory=person)";
                 var guidClause = subjectGuid.HasValue ? FormatGuidClause(subjectGuid.Value) : string.Empty;
-                PopulationFilter = "(&" + userClauses + guidClause + ")";
+                PopulationFilter = "(&" + classClauses + guidClause + ")";
                 var properties = new[] {
                     "objectGUID", "userAccountControl", "objectClass", "objectCategory", "distinguishedName"
                 };
@@ -608,11 +613,21 @@ namespace ADAnalyzer.Assessment
 
         internal static bool IsPersonCategory(string category)
         {
-            if (StringComparer.OrdinalIgnoreCase.Equals(category, "person"))
+            return IsSchemaCategory(category, "Person", "CN=Person");
+        }
+
+        internal static bool IsComputerCategory(string category)
+        {
+            return IsSchemaCategory(category, "Computer", "CN=Computer");
+        }
+
+        private static bool IsSchemaCategory(string category, string schemaClass, string schemaRdn)
+        {
+            if (StringComparer.OrdinalIgnoreCase.Equals(category, schemaClass))
                 return true;
             var name = Split(category);
             if (name == null || name.Count < 4 ||
-                !StringComparer.OrdinalIgnoreCase.Equals(name[0], "CN=Person") ||
+                !StringComparer.OrdinalIgnoreCase.Equals(name[0], schemaRdn) ||
                 !StringComparer.OrdinalIgnoreCase.Equals(name[1], "CN=Schema") ||
                 !StringComparer.OrdinalIgnoreCase.Equals(name[2], "CN=Configuration"))
                 return false;
