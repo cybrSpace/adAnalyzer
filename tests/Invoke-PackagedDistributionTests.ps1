@@ -365,6 +365,11 @@ try {
                         }).Count -ne 1) {
                     throw ('The unpacked next-logon and legacy raw directory controls via ' + $case + ' did not execute.')
                 }
+                if ($scopeCase -ceq 'RawDirectoryPackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS unpacked package bounded raw directory replies 12'
+                        }).Count -ne 1) {
+                    throw ('The unpacked bounded raw directory controls via ' + $case + ' did not execute.')
+                }
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
             }
 

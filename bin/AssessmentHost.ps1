@@ -231,8 +231,18 @@ function Read-ADAnalyzerDirectoryIdentity {
         ErrorAction = 'Stop'
     }
     try {
-        $response = @(& $command @arguments)
-        if ($response.Count -eq 1) {
+        $response = [Collections.Generic.List[object]]::new(1)
+        $multipleResponses = $false
+        # Drain the command so a later failure still takes precedence over cardinality.
+        & $command @arguments | ForEach-Object {
+            if ($response.Count -eq 0) {
+                $response.Add($_)
+            }
+            else {
+                $multipleResponses = $true
+            }
+        }
+        if ($response.Count -eq 1 -and -not $multipleResponses) {
             return [ADAnalyzer.Assessment.DirectoryIdentity]::new(
                 $response[0].DnsHostName, $response[0].DefaultNamingContext, $true
             )
@@ -266,8 +276,19 @@ function Read-ADAnalyzerUserPage {
     }
     try {
         $readPasswordLastSet = $arguments.Properties -ccontains 'pwdLastSet'
+        $response = [Collections.Generic.List[object]]::new($Request.PageSize)
+        $pageLimitExceeded = $false
+        # Keep only the authorized prefix. Let the provider finish before reading any fields.
+        & $command @arguments | ForEach-Object {
+            if ($response.Count -lt $Request.PageSize) {
+                $response.Add($_)
+            }
+            else {
+                $pageLimitExceeded = $true
+            }
+        }
         $rows = @(
-            foreach ($entry in @(& $command @arguments)) {
+            foreach ($entry in $response) {
                 $guid = $entry.ObjectGUID
                 $dn = $entry.DistinguishedName
                 $classes = [string[]]@($entry.ObjectClass)
@@ -281,6 +302,10 @@ function Read-ADAnalyzerUserPage {
                     }
                 }
                 [ADAnalyzer.Assessment.UserRecord]::new($guid, $dn, $classes, $category, $control, $passwordLastSet)
+            }
+            if ($pageLimitExceeded) {
+                # The typed collector checks cardinality before evaluation and discards the page.
+                $null
             }
         )
         # The cmdlet exposes neither verified reader visibility nor terminal-page evidence.
