@@ -11,11 +11,18 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
             Join-Path $PSScriptRoot 'AssessmentReports.cs'
             Join-Path $PSScriptRoot 'AssessmentRecheck.cs'
+            Join-Path $PSScriptRoot 'AssessmentWorker.cs'
         )
         ErrorAction = 'Stop'
     }
     if ($PSVersionTable.PSEdition -eq 'Desktop') {
-        $compile.ReferencedAssemblies = @('System.dll', 'System.Core.dll', 'System.Xml.dll', 'System.Runtime.Serialization.dll')
+        $compile.ReferencedAssemblies = @(
+            'System.dll'
+            'System.Core.dll'
+            'System.Xml.dll'
+            'System.Runtime.Serialization.dll'
+            [Management.Automation.PowerShell].Assembly.Location
+        )
     }
     Microsoft.PowerShell.Utility\Add-Type @compile
 }
@@ -119,7 +126,9 @@ function New-ADAnalyzer {
         [System.Collections.IDictionary]$DirectoryProfile,
 
         [Parameter(Mandatory, ParameterSetName = 'File')]
-        [string]$ProfilePath
+        [string]$ProfilePath,
+
+        [switch]$UseScanWorker
     )
 
     if ($PSCmdlet.ParameterSetName -eq 'File') {
@@ -128,6 +137,22 @@ function New-ADAnalyzer {
     Initialize-ADAnalyzerAssessmentTypes
 
     $configuration = [ADAnalyzer.Assessment.Profile]::new($DirectoryProfile)
+    if ($UseScanWorker) {
+        $owner = $ExecutionContext.SessionState.Module
+        $modulePath = Join-Path $PSScriptRoot 'ADEnvironment.psm1'
+        if ($null -eq $owner -or -not [string]::Equals($owner.Path, $modulePath, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'UseScanWorker requires the owning ADEnvironment package manifest.'
+        }
+        if ($env:ADPS_LoadDefaultDrive -cne '0') {
+            throw 'Set ADPS_LoadDefaultDrive to 0 before using the packaged scan worker.'
+        }
+    }
+    New-ADAnalyzerAssessmentInstance -Configuration $configuration -UseScanWorker:$UseScanWorker
+}
+
+function New-ADAnalyzerAssessmentInstance {
+    param($Configuration, [switch]$UseScanWorker)
+
     $reader = [Func[object, string]] {
         param($InputObject)
 
@@ -145,7 +170,23 @@ function New-ADAnalyzer {
 
         Read-ADAnalyzerUserPage -Request $Request -Credential $Credential
     }
-    [ADAnalyzer.Assessment.Analyzer]::new($configuration, $reader, $identity, $users)
+    if ($UseScanWorker) {
+        $manifest = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../ADEnvironment.psd1'))
+        $observeCaller = [Action] { $null = $ExecutionContext.SessionState }
+        $emit = [Action[string, string]] {
+            param([string]$Stream, [string]$Message)
+
+            switch ($Stream) {
+                'Verbose' { Write-Verbose $Message }
+                'Warning' { Write-Warning $Message }
+                'Debug' { Write-Debug $Message }
+            }
+        }
+        return [ADAnalyzer.Assessment.Analyzer]::CreatePackagedWorker(
+            $Configuration, $reader, $identity, $users, $manifest, $observeCaller, $emit
+        )
+    }
+    [ADAnalyzer.Assessment.Analyzer]::new($Configuration, $reader, $identity, $users)
 }
 
 function Get-ADAnalyzerDirectoryCommand {

@@ -1,0 +1,420 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$PackageRoot,
+    [switch]$Measure
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Assert-WorkerFixture([bool]$Condition, [string]$Message) {
+    if (-not $Condition) {
+        throw $Message
+    }
+}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Concurrent;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+
+public static class PackagedScanFixture
+{
+    public static readonly ConcurrentQueue<string> Trace = new ConcurrentQueue<string>();
+    public static readonly ManualResetEventSlim Preparation = new ManualResetEventSlim(false);
+    public static readonly ManualResetEventSlim Provider = new ManualResetEventSlim(false);
+    public static readonly ManualResetEventSlim Cleanup = new ManualResetEventSlim(false);
+    public static readonly ManualResetEventSlim ReleasePreparation = new ManualResetEventSlim(true);
+    public static readonly ManualResetEventSlim ReleaseProvider = new ManualResetEventSlim(true);
+    public static readonly ManualResetEventSlim ReleaseCleanup = new ManualResetEventSlim(true);
+    public static readonly ManualResetEventSlim ObserverReady = new ManualResetEventSlim(false);
+    public static Guid Foreground { get; set; }
+    public static bool Named { get; set; }
+    public static bool Warn { get; set; }
+    public static bool AllowForeground { get; set; }
+    public static object CallerCredential { get; set; }
+    public static object WorkerCredential { get; set; }
+
+    public static void Pause(string phase, ManualResetEventSlim arrived, ManualResetEventSlim release)
+    {
+        Trace.Enqueue(phase);
+        arrived.Set();
+        if (!release.Wait(TimeSpan.FromSeconds(25)))
+            throw new InvalidOperationException("The controlled worker fixture barrier did not release.");
+    }
+
+    public static void Reset(bool named, bool warn)
+    {
+        string discarded;
+        while (Trace.TryDequeue(out discarded)) { }
+        Preparation.Reset();
+        Provider.Reset();
+        Cleanup.Reset();
+        ObserverReady.Reset();
+        ReleaseAll();
+        WorkerCredential = null;
+        AllowForeground = false;
+        Named = named;
+        Warn = warn;
+    }
+
+    public static void ReleaseAll()
+    {
+        ReleasePreparation.Set();
+        ReleaseProvider.Set();
+        ReleaseCleanup.Set();
+    }
+
+    public static Task<object> ObserveResult(object assessment, object operation)
+    {
+        var method = assessment.GetType().GetMethod("GetResult", new[] { operation.GetType() });
+        if (method == null)
+            throw new InvalidOperationException("The packaged result observer could not bind to GetResult.");
+        return Task.Factory.StartNew(() =>
+        {
+            ObserverReady.Set();
+            try
+            {
+                return method.Invoke(assessment, new[] { operation });
+            }
+            catch (TargetInvocationException error)
+            {
+                return error.InnerException;
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+}
+'@
+
+function Assert-WorkerRefusal([scriptblock]$Invoke, [type]$ExpectedType, [string]$ExpectedDetail) {
+    $failure = $null
+    try {
+        $null = & $Invoke
+    }
+    catch {
+        $failure = $_.Exception.GetBaseException()
+    }
+    Assert-WorkerFixture ($null -ne $failure -and $ExpectedType.IsInstanceOfType($failure) -and
+        $failure.Message.Contains($ExpectedDetail)) 'The worker did not return the expected refusal.'
+}
+
+function Wait-WorkerEvent([Threading.ManualResetEventSlim]$Event, [string]$Name) {
+    Assert-WorkerFixture ($Event.Wait([timespan]::FromSeconds(15))) ('The worker did not reach the controlled ' + $Name + ' phase.')
+}
+
+function Wait-WorkerResult($Observer) {
+    Assert-WorkerFixture ($Observer.Wait([timespan]::FromSeconds(15))) 'The managed result observer did not settle.'
+    $Observer.GetAwaiter().GetResult()
+}
+
+function Assert-WorkerTrace([string]$Expected) {
+    $actual = [PackagedScanFixture]::Trace.ToArray() -join '|'
+    Assert-WorkerFixture ($actual -ceq $Expected) ('The worker dispatched unexpected operations. Observed ' + $actual)
+}
+
+function Assert-WorkerScan($Result, $Plan, [bool]$Enabled) {
+    Assert-WorkerFixture ($Result -is [ADAnalyzer.Assessment.ScanResult] -and
+        [object]::ReferenceEquals($Result.Plan, $Plan) -and $Result.Status -ceq 'Limited' -and
+        $Result.Results.Count -eq 1 -and $Result.Results[0].Outcome -ceq 'Unknown' -and
+        $Result.Results[0].Reason -ceq 'ReaderViewUnverified' -and
+        $Result.Results[0].ObjectGuid -eq [guid]'01234567-89ab-4def-8080-28292a5cff00' -and
+        [object]::Equals($Result.Results[0].Enabled, $Enabled)) (
+        'The worker changed caller Plan identity, bounded raw mapping, or the unqualified native evidence verdict.'
+    )
+}
+
+function Assert-WorkerCredentialReleased([pscredential]$Caller) {
+    Assert-WorkerFixture ($null -ne [PackagedScanFixture]::WorkerCredential) 'No worker-owned credential was observed.'
+    $failure = $null
+    try {
+        $null = [PackagedScanFixture]::WorkerCredential.Password.IsReadOnly()
+    }
+    catch {
+        $failure = $_.Exception.GetBaseException()
+    }
+    Assert-WorkerFixture ($failure -is [ObjectDisposedException] -and
+        $Caller.Password.Length -eq 0 -and -not $Caller.Password.IsReadOnly()) (
+        'Settlement did not release the owned credential while preserving the caller credential.'
+    )
+}
+
+$temporary = [IO.Directory]::CreateDirectory(
+    (Join-Path ([IO.Path]::GetTempPath()) ('scan-worker-' + [guid]::NewGuid().ToString('N')))
+).FullName
+$manifest = Join-Path $temporary 'ADEnvironment.psd1'
+$hostSource = Join-Path $temporary 'bin/AssessmentHost.ps1'
+$module = $null
+$currentOperation = $null
+$currentAssessment = $null
+$previousDrive = $env:ADPS_LoadDefaultDrive
+$previousModulePath = $env:PSModulePath
+try {
+    foreach ($path in 'ADEnvironment.psd1', 'bin', 'profiles', 'lib') {
+        Copy-Item -LiteralPath (Join-Path $PackageRoot $path) -Destination $temporary -Recurse
+    }
+    # Substitute only raw directory I/O and bracket the imported worker lifetime.
+    $overlay = @'
+
+$script:FixtureIsWorker = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId -ne [PackagedScanFixture]::Foreground
+if ($script:FixtureIsWorker) {
+    $ExecutionContext.SessionState.Module.OnRemove = {
+        [PackagedScanFixture]::Pause('Cleanup', [PackagedScanFixture]::Cleanup, [PackagedScanFixture]::ReleaseCleanup)
+    }
+    [PackagedScanFixture]::Pause('Preparation', [PackagedScanFixture]::Preparation, [PackagedScanFixture]::ReleasePreparation)
+}
+
+function Get-ADAnalyzerDirectoryCommand([string]$Name) {
+    if ($script:FixtureIsWorker -or [PackagedScanFixture]::AllowForeground) {
+        switch -CaseSensitive ($Name) {
+            'Get-ADRootDSE' { return Get-Command Invoke-FixtureWorkerIdentity -CommandType Function }
+            'Get-ADUser' { return Get-Command Invoke-FixtureWorkerUser -CommandType Function }
+        }
+    }
+    [PackagedScanFixture]::Trace.Enqueue('RefusedSelector:' + $Name)
+    throw 'The packaged fixture refused a directory selector.'
+}
+
+function Invoke-FixtureWorkerIdentity {
+    [CmdletBinding()]
+    param([string]$Server, [pscredential]$Credential, [string[]]$Properties)
+    if ($Server -cne 'dc.worker.fixture.invalid' -or $Credential.UserName -cne 'reader@worker.fixture.invalid' -or
+        ($Properties -join '|') -cne 'dnsHostName|defaultNamingContext' -or $PSBoundParameters.ErrorAction -ne 'Stop') {
+        [PackagedScanFixture]::Trace.Enqueue('RefusedIdentity')
+        throw 'The synthetic identity request did not match the approved arguments.'
+    }
+    $caller = [PackagedScanFixture]::CallerCredential
+    if ($script:FixtureIsWorker -and ([object]::ReferenceEquals($caller, $Credential) -or
+            [object]::ReferenceEquals($caller.Password, $Credential.Password) -or -not $Credential.Password.IsReadOnly())) {
+        [PackagedScanFixture]::Trace.Enqueue('RefusedCredentialOwnership')
+        throw 'The worker did not provide a separate read-only synthetic credential.'
+    }
+    [PackagedScanFixture]::WorkerCredential = $Credential
+    [PackagedScanFixture]::Pause('Identity', [PackagedScanFixture]::Provider, [PackagedScanFixture]::ReleaseProvider)
+    if ([PackagedScanFixture]::Warn) {
+        Write-Warning 'synthetic packaged scan identity warning'
+    }
+    [pscustomobject]@{
+        DnsHostName = 'dc.worker.fixture.invalid'
+        DefaultNamingContext = 'DC=worker,DC=fixture,DC=invalid'
+    }
+}
+
+function Invoke-FixtureWorkerUser {
+    [CmdletBinding()]
+    param(
+        [string]$Server, [pscredential]$Credential, [string]$SearchBase, [string]$SearchScope,
+        [string]$LDAPFilter, [string[]]$Properties, [int]$ResultPageSize, [int]$ResultSetSize
+    )
+    $filter = if ([PackagedScanFixture]::Named) {
+        '(&(objectClass=user)(objectCategory=person)(objectGUID=\67\45\23\01\AB\89\EF\4D\80\80\28\29\2A\5C\FF\00))'
+    }
+    else {
+        '(&(objectClass=user)(objectCategory=person))'
+    }
+    if ($Server -cne 'dc.worker.fixture.invalid' -or $Credential.UserName -cne 'reader@worker.fixture.invalid' -or
+        $SearchBase -cne 'OU=Reviewed,DC=worker,DC=fixture,DC=invalid' -or $SearchScope -cne 'OneLevel' -or
+        $LDAPFilter -cne $filter -or $ResultPageSize -ne 4 -or $ResultSetSize -ne 4 -or
+        ($Properties -join '|') -cne 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName' -or
+        $PSBoundParameters.ErrorAction -ne 'Stop') {
+        [PackagedScanFixture]::Trace.Enqueue('RefusedUser')
+        throw 'The synthetic user request did not match the approved arguments.'
+    }
+    if (-not [object]::ReferenceEquals($Credential, [PackagedScanFixture]::WorkerCredential) -or
+        ($script:FixtureIsWorker -and -not $Credential.Password.IsReadOnly())) {
+        [PackagedScanFixture]::Trace.Enqueue('RefusedCredentialOwnership')
+        throw 'The user request did not reuse the owned synthetic credential.'
+    }
+    [PackagedScanFixture]::Trace.Enqueue('User')
+    [pscustomobject]@{
+        ObjectGUID = [guid]'01234567-89ab-4def-8080-28292a5cff00'
+        DistinguishedName = 'CN=Fixture,OU=Reviewed,DC=worker,DC=fixture,DC=invalid'
+        ObjectClass = @('top', 'person', 'organizationalPerson', 'user')
+        ObjectCategory = 'person'
+        UserAccountControl = $(if ([PackagedScanFixture]::Named) { 514 } else { 66048 })
+    }
+}
+'@
+    [IO.File]::AppendAllText($hostSource, $overlay, [Text.UTF8Encoding]::new($false))
+    $env:ADPS_LoadDefaultDrive = '0'
+    $env:PSModulePath = Join-Path $PSHOME 'Modules'
+    [PackagedScanFixture]::Foreground = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
+    $module = Import-Module -Name $manifest -PassThru -ErrorAction Stop -DisableNameChecking
+    Assert-WorkerFixture ($module.ExportedFunctions.ContainsKey('New-ADAnalyzer') -and
+        -not (Get-PSDrive -Name AD -ErrorAction SilentlyContinue)) 'The test did not load the packaged factory without an ambient AD drive.'
+
+    Assert-WorkerRefusal {
+        & $module { Get-ADAnalyzerDirectoryCommand 'FixtureUnexpected' }
+    } ([Management.Automation.RuntimeException]) 'refused a directory selector'
+    Assert-WorkerTrace 'RefusedSelector:FixtureUnexpected'
+
+    $profile = @{
+        ProfileId = 'worker-fixture'
+        CheckId = 'worker-account-fixture'
+        DirectoryAuthority = 'worker.fixture.invalid'
+        NamingContext = 'DC=worker,DC=fixture,DC=invalid'
+        SourceId = 'worker-fixture-source'
+        Server = 'dc.worker.fixture.invalid'
+        ReaderViewId = 'fixture-reader-view'
+        ReaderIdentity = 'reader@worker.fixture.invalid'
+        ScopeId = 'worker-fixture-ou'
+        SearchBase = 'OU=Reviewed,DC=worker,DC=fixture,DC=invalid'
+    }
+    $credential = [pscredential]::new($profile.ReaderIdentity, [Security.SecureString]::new())
+    [PackagedScanFixture]::CallerCredential = $credential
+    [PackagedScanFixture]::Reset($false, $false)
+    $assessment = (New-ADAnalyzer -DirectoryProfile $profile -UseScanWorker).Assessment
+    $plan = $assessment.Plan()
+    $other = (New-ADAnalyzer -DirectoryProfile $profile -UseScanWorker).Assessment
+    $foreignPlan = $other.Plan()
+    Assert-WorkerRefusal { $assessment.Start($foreignPlan, $credential) } ([ArgumentException]) 'issued by this assessment'
+    Assert-WorkerRefusal { $assessment.Scan($foreignPlan, $credential) } ([ArgumentException]) 'issued by this assessment'
+    Assert-WorkerTrace ''
+
+    [PackagedScanFixture]::ReleasePreparation.Reset()
+    $currentAssessment = $assessment
+    $admissionClock = [Diagnostics.Stopwatch]::StartNew()
+    $currentOperation = $assessment.Start($plan, $credential)
+    $admissionClock.Stop()
+    Wait-WorkerEvent ([PackagedScanFixture]::Preparation) 'preparation'
+    $preparing = $assessment.Status($currentOperation)
+    Assert-WorkerFixture ($preparing.Phase -ceq 'Preparing' -and $preparing.DirectoryReadAttempts -eq 0 -and
+        -not $preparing.CancellationRequested -and -not $preparing.Settled) 'Start or preparing status concealed prior dispatch.'
+    Assert-WorkerRefusal { $other.Status($currentOperation) } ([ArgumentException]) 'issued by this assessment'
+    Assert-WorkerRefusal { $other.Start($foreignPlan, $credential) } ([InvalidOperationException]) 'at capacity'
+    Assert-WorkerFixture ($assessment.Cancel($currentOperation) -and -not $assessment.Cancel($currentOperation)) (
+        'Cancellation during preparation was not responsive and single-winner.'
+    )
+    $cancelled = $assessment.Status($currentOperation)
+    Assert-WorkerFixture ($cancelled.CancellationRequested -and -not $cancelled.Settled -and
+        $cancelled.DirectoryReadAttempts -eq 0) 'Preparation cancellation reported premature settlement.'
+    Assert-WorkerTrace 'Preparation'
+    [PackagedScanFixture]::ReleasePreparation.Set()
+    Assert-WorkerRefusal { $assessment.GetResult($currentOperation) } ([OperationCanceledException]) 'cancelled'
+    Assert-WorkerFixture ($assessment.Status($currentOperation).Settled) 'The cancelled preparation did not settle.'
+    Assert-WorkerTrace 'Preparation|Cleanup'
+    $currentOperation = $null
+
+    [PackagedScanFixture]::Reset($false, $false)
+    [PackagedScanFixture]::ReleaseProvider.Reset()
+    [PackagedScanFixture]::ReleaseCleanup.Reset()
+    $currentOperation = $assessment.Start($plan, $credential)
+    Wait-WorkerEvent ([PackagedScanFixture]::Provider) 'provider'
+    $collecting = $assessment.Status($currentOperation)
+    Assert-WorkerFixture ($collecting.Phase -ceq 'Collecting' -and
+        $collecting.DirectoryReadAttempts -eq 1 -and -not $collecting.Settled) 'Held identity work did not charge one accepted handoff.'
+    Assert-WorkerRefusal { $other.Start($foreignPlan, $credential) } ([InvalidOperationException]) 'at capacity'
+    Assert-WorkerFixture ($assessment.Cancel($currentOperation) -and
+        -not $assessment.Status($currentOperation).Settled) 'Cancellation during the provider hold returned a false settlement.'
+    $observer = [PackagedScanFixture]::ObserveResult($assessment, $currentOperation)
+    Wait-WorkerEvent ([PackagedScanFixture]::ObserverReady) 'managed result observation'
+    [PackagedScanFixture]::ReleaseProvider.Set()
+    Wait-WorkerEvent ([PackagedScanFixture]::Cleanup) 'cleanup after cancellation'
+    Assert-WorkerFixture (-not $observer.IsCompleted -and -not $assessment.Status($currentOperation).Settled -and
+        $assessment.Status($currentOperation).DirectoryReadAttempts -eq 1) 'Result or capacity released before cleanup.'
+    Assert-WorkerRefusal { $other.Start($foreignPlan, $credential) } ([InvalidOperationException]) 'at capacity'
+    Assert-WorkerTrace 'Preparation|Identity|Cleanup'
+    [PackagedScanFixture]::ReleaseCleanup.Set()
+    $outcome = Wait-WorkerResult $observer
+    Assert-WorkerFixture ($outcome -is [OperationCanceledException] -and
+        $assessment.Status($currentOperation).Settled -and $assessment.Status($currentOperation).Phase -ceq 'Cancelled') (
+        'The controlled cancelled worker did not settle through the managing observer.'
+    )
+    Assert-WorkerCredentialReleased $credential
+    $currentOperation = $null
+
+    [PackagedScanFixture]::Reset($false, $true)
+    $records = @(& { $assessment.Scan($plan, $credential) } 3>&1)
+    Assert-WorkerFixture ($records.Count -eq 2 -and $records[0] -is [Management.Automation.WarningRecord] -and
+        $records[0].Message -ceq 'synthetic packaged scan identity warning') 'Foreground Scan changed warning and result cardinality or order.'
+    Assert-WorkerScan $records[1] $plan $true
+    Assert-WorkerTrace 'Preparation|Identity|User|Cleanup'
+    Assert-WorkerCredentialReleased $credential
+
+    [PackagedScanFixture]::Reset($true, $false)
+    [PackagedScanFixture]::ReleaseCleanup.Reset()
+    $namedProfile = $profile.Clone()
+    $namedProfile.RuleId = 'ACCOUNT.DISABLED_STATE'
+    $namedProfile.SubjectGuid = '01234567-89ab-4def-8080-28292a5cff00'
+    $named = (New-ADAnalyzer -DirectoryProfile $namedProfile -UseScanWorker).Assessment
+    $namedPlan = $named.Plan()
+    $currentAssessment = $named
+    $currentOperation = $named.Start($namedPlan, $credential)
+    Wait-WorkerEvent ([PackagedScanFixture]::Cleanup) 'successful cleanup'
+    $observer = [PackagedScanFixture]::ObserveResult($named, $currentOperation)
+    Wait-WorkerEvent ([PackagedScanFixture]::ObserverReady) 'successful managed result observation'
+    $cleaning = $named.Status($currentOperation)
+    Assert-WorkerFixture ($cleaning.Phase -ceq 'Settling' -and -not $observer.IsCompleted -and -not $cleaning.Settled -and
+        $cleaning.DirectoryReadAttempts -eq 2 -and -not $cleaning.CancellationRequested) (
+        'The successful named worker signaled completion before its cleanup.'
+    )
+    Assert-WorkerRefusal { $other.Start($foreignPlan, $credential) } ([InvalidOperationException]) 'at capacity'
+    Assert-WorkerTrace 'Preparation|Identity|User|Cleanup'
+    [PackagedScanFixture]::ReleaseCleanup.Set()
+    $result = Wait-WorkerResult $observer
+    Assert-WorkerScan $result $namedPlan $false
+    Assert-WorkerFixture ($named.Status($currentOperation).Settled -and
+        $named.Status($currentOperation).Phase -ceq 'Completed') 'Named execution did not report actual managed settlement.'
+    Assert-WorkerFixture ([object]::ReferenceEquals($named.GetResult($currentOperation), $result)) (
+        'Reading the settled result did not return the issued result.'
+    )
+    Assert-WorkerTrace 'Preparation|Identity|User|Cleanup'
+    Assert-WorkerCredentialReleased $credential
+    $currentOperation = $null
+
+    [PackagedScanFixture]::Reset($false, $false)
+    $next = $other.Scan($foreignPlan, $credential)
+    Assert-WorkerScan $next $foreignPlan $true
+    Assert-WorkerTrace 'Preparation|Identity|User|Cleanup'
+    Assert-WorkerCredentialReleased $credential
+
+    if ($Measure) {
+        $inline = (New-ADAnalyzer -DirectoryProfile $profile).Assessment
+        $inlinePlan = $inline.Plan()
+        $samples = for ($pair = 1; $pair -le 5; $pair++) {
+            $order = if ($pair % 2) { @('Inline', 'Worker') } else { @('Worker', 'Inline') }
+            foreach ($mode in $order) {
+                [PackagedScanFixture]::Reset($false, $false)
+                [PackagedScanFixture]::AllowForeground = $mode -ceq 'Inline'
+                $selected = if ($mode -ceq 'Inline') { $inline } else { $assessment }
+                $selectedPlan = if ($mode -ceq 'Inline') { $inlinePlan } else { $plan }
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                $scan = $selected.Scan($selectedPlan, $credential)
+                $clock.Stop()
+                Assert-WorkerScan $scan $selectedPlan $true
+                if ($mode -ceq 'Inline') {
+                    Assert-WorkerTrace 'Identity|User'
+                }
+                else {
+                    Assert-WorkerTrace 'Preparation|Identity|User|Cleanup'
+                    Assert-WorkerCredentialReleased $credential
+                }
+                [pscustomobject]@{
+                    Pair = $pair
+                    Mode = $mode
+                    Milliseconds = $clock.Elapsed.TotalMilliseconds
+                }
+            }
+        }
+        $timing = @{
+            StartWithPreparationHeldMilliseconds = $admissionClock.Elapsed.TotalMilliseconds
+            MatchedScanSamples = $samples
+        }
+        'PACKAGED_WORKER_LOCAL_TIMING=' + (ConvertTo-Json -InputObject $timing -Depth 3 -Compress)
+    }
+    'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
+}
+finally {
+    [PackagedScanFixture]::ReleaseAll()
+    if ($null -ne $currentOperation -and -not $currentAssessment.Status($currentOperation).Settled) {
+        $null = $currentAssessment.Cancel($currentOperation)
+        $observer = [PackagedScanFixture]::ObserveResult($currentAssessment, $currentOperation)
+        $null = $observer.Wait([timespan]::FromSeconds(15))
+    }
+    if ($null -ne $module) {
+        Remove-Module -ModuleInfo $module -ErrorAction Stop
+    }
+    $env:ADPS_LoadDefaultDrive = $previousDrive
+    $env:PSModulePath = $previousModulePath
+    [IO.Directory]::Delete($temporary, $true)
+}

@@ -1,4 +1,5 @@
 using System;
+using System.Management.Automation;
 using System.Collections.Generic;
 using System.IO;
 
@@ -217,10 +218,12 @@ namespace ADAnalyzer.Assessment
         }
 
         internal DirectoryEvidence Collect(Plan plan, object credential, Guid? recheckRunId = null,
-            ObservationWindow approvedDispatch = null)
+            ObservationWindow approvedDispatch = null, ScanOperation execution = null)
         {
             var profile = plan.Profile;
             var collectionId = recheckRunId.HasValue ? Guid.NewGuid() : Guid.Empty;
+            if (execution != null)
+                execution.BeforeDirectoryRead();
             var identity = readIdentity(plan.IdentityRequest, credential);
             bool sourceMatches = identity != null && identity.Available &&
                 StringComparer.OrdinalIgnoreCase.Equals(identity.Server, profile.Server) &&
@@ -245,6 +248,8 @@ namespace ADAnalyzer.Assessment
                 else
                 {
                     userReadStartedAt = readTimeBeforeDispatch;
+                    if (execution != null)
+                        execution.BeforeDirectoryRead();
                     page = readUsers(request, credential);
                     if (recordUserInterval)
                         userReadCompletedAt = readTime();
@@ -280,6 +285,23 @@ namespace ADAnalyzer.Assessment
         {
             Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers, readTime);
         }
+
+        public static Analyzer CreatePackagedWorker(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers, string manifest,
+            Action observeCaller, Action<string, string> emit)
+        {
+            return new Analyzer(profile, readerIdentity, readIdentity, readUsers, manifest, observeCaller, emit);
+        }
+
+        private Analyzer(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers, string manifest,
+            Action observeCaller, Action<string, string> emit)
+        {
+            Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers, () => DateTimeOffset.UtcNow,
+                new ScanWorker(manifest, observeCaller, emit));
+        }
     }
 
     public sealed class Operations
@@ -290,10 +312,11 @@ namespace ADAnalyzer.Assessment
         private readonly Func<DateTimeOffset> readTime;
         private readonly object owner = new object();
         private readonly AccountSettingEvaluator evaluator = new AccountSettingEvaluator();
+        private readonly ScanWorker worker;
 
         internal Operations(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
-            Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime)
+            Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime, ScanWorker worker = null)
         {
             if (profile == null)
                 throw new ArgumentNullException("profile");
@@ -305,6 +328,7 @@ namespace ADAnalyzer.Assessment
             if (readTime == null)
                 throw new ArgumentNullException("readTime");
             this.readTime = readTime;
+            this.worker = worker;
         }
 
         public Plan Plan()
@@ -324,7 +348,62 @@ namespace ADAnalyzer.Assessment
 
         public ScanResult Scan(Plan plan, object credential)
         {
-            return EvaluateEvidence(plan, CollectEvidence(plan, credential, "Scan"));
+            if (worker == null)
+                return EvaluateEvidence(plan, CollectEvidence(plan, credential, "Scan"));
+            return worker.GetResult(StartScan(plan, credential, "Scan"));
+        }
+
+        public ScanOperation Start(Plan plan, object credential)
+        {
+            return StartScan(plan, credential, "Start");
+        }
+
+        public ScanProgress Status(ScanOperation operation)
+        {
+            return RequireOperation(operation).Snapshot();
+        }
+
+        public bool Cancel(ScanOperation operation)
+        {
+            return RequireOperation(operation).RequestCancellation();
+        }
+
+        public ScanResult GetResult(ScanOperation operation)
+        {
+            RequireOperation(operation);
+            return worker.GetResult(operation);
+        }
+
+        private ScanOperation RequireOperation(ScanOperation operation)
+        {
+            if (operation == null || !ReferenceEquals(operation.Owner, owner))
+                throw new ArgumentException("Select a scan operation issued by this assessment.", "operation");
+            return operation;
+        }
+
+        private ScanOperation StartScan(Plan plan, object credential, string operation)
+        {
+            if (worker == null)
+                throw new InvalidOperationException("Start requires an assessment configured for the packaged scan worker.");
+
+            ValidatePlan(plan, operation);
+            ValidateCredential(credential, operation);
+            var selected = credential as PSCredential;
+            if (selected == null)
+                throw new ArgumentException(operation + " requires an explicit PowerShell credential.", "credential");
+            return worker.Start(plan, selected, owner);
+        }
+
+        internal ScanResult ScanInWorker(Profile expected, Guid? subject, Guid? originalSubject,
+            PSCredential credential, ScanOperation execution)
+        {
+            if (!ReferenceEquals(expected, profile))
+                throw new ArgumentException("The worker assessment must use the approved profile.", "expected");
+            var plan = new Plan(profile, owner, subject, originalSubject);
+            ValidateCredential(credential);
+            var evidence = collector.Collect(plan, credential, execution: execution);
+            execution.BeforeEvaluation();
+            return EvaluateEvidence(plan, evidence);
         }
 
         public DirectoryEvidence Collect(Plan plan, object credential)
@@ -332,10 +411,15 @@ namespace ADAnalyzer.Assessment
             return CollectEvidence(plan, credential, "Collect");
         }
 
-        private DirectoryEvidence CollectEvidence(Plan plan, object credential, string operation)
+        private void ValidatePlan(Plan plan, string operation)
         {
             if (plan == null || !ReferenceEquals(plan.Owner, owner))
                 throw new ArgumentException(operation + " requires a plan issued by this assessment.", "plan");
+        }
+
+        private DirectoryEvidence CollectEvidence(Plan plan, object credential, string operation)
+        {
+            ValidatePlan(plan, operation);
             ValidateCredential(credential, operation);
             return collector.Collect(plan, credential);
         }

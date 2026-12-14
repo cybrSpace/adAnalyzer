@@ -368,6 +368,32 @@ try {
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
             }
 
+            if ($case -ceq 'Command' -and $windows) {
+                $workerWitnesses = [ordered]@{
+                    'PackagedScanWorkerFixture.ps1' = 'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
+                    'PackagedScanWorkerStopFixture.ps1' = 'PASS unpacked package scan worker foreground Stop and provider settlement'
+                }
+                foreach ($fixtureName in $workerWitnesses.Keys) {
+                    $workerFixture = Join-Path $PSScriptRoot $fixtureName
+                    $workerArguments = @(
+                        '-NoLogo'
+                        '-NoProfile'
+                        '-NonInteractive'
+                        '-File'
+                        $workerFixture
+                        '-PackageRoot'
+                        $package
+                    )
+                    $workerOutput = @(& $engine @workerArguments)
+                    $workerExit = $LASTEXITCODE
+                    $workerOutput | Write-Host
+                    $marker = $workerWitnesses[$fixtureName]
+                    if ($workerExit -ne 0 -or @($workerOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                        throw ('The unpacked scan worker fixture did not execute successfully: ' + $fixtureName)
+                    }
+                }
+            }
+
             if ($case -ceq 'Class') {
                 $comparisonFixture = Join-Path $PSScriptRoot 'CompareAccountEvidenceFixture.ps1'
                 $comparisonOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $comparisonFixture -RepositoryRoot $package)

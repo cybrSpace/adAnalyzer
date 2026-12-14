@@ -457,6 +457,13 @@ namespace ADAnalyzer.Assessment
         internal QualifiedAccountObservation OriginalObservation { get; private set; }
         internal CollectionExecution Collection { get; private set; }
 
+        internal ScanResult WithPlan(Plan callerPlan)
+        {
+            var result = (ScanResult)MemberwiseClone();
+            result.Plan = callerPlan;
+            return result;
+        }
+
         internal ScanResult(Plan plan, string status,
             IList<AccountResult> results, DateTimeOffset? observedAt, DirectoryEvidence evidence = null,
             CollectionExecution collection = null)

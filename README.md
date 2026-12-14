@@ -89,6 +89,12 @@ $assessment.Results
 
 Evaluate reuses the immutable captured observation and makes no directory reads. Missing decisive facts, denied reads, or unproved coverage can leave a decision Unknown. A Limited assessment may still contain a qualified positive finding. The default native mapper gives Limited coverage when reader visibility or terminal paging is unproved. The opt-in named rule `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING` requests one additional account field. Qualified pending evidence describes the selected account at that observation and gives no reset-completion guarantee. Synthetic coverage against the packaged routes establishes behavior for the exercised inputs.
 
+### Run a scan on the packaged worker
+
+Set `ADPS_LoadDefaultDrive=0` before importing the Windows manifest. Add `-UseScanWorker` to the packaged `New-ADAnalyzer` call and create a new Plan from that analyzer. `Scan(plan, credential)` waits for the same typed result and keeps the caller's Plan reference. Batch hosts can call `Start(plan, credential)`, then use the returned operation with `Status(operation)`, `Cancel(operation)`, or `GetResult(operation)`.
+
+The process admits one worker scan at a time. Cancellation prevents subsequent application-controlled reads and holds the slot while in-flight work and cleanup settle. `Status` reports the phase and how many directory reads the application handed off. A cancelled scan returns no assessment result. The worker keeps the same bounded source and credential selection. The native evidence limits described above still apply.
+
 ## Prepare, open, and compare cold evidence
 
 Use `[ADAnalyzer.Assessment.Documents]::Prepare($scan, $approvedSubjectGuid, $artifactId, $artifactVersion)` on an issued Password never expires or named disabled-state evaluation. It returns bounded in-memory bytes and their SHA-256. It neither performs a new read nor publishes a file. The ordinary cold content omits reader identity and fresh-recheck linkage.
