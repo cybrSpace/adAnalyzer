@@ -370,6 +370,21 @@ try {
                         }).Count -ne 1) {
                     throw ('The unpacked bounded raw directory controls via ' + $case + ' did not execute.')
                 }
+                if ($scopeCase -ceq 'ProfileFilePackaged') {
+                    $readmeMarkers = @('PASS unpacked README Plan profiles 9 and SubjectGuid refusals 30 without acquisition')
+                    if ($case -ceq 'Command') {
+                        $readmeMarkers += 'PASS unpacked README worker opt-in Plans 2 without acquisition'
+                        $readmeMarkers += 'PASS unpacked README authorized reader Plan and admission controls 6 without acquisition'
+                    }
+                    else {
+                        $readmeMarkers += 'PASS unpacked README Class worker opt-in refusals 2 without acquisition'
+                    }
+                    foreach ($marker in $readmeMarkers) {
+                        if (@($childOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                            throw ('The unpacked README Plan controls via ' + $case + ' did not execute: ' + $marker)
+                        }
+                    }
+                }
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
             }
 

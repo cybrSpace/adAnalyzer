@@ -2,6 +2,14 @@
 
 AD Analyzer collects and evaluates Active Directory, Group Policy, and Windows host evidence. Start with the smallest scope that can answer your question. Keep the result together with its source, observation time, and coverage.
 
+## Tactical Hardening Playbook
+
+1. **Start with an offline report or an inert Plan.** If you already have an independently approved artifact, use [recorded reporting](#view-an-approved-recorded-report). Otherwise [plan one account check](#plan-a-bounded-account-assessment) with an approved source, reader view, and OU. Inspect the planned rule, request, and scope before supplying a credential.
+2. **Collect only the approved evidence.** Run the bounded scan explicitly with the authorized reader. Use the general assessment only for a wider, separately reviewed scope. Add host or ACL collection only when the finding needs that evidence and the reader can access it.
+3. **Prioritize supported findings and investigate gaps.** Review the finding's subject, rule, source, time, and coverage together. For typed account results, a `Finding` is a supported observation and a `ScopedNonfinding` is a clear result within the checked scope. `NotApplicable` requires a supported exclusion. `Unknown` or `Limited` signals missing facts or coverage. General results have their own check statuses, so inspect the affected rows and collection errors even when the aggregate says `Complete`.
+4. **Choose the smallest safe follow-up.** Verify the subject, source, rule, reader visibility, coverage, and freshness before interpreting an incomplete or incomparable result. Use the [controlled original-to-recheck workflow](#controlled-original-to-recheck-workflow) where its exact approvals and evidence qualify. A recorded result, new standalone observation, and qualified linked clearance are distinct outcomes.
+5. **Keep any change under the responsible owner's approval.** Read-only collection, a remediation plan, and Preview expose evidence or intent. They grant no authority to make a change. Use the relevant directory, host, backup, or policy owner's separate approval and recovery process, then confirm the outcome through comparable evidence. See the [playbook coverage and next observations](#playbook-coverage).
+
 ## Choose a route
 
 Extract the package to a trusted local directory and start a fresh PowerShell process there. Keep `ADEnvironment.psd1`, `bin/`, `lib/`, and `profiles/` together. Windows PowerShell 5.1, PowerShell 7.6 LTS, and PowerShell 7.7 are covered by the Windows regression matrix. The shipped workflow pins PowerShell 7.6.10 and 7.7.0 for the two Core lanes. The Windows manifest loads the packaged directory provider. Installed RSAT, GroupPolicy, and GPMC are unnecessary.
@@ -9,6 +17,7 @@ Extract the package to a trusted local directory and start a fresh PowerShell pr
 | Task | Entry point | What it does |
 | --- | --- | --- |
 | Plan or collect a typed account assessment | Windows manifest, `New-ADAnalyzer -ProfilePath`, then `.Assessment` | Plan shows the selected check and bounded request. Scan explicitly acquires and evaluates. |
+| Plan a scan on the packaged worker | Windows manifest, `New-ADAnalyzer -UseScanWorker -WorkerProfile` | Issues an inert Plan for the worker. Start or Scan explicitly admits the approved read. |
 | View an exact approved artifact on Windows | `bin/Start-ADAnalyzer.ps1 -Operation recorded-report` | Displays the stored decision and evidence limits or returns one report object with `-PassThru`. |
 | Open, report, or explicitly reevaluate a cold artifact | Class loader, `bin/ADAnalyzer.ps1` | Uses a caller-approved local stream. Runs on supported PowerShell on Windows and the portable offline route on macOS. |
 | Use the general assessment and reporting workflow | Windows manifest, `Get-ADAnalyzerAssessment` and `Export-ADAnalyzerAssessment` | Collects the requested scope and exports JSON, HTML, or CSV when requested. |
@@ -57,7 +66,41 @@ Create a restricted PowerShell data file containing the intended typed assessmen
 }
 ```
 
-Save that data as `scoped-profile.psd1`. To select a supported named check, set its `RuleId` and the approved `SubjectGuid`. Omit `SubjectGuid` for the default Password never expires population. The password-expiry profile alone accepts the optional Boolean `AllowPasswordNeverExpires`. Use an absolute local path to a restricted, nonempty profile file with stable, non-link ancestors. On Windows choose a fixed local drive.
+Save that data as `scoped-profile.psd1`. Use an absolute local path to a restricted, nonempty profile file with stable, non-link ancestors. On Windows choose a fixed local drive.
+
+The typed profile runs one case-sensitive `RuleId`. Omit it for the default. Add the matching fields to a fresh copy of the profile when choosing a different rule.
+
+| RuleId | Selection | Evidence evaluated |
+| --- | --- | --- |
+| `ACCOUNT.PASSWORD_NEVER_EXPIRES` | Default scoped population, also selectable explicitly | Configured password-expiry flag. This rule alone accepts the optional Boolean `AllowPasswordNeverExpires`. |
+| `ACCOUNT.PASSWORD_NOT_REQUIRED` | Scoped opt-in | Configured account flag. |
+| `ACCOUNT.REVERSIBLE_STORAGE_FLAG` | Scoped opt-in | Configured account flag. It cannot show whether a credential was actually stored reversibly. |
+| `KERBEROS.DES_ONLY` | Scoped opt-in | Configured account flag. It cannot show negotiated encryption. |
+| `KERBEROS.PREAUTH_NOT_REQUIRED` | Scoped opt-in | Configured account flag. It cannot show authentication behavior. |
+| `ACCOUNT.DISABLED_STATE` | Exact-user opt-in | Enabled or disabled state of the selected account. |
+| `ACCOUNT.NONDELEGABLE_REQUIRED` | Exact-user opt-in | The selected user's nondelegable flag. It cannot establish effective delegation or backup assignment. |
+| `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING` | Exact-user opt-in | The selected user's pending next-logon password-change state. It cannot establish reset completion. |
+
+Default and scoped opt-in profiles reject the `SubjectGuid` key even when it is set to `$null`. Exact-user profiles require a nonempty GUID, supplied as a typed GUID in a dictionary or as a canonical hyphenated string without braces. Omitted, null, empty, all-zero, or malformed selections are refused before planning a read.
+
+For a scoped opt-in, add this field to a copy of the input profile:
+
+```powershell
+@{
+    RuleId = 'ACCOUNT.PASSWORD_NOT_REQUIRED'
+}
+```
+
+For an exact-user opt-in, add both fields. Replace this example GUID with the independently approved subject:
+
+```powershell
+@{
+    RuleId      = 'ACCOUNT.DISABLED_STATE'
+    SubjectGuid = '01234567-89ab-4def-8080-28292a5cff00'
+}
+```
+
+Open a fresh Windows PowerShell process and use the manifest to inspect the plan without acquiring directory data:
 
 ```powershell
 $env:ADPS_LoadDefaultDrive = '0'
@@ -68,7 +111,7 @@ $plan = $analyzer.Assessment.Plan()
 $plan
 ```
 
-Plan itself performs no directory I/O. Manifest import loads the bundled provider. To plan without loading it, use the portable Class loader by dot-sourcing `./bin/ADAnalyzer.ps1` in a fresh process, then call the same typed factory and Plan. The default Password never expires rule covers a one-level user scope. For named disabled-state, nondelegable, or next-logon password-change checks, the profile selects exactly one nonempty `SubjectGuid`. The plan exposes the selected scope and request bounds.
+Plan itself performs no directory I/O. Manifest import loads the bundled provider. To plan without loading it, use the portable Class loader by dot-sourcing `./bin/ADAnalyzer.ps1` in a fresh process, then call the same typed factory and Plan. The user request covers one OU level and one bounded page of up to four rows. Exact-user selection adds the approved GUID to that request. Inspect `$plan.Profile.RuleId`, `$plan.UserRequest`, and `$plan.EvidenceBoundary` to confirm the actual check and request.
 
 Only when you intend the approved read, pass the selected reader credential explicitly:
 
@@ -91,11 +134,44 @@ Evaluate reuses the immutable captured observation and makes no directory reads.
 
 ### Run a scan on the packaged worker
 
-Set `ADPS_LoadDefaultDrive=0` before importing the Windows manifest. Use `New-ADAnalyzer -UseScanWorker -WorkerProfile $profile` and create a Plan from that analyzer. The worker accepts a native hashtable or ordered dictionary containing the scoped profile fields. It accepts at most 12 fields with keys up to 32 characters and scalar strings up to 4,096 characters.
+In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. The worker accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:
 
-`Scan(plan, credential)` emits provider diagnostics as they arrive, waits for cleanup, and returns the typed result with the caller's Plan. PowerShell Stop ends the foreground wait while the worker retains ownership of any outstanding read and cleanup. To start a worker operation without waiting, call `Start(plan, credential)`. Use `Status(operation)` to see the phase, the number of directory handoffs, and the state of owned cleanup. `GetAvailableResult(operation)` returns the published typed result or null immediately. `GetResult(operation)` waits for the terminal outcome, including cleanup.
+```powershell
+$env:ADPS_LoadDefaultDrive = '0'
+Import-Module ./ADEnvironment.psd1
+$workerProfile = Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath ('FileSystem::' + $profilePath)
+$worker = (New-ADAnalyzer -UseScanWorker -WorkerProfile $workerProfile).Assessment
+$workerPlan = $worker.Plan()
+$workerPlan.UserRequest
+```
 
-The process admits one worker scan at a time. Cancellation prevents subsequent application-controlled reads. A result already published stays available during cleanup and the slot remains charged until cleanup settles. `Shutdown(operation, timeout)` requests cancellation if the work is still active and waits up to the supplied `TimeSpan` between zero and 30 seconds. Check `Settled` even after shutdown returns. Dispose the operation handle after settlement. The worker keeps the bounded source and explicit credential selection. The native evidence limits described above still apply.
+The worker parameter set uses `-WorkerProfile`. Use `-ProfilePath` or `-DirectoryProfile` for the ordinary factory. On the portable Class route, use the [ordinary Plan](#plan-a-bounded-account-assessment).
+
+Once the bounded read is approved, `$worker.Scan($workerPlan, $approvedReaderCredential)` emits provider diagnostics while the worker runs, then waits for cleanup and returns the typed result with the original Plan. PowerShell Stop ends the foreground wait. The worker retains ownership until any outstanding read and owned cleanup settle.
+
+For background execution, use `$worker.Start($workerPlan, $approvedReaderCredential)` and retain the returned operation. On the same analyzer, `Status(operation)` reports the phase, directory handoffs, result availability, and cleanup state. `GetAvailableResult(operation)` returns the published typed result or null immediately. `GetResult(operation)` waits for the terminal outcome. `Cancel(operation)` prevents subsequent application-controlled reads when accepted. An in-flight provider call can still finish, and a published result remains available during cleanup.
+
+The process admits one worker scan at a time. The slot remains charged until resource settlement, including while cleanup is held or pending. From the owning caller, `Shutdown(operation, timeout)` requests cancellation when work is still active and waits up to the supplied `TimeSpan` from zero through 30 seconds. Check `Settled` after it returns. Dispose the operation only after settlement. A worker callback cannot wait on or dispose its own operation. An available result describes the observed evidence even if cleanup remains unsettled.
+
+### Plan the separately approved directory reader
+
+The foreground authorized reader accepts one exact `ACCOUNT.DISABLED_STATE` profile and an independent approval that matches the profile, source, reader view, scope, and selected subject. `-DirectoryReadApproval` belongs to the ordinary `-DirectoryProfile` and `-ProfilePath` parameter sets. A factory call selects either this foreground reader or the worker. The same packaged manifest and safe startup settings apply.
+
+Supply the approval as a native hashtable or ordered dictionary with exactly the four entries shown below. Its `Profile` is a separately approved native hashtable or ordered dictionary. That nested profile accepts at most 12 fields, keys up to 32 characters, and strings up to 4,096 characters. The two approval times are `DateTimeOffset` values, and the approved `TimeSpan` must be positive and at most 30 seconds. With those approved inputs available, inspect the inert Plan:
+
+```powershell
+$directoryReadApproval = @{
+    Profile         = $approvedReadProfile
+    ValidFrom       = $approvedValidFrom
+    ValidThrough    = $approvedValidThrough
+    MaximumDuration = $approvedMaximumDuration
+}
+$reader = (New-ADAnalyzer -DirectoryProfile $selectedProfile -DirectoryReadApproval $directoryReadApproval).Assessment
+$readPlan = $reader.Plan()
+$readPlan.UserRequest
+```
+
+The request selects one subject and at most one account row. The qualified synthetic path reads at most one identity reply and requires the expected server and naming context before an account read. The account reply must identify the approved GUID and an immediate child of the approved search base before its account facts are captured. This approval applies only to its exact foreground `Scan`. Native dispatch stays disabled for this opt-in. A current approval and selected credential can produce `Limited` with `DirectoryReadTransportUnqualified` before any native acquisition. Synthetic replies establish the tested adapter and intent behavior. Native visibility, terminal coverage, and the provider's ability to enforce a physical timeout require separate qualification. The application's approval window and duration govern application-controlled reads.
 
 ## Prepare, open, and compare cold evidence
 
@@ -198,10 +274,47 @@ The prerequisites command reports platform and package availability. Network che
 
 Review a plan, its exact targets, and its proposed effects before any Apply. Apply requires an approved plan and journal destination. Undo uses guarded journal evidence. Both retain their own approval, scope, and postcondition checks. Preserve the reservation and journal after an uncertain operation. Reconcile the outcome before retrying or starting Undo. Report generation, evidence preparation, and Preview do not authorize effects. Protected artifact Save and durable recovery retain separate qualification.
 
+## Playbook coverage
+
+The [pinned historical hardening playbook](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L8-L182) defines the A82 source inventory. Its 18 topics and 155 subordinate entries include six Change Control exclusions, leaving 17 topics in scope. Topic counts describe the source. Repeated entries can share one actual check. Inspect the selected profile and issued results to determine which checks ran.
+
+**Typed** refers to the explicit bounded account route above. The unpacked Class and Windows manifest routes are exercised with synthetic directory replies. **General** refers to the general assessment and its directory policy evaluation, using the selected provider and profile or qualified supplied observations. A GPO-only row can be exercised on a copied policy with the local parser and policy evaluator. Optional host and ACL inputs require explicit collection and independently appropriate permissions. Existing fixtures qualify particular configured checks and partial evidence paths. Native visibility, effective state, and broader coverage require their own proof.
+
+| Pinned topic | Shipped read-only coverage | Responsible follow-up and evidence limit |
+| --- | --- | --- |
+| [AD Recycle Bin](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L17-L18) | **Partial.** General `DOMAIN.RECYCLE_BIN` reports optional-feature configuration from the observed inventory. | The forest owner should verify unique feature identity, exact forest authority, enabled scope and coverage. The legacy observation cannot establish the selected-forest determination. |
+| [DC system-state backup](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L19-L24) | **External.** No packaged backup or restore qualification. | The backup owner should verify policy assignment, freshness, retention, coverage and a controlled restore for the selected DCs. |
+| [Password complexity](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L25-L26) | **Partial.** General `PASSWORD.COMPLEXITY` evaluates observed resultant/default policy metadata. `GPO.Account.PasswordComplexity` describes the configured policy value where the relevant stored setting qualifies. | The policy owner should verify actual applicability and precedence before interpreting a subject-specific result. Neither observation inspects password contents. |
+| [DSRM password rotation](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L27) | **External.** No packaged rotation or DSRM freshness check. | The recovery owner should confirm approved per-DC rotation and recovery readiness in its authorized records. |
+| [KRBTGT rotation](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L28-L29) | **External.** General `ACCOUNT.PASSWORD_AGE` can report eligible observed account age. No dedicated KRBTGT rotation verification. | The directory owner should verify the actual managed identity, separately approved rotation history and replication evidence. |
+| [Privileged account separation](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L30-L51) | **Partial.** General `ACCOUNT.CLASSIFICATION` and observed privileged membership help review scope. Approved ACL collection can feed `ACL.DELEGATED_CONTROL` and `ACL.REPLICATION_RIGHTS`. | The identity owner should verify role separation, membership paths, delegation and effective access. Classification and direct ACE observations have narrower scope. |
+| [Built-in operator groups](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L52-L56) | **Partial.** General directory group and privileged-membership observations support inventory. Exact empty-group proof is planned. | The identity owner should validate each canonical group and complete membership visibility, including nested membership when applicable. |
+| [Daily-use accounts in privileged groups](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L57-L63) | **Partial.** General `ACCOUNT.CLASSIFICATION` and membership evidence can support review. There is no complete packaged daily-use separation check. | The identity owner should bind approved account roles to observed memberships and record unresolved classifications. |
+| [Built-in Administrator hardening](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L64-L74) | **Partial.** Typed `ACCOUNT.DISABLED_STATE` and `ACCOUNT.NONDELEGABLE_REQUIRED` are exact-user opt-ins after independent subject selection. | The directory owner should independently bind the canonical built-in account and verify the other applicable controls. A named-account verdict cannot identify that account on its own. |
+| [Domain controller hardening](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L75-L124) | **Partial.** General host opt-in can evaluate configured `HOST.SERVICE`, `HOST.REGISTRY`, `HOST.AUDIT_POLICY`, `HOST.TLS_CERTIFICATE`, and `HOST.CERTIFICATE_REVOCATION` checks where observations and expectations qualify. | The DC and PKI owners should verify host identity, requested fields, actual service or policy state, and the scope of telemetry. Patching, PKI lifecycle, and migrations have external owners. The historical NTLM credential-rotation entry remains unresolved. |
+| [Account hygiene and cleanup](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L125-L136) | **Partial.** Default typed `ACCOUNT.PASSWORD_NEVER_EXPIRES`; exact-user `ACCOUNT.DISABLED_STATE` and `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING` opt-ins. General `ACCOUNT.INACTIVE`, `COMPUTER.INACTIVE`, `ACCOUNT.PASSWORD_AGE`, and `PASSWORD.LOCKOUT_THRESHOLD`, `PASSWORD.LOCKOUT_DURATION`, and `PASSWORD.LOCKOUT_RESET` cover observed metadata. | The identity owner should verify the selected subject, applicability and complete comparable evidence. Inactivity is approximate. Exact-subject resultant lockout, management thresholds and cleanup approval remain separate. |
+| [Insecure account and directory attributes](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L137-L154) | **Partial.** The four scoped typed opt-ins cover password-not-required, reversible-storage, DES-only and preauthentication flags. General `ACCOUNT.PASSWORD_NOT_REQUIRED`, `ACCOUNT.REVERSIBLE_ENCRYPTION`, `KERBEROS.DES_ONLY`, `KERBEROS.PREAUTH_NOT_REQUIRED`, `DOMAIN.MACHINE_ACCOUNT_QUOTA`, and `SIDHISTORY.PRIVILEGED` cover supplied or collected attributes. | The directory owner should verify configured versus effective behavior, exact principal membership, and delegated join rights separately from the quota. |
+| [Service-account and SPN exposure](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L155-L161) | **Partial.** General `SERVICE_ACCOUNT.MANAGED_IDENTITY`, `SPN.DUPLICATE`, `KERBEROS.ENCRYPTION_METADATA`, and `GMSA.RETRIEVAL_PRINCIPALS` evaluate observed metadata. | The service owner should verify ownership, required principals, dependencies and runtime compatibility before any proposed change. Encryption metadata cannot establish key strength or negotiated state. |
+| [Group Policy validation](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L162-L167) | **Partial.** Copied policies support configured read-only `GPO.Preferences.CPassword` Boolean presence and other parsed policy checks. General collection adds `GPO.READ` and `GPO.VERSION_CONSISTENCY` where applicable. | The GPO owner should check actual artifact, reader visibility, unparsed inventory, links, and applicability. An unreadable policy or unqualified source leaves absence unverified. A legacy verdict with no version witness has no independent source qualification. |
+| [Legacy protocols](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L168-L174) | **Partial.** General host opt-in `HOST.REGISTRY`, `HOST.SERVICE`, and `HOST.TLS_CERTIFICATE` can support configured observations where the profile and host evidence match. | The host owner should verify negotiated protocol availability and the traffic scope separately. Configured values and certificate observations cannot establish which protocols are used. |
+| [Weak ciphers](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L175-L178) | **Partial.** Scoped typed `KERBEROS.DES_ONLY` opt-in and general `KERBEROS.ENCRYPTION_METADATA`, plus configured registry evidence where selected. | The protocol and service owners should independently verify actual negotiation and applicable policy. AD attributes and host registry values provide different observations. |
+| [DNS](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L179-L182) | **External.** Directory source naming and host discovery cannot establish resolver configuration or correctness. No packaged DNS posture check. | The DNS owner should verify resolver settings, intended name servers and observed resolution from the selected host scope. |
+| [Change Control](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L10-L16) | **Excluded.** The topic and six entries remain traceable. | Use the organization's approval, change, and rollback process. The engine does not assess that process. |
+
+AdminSDHolder DACL inheritance remains a separate post-D38 candidate outside the A82 count. It needs independently qualified selected-domain object identity and a readable DACL protection fact.
+
+### A82 evidence stages
+
+| Stage | Current evidence limit |
+| --- | --- |
+| Design Unit 3 · Source trace and independent cases | The pinned inventory, exclusion and expected cases establish traceability. They do not establish runtime coverage. |
+| Design Unit 5 · Shipped direct and compatibility routes | The listed checks have different route scopes. Packaged synthetic results qualify the actual exercised predicates and adapter behavior. Held predicates and native evidence remain unresolved. |
+| Design Unit 6 · Saved and offline routes | The specifically supported recorded, selected comparison or reevaluation routes and copied GPO reads have their own evidence. A collected rule does not automatically have a supported offline reevaluation. |
+| Design Unit 7 · Independent action and provider evidence | Review-only results authorize no action. Any offered effect needs independent A77 evidence for its exact action and provider. |
+| Design Unit 8 · Declared release profile | Verify current package, selected provider, scope, coverage and operator workflow together. Full A82 coverage and native release qualification remain open. |
+
 ## Verification and reference
 
 The standard Windows workflow verifies the selected runtime and package without RSAT. Its synthetic fixtures exercise the Class and manifest routes, directory and policy projections, offline artifacts, and the recorded launcher in a fresh process. Verify a proposed package's exact revision in its own run. Native reader visibility, live SYSVOL provenance, and effectful operations require independently qualified evidence.
 
 Detailed reference for the verified predecessor remains available for [constructors](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#constructor-api), [profiles](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#profiles-and-assessment-coverage), [baseline imports](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#baseline-imports), [fresh recheck](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#explicit-fresh-recheck-of-one-approved-finding), [reservations](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#account-remediation-reservations), and [validation](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#validation).
-
-The [pinned historical hardening playbook](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md) remains the A82 trace baseline. The trace retains 18 topics and 155 entries, including six change-control exclusions and 17 in-scope topics. Presence of a topic in the historical playbook does not establish shipped evaluation coverage.
