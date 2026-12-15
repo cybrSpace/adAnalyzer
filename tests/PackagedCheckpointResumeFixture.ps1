@@ -48,7 +48,7 @@ function Assert-ResumeFixture([bool]$Condition, [string]$Message) {
     }
 }
 
-function Assert-ResumeRefusal([scriptblock]$Operation, [string]$Detail) {
+function Assert-ResumeRefusal([scriptblock]$Operation, [string]$Detail, [string]$Boundary = 'request') {
     $failure = $null
     try {
         $null = & $Operation
@@ -57,7 +57,8 @@ function Assert-ResumeRefusal([scriptblock]$Operation, [string]$Detail) {
         $failure = $_.Exception.ToString()
     }
     Assert-ResumeFixture ($null -ne $failure -and $failure.Contains($Detail)) (
-        'The checkpoint did not refuse the request for the expected reason: ' + $Detail
+        'Unexpected checkpoint ' + $Boundary + ' refusal. Expected ' + $Detail +
+        [Environment]::NewLine + 'Observed: ' + $failure
     )
 }
 
@@ -97,21 +98,38 @@ function Get-ResumeStoreWitness {
     }
 }
 
-function New-ResumePublicationFixtureRecord([string]$Path) {
-    [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+function New-ResumePublicationFixtureRecord($Store, [string]$Name) {
+    $flags = [Reflection.BindingFlags]::Instance -bor [Reflection.BindingFlags]::NonPublic
+    $open = $Store.GetType().GetMethod('Open', $flags)
+    $directory = $open.Invoke($Store, @())
     try {
-        $sid = $identity.User
-        $acl = [Security.AccessControl.FileSecurity]::new()
-        $acl.SetOwner($sid)
-        $acl.SetAccessRuleProtection($true, $false)
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $sid, [Security.AccessControl.FileSystemRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow
-        ))
-        Set-Acl -LiteralPath $Path -AclObject $acl
+        $openChild = $directory.GetType().GetMethod('OpenChild', $flags)
+        $publish = $directory.GetType().GetMethod('CommitChild', $flags)
+        $stageName = [guid]::NewGuid().ToString('N') + '.fixture'
+        $stage = $openChild.Invoke(
+            $directory, [object[]]@($stageName, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        )
+        try {
+            $stage.Flush($true)
+            Assert-ResumeFixture ($publish.Invoke($directory, [object[]]@($stage, $Name))) (
+                'The fixture could not publish its owned empty fault record.'
+            )
+        }
+        finally {
+            $stage.Dispose()
+        }
+        $observed = $openChild.Invoke(
+            $directory, [object[]]@($Name, [IO.FileMode]::Open, [IO.FileAccess]::Read)
+        )
+        try {
+            Assert-ResumeFixture ($observed.Length -eq 0) 'The fault record did not have its expected empty bytes.'
+        }
+        finally {
+            $observed.Dispose()
+        }
     }
     finally {
-        $identity.Dispose()
+        $directory.Dispose()
     }
 }
 
@@ -397,11 +415,11 @@ if ($Role -ne 'Parent') {
             $dispatch = Join-Path $privateRoot ($name + '.1.progress')
             $destination = Join-Path $privateRoot ($name + '.2.progress')
             $dispatchDigest = (Get-FileHash -LiteralPath $dispatch -Algorithm SHA256).Hash
-            New-ResumePublicationFixtureRecord $destination
+            New-ResumePublicationFixtureRecord $store ($name + '.2.progress')
             $unexpectedDigest = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash
             Write-ResumeWitness $preCommitReleaseMarker 'release'
 
-            Assert-ResumeRefusal { $operations.GetCheckpointResult($operation) } 'stored checkpoint has an unsupported length'
+            Assert-ResumeRefusal { $operations.GetCheckpointResult($operation) } 'stored checkpoint has an unsupported length' 'worker result'
             $status = $operations.CheckpointStatus($operation)
             $after = $operation.LastCommittedProgress
             Assert-ResumeProgress $after 0 $true
@@ -414,7 +432,7 @@ if ($Role -ne 'Parent') {
                 'Publication failure accepted work, retried, or disturbed the existing durable records.'
             )
             $operation.Dispose()
-            Assert-ResumeRefusal { $operations.ReadCheckpoint($plan, $RequestId, $store) } 'stored checkpoint has an unsupported length'
+            Assert-ResumeRefusal { $operations.ReadCheckpoint($plan, $RequestId, $store) } 'stored checkpoint has an unsupported length' 'durable readback'
 
             # Move only the fixture's inert empty record to preserve evidence and inspect the application-owned state.
             $evidencePath = Join-Path $FixtureRoot 'unexpected-publication-record'
