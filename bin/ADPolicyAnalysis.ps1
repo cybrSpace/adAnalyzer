@@ -2398,11 +2398,11 @@ function Test-ADAnalyzerGpoPolicy {
        CopiedPreferencePath and ApprovedSha256 select one local XML file independently approved for
        a file-scoped credential-presence check.
     #>
-    [CmdletBinding(DefaultParameterSetName = 'Policy')]
+    [CmdletBinding(DefaultParameterSetName = 'Policy', PositionalBinding = $false)]
     param(
-        [Parameter(Mandatory, ParameterSetName = 'Policy')]$Gpo,
-        [Parameter(Mandatory, ParameterSetName = 'Policy')]$Policy,
-        [Parameter(Mandatory, ParameterSetName = 'Policy')][hashtable]$Profile,
+        [Parameter(Mandatory, ParameterSetName = 'Policy', Position = 0)]$Gpo,
+        [Parameter(Mandatory, ParameterSetName = 'Policy', Position = 1)]$Policy,
+        [Parameter(Mandatory, ParameterSetName = 'Policy', Position = 2)][hashtable]$Profile,
         [Parameter(Mandatory, ParameterSetName = 'CopiedFile')][string]$CopiedPreferencePath,
         [Parameter(Mandatory, ParameterSetName = 'CopiedFile')][string]$ApprovedSha256
     )
