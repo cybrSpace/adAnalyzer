@@ -298,7 +298,11 @@ function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [sw
     }
 }
 
-function Invoke-FixtureRetentionCursor($Store, [guid]$Anchor, [switch]$InterruptAfterOlderSlot) {
+function Invoke-FixtureRetentionCursor(
+    $Store,
+    [guid]$Anchor = [guid]::Empty,
+    [switch]$InterruptAfterOlderSlot
+) {
     $instance = [Reflection.BindingFlags]'NonPublic,Instance'
     $static = [Reflection.BindingFlags]'NonPublic,Static'
     $directory = $Store.GetType().GetMethod('Open', $instance).Invoke($Store.PSObject.BaseObject, $null)
