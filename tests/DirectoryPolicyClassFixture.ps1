@@ -447,13 +447,30 @@ switch ($Case) {
             $script:ExpectedQuota
         }
         $evaluator = [ADAnalyzerDirectoryPolicyEvaluator]::new()
+        $decodedQuota = ConvertFrom-Json -InputObject '{"Boolean":false,"Fraction":-0.25,"Whole":3.0}'
         foreach ($quotaCase in @(
                 @{ Observed = [uint32]0; Expected = 0L; Status = 'Pass' },
                 @{ Observed = [uint32]10; Expected = [decimal]10.49; Status = 'Pass' },
                 @{ Observed = '11'; Expected = [decimal]10.49; Status = 'Fail' },
+                @{ Observed = '1e1'; Expected = 10L; Status = 'Pass' },
+                @{ Observed = '0x10'; Expected = 16L; Status = 'Pass' },
+                @{ Observed = '0.25'; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = '-0.25'; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = '25e-2'; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = '0'; Expected = 0L; Status = 'Pass' },
+                @{ Observed = '1e-29'; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = '1,234.5'; Expected = 2000L; Status = 'Unknown' },
                 @{ Observed = [long][int]::MaxValue; Expected = 0L; Status = 'Fail' },
+                @{ Observed = [decimal]3; Expected = 3L; Status = 'Pass' },
+                @{ Observed = [double]3; Expected = 0L; Status = 'Fail' },
                 @{ Observed = [int]-1; Expected = 0L; Status = 'Unknown' },
                 @{ Observed = [long]2147483648; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = [decimal]0.25; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = [single]0.25; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = [decimal]2147483647.25; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = $decodedQuota.Boolean; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = $decodedQuota.Fraction; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = $decodedQuota.Whole; Expected = 3L; Status = 'Pass' },
                 @{ Observed = $null; Expected = [pscustomobject]@{ Missing = $true }; Status = 'Unknown' }
             )) {
             $script:ObservedQuota = $quotaCase.Observed
