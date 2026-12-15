@@ -123,6 +123,104 @@ function Get-VerifiedPackageInventory {
     $inventoryText
 }
 
+function Test-ManagedInstallerPackage {
+    param(
+        [string]$OwnedRoot,
+        [string]$PackageRoot,
+        [string]$PackageArchive,
+        [string]$VerifiedInventory,
+        [string]$ProviderSha256,
+        $OrdinaryLoader
+    )
+
+    $installerSource = Join-Path $OwnedRoot 'installer source'
+    $installerArchive = Join-Path $OwnedRoot 'installer source.zip'
+    $null = Invoke-PackageGit @(
+        'archive', '--format=zip', ('--output=' + $installerArchive), $SourceTree, '--', 'installer',
+        'bin/CheckpointProfile.cs'
+    )
+    Expand-Archive -LiteralPath $installerArchive -DestinationPath $installerSource
+    $builder = Join-Path $installerSource 'installer/New-InstallerBootstrap.ps1'
+    $library = Join-Path $OwnedRoot 'InstallerFixture.dll'
+    $built = & $builder -OutputLibrary $library
+    if ($built.Edition -cne $PSVersionTable.PSEdition -or
+        $built.Engine -cne $PSVersionTable.PSVersion.ToString() -or
+        $built.Architecture -cne '64-bit' -or $built.Sha256 -cnotmatch '^[A-F0-9]{64}\z') {
+        throw 'The installer bootstrap did not build in the selected runtime.'
+    }
+
+    $manifest = Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'ADEnvironment.psd1')
+    $release = ([version]$manifest.ModuleVersion).ToString()
+    $readmeHash = $null
+    $records = @(
+        'ADANALYZER-PACKAGE/1'
+        'release=' + $release
+        foreach ($row in $VerifiedInventory.Split([char]10)) {
+            $path, $digest = $row.Split([char]9)
+            $file = [IO.FileInfo]::new((Join-Path $PackageRoot $path))
+            $digest + [char]9 + $file.Length.ToString([Globalization.CultureInfo]::InvariantCulture) + [char]9 + $path
+            if ($path -ceq 'README.md') {
+                $readmeHash = $digest
+            }
+        }
+    )
+    if (-not $readmeHash) {
+        throw 'The Git-verified package is missing the installer fixture README.'
+    }
+    $signedInput = Join-Path $OwnedRoot 'installer fixture.inventory'
+    [IO.File]::WriteAllText($signedInput, ($records -join [char]10) + [char]10, [Text.UTF8Encoding]::new($false))
+    $fixture = Join-Path $PSScriptRoot 'installer/Invoke-RemappedInstallerFixture.ps1'
+    $childArguments = @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $fixture,
+        '-OwnedRoot', $OwnedRoot, '-FixtureArchive', $PackageArchive,
+        '-IndependentInventory', $signedInput, '-BootstrapLibrary', $library, '-BootstrapSha256', $built.Sha256
+    )
+    foreach ($scope in 'CurrentUser', 'AllUsers') {
+        $results = @(& $engine @childArguments -Scope $scope -Mode Metadata)
+        $code = $LASTEXITCODE
+        $results | Write-Host
+        $wrongPin = "PASS remapped $scope wrong configured provider digest refused before any provider load"
+        $altered = "PASS remapped $scope refused altered provider bytes before package load"
+        $selected = "PASS remapped $scope selected signed staged provider Cmdlet metadata with no provider calls"
+        $receipts = @($results | Where-Object { $_ -clike 'BUNDLED_AD_INSTALLER_RECEIPT=*' })
+        if ($code -ne 0 -or $receipts.Count -ne 1 -or
+            @($results | Where-Object { $_ -ceq $wrongPin }).Count -ne 1 -or
+            @($results | Where-Object { $_ -ceq $altered }).Count -ne 1 -or
+            @($results | Where-Object { $_ -ceq $selected }).Count -ne 1) {
+            throw "The remapped $scope installer metadata fixture did not execute all required checks."
+        }
+        $receipt = ConvertFrom-Json -InputObject $receipts[0].Substring('BUNDLED_AD_INSTALLER_RECEIPT='.Length)
+        if ($receipt.Scope -cne $scope -or $receipt.Route -cne 'RemappedWindowsFixture' -or
+            $receipt.Sha256 -cne $ProviderSha256 -or $receipt.FullName -cne $OrdinaryLoader.FullName -or
+            $receipt.Mvid -cne $OrdinaryLoader.Mvid -or $receipt.Edition -cne $built.Edition -or
+            $receipt.PowerShellVersion -cne $built.Engine) {
+            throw "The remapped $scope installer loaded a different assembly or runtime."
+        }
+        $preloaded = @(& $engine @childArguments -Scope $scope -Mode Preloaded)
+        $code = $LASTEXITCODE
+        $preloaded | Write-Host
+        $marker = "PASS remapped $scope refused an inert preloaded provider before package load"
+        if ($code -ne 0 -or @($preloaded | Where-Object { $_ -ceq $marker }).Count -ne 1 -or
+            @($preloaded | Where-Object { $_ -clike 'BUNDLED_AD_INSTALLER_RECEIPT=*' }).Count -ne 0) {
+            throw "The remapped $scope installer did not safely refuse the preloaded assembly."
+        }
+    }
+
+    $results = @(& $engine @childArguments -Scope AllUsers -Mode Publication -ExpectedReadmeSha256 $readmeHash)
+    $code = $LASTEXITCODE
+    $results | Write-Host
+    foreach ($marker in @(
+            'PASS remapped admin staged signed AllUsers package and independently reopened its physical generation'
+            'PASS native no-replace collision preserved the accepted directory and ignored identical bytes at another identity'
+            'PASS actual restricted Windows reader token read signed package data and was denied mutation rights'
+        )) {
+        if ($code -ne 0 -or @($results | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+            throw "The remapped AllUsers publication fixture did not execute: $marker"
+        }
+    }
+    Write-Host 'PASS remapped signed Windows installer publication and loaded provider identity'
+}
+
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4E2D + ' ' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temporaryRoot)
 $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
@@ -200,6 +298,8 @@ try {
                 throw 'The manifest and direct binary selected different directory implementations.'
             }
             Write-Host 'PASS unpacked Windows bundled assembly identity via Manifest and Binary'
+            Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
+                -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
         }
 
         if ($case -in $cases) {
@@ -309,6 +409,31 @@ try {
                 Write-Host 'PASS unpacked package inert preview explanations via Class'
             }
 
+            $pairFixture = Join-Path $PSScriptRoot 'PackagedAccountReadPairFixture.ps1'
+            $pairArguments = @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $pairFixture,
+                '-Root', $package, '-Route', $case, '-FixtureRoot', (Join-Path $temporaryRoot ('pair-' + $case))
+            )
+            $pairOutput = @(& $engine @pairArguments)
+            $pairExit = $LASTEXITCODE
+            $pairOutput | Write-Host
+            $pairMarkers = @(
+                'PASS cold approved pair artifact displayed ACCOUNT.DISABLED_STATE'
+                'PASS cold approved pair artifact displayed ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
+                ("PASS synthetic $case pair, 14 raw outcomes, cancellation, pre-admission and legacy selection, and six independent typed controls")
+            )
+            if ($windows -and $case -ceq 'Command') {
+                $pairMarkers += 'PASS Windows recorded-report launcher displayed paired next-logon uncertainty'
+            }
+            if ($pairExit -ne 0) {
+                throw 'The unpacked approved account pair fixture failed.'
+            }
+            foreach ($marker in $pairMarkers) {
+                if (@($pairOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw ('The unpacked approved account pair did not report ' + $marker)
+                }
+            }
+
             $assessmentCases = [ordered]@{
                 PasswordExpiryPackaged = 'PASS unpacked package password expiry Plan and Scan 5'
                 PasswordExpiryDirect = 'PASS unpacked package password expiry direct C# evaluator 11'
@@ -365,7 +490,172 @@ try {
                         }).Count -ne 1) {
                     throw ('The unpacked next-logon and legacy raw directory controls via ' + $case + ' did not execute.')
                 }
+                if ($scopeCase -ceq 'RawDirectoryPackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS unpacked package bounded raw directory replies 12'
+                        }).Count -ne 1) {
+                    throw ('The unpacked bounded raw directory controls via ' + $case + ' did not execute.')
+                }
+                if ($scopeCase -ceq 'NextLogonPasswordChange' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS cold recorded next-logon admission and reporting 8'
+                        }).Count -ne 1) {
+                    throw ('The fresh next-logon recorded evidence controls via ' + $case + ' did not execute.')
+                }
+                if ($scopeCase -ceq 'ProfileFilePackaged') {
+                    $readmeMarkers = @('PASS unpacked README Plan profiles 9 and SubjectGuid refusals 30 without acquisition')
+                    if ($case -ceq 'Command') {
+                        $readmeMarkers += 'PASS unpacked README worker opt-in Plans 2 without acquisition'
+                        $readmeMarkers += 'PASS unpacked README authorized reader Plan and admission controls 6 without acquisition'
+                    }
+                    else {
+                        $readmeMarkers += 'PASS unpacked README Class worker opt-in refusals 2 without acquisition'
+                    }
+                    foreach ($marker in $readmeMarkers) {
+                        if (@($childOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                            throw ('The unpacked README Plan controls via ' + $case + ' did not execute: ' + $marker)
+                        }
+                    }
+                }
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
+            }
+
+            if ($windows) {
+                $copiedFileArguments = @(
+                    '-NoLogo'
+                    '-NoProfile'
+                    '-NonInteractive'
+                    '-File'
+                    (Join-Path $PSScriptRoot 'PackagedCopiedPreferenceFixture.ps1')
+                    '-PackageRoot'
+                    $package
+                    '-FixtureRoot'
+                    $temporaryRoot
+                    '-Mode'
+                    $case
+                )
+                $copiedFileOutput = @(& $engine @copiedFileArguments)
+                $copiedFileExit = $LASTEXITCODE
+                $copiedFileOutput | Write-Host
+                $copiedFileMarkers = @(
+                    'COPIED-PREFERENCE-OWNED-READ'
+                    'COPIED-PREFERENCE-FRESH-APPROVAL'
+                    'COPIED-PREFERENCE-RECORDED-MARKER'
+                    'COPIED-PREFERENCE-REFUSALS'
+                )
+                if ($copiedFileExit -ne 0) {
+                    throw ('The copied preference fixture failed via ' + $case)
+                }
+                foreach ($marker in $copiedFileMarkers) {
+                    if (@($copiedFileOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                        throw ('Missing or repeated copied preference proof via {0}: {1}' -f $case, $marker)
+                    }
+                }
+            }
+
+            if ($case -ceq 'Command' -and $windows) {
+                $workerWitnesses = [ordered]@{
+                    'PackagedArtifactSaveRecoveryFixture.ps1' = @(
+                        'PASS protected Save acknowledged and freshly recovered exact publication'
+                        'PASS protected Save freshly recovered publication after caller ignored result'
+                        'PASS protected Save process loss preserved ambiguous publication without retry'
+                        'PASS protected Save preserved identical bytes from a distinct competing actor'
+                        'PASS protected Save recovered terminal ownership without rewriting the artifact'
+                        'PASS protected Save held its selected directory through atomic publication'
+                    )
+                    'ProtectedSaveColdHandoffFixture.ps1' = @(
+                        'PASS actual protected Save bytes opened and reported in a fresh Class process'
+                    )
+                    'PackagedCheckpointFixture.ps1' = @(
+                        'PASS packaged checkpoint protected profile and idempotent admission'
+                        'PASS packaged checkpoint same-host admission readback after process loss'
+                    )
+                    'PackagedCheckpointResumeFixture.ps1' = @(
+                        'PASS packaged checkpoint acknowledged exact subject work'
+                        'PASS packaged checkpoint independent first subject readback'
+                        'PASS packaged checkpoint same-host Resume dispatched pending subject only'
+                        'PASS packaged checkpoint prepared the exact settled subject without acquisition'
+                        'PASS packaged checkpoint enforced the exact 30 UTC day access boundary'
+                        'PASS packaged checkpoint preserved provisional recovery access without publication'
+                        'PASS packaged checkpoint saved the independently approved resumed subject'
+                        'PASS packaged checkpoint fresh Class report retained resumed Unknown and Limited'
+                        'PASS packaged checkpoint competing owner refused while provider held'
+                        'PASS packaged checkpoint unresolved provider attempt retained after process loss'
+                        'PASS packaged checkpoint original caller left completed work unacknowledged'
+                        'PASS packaged checkpoint independently read unacknowledged work and resumed'
+                        'PASS packaged checkpoint first publication failure preserved unresolved evidence'
+                        'PASS packaged checkpoint authenticated retirement resumed in a new process'
+                        'PASS packaged checkpoint retention cursor resumed after interrupted replacement'
+                        'PASS packaged checkpoint retention bounded wraparound and unsafe clock refusal'
+                    )
+                    'PackagedScanWorkerFixture.ps1' = @(
+                        'PASS packaged worker bounded admission and detached intent'
+                        'PASS packaged pair refused while the scan worker owns capacity'
+                        'PASS packaged worker self-dependent wait and disposal refusal'
+                        'PASS packaged worker usable result while cleanup owns capacity'
+                        'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
+                    )
+                    'PackagedScanWorkerStopFixture.ps1' = @(
+                        'PASS packaged worker foreground values, diagnostics and downstream cutoff'
+                        'PASS packaged worker ordered typed information and Ignore'
+                        'PASS packaged worker Write-Host replay isolation'
+                        'PASS unpacked package scan worker foreground Stop and provider settlement'
+                    )
+                }
+                if ($env:GITHUB_ACTIONS -ceq 'true') {
+                    $workerWitnesses['PackagedScanCoordinatorFixture.ps1'] = @(
+                        'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
+                        'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
+                    )
+                }
+                foreach ($fixtureName in $workerWitnesses.Keys) {
+                    $workerFixture = Join-Path $PSScriptRoot $fixtureName
+                    # The child can keep a Windows DLL mapped until process exit.
+                    $fixtureRoot = Join-Path $temporaryRoot ([IO.Path]::GetFileNameWithoutExtension($fixtureName))
+                    $workerArguments = @(
+                        '-NoLogo'
+                        '-NoProfile'
+                        '-NonInteractive'
+                        '-File'
+                        $workerFixture
+                        '-PackageRoot'
+                        $package
+                        '-FixtureRoot'
+                        $fixtureRoot
+                    )
+                    if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1') {
+                        $workerArguments += '-HostedIdentityFixture'
+                    }
+                    $workerOutput = @(& $engine @workerArguments)
+                    $workerExit = $LASTEXITCODE
+                    $workerOutput | Write-Host
+                    if ($workerExit -ne 0) {
+                        throw ('The unpacked scan worker fixture did not execute successfully: ' + $fixtureName)
+                    }
+                    foreach ($marker in $workerWitnesses[$fixtureName]) {
+                        if (@($workerOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                            throw ('Missing or repeated scan worker proof in {0}: {1}' -f $fixtureName, $marker)
+                        }
+                    }
+                }
+
+                $cleanupArguments = @(
+                    '-NoLogo'
+                    '-NoProfile'
+                    '-NonInteractive'
+                    '-File'
+                    (Join-Path $PSScriptRoot 'PackagedScanWorkerFixture.ps1')
+                    '-PackageRoot'
+                    $package
+                    '-FixtureRoot'
+                    (Join-Path $temporaryRoot 'PackagedScanWorkerCleanupFailure')
+                    '-CleanupFailure'
+                )
+                $cleanupOutput = @(& $engine @cleanupArguments)
+                $cleanupExit = $LASTEXITCODE
+                $cleanupOutput | Write-Host
+                $marker = 'PASS packaged worker cleanup fault retires the credential and retains capacity'
+                if ($cleanupExit -ne 0 -or @($cleanupOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw 'The unpacked scan worker cleanup fault fixture did not execute successfully.'
+                }
             }
 
             if ($case -ceq 'Class') {
@@ -377,6 +667,25 @@ try {
                 if ($comparisonExit -ne 0 -or @($comparisonOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
                     throw 'The unpacked account evidence-only comparison did not execute successfully.'
                 }
+            }
+            else {
+                $readerFixture = Join-Path $PSScriptRoot 'AuthorizedDirectoryReaderFixture.ps1'
+                $readerOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $readerFixture -RepositoryRoot $package)
+                $readerExit = $LASTEXITCODE
+                $readerOutput | Write-Host
+                $marker = 'PASS unpacked manifest bounded authorized directory reader'
+                if ($readerExit -ne 0 -or @($readerOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw 'The unpacked manifest authorized directory reader did not execute successfully.'
+                }
+            }
+
+            $computerFixture = Join-Path $PSScriptRoot 'SelectedDisabledComputerFixture.ps1'
+            $computerOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $computerFixture -RepositoryRoot $package -Loader $case)
+            $computerExit = $LASTEXITCODE
+            $computerOutput | Write-Host
+            $marker = "PASS unpacked selected disabled computer via $case"
+            if ($computerExit -ne 0 -or @($computerOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                throw ('The unpacked selected disabled computer fixture did not execute via ' + $case + '.')
             }
 
             $rechecked = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Recheck')

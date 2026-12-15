@@ -9,13 +9,39 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'AssessmentModel.cs'
             Join-Path $PSScriptRoot 'AssessmentOperations.cs'
             Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
+            Join-Path $PSScriptRoot 'ArtifactSave.cs'
+            Join-Path $PSScriptRoot 'LocalFileAdmission.cs'
+            Join-Path $PSScriptRoot 'CopiedPreferenceInput.cs'
             Join-Path $PSScriptRoot 'AssessmentReports.cs'
             Join-Path $PSScriptRoot 'AssessmentRecheck.cs'
+            Join-Path $PSScriptRoot 'AssessmentWorker.cs'
+            Join-Path $PSScriptRoot 'CheckpointProfile.cs'
+            Join-Path $PSScriptRoot 'CheckpointStore.cs'
+            Join-Path $PSScriptRoot 'CheckpointRetentionTicket.cs'
+            Join-Path $PSScriptRoot 'CheckpointRetentionCursor.cs'
+            Join-Path $PSScriptRoot 'CheckpointRetention.cs'
+            Join-Path $PSScriptRoot 'CheckpointScanPlan.cs'
+            Join-Path $PSScriptRoot 'CheckpointWorkReceipt.cs'
+            Join-Path $PSScriptRoot 'CheckpointProgressRecord.cs'
+            Join-Path $PSScriptRoot 'CheckpointProgressStore.cs'
+            Join-Path $PSScriptRoot 'CheckpointSession.cs'
+            Join-Path $PSScriptRoot 'CheckpointStep.cs'
+            Join-Path $PSScriptRoot 'AuthorizedDirectoryReader.cs'
+            Join-Path $PSScriptRoot 'AccountReadPair.cs'
+            Join-Path $PSScriptRoot 'ScanCoordinator.cs'
+            Join-Path $PSScriptRoot 'CoordinatorJournal.cs'
+            Join-Path $PSScriptRoot 'CoordinatorPipe.cs'
         )
         ErrorAction = 'Stop'
     }
     if ($PSVersionTable.PSEdition -eq 'Desktop') {
-        $compile.ReferencedAssemblies = @('System.dll', 'System.Core.dll', 'System.Xml.dll', 'System.Runtime.Serialization.dll')
+        $compile.ReferencedAssemblies = @(
+            'System.dll'
+            'System.Core.dll'
+            'System.Xml.dll'
+            'System.Runtime.Serialization.dll'
+            [Management.Automation.PowerShell].Assembly.Location
+        )
     }
     Microsoft.PowerShell.Utility\Add-Type @compile
 }
@@ -119,21 +145,108 @@ function New-ADAnalyzer {
         [System.Collections.IDictionary]$DirectoryProfile,
 
         [Parameter(Mandatory, ParameterSetName = 'File')]
-        [string]$ProfilePath
+        [string]$ProfilePath,
+
+        [Parameter(ParameterSetName = 'Worker')]
+        [object]$WorkerProfile,
+
+        [Parameter(ParameterSetName = 'Worker')]
+        [switch]$UseScanWorker,
+
+        [Parameter(ParameterSetName = 'Dictionary')]
+        [Parameter(ParameterSetName = 'File')]
+        [ValidateNotNull()]
+        [object]$DirectoryReadApproval
     )
 
+    if ($PSCmdlet.ParameterSetName -eq 'Worker') {
+        if (-not $UseScanWorker -or -not $PSBoundParameters.ContainsKey('WorkerProfile')) {
+            throw 'The packaged scan worker requires -UseScanWorker and -WorkerProfile.'
+        }
+        $owner = $ExecutionContext.SessionState.Module
+        $modulePath = Join-Path $PSScriptRoot 'ADEnvironment.psm1'
+        if ($null -eq $owner -or -not [string]::Equals($owner.Path, $modulePath, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'UseScanWorker requires the owning ADEnvironment package manifest.'
+        }
+        if ($env:ADPS_LoadDefaultDrive -cne '0') {
+            throw 'Set ADPS_LoadDefaultDrive to 0 before using the packaged scan worker.'
+        }
+        Initialize-ADAnalyzerAssessmentTypes
+        $configuration = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($WorkerProfile)
+        return New-ADAnalyzerAssessmentInstance -Configuration $configuration -UseScanWorker
+    }
     if ($PSCmdlet.ParameterSetName -eq 'File') {
         $DirectoryProfile = Read-ADAnalyzerAssessmentProfileFile $ProfilePath
     }
     Initialize-ADAnalyzerAssessmentTypes
 
+    $approval = $null
+    if ($PSBoundParameters.ContainsKey('DirectoryReadApproval')) {
+        $approval = [ADAnalyzer.Assessment.DirectoryReadApproval]::new($DirectoryReadApproval)
+    }
+
     $configuration = [ADAnalyzer.Assessment.Profile]::new($DirectoryProfile)
+    if ($null -ne $approval) {
+        return New-ADAnalyzerAssessmentInstance -Configuration $configuration -ReadApproval $approval
+    }
+    New-ADAnalyzerAssessmentInstance -Configuration $configuration
+}
+
+function New-ADAnalyzerAccountReadPair {
+    [CmdletBinding(PositionalBinding = $false)]
+    param(
+        [Parameter(Mandatory)][object]$DisabledProfile,
+        [Parameter(Mandatory)][object]$NextLogonProfile,
+        [Parameter(Mandatory)][object]$DirectoryReadApproval
+    )
+
+    Initialize-ADAnalyzerAssessmentTypes
+    $approval = [ADAnalyzer.Assessment.AccountReadPairApproval]::new($DirectoryReadApproval)
+    $reader = [Func[object, string]] {
+        param($InputObject)
+        if ($InputObject -is [pscredential]) {
+            $InputObject.UserName
+        }
+    }
+    $dispatch = [Action[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryReadResponse]] {
+        param($Request, [pscredential]$Credential, $Response)
+        Invoke-ADAnalyzerAuthorizedDirectoryRead -Request $Request -Credential $Credential -Response $Response
+    }
+
+    [ADAnalyzer.Assessment.AccountReadPair]::FromProfiles(
+        $DisabledProfile, $NextLogonProfile, $reader, $approval, $dispatch
+    )
+}
+
+function Write-ADAnalyzerWorkerInformation {
+    [CmdletBinding()]
+    param([Management.Automation.InformationRecord]$Record)
+
+    $PSCmdlet.WriteInformation($Record)
+}
+
+function New-ADAnalyzerAssessmentInstance {
+    [CmdletBinding(DefaultParameterSetName = 'Standard')]
+    param(
+        $Configuration,
+        [Parameter(ParameterSetName = 'Standard')][switch]$UseScanWorker,
+        [Parameter(Mandatory, ParameterSetName = 'Authorized')]$ReadApproval
+    )
+
     $reader = [Func[object, string]] {
         param($InputObject)
 
         if ($InputObject -is [pscredential]) {
             $InputObject.UserName
         }
+    }
+    if ($null -ne $ReadApproval) {
+        $dispatch = [Action[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryReadResponse]] {
+            param($Request, [pscredential]$Credential, $Response)
+
+            Invoke-ADAnalyzerAuthorizedDirectoryRead -Request $Request -Credential $Credential -Response $Response
+        }
+        return [ADAnalyzer.Assessment.Analyzer]::CreateAuthorizedReader($Configuration, $reader, $ReadApproval, $dispatch)
     }
     $identity = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryIdentity]] {
         param($Request, [pscredential]$Credential)
@@ -145,11 +258,37 @@ function New-ADAnalyzer {
 
         Read-ADAnalyzerUserPage -Request $Request -Credential $Credential
     }
-    [ADAnalyzer.Assessment.Analyzer]::new($configuration, $reader, $identity, $users)
+    if ($UseScanWorker) {
+        $manifest = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../ADEnvironment.psd1'))
+        $observeCaller = [Action] { $null = $ExecutionContext.SessionState }
+        $emit = [Action[string, string]] {
+            param([string]$Stream, [string]$Message)
+
+            switch ($Stream) {
+                'Verbose' { Write-Verbose $Message }
+                'Warning' { Write-Warning $Message }
+                'Debug' { Write-Debug $Message }
+            }
+        }
+        $emitInformation = [Action[Management.Automation.InformationRecord]] {
+            param($Record)
+
+            Write-ADAnalyzerWorkerInformation $Record
+        }
+        return [ADAnalyzer.Assessment.Analyzer]::CreatePackagedWorker(
+            $Configuration, $reader, $identity, $users, $manifest, $observeCaller, $emit, $emitInformation
+        )
+    }
+    [ADAnalyzer.Assessment.Analyzer]::new($Configuration, $reader, $identity, $users)
 }
 
 function Get-ADAnalyzerDirectoryCommand {
-    param([string]$Name)
+    param([string]$Name, [switch]$AuthorizedReader)
+
+    if ($AuthorizedReader) {
+        # Native dispatch needs a separately qualified reader and operating profile.
+        return
+    }
 
     # The manifest loads the bundle. Looking up an imported cmdlet cannot auto-load RSAT or bind a default drive.
     $assembly = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../lib/Microsoft.ActiveDirectory.Management.dll'))
@@ -162,6 +301,77 @@ function Get-ADAnalyzerDirectoryCommand {
     )
     if ($commands.Count -eq 1) {
         $commands[0]
+    }
+}
+
+function Invoke-ADAnalyzerAuthorizedDirectoryRead {
+    param(
+        [ADAnalyzer.Assessment.DirectoryRequest]$Request,
+        [pscredential]$Credential,
+        [ADAnalyzer.Assessment.DirectoryReadResponse]$Response
+    )
+
+    $identity = $Request.Operation -ceq 'ReadBoundDirectoryIdentity'
+    $commandName = switch -CaseSensitive ($Request.Operation) {
+        'ReadBoundDirectoryIdentity' { 'Get-ADRootDSE' }
+        'ReadScopedUserPage' { 'Get-ADUser' }
+        'ReadScopedComputerPage' { 'Get-ADComputer' }
+        default { $null }
+    }
+    if ($null -eq $commandName) {
+        $Response.MarkUnqualifiedTransport()
+        return
+    }
+    $command = Get-ADAnalyzerDirectoryCommand -Name $commandName -AuthorizedReader
+    if ($null -eq $command) {
+        $Response.MarkUnqualifiedTransport()
+        return
+    }
+
+    $arguments = @{
+        Server = $Request.Server
+        Credential = $Credential
+        Properties = [string[]]@($Request.Properties)
+        ErrorAction = 'Stop'
+    }
+    if (-not $identity) {
+        $arguments.SearchBase = $Request.SearchBase
+        $arguments.SearchScope = $Request.SearchScope
+        $arguments.LDAPFilter = $Request.PopulationFilter
+        $arguments.ResultPageSize = $Request.PageSize
+        $arguments.ResultSetSize = $Request.PageSize
+    }
+
+    try {
+        $reply = [Collections.Generic.List[object]]::new(1)
+        if ($Response.CanDispatch()) {
+            & $command @arguments | ForEach-Object {
+                if ($Response.TryAcceptRow()) {
+                    $reply.Add($_)
+                }
+            }
+        }
+        if ($reply.Count -eq 1 -and $Response.CanDispatch()) {
+            # Read raw fields after the provider settles so a late failure discards the held row.
+            $entry = $reply[0]
+            if ($identity) {
+                $Response.ObserveIdentity($entry.DnsHostName, $entry.DefaultNamingContext)
+            }
+            elseif ($Response.TryObserveAccountIdentity($entry.ObjectGUID) -and
+                $Response.TryObserveAccountScope($entry.DistinguishedName)) {
+                if ($Request.Properties.Contains('pwdLastSet')) {
+                    $Response.ObserveAccountWithPasswordLastSetMember(
+                        $entry.ObjectClass, $entry.ObjectCategory, $entry.UserAccountControl, $entry
+                    )
+                }
+                else {
+                    $Response.ObserveAccount($entry.ObjectClass, $entry.ObjectCategory, $entry.UserAccountControl)
+                }
+            }
+        }
+    }
+    catch {
+        $Response.MarkUnavailable($_.CategoryInfo.Category -eq 'PermissionDenied')
     }
 }
 
@@ -180,8 +390,18 @@ function Read-ADAnalyzerDirectoryIdentity {
         ErrorAction = 'Stop'
     }
     try {
-        $response = @(& $command @arguments)
-        if ($response.Count -eq 1) {
+        $response = [Collections.Generic.List[object]]::new(1)
+        $multipleResponses = $false
+        # Drain the command so a later failure still takes precedence over cardinality.
+        & $command @arguments | ForEach-Object {
+            if ($response.Count -eq 0) {
+                $response.Add($_)
+            }
+            else {
+                $multipleResponses = $true
+            }
+        }
+        if ($response.Count -eq 1 -and -not $multipleResponses) {
             return [ADAnalyzer.Assessment.DirectoryIdentity]::new(
                 $response[0].DnsHostName, $response[0].DefaultNamingContext, $true
             )
@@ -215,8 +435,19 @@ function Read-ADAnalyzerUserPage {
     }
     try {
         $readPasswordLastSet = $arguments.Properties -ccontains 'pwdLastSet'
+        $response = [Collections.Generic.List[object]]::new($Request.PageSize)
+        $pageLimitExceeded = $false
+        # Keep only the authorized prefix. Let the provider finish before reading any fields.
+        & $command @arguments | ForEach-Object {
+            if ($response.Count -lt $Request.PageSize) {
+                $response.Add($_)
+            }
+            else {
+                $pageLimitExceeded = $true
+            }
+        }
         $rows = @(
-            foreach ($entry in @(& $command @arguments)) {
+            foreach ($entry in $response) {
                 $guid = $entry.ObjectGUID
                 $dn = $entry.DistinguishedName
                 $classes = [string[]]@($entry.ObjectClass)
@@ -230,6 +461,10 @@ function Read-ADAnalyzerUserPage {
                     }
                 }
                 [ADAnalyzer.Assessment.UserRecord]::new($guid, $dn, $classes, $category, $control, $passwordLastSet)
+            }
+            if ($pageLimitExceeded) {
+                # The typed collector checks cardinality before evaluation and discards the page.
+                $null
             }
         )
         # The cmdlet exposes neither verified reader visibility nor terminal-page evidence.

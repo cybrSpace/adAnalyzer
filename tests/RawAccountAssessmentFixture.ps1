@@ -30,14 +30,19 @@ function New-RawAccountFixtureResult {
     }
 }
 
-function New-ObservedRawAccountFixtureRow($Fields, [Collections.Generic.List[string]]$ObservedFields) {
+function New-ObservedRawAccountFixtureRow(
+    $Fields,
+    [Collections.Generic.List[string]]$ObservedFields,
+    [string]$Prefix = ''
+) {
     $row = [pscustomobject]@{
         Fields = $Fields
         ObservedFields = $ObservedFields
+        Prefix = $Prefix
     }
     foreach ($name in $Fields.Keys) {
         $getter = {
-            $this.ObservedFields.Add($name)
+            $this.ObservedFields.Add($this.Prefix + $name)
             $value = $this.Fields[$name]
             if ($value -is [array]) {
                 return ,$value
@@ -130,7 +135,25 @@ function Invoke-RawAccountAssessmentFixture {
             param([string]$Server, [pscredential]$Credential, [string[]]$Properties)
 
             Assert-RawAccountArguments Get-ADRootDSE $PSBoundParameters
-            [pscustomobject]$script:RawAccountFixture.Probe.Identity
+            $probe = $script:RawAccountFixture.Probe
+            if (-not $probe.ContainsKey('IdentityRows')) {
+                [pscustomobject]$probe.Identity
+                return
+            }
+            $resource = [IO.MemoryStream]::new()
+            try {
+                for ($i = 0; $i -lt $probe.IdentityRows.Count; $i++) {
+                    $probe.Trace.Add("Root.Produced.$i")
+                    $probe.IdentityRows[$i]
+                }
+                if ($probe.IdentityFailure) {
+                    Write-Error -Message 'Synthetic directory identity failure.' -Category $probe.IdentityFailure
+                }
+            }
+            finally {
+                $resource.Dispose()
+                $probe.Trace.Add("Root.Disposed.$(-not $resource.CanRead)")
+            }
         }
 
         function script:Invoke-RawAccountUserReply {
@@ -141,11 +164,27 @@ function Invoke-RawAccountAssessmentFixture {
             )
 
             Assert-RawAccountArguments Get-ADUser $PSBoundParameters
-            foreach ($row in $script:RawAccountFixture.Probe.Rows) {
-                [pscustomobject]$row
+            $probe = $script:RawAccountFixture.Probe
+            $resource = $null
+            if ($null -ne $probe.Trace) {
+                $resource = [IO.MemoryStream]::new()
             }
-            if ($script:RawAccountFixture.Probe.Failure) {
-                Write-Error -Message 'Synthetic directory read failure.' -Category $script:RawAccountFixture.Probe.Failure
+            try {
+                for ($i = 0; $i -lt $probe.Rows.Count; $i++) {
+                    if ($null -ne $probe.Trace) {
+                        $probe.Trace.Add("User.Produced.$i")
+                    }
+                    [pscustomobject]$probe.Rows[$i]
+                }
+                if ($probe.Failure) {
+                    Write-Error -Message 'Synthetic directory read failure.' -Category $probe.Failure
+                }
+            }
+            finally {
+                if ($null -ne $resource) {
+                    $resource.Dispose()
+                    $probe.Trace.Add("User.Disposed.$(-not $resource.CanRead)")
+                }
             }
         }
     }
@@ -431,4 +470,137 @@ function Invoke-RawAccountAssessmentFixture {
         )
     }
     Write-Host ('PASS unpacked package next-logon and legacy raw directory controls ' + $cases.Count)
+    Test-BoundedRawAccountReplies -State $state
+}
+
+function Test-BoundedRawAccountReplies {
+    param([hashtable]$State)
+
+    Add-Type -TypeDefinition @'
+public sealed class RawAccountUnconvertibleClass
+{
+    public override string ToString()
+    {
+        throw new System.InvalidOperationException("Synthetic malformed directory field.");
+    }
+}
+'@
+    $State.ExpectedProperties = 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName'
+    $State.ExpectedFilter = '(&(objectClass=user)(objectCategory=person))'
+    $cases = [ordered]@{
+        MissingIdentity = @{ RootCount = 0; Expected = 'DirectoryIdentityUnavailable' }
+        ExcessIdentities = @{ RootCount = 2; Expected = 'DirectoryIdentityUnavailable' }
+        PartialIdentityFailure = @{ RootCount = 1; RootError = 'InvalidOperation'; Expected = 'DirectoryIdentityUnavailable' }
+        EmptyPage = @{ Rows = 0; Mapped = 0; Expected = 'NoSubjectsObserved' }
+        NullRow = @{ Rows = 1; NullRow = $true; Mapped = 0; Expected = 'SubjectIdentityUnverified' }
+        MaximumPage = @{ Rows = 4; Mapped = 4; Expected = 'ReaderViewUnverified'; ExpectedFacts = $true }
+        OneExcessRow = @{ Rows = 5; Mapped = 4; Expected = 'PageLimitExceeded' }
+        ManyExcessRows = @{ Rows = 64; Mapped = 4; Expected = 'PageLimitExceeded' }
+        MalformedAuthorizedRow = @{ Rows = 5; Mapped = 2; Malformed = 1; Expected = 'DirectoryReadUnavailable' }
+        MalformedExcessRow = @{ Rows = 5; Mapped = 4; Malformed = 4; Expected = 'PageLimitExceeded' }
+        PartialPageFailure = @{ Rows = 2; Mapped = 0; PageError = 'InvalidOperation'; Expected = 'DirectoryReadUnavailable' }
+        OverflowThenDenial = @{ Rows = 64; Mapped = 0; PageError = 'PermissionDenied'; Expected = 'DirectoryReadDenied' }
+    }
+    $fieldOrder = @('ObjectGUID', 'DistinguishedName', 'ObjectClass', 'ObjectCategory', 'UserAccountControl')
+    foreach ($caseName in $cases.Keys) {
+        $case = $cases[$caseName]
+        $expectedTrace = [Collections.Generic.List[string]]::new()
+        $trace = [Collections.Generic.List[string]]::new()
+        $rootFields = @{ DnsHostName = 'DC1.FIXTURE.INVALID'; DefaultNamingContext = 'dc=fixture,dc=invalid' }
+        $root = New-ObservedRawAccountFixtureRow $rootFields $trace 'Root.Read.'
+        $rootCount = if ($case.ContainsKey('RootCount')) { $case.RootCount } else { 1 }
+        $roots = @(
+            for ($i = 0; $i -lt $rootCount; $i++) {
+                $expectedTrace.Add("Root.Produced.$i")
+                $root
+            }
+        )
+        $expectedTrace.Add('Root.Disposed.True')
+        $identityAvailable = $rootCount -eq 1 -and -not $case.RootError
+        $State.ExpectedCalls = @('Get-ADRootDSE')
+        if ($identityAvailable) {
+            $State.ExpectedCalls += 'Get-ADUser'
+            $expectedTrace.Add('Root.Read.DnsHostName')
+            $expectedTrace.Add('Root.Read.DefaultNamingContext')
+        }
+        $guids = [Collections.Generic.List[guid]]::new()
+        $rows = @(
+            for ($i = 0; $i -lt $case.Rows; $i++) {
+                $expectedTrace.Add("User.Produced.$i")
+                if ($case.NullRow) {
+                    $null
+                    continue
+                }
+                $guid = [guid]('00000000-0000-4000-8000-{0:d12}' -f ($i + 1))
+                $guids.Add($guid)
+                $fields = New-RawAccountFixtureRow $guid "Observed row $i" (512 + (65536 * ($i % 2)))
+                if ($case.ContainsKey('Malformed') -and $i -eq $case.Malformed) {
+                    $fields.ObjectClass = [RawAccountUnconvertibleClass]::new()
+                }
+                New-ObservedRawAccountFixtureRow $fields $trace "User.$i.Read."
+            }
+        )
+        if ($identityAvailable) {
+            $expectedTrace.Add('User.Disposed.True')
+        }
+        for ($i = 0; $i -lt $case.Mapped; $i++) {
+            foreach ($field in $fieldOrder) {
+                $expectedTrace.Add("User.$i.Read.$field")
+                if ($case.ContainsKey('Malformed') -and $i -eq $case.Malformed -and $field -ceq 'ObjectClass') {
+                    break
+                }
+            }
+        }
+
+        $State.Probe = @{
+            Trace = $trace
+            IdentityRows = $roots
+            IdentityFailure = $case.RootError
+            Rows = $rows
+            Failure = $case.PageError
+        }
+        $State.Calls.Clear()
+        $State.Lookups.Clear()
+        $State.Refused.Clear()
+        $analyzer = New-ADAnalyzer -DirectoryProfile (New-AccountFixtureProfile)
+        $plan = $analyzer.Assessment.Plan()
+        Assert-AccountFixture ($trace.Count -eq 0 -and $State.Calls.Count -eq 0 -and $State.Lookups.Count -eq 0) (
+            "Bounded raw directory case $caseName performed acquisition before Scan."
+        )
+        $scan = $analyzer.Assessment.Scan($plan, $State.Credential)
+        $expectedCalls = $State.ExpectedCalls -join '|'
+        Assert-AccountFixture (
+            ($State.Lookups -join '|') -ceq $expectedCalls -and
+            ($State.Calls -join '|') -ceq $expectedCalls -and
+            $State.Refused.Count -eq 0 -and $State.AmbientAttempts.Count -eq 0
+        ) "Bounded raw directory case $caseName widened or missed the selected provider operations."
+        Assert-AccountFixture (($trace -join '|') -ceq ($expectedTrace -join '|')) (
+            "Bounded raw directory case $caseName changed the producer, cleanup or field-read sequence. " +
+            'Expected ' + ($expectedTrace -join '|') + '. Observed ' + ($trace -join '|') + '.'
+        )
+        $resultCount = if ($case.ExpectedFacts) { 4 } else { 1 }
+        Assert-AccountFixture ([object]::ReferenceEquals($scan.Plan, $plan) -and $scan.Status -ceq 'Limited' -and
+            $scan.Results.Count -eq $resultCount -and ($null -ne $scan.ObservedAt) -eq $identityAvailable) (
+            "Bounded raw directory case $caseName changed result or observation scope."
+        )
+        for ($i = 0; $i -lt $resultCount; $i++) {
+            $result = $scan.Results[$i]
+            Assert-AccountFixture ($result.Outcome -ceq 'Unknown' -and $result.Reason -ceq $case.Expected) (
+                "Bounded raw directory case $caseName issued a different evidence verdict."
+            )
+            if ($case.ExpectedFacts) {
+                Assert-AccountFixture ($result.ObjectGuid -eq $guids[$i] -and $result.Enabled -eq $true -and
+                    $result.PasswordNeverExpires -eq ($i % 2 -eq 1)) (
+                    "Bounded raw directory case $caseName changed the count, identity, order or flags of authorized rows."
+                )
+            }
+            else {
+                Assert-AccountFixture ($null -eq $result.ObjectGuid -and $null -eq $result.Enabled -and
+                    $null -eq $result.PasswordNeverExpires) (
+                    "Bounded raw directory case $caseName exposed unqualified evidence."
+                )
+            }
+        }
+    }
+    Write-Host ('PASS unpacked package bounded raw directory replies ' + $cases.Count)
 }

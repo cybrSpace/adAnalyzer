@@ -65,6 +65,10 @@ $forbidden = @(
     'Get-Acl', 'New-PSDrive', 'Set-ADObject', 'Set-ADUser', 'Disable-ADAccount'
 )
 $commandScope = $null
+if ($Case -ceq 'ProfileFilePackaged') {
+    . (Join-Path $PSScriptRoot 'ReadmePlanFixture.ps1')
+    Enable-ReadmePlanProviderGuard $script:AssessmentFixtureState $forbidden
+}
 if ($Loader -ceq 'Command') {
     Assert-AccountFixture ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) 'The real package manifest test requires Windows.'
     Assert-AccountFixture (@(Get-Module -ListAvailable -Name ActiveDirectory, GroupPolicy).Count -eq 0) (
@@ -140,8 +144,9 @@ if ($Case -ceq 'RawDirectoryPackaged') {
 }
 
 if ($Case -ceq 'ProfileFilePackaged') {
+    Assert-ReadmePlanLoad $commandScope $script:AssessmentFixtureState
     . (Join-Path $PSScriptRoot 'AccountProfileFileFixture.ps1')
-    Invoke-AccountProfileFileFixture $commandScope $script:AssessmentFixtureState $forbidden
+    Invoke-AccountProfileFileFixture $commandScope $script:AssessmentFixtureState $forbidden $RepositoryRoot
     return
 }
 
@@ -400,7 +405,7 @@ if ($Case -ceq 'PreparedDisabledEvidencePackaged') {
 
 if ($Case -ceq 'NextLogonPasswordChange') {
     . (Join-Path $PSScriptRoot 'NextLogonPasswordChangeFixture.ps1')
-    Invoke-NextLogonPasswordChangeFixture $script:AssessmentFixtureState
+    Invoke-NextLogonPasswordChangeFixture $script:AssessmentFixtureState $RepositoryRoot
     return
 }
 

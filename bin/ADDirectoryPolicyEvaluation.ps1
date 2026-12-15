@@ -339,6 +339,21 @@ class ADAnalyzerDirectoryPolicyEvaluator {
         if ($null -ne $quota) {
             $quotaCount = [long]$quota
             $maximumCount = [long]$expectedQuota
+
+            # A native cast can turn a Boolean or round a fractional observation into a count.
+            $quotaForComparison = $quota
+            if ($quota -is [string]) {
+                $quotaForComparison = $quota -as [decimal]
+                if ($quotaForComparison -eq 0) {
+                    # Decimal can round tiny nonzero text to zero before the integer comparison.
+                    $quotaForComparison = $quota -as [double]
+                }
+            }
+            $canHaveFraction = $quotaForComparison -is [decimal] -or
+                $quotaForComparison -is [double] -or $quotaForComparison -is [single]
+            if ($quota -is [bool] -or ($canHaveFraction -and $quotaForComparison -ne $quotaCount)) {
+                $quotaCount = $null
+            }
         }
         $settingsType = 'ADAnalyzer.Directory.DomainSettings' -as [type]
         $specification = $settingsType::EvaluateMachineAccountQuota($domainTarget, $quotaCount, $maximumCount)

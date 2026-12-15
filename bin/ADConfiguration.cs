@@ -73,7 +73,7 @@ namespace ADAnalyzer.Directory
         public static Hashtable EvaluateMachineAccountQuota(string target, long? quota, long maximum)
         {
             string status = "Unknown";
-            if (quota.HasValue)
+            if (quota.HasValue && quota.Value >= 0 && quota.Value <= int.MaxValue)
             {
                 status = quota.Value > maximum ? "Fail" : "Pass";
             }

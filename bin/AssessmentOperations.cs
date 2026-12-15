@@ -1,6 +1,8 @@
 using System;
+using System.Management.Automation;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 
 namespace ADAnalyzer.Assessment
 {
@@ -16,6 +18,10 @@ namespace ADAnalyzer.Assessment
             new AccountRule("ACCOUNT.DISABLED_STATE", AccountDisabled,
                 "AccountDisabledSet", "AccountDisabledClear", requiresSubjectGuid: true, includeDisabledAccounts: true);
 
+        private static readonly AccountRule ComputerDisabledState =
+            new AccountRule("COMPUTER.DISABLED_STATE", AccountDisabled,
+                "ComputerDisabledSet", "ComputerDisabledClear", requiresSubjectGuid: true, includeDisabledAccounts: true);
+
         private static readonly AccountRule NextLogonPasswordChange =
             new AccountRule("ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING", 0x00010000U,
                 "PasswordChangePendingAtNextLogon", "PasswordLastSetDated", requiresSubjectGuid: true);
@@ -23,6 +29,7 @@ namespace ADAnalyzer.Assessment
         private static readonly AccountRule[] Supported = {
             PasswordNeverExpires,
             DisabledState,
+            ComputerDisabledState,
             NextLogonPasswordChange,
             new AccountRule("ACCOUNT.NONDELEGABLE_REQUIRED", 0x00100000U,
                 "NondelegableFlagSet", "NondelegableFlagClear", requiresSubjectGuid: true,
@@ -66,6 +73,11 @@ namespace ADAnalyzer.Assessment
         internal bool IsDisabledState
         {
             get { return ReferenceEquals(this, DisabledState); }
+        }
+
+        internal bool TargetsComputer
+        {
+            get { return ReferenceEquals(this, ComputerDisabledState); }
         }
 
         internal bool ReadsPasswordLastSet
@@ -126,11 +138,22 @@ namespace ADAnalyzer.Assessment
             bool isPerson = DirectoryName.IsPersonCategory(row.ObjectCategory);
             bool isComputer = ContainsClass(row, "computer");
             bool isContact = ContainsClass(row, "contact");
-            // Computer records can include the inherited user class. A partial class list proves neither kind.
-            if ((isComputer && !isPerson && !isContact) || (isContact && !isUser && !isComputer))
-                return new AccountResult("NotApplicable", "SubjectIsNotUser", guid, eligible: false);
-            if (!isUser || !isPerson || isComputer || isContact)
-                return new AccountResult("Unknown", "SubjectKindUnverified", guid);
+            var rule = profile.AccountRule;
+            if (rule.TargetsComputer)
+            {
+                if (!isComputer && isUser && isPerson && !isContact && readerViewVerified && terminalPage)
+                    return new AccountResult("NotApplicable", "SubjectIsNotComputer", guid, eligible: false);
+                if (!isComputer || isContact || !DirectoryName.IsComputerCategory(row.ObjectCategory))
+                    return new AccountResult("Unknown", "SubjectKindUnverified", guid);
+            }
+            else
+            {
+                // Computer records can include the inherited user class. A partial class list proves neither kind.
+                if ((isComputer && !isPerson && !isContact) || (isContact && !isUser && !isComputer))
+                    return new AccountResult("NotApplicable", "SubjectIsNotUser", guid, eligible: false);
+                if (!isUser || !isPerson || isComputer || isContact)
+                    return new AccountResult("Unknown", "SubjectKindUnverified", guid);
+            }
             if (!row.UserAccountControl.HasValue)
             {
                 var reason = row.HasAccountControl ? "UserAccountControlInvalid" : "UserAccountControlMissing";
@@ -139,7 +162,6 @@ namespace ADAnalyzer.Assessment
 
             uint control = row.UserAccountControl.Value;
             bool enabled = (control & AccountRule.AccountDisabled) == 0;
-            var rule = profile.AccountRule;
             bool flagSet = rule.IsSet(control);
             if (rule.ReadsPasswordLastSet)
                 return EvaluateNextLogonPasswordChange(rule, row, enabled, flagSet, readerViewVerified, terminalPage);
@@ -154,6 +176,8 @@ namespace ADAnalyzer.Assessment
                 return new AccountResult("Unknown", "PasswordLastSetMissing", guid, enabled, eligible: true);
             if (row.PasswordLastSet == PasswordLastSetState.Invalid)
                 return new AccountResult("Unknown", "PasswordLastSetInvalid", guid, enabled, eligible: true);
+            if (row.PasswordLastSet == PasswordLastSetState.Unavailable)
+                return new AccountResult("Unknown", "PasswordLastSetUnavailable", guid, enabled, eligible: true);
             if (!readerViewVerified)
                 return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, eligible: true);
             if (!terminalPage)
@@ -174,6 +198,8 @@ namespace ADAnalyzer.Assessment
             bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
             if (!readerViewVerified)
                 return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires, eligible: true);
+            if (rule.TargetsComputer && !terminalPage)
+                return new AccountResult("Unknown", "PageIncomplete", guid, enabled, eligible: true);
             if (!rule.AppliesTo(enabled))
                 return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires, eligible: true);
             bool isFinding = rule.IsFinding(flagSet);
@@ -217,10 +243,12 @@ namespace ADAnalyzer.Assessment
         }
 
         internal DirectoryEvidence Collect(Plan plan, object credential, Guid? recheckRunId = null,
-            ObservationWindow approvedDispatch = null)
+            ObservationWindow approvedDispatch = null, ScanOperation execution = null)
         {
             var profile = plan.Profile;
             var collectionId = recheckRunId.HasValue ? Guid.NewGuid() : Guid.Empty;
+            if (execution != null)
+                execution.BeforeDirectoryRead();
             var identity = readIdentity(plan.IdentityRequest, credential);
             bool sourceMatches = identity != null && identity.Available &&
                 StringComparer.OrdinalIgnoreCase.Equals(identity.Server, profile.Server) &&
@@ -245,6 +273,8 @@ namespace ADAnalyzer.Assessment
                 else
                 {
                     userReadStartedAt = readTimeBeforeDispatch;
+                    if (execution != null)
+                        execution.BeforeDirectoryRead();
                     page = readUsers(request, credential);
                     if (recordUserInterval)
                         userReadCompletedAt = readTime();
@@ -280,6 +310,46 @@ namespace ADAnalyzer.Assessment
         {
             Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers, readTime);
         }
+
+        public static Analyzer CreateAuthorizedReader(Profile profile, Func<object, string> readerIdentity,
+            DirectoryReadApproval approval, Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
+        {
+            return new Analyzer(profile, readerIdentity, approval, dispatch);
+        }
+
+        private Analyzer(Profile profile, Func<object, string> readerIdentity, DirectoryReadApproval approval,
+            Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
+        {
+            Assessment = new Operations(profile, readerIdentity, approval, dispatch);
+        }
+
+        public static Analyzer CreatePackagedWorker(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers, string manifest,
+            Action observeCaller, Action<string, string> emit)
+        {
+            return CreatePackagedWorker(profile, readerIdentity, readIdentity, readUsers, manifest, observeCaller, emit, null);
+        }
+
+        public static Analyzer CreatePackagedWorker(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers, string manifest,
+            Action observeCaller, Action<string, string> emit, Action<InformationRecord> emitInformation)
+        {
+            if (profile == null)
+                throw new ArgumentNullException("profile");
+            profile.RequireWorkerProfile();
+            return new Analyzer(profile, readerIdentity, readIdentity, readUsers, manifest, observeCaller, emit, emitInformation);
+        }
+
+        private Analyzer(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers, string manifest,
+            Action observeCaller, Action<string, string> emit, Action<InformationRecord> emitInformation)
+        {
+            Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers, () => DateTimeOffset.UtcNow,
+                new ScanWorker(manifest, observeCaller, emit, emitInformation));
+        }
     }
 
     public sealed class Operations
@@ -287,13 +357,35 @@ namespace ADAnalyzer.Assessment
         private readonly Profile profile;
         private readonly Func<object, string> readerIdentity;
         private readonly DirectoryCollector collector;
+        private readonly AuthorizedDirectoryReader authorizedReader;
         private readonly Func<DateTimeOffset> readTime;
         private readonly object owner = new object();
         private readonly AccountSettingEvaluator evaluator = new AccountSettingEvaluator();
+        private readonly ScanWorker worker;
 
         internal Operations(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
-            Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime)
+            Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime, ScanWorker worker = null)
+            : this(profile, readerIdentity)
+        {
+            if (profile.AccountRule.TargetsComputer)
+                throw new ArgumentException("The selected computer requires a foreground authorized directory reader.", "profile");
+            collector = new DirectoryCollector(readIdentity, readUsers, readTime);
+            if (readTime == null)
+                throw new ArgumentNullException("readTime");
+            this.readTime = readTime;
+            this.worker = worker;
+        }
+
+        internal Operations(Profile profile, Func<object, string> readerIdentity, DirectoryReadApproval approval,
+            Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
+            : this(profile, readerIdentity)
+        {
+            readTime = () => DateTimeOffset.UtcNow;
+            authorizedReader = new AuthorizedDirectoryReader(profile, approval, dispatch);
+        }
+
+        private Operations(Profile profile, Func<object, string> readerIdentity)
         {
             if (profile == null)
                 throw new ArgumentNullException("profile");
@@ -301,15 +393,11 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentNullException("readerIdentity");
             this.profile = profile;
             this.readerIdentity = readerIdentity;
-            collector = new DirectoryCollector(readIdentity, readUsers, readTime);
-            if (readTime == null)
-                throw new ArgumentNullException("readTime");
-            this.readTime = readTime;
         }
 
         public Plan Plan()
         {
-            return new Plan(profile, owner);
+            return new Plan(profile, owner, authorizedRead: authorizedReader != null);
         }
 
         public Plan PlanForOriginal(Guid subjectGuid)
@@ -324,20 +412,249 @@ namespace ADAnalyzer.Assessment
 
         public ScanResult Scan(Plan plan, object credential)
         {
-            return EvaluateEvidence(plan, CollectEvidence(plan, credential, "Scan"));
+            if (authorizedReader != null)
+                return Scan(plan, credential, CancellationToken.None);
+            if (worker == null)
+                return EvaluateEvidence(plan, CollectEvidence(plan, credential, "Scan"));
+            return worker.GetResult(StartScan(plan, credential, "Scan"));
+        }
+
+        public ScanResult Scan(Plan plan, object credential, CancellationToken cancellation)
+        {
+            if (authorizedReader == null)
+                throw new InvalidOperationException("The cancellation-token Scan requires a foreground authorized reader.");
+            ValidatePlan(plan, "Scan");
+            ValidateCredential(credential);
+            AuthorizedDirectoryReader.RequireUsableCredential(credential);
+            return EvaluateEvidence(plan, authorizedReader.Collect(plan, credential, cancellation));
+        }
+
+        internal static ScanResult ScanCheckpointSubject(Plan selected, DirectoryReadApproval approval,
+            PSCredential credential, Action<DirectoryRequest, object, DirectoryReadResponse> dispatch,
+            ScanOperation execution)
+        {
+            var assessment = new Operations(selected.Profile,
+                input =>
+                {
+                    var supplied = input as PSCredential;
+                    return supplied == null ? null : supplied.UserName;
+                }, approval, dispatch);
+            var plan = assessment.Plan();
+            assessment.ValidateCredential(credential);
+            var evidence = assessment.authorizedReader.Collect(plan, credential, CancellationToken.None, execution);
+            return assessment.EvaluateEvidence(plan, evidence);
+        }
+
+        public CheckpointScanPlan PlanCheckpoint(DirectoryReadApproval firstApproval,
+            object secondProfile, DirectoryReadApproval secondApproval)
+        {
+            RequireCheckpointWorker();
+            return new CheckpointScanPlan(owner, profile, Profile.FromWorkerProfile(secondProfile),
+                firstApproval, secondApproval);
+        }
+
+        public CheckpointScanOperation StartCheckpoint(CheckpointScanPlan plan, Guid requestId,
+            CheckpointProfile storage, object credential)
+        {
+            return RunCheckpointStep(plan, requestId, storage, credential, false);
+        }
+
+        public CheckpointScanOperation Resume(CheckpointScanPlan plan, Guid requestId,
+            CheckpointProfile storage, object credential)
+        {
+            return RunCheckpointStep(plan, requestId, storage, credential, true);
+        }
+
+        public CheckpointScanProgress ReadCheckpoint(CheckpointScanPlan plan, Guid requestId, CheckpointProfile storage)
+        {
+            ValidateCheckpoint(plan, requestId, storage);
+            return CheckpointSession.Read(plan, requestId, storage);
+        }
+
+        public PreparedAccountEvidence PrepareCheckpointEvidence(CheckpointScanPlan plan, Guid requestId,
+            CheckpointProfile storage, Guid runId, Guid subject, Guid evaluationId,
+            string artifactId, string artifactVersion)
+        {
+            ValidateCheckpoint(plan, requestId, storage);
+            if (runId == Guid.Empty || subject == Guid.Empty || evaluationId == Guid.Empty)
+                throw new ArgumentException("Select the exact checkpoint run, subject and recorded evaluation.");
+            if (plan.Subject(0).SubjectGuid != subject && plan.Subject(1).SubjectGuid != subject)
+                throw new ArgumentException("Select a subject in the approved checkpoint plan.", "subject");
+            if (!SavedFields.IsText(artifactId) || !SavedFields.IsText(artifactVersion))
+                throw new ArgumentException("Select an artifact ID and version.");
+
+            return CheckpointSession.PrepareEvidence(plan, requestId, storage, runId, subject, evaluationId,
+                artifactId, artifactVersion);
+        }
+
+        public ScanProgress CheckpointStatus(CheckpointScanOperation operation)
+        {
+            return Status(RequireCheckpointOperation(operation));
+        }
+
+        public bool CancelCheckpoint(CheckpointScanOperation operation)
+        {
+            return Cancel(RequireCheckpointOperation(operation));
+        }
+
+        public ScanProgress ShutdownCheckpoint(CheckpointScanOperation operation, TimeSpan timeout)
+        {
+            return Shutdown(RequireCheckpointOperation(operation), timeout);
+        }
+
+        public CheckpointScanProgress GetCheckpointResult(CheckpointScanOperation operation)
+        {
+            GetResult(RequireCheckpointOperation(operation));
+            return operation.LastCommittedProgress;
+        }
+
+        private ScanOperation RequireCheckpointOperation(CheckpointScanOperation operation)
+        {
+            if (operation == null)
+                throw new ArgumentNullException("operation");
+            return RequireOperation(operation.Operation);
+        }
+
+        internal CheckpointScanOperation RunCheckpointStep(CheckpointScanPlan plan, Guid requestId,
+            CheckpointProfile storage, object credential, bool resume, Action beforeDispatch = null)
+        {
+            ValidateCheckpoint(plan, requestId, storage);
+            var selected = credential as PSCredential;
+            if (selected == null || !StringComparer.OrdinalIgnoreCase.Equals(profile.ReaderIdentity, selected.UserName))
+                throw new ArgumentException("The checkpoint requires the exact approved reader credential.", "credential");
+            if (!resume)
+            {
+                var now = DateTimeOffset.UtcNow;
+                plan.RequireCurrentApproval(0, now);
+                plan.RequireCurrentApproval(1, now);
+            }
+            var step = new CheckpointStep(plan, requestId, storage, resume);
+            return new CheckpointScanOperation(worker.Start(plan.Subject(0), selected, owner, step, beforeDispatch), step);
+        }
+
+        internal void ValidateCheckpoint(CheckpointScanPlan plan, Guid requestId, CheckpointProfile storage)
+        {
+            RequireCheckpointWorker();
+            if (plan == null || !ReferenceEquals(owner, plan.Owner))
+                throw new ArgumentException("Select a checkpoint plan issued by this assessment.", "plan");
+            if (requestId == Guid.Empty)
+                throw new ArgumentException("Select a nonempty logical request ID.", "requestId");
+            if (storage == null)
+                throw new ArgumentNullException("storage");
+        }
+
+        private void RequireCheckpointWorker()
+        {
+            if (worker == null)
+                throw new InvalidOperationException("Checkpoint requires the packaged scan worker.");
+        }
+
+        public CheckpointReceipt Checkpoint(Plan plan, Guid requestId, CheckpointProfile storage)
+        {
+            if (worker == null)
+                throw new InvalidOperationException("Checkpoint requires the packaged scan worker.");
+            ValidatePlan(plan, "Checkpoint");
+            if (plan.OriginalSubjectGuid.HasValue || plan.AuthorizedRead)
+                throw new ArgumentException("Checkpoint requires an ordinary packaged worker plan.", "plan");
+            if (requestId == Guid.Empty)
+                throw new ArgumentException("Select a nonempty logical request ID.", "requestId");
+            if (storage == null)
+                throw new ArgumentNullException("storage");
+
+            return CheckpointStore.Admit(storage, plan, requestId);
+        }
+
+        public ScanOperation Start(Plan plan, object credential)
+        {
+            return StartScan(plan, credential, "Start");
+        }
+
+        public ScanProgress Status(ScanOperation operation)
+        {
+            return RequireOperation(operation).Snapshot();
+        }
+
+        public bool Cancel(ScanOperation operation)
+        {
+            return RequireOperation(operation).RequestCancellation();
+        }
+
+        public ScanResult GetResult(ScanOperation operation)
+        {
+            RequireOperation(operation);
+            return worker.GetResult(operation);
+        }
+
+        public ScanResult GetAvailableResult(ScanOperation operation)
+        {
+            return RequireOperation(operation).GetAvailableResult();
+        }
+
+        public ScanProgress Shutdown(ScanOperation operation, TimeSpan timeout)
+        {
+            return RequireOperation(operation).Shutdown(timeout);
+        }
+
+        private ScanOperation RequireOperation(ScanOperation operation)
+        {
+            if (operation == null || !ReferenceEquals(operation.Owner, owner))
+                throw new ArgumentException("Select a scan operation issued by this assessment.", "operation");
+            return operation;
+        }
+
+        internal ScanOperation StartScan(Plan plan, object credential, string operation, Action beforeDispatch = null)
+        {
+            var selected = RequireWorkerCredential(plan, credential, operation);
+            return worker.Start(plan, selected, owner, beforeDispatch: beforeDispatch);
+        }
+
+        internal PSCredential RequireWorkerCredential(Plan plan, object credential, string operation)
+        {
+            if (worker == null)
+                throw new InvalidOperationException("Start requires an assessment configured for the packaged scan worker.");
+
+            ValidatePlan(plan, operation);
+            var selected = credential as PSCredential;
+            if (selected == null || !StringComparer.OrdinalIgnoreCase.Equals(profile.ReaderIdentity, selected.UserName))
+                throw new ArgumentException(operation + " requires the explicit credential selected by the plan.", "credential");
+            return selected;
+        }
+
+        internal ScanResult ScanInWorker(Profile expected, Guid? subject, Guid? originalSubject,
+            PSCredential credential, ScanOperation execution)
+        {
+            if (!ReferenceEquals(expected, profile))
+                throw new ArgumentException("The worker assessment must use the approved profile.", "expected");
+            var plan = new Plan(profile, owner, subject, originalSubject);
+            ValidateCredential(credential);
+            var evidence = collector.Collect(plan, credential, execution: execution);
+            execution.BeforeEvaluation();
+            return EvaluateEvidence(plan, evidence);
         }
 
         public DirectoryEvidence Collect(Plan plan, object credential)
         {
+            RequireExistingCollectionRoute();
             return CollectEvidence(plan, credential, "Collect");
+        }
+
+        private void ValidatePlan(Plan plan, string operation)
+        {
+            if (plan == null || !ReferenceEquals(plan.Owner, owner))
+                throw new ArgumentException(operation + " requires a plan issued by this assessment.", "plan");
         }
 
         private DirectoryEvidence CollectEvidence(Plan plan, object credential, string operation)
         {
-            if (plan == null || !ReferenceEquals(plan.Owner, owner))
-                throw new ArgumentException(operation + " requires a plan issued by this assessment.", "plan");
+            ValidatePlan(plan, operation);
             ValidateCredential(credential, operation);
             return collector.Collect(plan, credential);
+        }
+
+        private void RequireExistingCollectionRoute()
+        {
+            if (authorizedReader != null)
+                throw new InvalidOperationException("This directory approval applies only to its exact Scan.");
         }
 
         public ScanResult Evaluate(Plan plan, DirectoryEvidence evidence)
@@ -353,6 +670,7 @@ namespace ADAnalyzer.Assessment
 
         public AccountRecheckPlan PlanRecheck(SavedAccountEvidence original, AccountRecheckSelection selection)
         {
+            RequireExistingCollectionRoute();
             if (original == null)
                 throw new ArgumentNullException("original");
             if (selection == null)
@@ -475,6 +793,13 @@ namespace ADAnalyzer.Assessment
 
         private ScanResult EvaluateEvidence(Plan plan, DirectoryEvidence evidence)
         {
+            return EvaluateCaptured(plan, evidence, evaluator);
+        }
+
+        internal static ScanResult EvaluateCaptured(Plan plan, DirectoryEvidence evidence, AccountSettingEvaluator evaluator)
+        {
+            if (evidence.ReadRefusal != null)
+                return Limited(plan, evidence.ReadRefusal, null, null);
             if (!evidence.SourceMatches)
             {
                 var reason = evidence.Identity == null || !evidence.Identity.Available
@@ -515,7 +840,7 @@ namespace ADAnalyzer.Assessment
             {
                 var result = row != null && row.ObjectGuid.HasValue && counts[row.ObjectGuid.Value] > 1
                     ? new AccountResult("Unknown", "SubjectIdentityAmbiguous", row.ObjectGuid)
-                    : evaluator.EvaluateAccount(evidence.Profile, row, page.ReaderViewVerified, page.Terminal, plan.SubjectGuid);
+                    : evaluator.EvaluateAccount(plan.Profile, row, page.ReaderViewVerified, page.Terminal, plan.SubjectGuid);
                 limited = limited || result.Outcome == "Unknown";
                 results.Add(result);
             }

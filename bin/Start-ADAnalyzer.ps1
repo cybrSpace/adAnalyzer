@@ -230,20 +230,24 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ([IO.DriveInfo]::new($root).DriveType -ne [IO.DriveType]::Fixed) {
                 throw 'ArtifactPath must select a local fixed drive.'
             }
+            if (-not ('ADAnalyzer.Startup.LocalFileAdmission' -as [type])) {
+                $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'LocalFileAdmission.cs'))
+                $source = "#define ADANALYZER_EARLY_FILE_ADMISSION`n" + $source
+                Microsoft.PowerShell.Utility\Add-Type -TypeDefinition $source -ErrorAction Stop
+            }
             $component = $root
             foreach ($part in $CliArtifactPath.Substring($root.Length).Split([IO.Path]::DirectorySeparatorChar)) {
-                if (-not $part -or $part -in '.', '..' -or $part -match '[ .]\z' -or
-                    $part.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or
-                    $part -match '\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])(?:\.|\z)') {
+                if (-not $part -or [ADAnalyzer.Startup.LocalFileAdmission]::HasInvalidName($part) -or
+                    $part -match [ADAnalyzer.Startup.LocalFileAdmission]::ReservedDevicePattern) {
                     throw 'ArtifactPath must select an ordinary local file by its exact path.'
                 }
                 $component = [IO.Path]::Combine($component, $part)
                 $attributes = [IO.File]::GetAttributes($component)
-                if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+                if ([ADAnalyzer.Startup.LocalFileAdmission]::IsReparsePoint($attributes)) {
                     throw 'ArtifactPath cannot traverse a symbolic link or reparse point.'
                 }
             }
-            if ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::Device)) {
+            if (-not [ADAnalyzer.Startup.LocalFileAdmission]::IsOrdinaryFile($attributes)) {
                 throw 'ArtifactPath must select an ordinary local file.'
             }
             # Windows can query the filesystem to expand short names. Establish locality first.

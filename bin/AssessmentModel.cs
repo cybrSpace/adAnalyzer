@@ -2,13 +2,51 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.Globalization;
+using System.Management.Automation;
 using System.Text;
 
 namespace ADAnalyzer.Assessment
 {
+    internal static class AssessmentInput
+    {
+        internal static Hashtable CaptureNativeMap(object definition, int maximumFields, string description,
+            Action<object> validateValue = null)
+        {
+            if (definition != null && definition.GetType() == typeof(PSObject))
+                definition = ((PSObject)definition).ImmediateBaseObject;
+            if (definition == null ||
+                (definition.GetType() != typeof(Hashtable) && definition.GetType() != typeof(OrderedDictionary)))
+                throw new ArgumentException("The " + description + " must be a native Hashtable or OrderedDictionary.", "definition");
+
+            var source = (IDictionary)definition;
+            if (source.Count > maximumFields)
+                throw new ArgumentException("The " + description + " has too many fields.", "definition");
+
+            // Copy stored entries without calling the caller's comparer or coercing values.
+            var fields = new Hashtable(StringComparer.OrdinalIgnoreCase);
+            foreach (DictionaryEntry entry in source)
+            {
+                if (fields.Count >= maximumFields)
+                    throw new ArgumentException("The " + description + " has too many fields.", "definition");
+                var name = entry.Key as string;
+                if (string.IsNullOrEmpty(name) || name.Length > 32 || fields.ContainsKey(name))
+                    throw new ArgumentException("The " + description + " contains an invalid or duplicate field.", "definition");
+                if (validateValue != null)
+                    validateValue(entry.Value);
+                fields.Add(name, entry.Value);
+            }
+            return fields;
+        }
+    }
+
     public sealed class Profile
     {
+        private const int MaximumBoundedFields = 12;
+        private const int MaximumBoundedTextLength = 4096;
+        private readonly bool workerAdmitted;
+
         public string ProfileId { get; private set; }
         public string CheckId { get; private set; }
         public string RuleId { get { return AccountRule.RuleId; } }
@@ -26,6 +64,11 @@ namespace ADAnalyzer.Assessment
         internal Guid? SubjectGuid { get; private set; }
 
         public Profile(IDictionary definition)
+            : this(definition, false)
+        {
+        }
+
+        private Profile(IDictionary definition, bool workerAdmitted)
         {
             if (definition == null)
                 throw new ArgumentNullException("definition");
@@ -83,6 +126,30 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("Server must identify an explicit directory host by DNS name.");
             if (!DirectoryName.IsOuInContext(SearchBase, NamingContext))
                 throw new ArgumentException("SearchBase must be a bounded OU in the named directory context.");
+            this.workerAdmitted = workerAdmitted;
+        }
+
+        public static Profile FromWorkerProfile(object definition)
+        {
+            return new Profile(CaptureBoundedProfile(definition, "worker profile"), true);
+        }
+
+        internal static Hashtable CaptureBoundedProfile(object definition, string description)
+        {
+            return AssessmentInput.CaptureNativeMap(definition, MaximumBoundedFields, description, value =>
+            {
+                var text = value as string;
+                if (text != null && text.Length > MaximumBoundedTextLength)
+                    throw new ArgumentException("The " + description + " contains text beyond the allowed length.", "definition");
+                if (text == null && !(value is Guid) && !(value is bool))
+                    throw new ArgumentException("The " + description + " contains an unsupported field value.", "definition");
+            });
+        }
+
+        internal void RequireWorkerProfile()
+        {
+            if (!workerAdmitted)
+                throw new ArgumentException("The packaged scan worker requires a bounded worker profile.", "profile");
         }
 
         private static Guid ReadSubjectGuid(object value, AccountRule rule)
@@ -98,7 +165,7 @@ namespace ADAnalyzer.Assessment
             }
             if (guid == Guid.Empty)
             {
-                string ruleDescription = rule.IsDisabledState ? "The named disabled-state rule" :
+                string ruleDescription = rule.IsDisabledState || rule.TargetsComputer ? "The named disabled-state rule" :
                     rule.ReadsPasswordLastSet ? "The next-logon password-change rule" : "The nondelegable-required rule";
                 throw new ArgumentException(ruleDescription + " requires a nonempty SubjectGuid.", "SubjectGuid");
             }
@@ -121,6 +188,21 @@ namespace ADAnalyzer.Assessment
             fields.Remove(name);
             return text;
         }
+
+        internal bool Matches(Profile candidate)
+        {
+            return ProfileId == candidate.ProfileId && CheckId == candidate.CheckId && RuleId == candidate.RuleId &&
+                MatchesReadContext(candidate) && AllowPasswordNeverExpires == candidate.AllowPasswordNeverExpires;
+        }
+
+        internal bool MatchesReadContext(Profile candidate)
+        {
+            return DirectoryAuthority == candidate.DirectoryAuthority && SourceId == candidate.SourceId &&
+                Server == candidate.Server && NamingContext == candidate.NamingContext &&
+                ReaderViewId == candidate.ReaderViewId &&
+                StringComparer.OrdinalIgnoreCase.Equals(ReaderIdentity, candidate.ReaderIdentity) &&
+                ScopeId == candidate.ScopeId && SearchBase == candidate.SearchBase;
+        }
     }
 
     public sealed class Plan
@@ -133,16 +215,22 @@ namespace ADAnalyzer.Assessment
         internal object Owner { get; private set; }
         internal Guid? SubjectGuid { get; private set; }
         internal Guid? OriginalSubjectGuid { get; private set; }
+        internal bool AuthorizedRead { get; private set; }
 
-        internal Plan(Profile profile, object owner, Guid? subjectGuid = null, Guid? originalSubjectGuid = null)
+        internal Plan(Profile profile, object owner, Guid? subjectGuid = null, Guid? originalSubjectGuid = null,
+            bool authorizedRead = false, DirectoryRequest approvedUserRequest = null)
         {
             Profile = profile;
             Owner = owner;
             SubjectGuid = subjectGuid ?? profile.SubjectGuid;
             OriginalSubjectGuid = originalSubjectGuid;
+            AuthorizedRead = authorizedRead;
             IdentityRequest = new DirectoryRequest(profile, false, null);
-            UserRequest = new DirectoryRequest(profile, true, SubjectGuid);
-            EvidenceBoundary = "One selected source and reader, one OU level, one bounded user page. ";
+            UserRequest = approvedUserRequest ?? new DirectoryRequest(profile, true, SubjectGuid,
+                authorizedRead || profile.AccountRule.TargetsComputer ? 1 : 4);
+            EvidenceBoundary = profile.AccountRule.TargetsComputer
+                ? "One selected source and reader, one OU level, one bounded computer page. "
+                : "One selected source and reader, one OU level, one bounded user page. ";
             if (SubjectGuid.HasValue)
                 EvidenceBoundary += "The selected subject is " + SubjectGuid.Value.ToString("D") + ". ";
             if (OriginalSubjectGuid.HasValue)
@@ -167,7 +255,7 @@ namespace ADAnalyzer.Assessment
         public int PageSize { get; private set; }
         public string ContinuationToken { get { return null; } }
 
-        internal DirectoryRequest(Profile profile, bool users, Guid? subjectGuid)
+        internal DirectoryRequest(Profile profile, bool users, Guid? subjectGuid, int pageSize = 4)
         {
             DirectoryAuthority = profile.DirectoryAuthority;
             SourceId = profile.SourceId;
@@ -176,13 +264,16 @@ namespace ADAnalyzer.Assessment
             ReaderIdentity = profile.ReaderIdentity;
             if (users)
             {
-                Operation = "ReadScopedUserPage";
+                bool computer = profile.AccountRule.TargetsComputer;
+                Operation = computer ? "ReadScopedComputerPage" : "ReadScopedUserPage";
                 ScopeId = profile.ScopeId;
                 SearchBase = profile.SearchBase;
                 SearchScope = "OneLevel";
-                const string userClauses = "(objectClass=user)(objectCategory=person)";
+                var classClauses = computer
+                    ? "(objectClass=computer)(objectCategory=computer)"
+                    : "(objectClass=user)(objectCategory=person)";
                 var guidClause = subjectGuid.HasValue ? FormatGuidClause(subjectGuid.Value) : string.Empty;
-                PopulationFilter = "(&" + userClauses + guidClause + ")";
+                PopulationFilter = "(&" + classClauses + guidClause + ")";
                 var properties = new[] {
                     "objectGUID", "userAccountControl", "objectClass", "objectCategory", "distinguishedName"
                 };
@@ -192,7 +283,7 @@ namespace ADAnalyzer.Assessment
                     properties[properties.Length - 1] = "pwdLastSet";
                 }
                 Properties = Array.AsReadOnly(properties);
-                PageSize = 4;
+                PageSize = pageSize;
             }
             else
             {
@@ -235,7 +326,8 @@ namespace ADAnalyzer.Assessment
         Missing,
         Invalid,
         Zero,
-        Dated
+        Dated,
+        Unavailable
     }
 
     public sealed class UserRecord
@@ -256,6 +348,12 @@ namespace ADAnalyzer.Assessment
         }
 
         public UserRecord(object guid, string dn, string[] classes, string category, object uac, object passwordLastSet)
+            : this(guid, dn, classes, category, uac, ClassifyPasswordLastSet(passwordLastSet))
+        {
+        }
+
+        internal UserRecord(object guid, string dn, string[] classes, string category, object uac,
+            PasswordLastSetState passwordLastSet)
         {
             Guid identity;
             if (guid is Guid)
@@ -276,10 +374,10 @@ namespace ADAnalyzer.Assessment
             else if (uac is long && (long)uac >= 0 && (long)uac <= uint.MaxValue)
                 UserAccountControl = (uint)(long)uac;
 
-            PasswordLastSet = ClassifyPasswordLastSet(passwordLastSet);
+            PasswordLastSet = passwordLastSet;
         }
 
-        private static PasswordLastSetState ClassifyPasswordLastSet(object value)
+        internal static PasswordLastSetState ClassifyPasswordLastSet(object value)
         {
             if (value == null)
                 return PasswordLastSetState.Missing;
@@ -369,6 +467,8 @@ namespace ADAnalyzer.Assessment
         internal Guid? OriginalSubjectGuid { get; private set; }
         internal QualifiedAccountObservation OriginalObservation { get; private set; }
         internal CollectionExecution Collection { get; private set; }
+        internal bool AuthorizedRead { get; private set; }
+        internal string ReadRefusal { get; private set; }
 
         public DateTimeOffset? ObservedAt
         {
@@ -386,10 +486,12 @@ namespace ADAnalyzer.Assessment
         }
 
         internal DirectoryEvidence(Plan plan, DirectoryIdentity identity, bool sourceMatches, UserPage page,
-            QualifiedAccountObservation originalObservation, CollectionExecution collection)
+            QualifiedAccountObservation originalObservation, CollectionExecution collection, string readRefusal = null)
         {
             Profile = plan.Profile;
             SubjectGuid = plan.SubjectGuid;
+            AuthorizedRead = plan.AuthorizedRead;
+            ReadRefusal = readRefusal;
             OriginalSubjectGuid = plan.OriginalSubjectGuid;
             Identity = identity;
             SourceMatches = sourceMatches;
@@ -408,16 +510,8 @@ namespace ADAnalyzer.Assessment
 
         internal bool Matches(Plan plan)
         {
-            var candidate = plan.Profile;
-            return SubjectGuid == plan.SubjectGuid && OriginalSubjectGuid == plan.OriginalSubjectGuid &&
-                Profile.ProfileId == candidate.ProfileId &&
-                Profile.CheckId == candidate.CheckId && Profile.RuleId == candidate.RuleId &&
-                Profile.DirectoryAuthority == candidate.DirectoryAuthority && Profile.SourceId == candidate.SourceId &&
-                Profile.Server == candidate.Server && Profile.NamingContext == candidate.NamingContext &&
-                Profile.ReaderViewId == candidate.ReaderViewId &&
-                StringComparer.OrdinalIgnoreCase.Equals(Profile.ReaderIdentity, candidate.ReaderIdentity) &&
-                Profile.ScopeId == candidate.ScopeId && Profile.SearchBase == candidate.SearchBase &&
-                Profile.AllowPasswordNeverExpires == candidate.AllowPasswordNeverExpires;
+            return AuthorizedRead == plan.AuthorizedRead && SubjectGuid == plan.SubjectGuid &&
+                OriginalSubjectGuid == plan.OriginalSubjectGuid && Profile.Matches(plan.Profile);
         }
     }
 
@@ -456,6 +550,13 @@ namespace ADAnalyzer.Assessment
         internal Guid OriginalFindingId { get; private set; }
         internal QualifiedAccountObservation OriginalObservation { get; private set; }
         internal CollectionExecution Collection { get; private set; }
+
+        internal ScanResult WithPlan(Plan callerPlan)
+        {
+            var result = (ScanResult)MemberwiseClone();
+            result.Plan = callerPlan;
+            return result;
+        }
 
         internal ScanResult(Plan plan, string status,
             IList<AccountResult> results, DateTimeOffset? observedAt, DirectoryEvidence evidence = null,
@@ -524,11 +625,21 @@ namespace ADAnalyzer.Assessment
 
         internal static bool IsPersonCategory(string category)
         {
-            if (StringComparer.OrdinalIgnoreCase.Equals(category, "person"))
+            return IsSchemaCategory(category, "Person", "CN=Person");
+        }
+
+        internal static bool IsComputerCategory(string category)
+        {
+            return IsSchemaCategory(category, "Computer", "CN=Computer");
+        }
+
+        private static bool IsSchemaCategory(string category, string schemaClass, string schemaRdn)
+        {
+            if (StringComparer.OrdinalIgnoreCase.Equals(category, schemaClass))
                 return true;
             var name = Split(category);
             if (name == null || name.Count < 4 ||
-                !StringComparer.OrdinalIgnoreCase.Equals(name[0], "CN=Person") ||
+                !StringComparer.OrdinalIgnoreCase.Equals(name[0], schemaRdn) ||
                 !StringComparer.OrdinalIgnoreCase.Equals(name[1], "CN=Schema") ||
                 !StringComparer.OrdinalIgnoreCase.Equals(name[2], "CN=Configuration"))
                 return false;

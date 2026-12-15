@@ -1165,6 +1165,93 @@ class ADAnalyzerGpoPolicyEvaluator {
         return $this.EvaluateCore($Gpo, $Policy, $Profile, $null, 'Stop')
     }
 
+    [object] EvaluateApprovedCopiedFile([string]$Path, [string]$ApprovedSha256) {
+        $readerType = 'ADAnalyzerGpoReader' -as [type]
+        if ($null -eq $readerType) {
+            throw 'Load the packaged ADAnalyzer before assessing an approved copied preference file.'
+        }
+        Initialize-ADAnalyzerAssessmentTypes
+        $assessmentType = 'ADAnalyzer.Assessment.Analyzer' -as [type]
+        $sourceType = $assessmentType.Assembly.GetType('ADAnalyzer.Assessment.CopiedPreferenceInput', $true)
+        $open = $sourceType.GetMethod('Read', [Reflection.BindingFlags]'Static,NonPublic')
+        try {
+            $source = $open.Invoke($null, [object[]]@($Path, $ApprovedSha256))
+        }
+        catch {
+            throw $_.Exception.GetBaseException()
+        }
+
+        try {
+            try {
+                $xml = $readerType::new().ReadXml($source.Content)
+            }
+            catch {
+                throw [IO.InvalidDataException]::new('The approved preference XML could not be parsed with external content disabled.')
+            }
+            $source.ValidateDepth($xml)
+            $fileName = [IO.Path]::GetFileName($Path)
+            $record = @{
+                Document = $xml
+                File = @{
+                    Scope = 'ApprovedCopiedFile'
+                    Path = $fileName
+                }
+                Valid = $true
+            }
+            $credentialEvidence = @{
+                Raw = $false
+                Recorded = $false
+            }
+            $state = @{
+                Policy = @{
+                    Files = @()
+                    RegistrySettings = @()
+                    IniSettings = @()
+                    SecuritySettings = @()
+                }
+                ApprovedXmlRecord = $record
+                ApprovedCredentialEvidence = $credentialEvidence
+                Target = 'ApprovedCopiedFile'
+                Checks = [Collections.Generic.List[object]]::new()
+                ErrorPreference = 'Stop'
+            }
+            $this.EvaluateCredentials($state)
+            $credentialChecks = @($state.Checks | Where-Object RuleId -CEQ 'GPO.Preferences.CPassword')
+            $present = $null
+            $status = 'Unknown'
+            $reason = 'The credential assessment did not establish a result for the selected file.'
+            if ($credentialEvidence.Raw -and @($credentialChecks | Where-Object {
+                        $_.Status -ceq 'Fail' -and $_.Observed -is [bool] -and $_.Observed
+                    }).Count) {
+                $present = $true
+                $status = 'Present'
+                $reason = $null
+            }
+            elseif ($credentialEvidence.Recorded -and -not $credentialEvidence.Raw) {
+                $reason = 'The approved file contains a recorded credential presence indicator but no stored credential value.'
+            }
+            elseif (-not $credentialEvidence.Raw -and $credentialChecks.Count -eq 1 -and
+                $credentialChecks[0].Status -ceq 'Pass' -and
+                $credentialChecks[0].Observed -is [bool] -and -not $credentialChecks[0].Observed) {
+                $present = $false
+                $status = 'AbsentInSelectedFile'
+                $reason = $null
+            }
+            return [pscustomobject]@{
+                RuleId = 'GPO.Preferences.CPassword'
+                Scope = 'ApprovedCopiedFile'
+                Artifact = $fileName
+                PhysicalFileId = $source.PhysicalId
+                Status = $status
+                SecretPresent = $present
+                Reason = $reason
+            }
+        }
+        finally {
+            $source.Dispose()
+        }
+    }
+
     hidden [void] EvaluateForCommand(
         [object]$Gpo,
         [object]$Policy,
@@ -1288,7 +1375,15 @@ class ADAnalyzerGpoPolicyEvaluator {
         $Policy = $state.Policy
         $Profile = $state.Profile
         $target = $state.Target
-        $xmlRecords = @(Get-ADAnalyzerPolicyXmlRecords $Policy.XmlFiles)
+        $approvedEvidence = $state['ApprovedCredentialEvidence']
+        $xmlRecords = @(
+            if ($state.ContainsKey('ApprovedXmlRecord')) {
+                $state.ApprovedXmlRecord
+            }
+            else {
+                Get-ADAnalyzerPolicyXmlRecords $Policy.XmlFiles
+            }
+        )
         $secretCount = 0
         $xmlErrors = 0
         $xmlSecretChecks = [Collections.Generic.List[object]]::new()
@@ -1316,6 +1411,15 @@ class ADAnalyzerGpoPolicyEvaluator {
                             -not [string]::IsNullOrEmpty($_.PSBase.Value)) -or
                         ($_.PSBase.LocalName -ieq 'cpasswordPresent' -and
                         $_.PSBase.Value -ieq 'true') })) {
+                if ($null -ne $approvedEvidence) {
+                    # Record both sources before the existing per-element deduplication.
+                    if ($attribute.PSBase.LocalName -ieq 'cpassword') {
+                        $approvedEvidence.Raw = $true
+                    }
+                    else {
+                        $approvedEvidence.Recorded = $true
+                    }
+                }
                 if (-not $credentialOwners.Add($attribute.PSBase.OwnerElement)) {
                     continue
                 }
@@ -2291,15 +2395,21 @@ function Test-ADAnalyzerGpoPolicy {
        .DESCRIPTION RegistryRules entries use Id, Hive, Key, ValueName, Operator, Expected and Severity.
        ExpectedGpoSettings use Kind (Account/SecurityOptions/Registry), Name, Operator and Expected.
        Unknown applicability is preserved; a configured-risk finding is not proof that a target applies it.
+       CopiedPreferencePath and ApprovedSha256 select one local XML file independently approved for
+       a file-scoped credential-presence check.
     #>
-    [CmdletBinding()]
+    [CmdletBinding(DefaultParameterSetName = 'Policy', PositionalBinding = $false)]
     param(
-        [Parameter(Mandatory)]$Gpo,
-        [Parameter(Mandatory)]$Policy,
-        [Parameter(Mandatory)][hashtable]$Profile
-
+        [Parameter(Mandatory, ParameterSetName = 'Policy', Position = 0)]$Gpo,
+        [Parameter(Mandatory, ParameterSetName = 'Policy', Position = 1)]$Policy,
+        [Parameter(Mandatory, ParameterSetName = 'Policy', Position = 2)][hashtable]$Profile,
+        [Parameter(Mandatory, ParameterSetName = 'CopiedFile')][string]$CopiedPreferencePath,
+        [Parameter(Mandatory, ParameterSetName = 'CopiedFile')][string]$ApprovedSha256
     )
     $evaluator = [ADAnalyzerGpoPolicyEvaluator]::new()
+    if ($PSCmdlet.ParameterSetName -eq 'CopiedFile') {
+        return $evaluator.EvaluateApprovedCopiedFile($CopiedPreferencePath, $ApprovedSha256)
+    }
     $preference = if ($PSBoundParameters.ContainsKey('ErrorAction')) {
         $PSBoundParameters.ErrorAction
     }

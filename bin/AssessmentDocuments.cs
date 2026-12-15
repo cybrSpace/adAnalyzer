@@ -15,6 +15,16 @@ namespace ADAnalyzer.Assessment
     {
         private const int MaximumBytes = 64 * 1024;
 
+        public static ArtifactSaveReceipt Save(PreparedAccountEvidence artifact, ArtifactSaveApproval approval)
+        {
+            return ArtifactSave.Execute(artifact, approval);
+        }
+
+        public static ArtifactSaveReceipt InspectSave(ArtifactSaveApproval approval)
+        {
+            return ArtifactSave.Inspect(approval);
+        }
+
         public static PreparedAccountEvidence Prepare(ScanResult scan, Guid subject,
             string artifactId, string artifactVersion)
         {
@@ -26,15 +36,17 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("Select an artifact ID and version.");
 
             var profile = scan.Plan.Profile;
-            string ruleVersion = SavedAccountEvidence.ColdRuleVersion(profile.RuleId);
+            string ruleVersion = SavedAccountEvidence.RecordableRuleVersion(profile.RuleId);
             if (ruleVersion == null || scan.CaptureId == Guid.Empty ||
                 scan.EvaluationId == Guid.Empty || !scan.ObservedAt.HasValue)
             {
                 if (profile.AccountRule.IsDisabledState)
                     throw new ArgumentException("Select an issued disabled-state evaluation with a bound observation.", "scan");
+                if (profile.AccountRule.ReadsPasswordLastSet)
+                    throw new ArgumentException("Select an issued next-logon evaluation with a bound observation.", "scan");
                 throw new ArgumentException("Select an issued Password never expires evaluation with a bound observation.", "scan");
             }
-            if (profile.AccountRule.IsDisabledState && scan.Plan.SubjectGuid != subject)
+            if (profile.AccountRule.RequiresSubjectGuid && scan.Plan.SubjectGuid != subject)
                 throw new ArgumentException("Select the named subject bound to this evaluation.", "subject");
 
             AccountResult selected = null;
@@ -49,6 +61,28 @@ namespace ADAnalyzer.Assessment
             if (selected == null)
                 throw new ArgumentException("The selected account was not observed in this evaluation.", "subject");
 
+            return WritePrepared(profile, ruleVersion, subject, scan.ObservedAt.Value, selected,
+                scan.ReaderViewVerified, scan.TerminalPage, scan.CaptureId, scan.EvaluationId,
+                scan.Status, artifactId, artifactVersion);
+        }
+
+        internal static PreparedAccountEvidence PrepareCheckpointReceipt(Profile profile, CheckpointWorkReceipt receipt,
+            string artifactId, string artifactVersion)
+        {
+            if (!receipt.ObservedAt.HasValue || receipt.CaptureId == Guid.Empty || receipt.EvaluationId == Guid.Empty ||
+                receipt.Result.Eligible != true || receipt.Result.ObjectGuid != receipt.SubjectGuid)
+                throw new ArgumentException("The checkpoint does not contain a recordable observation for the selected account.");
+
+            return WritePrepared(profile, CheckpointProgressStore.RecordedRuleVersion, receipt.SubjectGuid,
+                receipt.ObservedAt.Value, receipt.Result, receipt.ReaderViewVerified, receipt.TerminalPage,
+                receipt.CaptureId, receipt.EvaluationId, receipt.Coverage, artifactId, artifactVersion);
+        }
+
+        private static PreparedAccountEvidence WritePrepared(Profile profile, string ruleVersion,
+            Guid subject, DateTimeOffset observedAt, AccountResult selected, bool readerViewVerified,
+            bool terminalPage, Guid captureId, Guid evaluationId, string coverage,
+            string artifactId, string artifactVersion)
+        {
             byte[] bytes;
             using (var output = new MemoryStream())
             {
@@ -72,16 +106,16 @@ namespace ADAnalyzer.Assessment
                     WriteText(writer, "searchBase", profile.SearchBase);
                     WriteBoolean(writer, "allowPasswordNeverExpires", profile.AllowPasswordNeverExpires);
                     WriteText(writer, "subjectGuid", subject.ToString("D"));
-                    WriteText(writer, "observedAt", scan.ObservedAt.Value.ToString("o", CultureInfo.InvariantCulture));
+                    WriteText(writer, "observedAt", observedAt.ToString("o", CultureInfo.InvariantCulture));
                     WriteBoolean(writer, "eligible", selected.Eligible);
                     WriteBoolean(writer, "enabled", selected.Enabled);
                     WriteBoolean(writer, "flagSet", selected.PasswordNeverExpires);
-                    WriteBoolean(writer, "readerViewVerified", scan.ReaderViewVerified);
-                    WriteBoolean(writer, "terminalCoverageVerified", scan.TerminalPage);
-                    WriteText(writer, "provenanceIdentifier", "capture:" + scan.CaptureId.ToString("D"));
-                    WriteText(writer, "recordedEvaluationId", scan.EvaluationId.ToString("D"));
+                    WriteBoolean(writer, "readerViewVerified", readerViewVerified);
+                    WriteBoolean(writer, "terminalCoverageVerified", terminalPage);
+                    WriteText(writer, "provenanceIdentifier", "capture:" + captureId.ToString("D"));
+                    WriteText(writer, "recordedEvaluationId", evaluationId.ToString("D"));
                     WriteText(writer, "recordedOutcome", selected.Outcome);
-                    WriteText(writer, "recordedCoverage", scan.Status);
+                    WriteText(writer, "recordedCoverage", coverage);
                     WriteText(writer, "recordedReason", selected.Reason);
                     writer.WriteEndElement();
                 }
@@ -91,7 +125,7 @@ namespace ADAnalyzer.Assessment
             }
 
             return new PreparedAccountEvidence(artifactId, artifactVersion, ComputeSha256(bytes, bytes.Length), bytes,
-                scan.EvaluationId, subject);
+                evaluationId, subject);
         }
 
         public static PreparedAccountOrigin PrepareOrigin(ScanResult scan, PreparedAccountEvidence artifact)
@@ -388,6 +422,8 @@ namespace ADAnalyzer.Assessment
         internal const string PasswordExpiryRuleVersion = "1";
         private const string DisabledStateRule = "ACCOUNT.DISABLED_STATE";
         private const string DisabledStateRuleVersion = "disabled-state-v1";
+        private const string NextLogonRule = "ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING";
+        private const string NextLogonRecordedVersion = "next-logon-recorded-v1";
 
         private readonly byte[] original;
         private readonly string recordedFindingId;
@@ -467,6 +503,7 @@ namespace ADAnalyzer.Assessment
         internal bool? FlagSet { get { return flagSet; } }
         internal bool ReaderViewVerified { get { return readerViewVerified; } }
         internal bool TerminalCoverageVerified { get { return terminalCoverageVerified; } }
+        internal bool IsRecordedNextLogon { get { return RuleId == NextLogonRule && RuleVersion == NextLogonRecordedVersion; } }
 
         public byte[] GetOriginalBytes()
         {
@@ -497,6 +534,12 @@ namespace ADAnalyzer.Assessment
             var result = new AccountSettingEvaluator().EvaluateSetting(
                 approvedProfile, ObjectGuid, enabled.Value, observedFlag, true, terminal);
             return NewEvaluation(result.Outcome, result.Reason, terminal ? "Complete" : "Limited");
+        }
+
+        internal static string RecordableRuleVersion(string ruleId)
+        {
+            // A next-logon record preserves an issued decision without retaining its decisive password timestamp.
+            return ruleId == NextLogonRule ? NextLogonRecordedVersion : ColdRuleVersion(ruleId);
         }
 
         internal static string ColdRuleVersion(string ruleId)
@@ -662,21 +705,16 @@ namespace ADAnalyzer.Assessment
             FileAttributes attributes = 0;
             foreach (string part in path.Substring(root.Length).Split(Path.DirectorySeparatorChar))
             {
-                if (part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
-                    part.EndsWith(".", StringComparison.Ordinal) || part.EndsWith(" ", StringComparison.Ordinal))
+                if (LocalFileAdmission.HasInvalidName(part))
                     throw new IOException("The approved file must use its exact ordinary local name.");
-                string device = part.Split('.')[0].ToUpperInvariant();
-                if (device == "CON" || device == "PRN" || device == "AUX" || device == "NUL" ||
-                    device == "CONIN$" || device == "CONOUT$" ||
-                    (device.Length == 4 && (device.StartsWith("COM", StringComparison.Ordinal) ||
-                     device.StartsWith("LPT", StringComparison.Ordinal)) && "123456789\u00b9\u00b2\u00b3".IndexOf(device[3]) >= 0))
+                if (LocalFileAdmission.IsProtectedDeviceName(part))
                     throw new IOException("The approved source cannot name a device.");
                 component = Path.Combine(component, part);
                 attributes = File.GetAttributes(component);
-                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                if (LocalFileAdmission.IsReparsePoint(attributes))
                     throw new IOException("The approved file cannot traverse a symbolic link or reparse point.");
             }
-            if ((attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0)
+            if (!LocalFileAdmission.IsOrdinaryFile(attributes))
                 throw new IOException("The approved source must be an ordinary file.");
 
             var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);

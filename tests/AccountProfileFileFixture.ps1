@@ -2,7 +2,8 @@ function Invoke-AccountProfileFileFixture {
     param(
         $CommandScope,
         [hashtable]$Fixture,
-        [string[]]$ForbiddenNames
+        [string[]]$ForbiddenNames,
+        [string]$RepositoryRoot
     )
 
     $install = {
@@ -192,6 +193,7 @@ function Invoke-AccountProfileFileFixture {
             'Two input sources bound at once or profile planning attempted provider access.'
         )
         Write-Host 'PASS unpacked package scoped profile file planning'
+        Invoke-ReadmePlanFixture $RepositoryRoot $root $Fixture -WorkerRoute:($null -ne $CommandScope)
     }
     finally {
         if (Test-Path -LiteralPath $link) {

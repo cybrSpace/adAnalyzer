@@ -107,7 +107,13 @@ namespace ADAnalyzer.Assessment
                 Reason = "RecordedDecision";
                 Uncertainty = "This is the decision preserved in the saved account evidence.";
                 NextSafeObservation = "Explicitly reevaluate only with qualified retained facts and a trusted local rule.";
-                if (Outcome == "Unknown" && Coverage == "Limited")
+                if (evidence.IsRecordedNextLogon)
+                {
+                    NextSafeObservation = "If current state is needed, explicitly request a comparable next-logon observation.";
+                    if (Outcome == "Unknown" && Coverage == "Limited")
+                        Uncertainty = "The saved decision did not establish next-logon password-change status in the checked scope.";
+                }
+                else if (Outcome == "Unknown" && Coverage == "Limited")
                     ExplainRecordedEvidenceLimit(evidence, selected.Reason);
             }
             else if (Execution == "UnsupportedImplementation")
