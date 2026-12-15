@@ -683,21 +683,16 @@ namespace ADAnalyzer.Assessment
             FileAttributes attributes = 0;
             foreach (string part in path.Substring(root.Length).Split(Path.DirectorySeparatorChar))
             {
-                if (part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
-                    part.EndsWith(".", StringComparison.Ordinal) || part.EndsWith(" ", StringComparison.Ordinal))
+                if (LocalFileAdmission.HasInvalidName(part))
                     throw new IOException("The approved file must use its exact ordinary local name.");
-                string device = part.Split('.')[0].ToUpperInvariant();
-                if (device == "CON" || device == "PRN" || device == "AUX" || device == "NUL" ||
-                    device == "CONIN$" || device == "CONOUT$" ||
-                    (device.Length == 4 && (device.StartsWith("COM", StringComparison.Ordinal) ||
-                     device.StartsWith("LPT", StringComparison.Ordinal)) && "123456789\u00b9\u00b2\u00b3".IndexOf(device[3]) >= 0))
+                if (LocalFileAdmission.IsProtectedDeviceName(part))
                     throw new IOException("The approved source cannot name a device.");
                 component = Path.Combine(component, part);
                 attributes = File.GetAttributes(component);
-                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                if (LocalFileAdmission.IsReparsePoint(attributes))
                     throw new IOException("The approved file cannot traverse a symbolic link or reparse point.");
             }
-            if ((attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0)
+            if (!LocalFileAdmission.IsOrdinaryFile(attributes))
                 throw new IOException("The approved source must be an ordinary file.");
 
             var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);

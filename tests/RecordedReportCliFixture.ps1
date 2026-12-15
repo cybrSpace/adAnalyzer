@@ -26,6 +26,7 @@ function Assert-RecordedRefusal {
         [string]$Case,
         [string]$Message,
         [type]$Cause,
+        [Management.Automation.ErrorRecord]$NativeError,
         [switch]$Cold
     )
 
@@ -42,6 +43,13 @@ function Assert-RecordedRefusal {
     if ($Cause) {
         Assert-RecordedFixture ($Cause.IsInstanceOfType($output[0].Exception.GetBaseException())) (
             "Recorded launcher did not preserve the native cause for $Case."
+        )
+    }
+    if ($null -ne $NativeError) {
+        Assert-RecordedFixture ($output[0].Exception.GetType() -eq $NativeError.Exception.GetType() -and
+            $output[0].Exception.Message -ceq $NativeError.Exception.Message -and
+            $output[0].Exception.GetBaseException().Message -ceq $NativeError.Exception.GetBaseException().Message) (
+            "Recorded launcher did not preserve the native error record for $Case."
         )
     }
     if ($Cold) {
@@ -193,8 +201,24 @@ try {
     $unapproved.ArtifactPath = $missingPath
     $unapproved.ArtifactSha256 = 'not-a-digest'
     Assert-RecordedRefusal $entry $unapproved 'malformed digest before missing path' '*approved ArtifactSha256*' -Cold
+    Assert-RecordedFixture (-not ('ADAnalyzer.Startup.LocalFileAdmission' -as [type])) (
+        'Malformed artifact selection reached the local path checker.'
+    )
+    $nativeMissingError = $null
+    try {
+        $null = [IO.File]::GetAttributes($missingPath)
+    }
+    catch {
+        $nativeMissingError = $_
+    }
+    Assert-RecordedFixture ($null -ne $nativeMissingError -and
+        $nativeMissingError.Exception.GetBaseException() -is [IO.FileNotFoundException]) (
+        'The missing-file control did not exercise the native metadata boundary.'
+    )
     $unapproved.ArtifactSha256 = $digest
-    Assert-RecordedRefusal $entry $unapproved 'missing file' -Cause ([IO.FileNotFoundException]) -Cold
+    Assert-RecordedRefusal $entry $unapproved 'missing file' -Cause ([IO.FileNotFoundException]) -NativeError $nativeMissingError -Cold
+    $unapproved.ArtifactPath = Join-Path $source 'NUL.json'
+    Assert-RecordedRefusal $entry $unapproved 'reserved device name' '*ordinary local file by its exact path*' -Cold
     $unapproved.ArtifactPath = $source
     Assert-RecordedRefusal $entry $unapproved 'directory' '*select an ordinary local file*' -Cold
     $unapproved.ArtifactPath = $leaf

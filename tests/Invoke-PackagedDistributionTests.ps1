@@ -503,6 +503,9 @@ try {
                         'PASS protected Save recovered terminal ownership without rewriting the artifact'
                         'PASS protected Save held its selected directory through atomic publication'
                     )
+                    'ProtectedSaveColdHandoffFixture.ps1' = @(
+                        'PASS actual protected Save bytes opened and reported in a fresh Class process'
+                    )
                     'PackagedCheckpointFixture.ps1' = @(
                         'PASS packaged checkpoint protected profile and idempotent admission'
                         'PASS packaged checkpoint same-host admission readback after process loss'
