@@ -202,6 +202,15 @@ $domainPlan.UserRequest
 
 A qualified typed page provider admits each reply through the active request, which checks the row limit before copying it. Both checks evaluate the same acquired users and account-control values. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and page coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
 
+To see why a Domain result is limited and what evidence would help, inspect the report's guidance.
+
+```powershell
+$report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)
+$report.GetGuidance() | Format-List CheckId, RowOrdinal, ObjectGuid, Reason, NextSafeObservation
+```
+
+A collection-wide entry leaves `CheckId` and `RowOrdinal` empty. Later entries describe Unknown decisions in configured check and observed row order. The evaluation issues this guidance. The report displays it and leaves follow-up to the operator.
+
 ### Run a scan on the packaged worker
 
 In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:

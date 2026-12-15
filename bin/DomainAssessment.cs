@@ -266,12 +266,15 @@ namespace ADAnalyzer.Assessment
         public DomainCollection Collection { get; private set; }
         public string Status { get; private set; }
         public ReadOnlyCollection<DomainCheckResult> Checks { get; private set; }
+        internal ReadOnlyCollection<DomainGuidance> Guidance { get; private set; }
 
-        internal DomainEvaluation(DomainCollection collection, string status, List<DomainCheckResult> checks)
+        private DomainEvaluation(DomainCollection collection, string status, List<DomainCheckResult> checks,
+            List<DomainGuidance> guidance)
         {
             Collection = collection;
             Status = status;
             Checks = checks.AsReadOnly();
+            Guidance = guidance.AsReadOnly();
             EvaluationId = Guid.NewGuid();
         }
 
@@ -288,6 +291,10 @@ namespace ADAnalyzer.Assessment
 
             bool limited = collection.Coverage != "Complete";
             var checks = new List<DomainCheckResult>(plan.Domain.Checks.Count);
+            var guidance = new List<DomainGuidance>();
+            if (collection.Reason != null)
+                guidance.Add(new DomainGuidance(collection.Reason));
+
             foreach (var check in plan.Domain.Checks)
             {
                 var decisions = new List<AccountResult>(collection.Rows.Count);
@@ -299,11 +306,15 @@ namespace ADAnalyzer.Assessment
                         : evaluator.EvaluateDomainAccount(plan.Profile, check, item.Record,
                             item.ReaderViewVerified, collection.Reason == null);
                     decisions.Add(decision);
-                    limited = limited || decision.Outcome == "Unknown";
+                    if (decision.Outcome == "Unknown")
+                    {
+                        limited = true;
+                        guidance.Add(new DomainGuidance(decision.Reason, check.CheckId, decisions.Count, decision.ObjectGuid));
+                    }
                 }
                 checks.Add(new DomainCheckResult(check, decisions));
             }
-            return new ScanResult(plan, new DomainEvaluation(collection, limited ? "Limited" : "Complete", checks));
+            return new ScanResult(plan, new DomainEvaluation(collection, limited ? "Limited" : "Complete", checks, guidance));
         }
     }
 
@@ -318,6 +329,76 @@ namespace ADAnalyzer.Assessment
             ScopeId = scan.Plan.Profile.ScopeId;
             NamingContext = scan.Plan.Profile.NamingContext;
             Evaluation = scan.Domain;
+        }
+
+        public ReadOnlyCollection<DomainGuidance> GetGuidance()
+        {
+            return Evaluation.Guidance;
+        }
+    }
+
+    public sealed class DomainGuidance
+    {
+        public string Reason { get; private set; }
+        public string CheckId { get; private set; }
+        public int? RowOrdinal { get; private set; }
+        public Guid? ObjectGuid { get; private set; }
+        public string NextSafeObservation { get; private set; }
+
+        internal DomainGuidance(string reason, string checkId = null, int? rowOrdinal = null, Guid? objectGuid = null)
+        {
+            // Show only recognized reasons. Future providers may supply details that do not belong in a report.
+            var next = DescribeNextObservation(reason);
+            Reason = next == null ? "EvidenceQualificationRequired" : reason;
+            CheckId = checkId;
+            RowOrdinal = rowOrdinal;
+            ObjectGuid = objectGuid;
+            NextSafeObservation = next ?? "Identify the missing evidence qualification within the approved scope.";
+        }
+
+        private static string DescribeNextObservation(string reason)
+        {
+            switch (reason)
+            {
+                case "DirectoryIdentityUnavailable":
+                    return "Establish the identity of the approved directory source before requesting another observation.";
+                case "DirectoryIdentityMismatch":
+                    return "Confirm that the configured source is the approved directory before requesting another observation.";
+                case "DirectoryReadDenied":
+                    return "Confirm authorized read access for the existing scope and reader before requesting another observation.";
+                case "DirectoryReadUnavailable":
+                    return "Verify availability of the approved source and bounded page provider.";
+                case "DirectoryPageBindingMismatch":
+                    return "Verify that the provider binds each page to its active approved request.";
+                case "ObservationTimeUnverified":
+                    return "Verify the observation times and order of the directory pages.";
+                case "PageBudgetExhausted":
+                    return "Review whether an independently approved page budget can cover the same scope.";
+                case "PageLimitExceeded":
+                    return "Qualify provider replies within the approved rows-per-page limit.";
+                case "PageContinuationInvalid":
+                case "PageContinuationRepeated":
+                case "PageContinuationUnavailable":
+                    return "Verify bounded page continuation with the approved provider.";
+                case "ReaderViewUnverified":
+                    return "Establish the approved reader's visibility before treating the observed scope as covered.";
+                case "NoSubjectsObserved":
+                    return "Confirm population coverage for the approved selector before concluding that no subjects match.";
+                case "SubjectIdentityAmbiguous":
+                case "SubjectIdentityUnverified":
+                    return "Verify the subject's unique directory identity within the approved scope.";
+                case "SubjectKindUnverified":
+                case "SubjectOutOfScope":
+                case "SubjectOutOfSelector":
+                    return "Verify that the returned object matches the approved user scope and selector.";
+                case "UserAccountControlInvalid":
+                case "UserAccountControlMissing":
+                    return "Obtain a usable account-control fact for the same subject and approved reader view.";
+                case "PageIncomplete":
+                    return "Establish terminal coverage for the same approved scope before drawing an absence conclusion.";
+                default:
+                    return null;
+            }
         }
     }
 }

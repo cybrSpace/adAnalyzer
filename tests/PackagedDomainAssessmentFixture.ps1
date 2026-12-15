@@ -145,9 +145,31 @@ function Assert-CompleteDomainDecisions($Scan) {
 function Assert-DomainReport($Scan, [string]$Trace) {
     $report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($Scan)
     Assert-DomainFixture ([object]::ReferenceEquals($report.Evaluation, $Scan.GetDomainEvaluation()) -and
-        $report.ScopeId -ceq 'domain-fixture-scope' -and $report.NamingContext -ceq 'DC=domain,DC=fixture,DC=invalid') (
+        $report.ScopeId -ceq 'domain-fixture-scope' -and $report.NamingContext -ceq 'DC=domain,DC=fixture,DC=invalid' -and
+        (($report.PSObject.Properties.Name | Sort-Object) -join '|') -ceq 'Evaluation|NamingContext|ScopeId' -and
+        (($report.Evaluation.PSObject.Properties.Name | Sort-Object) -join '|') -ceq 'Checks|Collection|EvaluationId|Status') (
         'The structured report must consume the issued evaluation without reacquisition or reevaluation.'
     )
+    Assert-DomainAttempts $Trace
+}
+
+function Assert-DomainGuidance($Scan, [string]$Trace, [string[]]$Expected) {
+    $report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($Scan)
+    $secondReport = [ADAnalyzer.Assessment.Reports]::ForDomainScan($Scan)
+    $guidance = $report.GetGuidance()
+    Assert-DomainFixture ([object]::ReferenceEquals($guidance, $report.GetGuidance()) -and
+        [object]::ReferenceEquals($guidance, $secondReport.GetGuidance()) -and
+        [object]::ReferenceEquals($report.Evaluation, $Scan.GetDomainEvaluation())) (
+        'Domain reports must return the same issued guidance without deriving it again.'
+    )
+    Assert-DomainFixture ($guidance.GetType().GetGenericTypeDefinition().FullName -ceq 'System.Collections.ObjectModel.ReadOnlyCollection`1' -and
+        $guidance.Count -eq $Expected.Count) 'Unexpected Domain guidance shape or cardinality.'
+    for ($index = 0; $index -lt $Expected.Count; $index++) {
+        $entry = $guidance[$index]
+        $actual = @($entry.Reason, $entry.CheckId, $entry.RowOrdinal, $entry.ObjectGuid, $entry.NextSafeObservation) -join '|'
+        Assert-DomainFixture ($entry.GetType().FullName -ceq 'ADAnalyzer.Assessment.DomainGuidance' -and
+            $actual -ceq $Expected[$index]) "Unexpected Domain guidance at index $index."
+    }
     Assert-DomainAttempts $Trace
 }
 
@@ -256,14 +278,14 @@ function Read-ADAnalyzerUserPage {
         $classes, 'person', 0x10200
     )
     $secondControl = 0x220
-    if ($scenario -ceq 'MissingAttribute') {
+    if ($scenario -ceq 'MissingAttribute' -or $scenario -ceq 'MissingAttributeWide') {
         $secondControl = $null
     }
     $second = [ADAnalyzer.Assessment.UserRecord]::new(
         [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77', 'CN=Second,CN=Users,DC=domain,DC=fixture,DC=invalid',
         $classes, 'person', $secondControl
     )
-    if ($scenario -ceq 'OnePage') {
+    if ($scenario -ceq 'OnePage' -or $scenario -ceq 'MissingAttributeWide') {
         return $Request.CaptureDomainPage(@($first, $second), $true, $true, $observedAt, $null)
     }
     if ($scenario -ceq 'Oversized') {
@@ -337,6 +359,7 @@ function Read-ADAnalyzerUserPage {
     Assert-DomainBatches $scan @(1, 1)
     Assert-CompleteDomainDecisions $scan
     Assert-DomainReport $scan $splitTrace
+    Assert-DomainGuidance $scan $splitTrace @()
 
     [DomainAssessmentFixture]::Reset('OnePage', 2)
     $alternate = (New-ADAnalyzer -DirectoryProfile (New-DomainFixtureProfile 2)).Assessment
@@ -379,6 +402,16 @@ function Read-ADAnalyzerUserPage {
     Assert-DomainDecision $missing 'expiry-fixture' $second 'Unknown' 'UserAccountControlMissing'
     Assert-DomainDecision $missing 'password-required-fixture' $second 'Unknown' 'UserAccountControlMissing'
     Assert-DomainReport $missing $splitTrace
+    $missingGuidance = @(
+        "UserAccountControlMissing|expiry-fixture|2|$second|Obtain a usable account-control fact for the same subject and approved reader view."
+        "UserAccountControlMissing|password-required-fixture|2|$second|Obtain a usable account-control fact for the same subject and approved reader view."
+    )
+    Assert-DomainGuidance $missing $splitTrace $missingGuidance
+
+    [DomainAssessmentFixture]::Reset('MissingAttributeWide', 2)
+    $wideMissing = $alternate.Scan($onePagePlan, $credential)
+    Assert-DomainCollection $wideMissing 'Limited' 1 1 2 'Complete'
+    Assert-DomainGuidance $wideMissing 'Identity|Page:initial' $missingGuidance
 
     [DomainAssessmentFixture]::Reset('DeniedPage', 1)
     $denied = $assessment.Scan($plan, $credential)
@@ -390,6 +423,10 @@ function Read-ADAnalyzerUserPage {
         )
     }
     Assert-DomainReport $denied $splitTrace
+    Assert-DomainGuidance $denied $splitTrace @(
+        'DirectoryReadDenied||||Confirm authorized read access for the existing scope and reader before requesting another observation.'
+        "PageIncomplete|password-required-fixture|1|$first|Establish terminal coverage for the same approved scope before drawing an absence conclusion."
+    )
 
     [DomainAssessmentFixture]::Reset('RepeatedToken', 1)
     $repeatAssessment = (New-ADAnalyzer -DirectoryProfile (New-DomainFixtureProfile 1 3)).Assessment
@@ -410,6 +447,10 @@ function Read-ADAnalyzerUserPage {
     Assert-DomainFixture ($malformed.GetDomainEvaluation().Collection.Reason -ceq 'PageContinuationInvalid') 'Missing malformed continuation reason.'
     Assert-DomainDecision $malformed 'expiry-fixture' $first 'Finding' 'PasswordNeverExpiresSet'
     Assert-DomainReport $malformed $splitTrace
+    Assert-DomainGuidance $malformed $splitTrace @(
+        'PageContinuationInvalid||||Verify bounded page continuation with the approved provider.'
+        "PageIncomplete|password-required-fixture|1|$first|Establish terminal coverage for the same approved scope before drawing an absence conclusion."
+    )
 
     [DomainAssessmentFixture]::Reset('UnboundPage', 1)
     $unbound = $assessment.Scan($plan, $credential)
@@ -423,18 +464,26 @@ function Read-ADAnalyzerUserPage {
     Assert-DomainDecision $wrongKind 'expiry-fixture' $second 'Unknown' 'SubjectOutOfSelector'
     Assert-DomainDecision $wrongKind 'password-required-fixture' $second 'Unknown' 'SubjectOutOfSelector'
     Assert-DomainReport $wrongKind 'Identity|Page:initial'
+    Assert-DomainGuidance $wrongKind 'Identity|Page:initial' @(
+        "SubjectOutOfSelector|expiry-fixture|1|$second|Verify that the returned object matches the approved user scope and selector."
+        "SubjectOutOfSelector|password-required-fixture|1|$second|Verify that the returned object matches the approved user scope and selector."
+    )
     'PASS packaged Domain request-bound admission and selector coverage via ' + $Loader
 
     [DomainAssessmentFixture]::Reset('WrongDirectory', 1)
     $wrongDirectory = $assessment.Scan($plan, $credential)
     Assert-DomainCollection $wrongDirectory 'Limited' 0 0 0
     Assert-DomainReport $wrongDirectory 'Identity'
+    Assert-DomainGuidance $wrongDirectory 'Identity' @(
+        'DirectoryIdentityMismatch||||Confirm that the configured source is the approved directory before requesting another observation.'
+    )
 
     [DomainAssessmentFixture]::Reset('UnqualifiedLegacyTransport', 1)
     $legacyTransport = $assessment.Scan($plan, $credential)
     Assert-DomainCollection $legacyTransport 'Limited' 0 0 0
     Assert-DomainReport $legacyTransport 'Identity'
     'PASS packaged Domain bounded partial and refused acquisition via ' + $Loader
+    'PASS packaged Domain issued scope and row guidance via ' + $Loader
 
     if ($Loader -ceq 'Command') {
         [DomainAssessmentFixture]::Reset('SplitPage', 1)
