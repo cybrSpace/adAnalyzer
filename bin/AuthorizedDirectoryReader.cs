@@ -286,6 +286,8 @@ namespace ADAnalyzer.Assessment
         {
             SettledAt = DateTimeOffset.UtcNow;
             Refusal = budget.ReadRefusal(SettledAt) ?? Refusal;
+            if (Refusal == null && !identity && received && Row == null)
+                Refusal = "DirectoryReadResponseMalformed";
             if (Refusal != null)
             {
                 SourceMatches = false;

@@ -466,22 +466,41 @@ Assert-ComputerApprovalRefusal {
 Assert-Computer ($typedCalls.Count -eq 0) 'Refused direct routes invoked a credential, provider or clock callback.'
 
 $authorizedCalls = [Collections.Generic.List[string]]::new()
+$directProbe = @{
+    Case = ''
+    Cancellation = $null
+}
 $authorizedDispatch = [Action[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryReadResponse]]{
     param($request, $selectedCredential, $response)
 
-    Assert-Computer ([object]::ReferenceEquals($selectedCredential, $credential) -and $response.TryAcceptRow()) (
-        'The named reader factory changed direct credential or row admission.'
+    Assert-Computer ([object]::ReferenceEquals($selectedCredential, $credential)) (
+        'The named reader factory changed direct credential selection.'
     )
     $authorizedCalls.Add($request.Operation)
     switch -CaseSensitive ($request.Operation) {
         'ReadBoundDirectoryIdentity' {
+            Assert-Computer ($response.TryAcceptRow()) 'The direct approved identity reply was not admitted.'
             $response.ObserveIdentity($profile.Server, $profile.NamingContext)
         }
         'ReadScopedComputerPage' {
-            Assert-Computer ($request.PageSize -eq 1 -and $request.PopulationFilter -ceq $filter -and
-                $response.TryObserveAccountIdentity($subject) -and
-                $response.TryObserveAccountScope($disabled.DistinguishedName)) 'Wrong direct approved computer request.'
-            $response.ObserveAccount([string[]]@('computer'), 'Computer', 4098)
+            Assert-Computer ($request.PageSize -eq 1 -and $request.PopulationFilter -ceq $filter) (
+                'Wrong direct approved computer request.'
+            )
+            if ($directProbe.Case -ceq 'Empty') {
+                return
+            }
+            Assert-Computer ($response.TryAcceptRow()) 'The direct approved computer reply was not admitted.'
+            if ($directProbe.Case -ceq 'AdmittedOnly') {
+                return
+            }
+
+            Assert-Computer ($response.TryObserveAccountIdentity($subject) -and
+                $response.TryObserveAccountScope($disabled.DistinguishedName)) 'Wrong direct approved computer row.'
+            switch ($directProbe.Case) {
+                'Denied' { $response.MarkUnavailable($true) }
+                'Cancelled' { $directProbe.Cancellation.Cancel() }
+                'Mapped' { $response.ObserveAccount([string[]]@('computer'), 'Computer', 4098) }
+            }
         }
         default {
             throw 'Unexpected operation in the direct authorized computer reader.'
@@ -494,13 +513,37 @@ $authorizedAssessment = [ADAnalyzer.Assessment.Analyzer]::CreateAuthorizedReader
 ).Assessment
 $authorizedPlan = $authorizedAssessment.Plan()
 Assert-Computer ($authorizedCalls.Count -eq 0) 'Direct approved Plan performed acquisition.'
-$authorizedScan = $authorizedAssessment.Scan($authorizedPlan, $credential)
-Assert-Computer (($authorizedCalls -join '|') -ceq 'ReadBoundDirectoryIdentity|ReadScopedComputerPage' -and
-    [object]::ReferenceEquals($authorizedScan.Plan, $authorizedPlan) -and $authorizedScan.Status -ceq 'Limited' -and
-    $authorizedScan.Results.Count -eq 1 -and $authorizedScan.Results[0].Reason -ceq 'ReaderViewUnverified' -and
-    $authorizedScan.Results[0].ObjectGuid -eq $subject -and $false -eq $authorizedScan.Results[0].Enabled) (
-    'Direct approved Scan exceeded its authority or lost the observed computer flag.'
-)
+
+foreach ($probe in @(
+    @{ Case = 'Empty'; Reason = 'NoSubjectsObserved' }
+    @{ Case = 'AdmittedOnly'; Reason = 'DirectoryReadResponseMalformed' }
+    @{ Case = 'IdentityAndScope'; Reason = 'DirectoryReadResponseMalformed' }
+    @{ Case = 'Denied'; Reason = 'DirectoryReadDenied' }
+    @{ Case = 'Cancelled'; Reason = 'DirectoryReadCancelled' }
+    @{ Case = 'Mapped'; Reason = 'ReaderViewUnverified'; Guid = $subject; Enabled = $false }
+)) {
+    $directProbe.Case = $probe.Case
+    $authorizedCalls.Clear()
+    $cancellation = [Threading.CancellationTokenSource]::new()
+    try {
+        $directProbe.Cancellation = $cancellation
+        $authorizedScan = $authorizedAssessment.Scan($authorizedPlan, $credential, $cancellation.Token)
+        Assert-Computer (($authorizedCalls -join '|') -ceq 'ReadBoundDirectoryIdentity|ReadScopedComputerPage' -and
+            [object]::ReferenceEquals($authorizedScan.Plan, $authorizedPlan) -and
+            $authorizedScan.Status -ceq 'Limited' -and $authorizedScan.Results.Count -eq 1 -and
+            $authorizedScan.Results[0].Outcome -ceq 'Unknown' -and
+            $authorizedScan.Results[0].Reason -ceq $probe.Reason -and
+            $probe.Guid -eq $authorizedScan.Results[0].ObjectGuid -and
+            $probe.Enabled -eq $authorizedScan.Results[0].Enabled) (
+                "Unexpected direct approved Scan result for '$($probe.Case)'."
+            )
+    }
+    finally {
+        $directProbe.Cancellation = $null
+        $cancellation.Dispose()
+    }
+}
 Assert-Trace ''
 
+"PASS direct authorized account response settlement 6 via $Loader"
 "PASS unpacked selected disabled computer via $Loader"
