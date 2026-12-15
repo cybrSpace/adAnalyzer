@@ -531,26 +531,69 @@ function script:Get-ADAnalyzerGpo {
 }
 function script:Get-ADAnalyzerGpoReport {
     param($Gpo,$Credential,$SidNames)
-    if([string]$Gpo.Id -eq '11111111-1111-1111-1111-111111111111'){throw 'fixture unreadable GPO'}
+    if ([string]$Gpo.Id -eq '11111111-1111-1111-1111-111111111111') {
+        throw [UnauthorizedAccessException]::new('Unable to open synthetic SYSVOL directory SYNTHETIC_GPO_PROVIDER_DETAIL')
+    }
     '<GPO><ReadTime>2026-01-01T00:00:00Z</ReadTime><Computer><Enabled>true</Enabled><ExtensionData><Name>Security</Name><Extension><Account><Name>MinimumPasswordLength</Name><SettingNumber>0</SettingNumber></Account></Extension></ExtensionData></Computer><User><Enabled>true</Enabled></User></GPO>'
 }
 try{
-    $environment=Get-ADEnvironment -Class GroupPolicy -FQDN target.example.invalid -WarningAction SilentlyContinue
+    $output = @(Get-ADEnvironment -Class GroupPolicy -FQDN target.example.invalid -WarningAction Continue 3>&1)
+    $environment = @($output | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] })[0]
+    $warnings = @($output | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
     $rows=@($environment.GroupPolicy.Finding);$before=ConvertTo-Json -InputObject $rows -Depth 50 -Compress
     $environment.GroupPolicy.Finding.ExportCSV($path);$csv=@(Import-Csv -LiteralPath $path)
-    $first=@($csv | Where-Object finding -eq 'Error - GPO report unreadable')[0]
-    $second=@($csv | Where-Object finding -eq 'Defect - Minimum Password Length')[0]
-    $reverse=@($rows);[array]::Reverse($reverse);[Export]::CSV($reverse,$path)
-    $reverseCsv=@(Import-Csv -LiteralPath $path);$reverseSecond=@($reverseCsv | Where-Object finding -eq 'Defect - Minimum Password Length')[0]
-    $aggregate=@($environment.Finding);$aggregateSetting=@($aggregate | ForEach-Object {$_.object | ConvertFrom-Json} | Where-Object 'property.setting.name' -eq MinimumPasswordLength)[0]
-    [pscustomobject]@{Count=$csv.Count;ReadError=$first.ReadError;Name=$second.'property.setting.name';Value=$second.'property.setting.value';Id=$second.'gpo.id';ReverseName=$reverseSecond.'property.setting.name';Unchanged=($before -ceq (ConvertTo-Json -InputObject $rows -Depth 50 -Compress));AggregateColumns=($aggregate[0].PSObject.Properties.Name -join ',');AggregateValue=$aggregateSetting.'property.setting.value'}
+    $csvText = [IO.File]::ReadAllText($path)
+    $failedRows = @($csv | Where-Object finding -eq 'Error - GPO report unreadable')
+    $second = @($csv | Where-Object finding -eq 'Defect - Minimum Password Length')[0]
+    $reverse = @($rows)
+    [array]::Reverse($reverse)
+    [Export]::CSV($reverse, $path)
+    $reverseCsv = @(Import-Csv -LiteralPath $path)
+    $reverseSecond = @($reverseCsv | Where-Object finding -eq 'Defect - Minimum Password Length')[0]
+    $aggregate = @($environment.Finding)
+    $aggregateError = @($aggregate | Where-Object finding -eq 'Error - GPO report unreadable')
+    $aggregateSetting = @($aggregate | ForEach-Object { $_.object | ConvertFrom-Json } |
+        Where-Object 'property.setting.name' -eq MinimumPasswordLength)[0]
+    $rendered = @(
+        $before
+        $csvText
+        [IO.File]::ReadAllText($path)
+        ConvertTo-Json -InputObject $aggregate -Depth 50 -Compress
+        $warnings.Message
+    ) -join "`n"
+    [pscustomobject]@{
+        Count = $csv.Count
+        ReportCount = $environment.GroupPolicy.Report.Count
+        FailureCount = $failedRows.Count
+        ReadError = $failedRows[0].ReadError
+        FailedId = $failedRows[0].Id
+        Name = $second.'property.setting.name'
+        Value = $second.'property.setting.value'
+        Id = $second.'gpo.id'
+        ReverseName = $reverseSecond.'property.setting.name'
+        Unchanged = $before -ceq (ConvertTo-Json -InputObject $rows -Depth 50 -Compress)
+        AggregateColumns = $aggregate[0].PSObject.Properties.Name -join ','
+        AggregateValue = $aggregateSetting.'property.setting.value'
+        AggregateError = ($aggregateError[0].object | ConvertFrom-Json).ReadError
+        WarningCount = $warnings.Count
+        Warning = $warnings[0].Message
+        LeakedProviderDetail = $rendered.Contains('SYNTHETIC_GPO_PROVIDER_DETAIL')
+    }
 }finally{
     Set-Item Function:script:Get-ADAnalyzerGpo $getGpos;Set-Item Function:script:Get-ADAnalyzerGpoReport $getReport
     if([IO.File]::Exists($path)){[IO.File]::Delete($path)}
 }
 '@
     Assert-ClassTrue ($r.Count -ge 2) 'Mixed fixture findings missing'
-    Assert-ClassEqual 'fixture unreadable GPO' $r.ReadError
+    $reason = 'The GPO report could not be read. Verify the report source and read access.'
+    Assert-ClassEqual 1 $r.FailureCount
+    Assert-ClassEqual 1 $r.ReportCount
+    Assert-ClassEqual 1 $r.WarningCount
+    Assert-ClassEqual '11111111-1111-1111-1111-111111111111' $r.FailedId
+    Assert-ClassEqual $reason $r.ReadError
+    Assert-ClassEqual $reason $r.AggregateError
+    Assert-ClassEqual ('Unable to read GPO 11111111-1111-1111-1111-111111111111: ' + $reason) $r.Warning
+    Assert-ClassEqual $false $r.LeakedProviderDetail
     Assert-ClassEqual MinimumPasswordLength $r.Name
     Assert-ClassEqual '0' $r.Value
     Assert-ClassEqual '22222222-2222-2222-2222-222222222222' $r.Id

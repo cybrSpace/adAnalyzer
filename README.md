@@ -467,6 +467,8 @@ $policy.UnparsedFiles
 
 Parsed settings describe configured policy. Scope, link applicability, and effective policy need their own evidence. During live collection the reader uses the selected server and checks directory and SYSVOL version agreement when available. When the default collected `GPT.INI` read observes malformed or repeated version metadata, it cannot establish agreement or credential absence, including when the directory version is unavailable. Known mismatches retain their diagnostic. Confirmed credential presence and offline parsing retain their behavior.
 
+If a collected GPO report cannot be read, the general assessment shows an unreadable `GPO.READ` check and retains the affected GPO identity. The legacy Group Policy view shows an unreadable finding and a warning. Those diagnostics use a bounded reason, keeping provider exception detail out of the warning and exported findings. Ask the policy owner to verify the approved report source and the selected reader's access before interpreting the gap.
+
 On Windows, check one independently approved local copied Preferences XML file for stored credential presence. In a fresh process, disable the default directory drive before importing the manifest. Supply the exact path and the SHA-256 from the approved evidence record:
 
 ```powershell

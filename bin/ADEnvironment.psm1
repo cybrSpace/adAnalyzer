@@ -4,6 +4,8 @@ using namespace System.Collections.Specialized
 using namespace System.Management.Automation
 
 . (Join-Path $PSScriptRoot 'ADGpo.ps1')
+# The legacy class is parsed before dot-sourced report types are loaded.
+$script:GroupPolicyReportType = [ADAnalyzerGpoReportService]
 . (Join-Path $PSScriptRoot 'ADProfile.ps1')
 . (Join-Path $PSScriptRoot 'ADPolicyAnalysis.ps1')
 . (Join-Path $PSScriptRoot 'ADDirectoryAnalysis.ps1')
@@ -2288,8 +2290,8 @@ class GroupPolicyData : Data {
                 catch {
 
                     $object['xml'] = $null
-                    $object['ReadError'] = $_.Exception.Message
-                    Write-Warning ('Unable to read GPO {0}: {1}' -f $obj.Id, $_.Exception.Message)
+                    $object['ReadError'] = $script:GroupPolicyReportType::UnreadableReason($_.Exception.Message)
+                    Write-Warning ('Unable to read GPO {0}: {1}' -f $obj.Id, $object['ReadError'])
                 }
 
                 $table[$_.($table.Properties.Key)] = $object

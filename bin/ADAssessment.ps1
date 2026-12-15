@@ -449,7 +449,7 @@ class ADAnalyzerAssessmentCollector {
                         $null = $policies.Add($collectedPolicy)
                     }
                     catch {
-                        $null = $policies.Add($this.NewPolicyOutcome($gpo, $null, $_.Exception.Message))
+                        $null = $policies.Add($this.NewUnreadablePolicy($gpo, $_.Exception.Message))
                     }
                 }
             }
@@ -543,6 +543,11 @@ class ADAnalyzerAssessmentCollector {
             Policy = $Policy
             Error = $ErrorMessage
         }
+    }
+
+    hidden [pscustomobject] NewUnreadablePolicy([object]$Gpo, [string]$ErrorMessage) {
+        $reason = [ADAnalyzerGpoReportService]::UnreadableReason($ErrorMessage)
+        return $this.NewPolicyOutcome($Gpo, $null, $reason)
     }
 
     hidden [pscustomobject] NewCatalogFailure([string]$RequestedDomain, [string]$ErrorMessage) {
@@ -660,7 +665,7 @@ function Get-ADAnalyzerAssessment {
                     $null = $policies.Add($collectedPolicy)
                 }
                 catch {
-                    $null = $policies.Add($collector.NewPolicyOutcome($gpo, $null, $_.Exception.Message))
+                    $null = $policies.Add($collector.NewUnreadablePolicy($gpo, $_.Exception.Message))
                 }
                 finally {
                     $adAnalyzerGpoVersionReceipt = $null
