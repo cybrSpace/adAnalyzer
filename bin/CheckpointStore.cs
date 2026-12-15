@@ -119,7 +119,20 @@ namespace ADAnalyzer.Assessment
         internal static CheckpointReceipt Read(CheckpointDirectory directory, string fileName,
             Guid requestId, byte[] intent, bool bindMachine = false)
         {
-            byte[] clear = ReadProtected(directory, fileName, RecordSize, bindMachine);
+            byte[] fingerprint;
+            return Read(directory, fileName, requestId, intent, bindMachine, false, out fingerprint);
+        }
+
+        internal static CheckpointReceipt ReadRetentionAdmission(CheckpointDirectory directory, string fileName,
+            Guid requestId, byte[] intent, out byte[] fingerprint)
+        {
+            return Read(directory, fileName, requestId, intent, true, true, out fingerprint);
+        }
+
+        private static CheckpointReceipt Read(CheckpointDirectory directory, string fileName,
+            Guid requestId, byte[] intent, bool bindMachine, bool captureFingerprint, out byte[] fingerprint)
+        {
+            byte[] clear = ReadProtected(directory, fileName, RecordSize, bindMachine, captureFingerprint, out fingerprint);
             if (clear == null)
                 return null;
             try
@@ -129,6 +142,54 @@ namespace ADAnalyzer.Assessment
             finally
             {
                 Array.Clear(clear, 0, clear.Length);
+            }
+        }
+
+        internal static void EnsureProtected(CheckpointDirectory directory, string fileName,
+            byte[] expected, int maximumOutput)
+        {
+            byte[] current = ReadProtected(directory, fileName, maximumOutput);
+            if (current != null)
+            {
+                RequireProtectedRecord(expected, current);
+                return;
+            }
+
+            IOException publishError = null;
+            try
+            {
+                PublishProtected(directory, fileName, expected);
+            }
+            catch (IOException error)
+            {
+                publishError = error;
+            }
+            try
+            {
+                current = ReadProtected(directory, fileName, maximumOutput);
+                if (current == null)
+                    throw new IOException("The protected checkpoint record was not confirmed.", publishError);
+                RequireProtectedRecord(expected, current);
+            }
+            catch (Exception error)
+            {
+                if (publishError != null && !ReferenceEquals(error.InnerException, publishError))
+                    throw new IOException("The protected checkpoint record could not be reconciled.",
+                        new AggregateException(publishError, error));
+                throw;
+            }
+        }
+
+        private static void RequireProtectedRecord(byte[] expected, byte[] actual)
+        {
+            try
+            {
+                if (!StructuralComparisons.StructuralEqualityComparer.Equals(expected, actual))
+                    throw new InvalidDataException("The protected checkpoint record describes different work.");
+            }
+            finally
+            {
+                Array.Clear(actual, 0, actual.Length);
             }
         }
 
@@ -154,26 +215,50 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal static byte[] ReadProtected(CheckpointDirectory directory, string fileName, int maximumOutput,
-            bool bindMachine = true)
+        internal static FileStream OpenExisting(CheckpointDirectory directory, string fileName)
         {
             directory.RequireOwner();
-            FileStream input;
             try
             {
-                input = directory.OpenChild(fileName, FileMode.Open, FileAccess.Read);
+                return directory.OpenChild(fileName, FileMode.Open, FileAccess.Read);
             }
             catch (FileNotFoundException)
             {
                 return null;
             }
+        }
 
-            using (input)
-                return ReadProtected(input, maximumOutput, bindMachine);
+        internal static byte[] ReadProtected(CheckpointDirectory directory, string fileName, int maximumOutput,
+            bool bindMachine = true)
+        {
+            byte[] fingerprint;
+            return ReadProtected(directory, fileName, maximumOutput, bindMachine, false, out fingerprint);
+        }
+
+        internal static byte[] ReadRetentionRecord(CheckpointDirectory directory, string fileName, int maximumOutput,
+            out byte[] fingerprint)
+        {
+            return ReadProtected(directory, fileName, maximumOutput, true, true, out fingerprint);
+        }
+
+        private static byte[] ReadProtected(CheckpointDirectory directory, string fileName, int maximumOutput,
+            bool bindMachine, bool captureFingerprint, out byte[] fingerprint)
+        {
+            fingerprint = null;
+            using (var input = OpenExisting(directory, fileName))
+                return input == null ? null : ReadProtected(input, maximumOutput, bindMachine, captureFingerprint, out fingerprint);
         }
 
         internal static byte[] ReadProtected(FileStream input, int maximumOutput, bool bindMachine = true)
         {
+            byte[] fingerprint;
+            return ReadProtected(input, maximumOutput, bindMachine, false, out fingerprint);
+        }
+
+        private static byte[] ReadProtected(FileStream input, int maximumOutput, bool bindMachine,
+            bool captureFingerprint, out byte[] fingerprint)
+        {
+            fingerprint = null;
             long length = input.Length;
             if (length <= 0 || length > MaximumProtectedSize)
                 throw new InvalidDataException("The stored checkpoint has an unsupported length.");
@@ -185,6 +270,13 @@ namespace ADAnalyzer.Assessment
                 if (amount == 0)
                     throw new EndOfStreamException("The stored checkpoint ended unexpectedly.");
                 position += amount;
+            }
+
+            // The caller credits this fingerprint only after authenticating the decoded record and its lineage.
+            if (captureFingerprint)
+            {
+                using (var digest = SHA256.Create())
+                    fingerprint = digest.ComputeHash(ciphertext);
             }
             if (!bindMachine)
                 return UserDataProtection.Transform(ciphertext, true, maximumOutput);
@@ -241,7 +333,7 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static byte[] HashCustody(CheckpointDirectory directory)
+        internal static byte[] HashCustody(CheckpointDirectory directory)
         {
             using (var sha256 = SHA256.Create())
                 return sha256.ComputeHash(StrictUtf8.GetBytes(directory.OwnerSid + "|" + directory.StoreId));

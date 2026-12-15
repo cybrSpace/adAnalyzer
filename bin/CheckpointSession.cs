@@ -9,31 +9,33 @@ namespace ADAnalyzer.Assessment
 {
     internal sealed class CheckpointSession : IDisposable
     {
-        private const string ActiveFile = "active.scan";
+        internal const string ActiveFile = "active.scan";
         private static readonly Encoding Bytes = new UTF8Encoding(false, true);
         private readonly CheckpointDirectory directory;
         private readonly SafeFileHandle lease;
         private readonly CheckpointProgressStore store;
         private readonly byte[] claim;
+        private readonly byte[] intent;
         private bool disposed;
 
         internal CheckpointReceipt Admission { get; private set; }
         internal CheckpointProgressRecord Progress { get; private set; }
 
         private CheckpointSession(CheckpointDirectory directory, SafeFileHandle lease,
-            CheckpointProgressStore store, byte[] claim, CheckpointReceipt admission,
+            CheckpointProgressStore store, byte[] claim, byte[] intent, CheckpointReceipt admission,
             CheckpointProgressRecord progress)
         {
             this.directory = directory;
             this.lease = lease;
             this.store = store;
             this.claim = claim;
+            this.intent = intent;
             Admission = admission;
             Progress = progress;
         }
 
         internal static CheckpointSession Open(CheckpointScanPlan plan, Guid requestId,
-            CheckpointProfile profile, bool resume)
+            CheckpointProfile profile, bool resume, Func<bool> cancelled)
         {
             var directory = profile.Open();
             SafeFileHandle lease = null;
@@ -44,7 +46,7 @@ namespace ADAnalyzer.Assessment
                     throw new InvalidOperationException("The approved store is already handling an active scan.");
 
                 byte[] intent = Fingerprint(plan);
-                string file = requestId.ToString("N") + ".scan";
+                string file = CheckpointRetentionTicket.JournalName(requestId, 0);
                 var admission = CheckpointStore.Read(directory, file, requestId, intent, bindMachine: true);
                 var current = CheckpointStore.ReadProtected(directory, ActiveFile, 1024);
                 if (current != null)
@@ -52,12 +54,17 @@ namespace ADAnalyzer.Assessment
                     if (admission == null)
                     {
                         Array.Clear(current, 0, current.Length);
+                        var now = DateTimeOffset.UtcNow;
+                        if (!resume && plan.Approval(0).Window.Contains(now) && plan.Approval(1).Window.Contains(now))
+                            CheckpointRetention.Sweep(directory, requestId, () => DateTimeOffset.UtcNow, cancelled);
                         throw new InvalidOperationException("The approved store owns another unfinished scan.");
                     }
                     VerifyClaim(MakeClaim(directory, admission, intent), current);
                 }
                 if (admission == null)
                 {
+                    if (CheckpointRetention.HasResidualJournal(directory, requestId))
+                        throw new InvalidOperationException("The request has retained or incomplete checkpoint journal records.");
                     if (resume)
                         throw new InvalidOperationException("The exact checkpoint run could not be found.");
                     var now = DateTimeOffset.UtcNow;
@@ -68,6 +75,7 @@ namespace ADAnalyzer.Assessment
 
                 var store = new CheckpointProgressStore(directory, plan, requestId, admission.RunId);
                 var progress = store.ReadLatest();
+                CheckpointRetention.RequireCompleteOrUnretired(directory, requestId, progress);
                 if (progress.HasUnresolvedDispatch)
                     throw new InvalidOperationException("The checkpoint owns an unresolved directory read.");
                 if (progress.Revision == 4)
@@ -76,19 +84,22 @@ namespace ADAnalyzer.Assessment
                 if (progress.FinishedAt.HasValue)
                 {
                     if (current != null)
+                    {
+                        CheckpointRetention.EnsureTicket(directory, store.ConfirmRetention(admission, intent, progress));
                         ReleaseClaim(directory, claim);
+                    }
                     throw new InvalidOperationException("The checkpoint run is already finished. Inspect the recorded result.");
                 }
                 if (!resume && progress.Revision != 0)
                     throw new InvalidOperationException("The request already owns a checkpoint. Resume it explicitly.");
 
                 plan.RequireCurrentApproval(progress.NextSubject, DateTimeOffset.UtcNow);
+                CheckpointRetention.Sweep(directory, requestId, () => DateTimeOffset.UtcNow, cancelled);
+                plan.RequireCurrentApproval(progress.NextSubject, DateTimeOffset.UtcNow);
                 if (current == null)
-                {
                     CheckpointStore.PublishProtected(directory, ActiveFile, claim);
-                    VerifyClaim(claim, CheckpointStore.ReadProtected(directory, ActiveFile, claim.Length));
-                }
-                return new CheckpointSession(directory, lease, store, claim, admission, progress);
+                VerifyClaim(claim, CheckpointStore.ReadProtected(directory, ActiveFile, claim.Length));
+                return new CheckpointSession(directory, lease, store, claim, intent, admission, progress);
             }
             catch
             {
@@ -103,16 +114,28 @@ namespace ADAnalyzer.Assessment
         {
             using (var directory = profile.Open())
             {
-                byte[] intent = Fingerprint(plan);
-                var admission = CheckpointStore.Read(directory, requestId.ToString("N") + ".scan", requestId, intent, bindMachine: true);
-                if (admission == null)
+                SafeFileHandle readLease;
+                try
+                {
+                    readLease = directory.TryAcquireScanLease(create: false);
+                }
+                catch (FileNotFoundException)
+                {
                     throw new InvalidOperationException("The checkpoint run was not found.");
-                using (var lease = directory.TryAcquireScanLease(create: false))
+                }
+                using (var lease = readLease)
                 {
                     if (lease == null)
                         throw new InvalidOperationException("The approved store is handling an active scan.");
+                    byte[] intent = Fingerprint(plan);
+                    var admission = CheckpointStore.Read(directory, CheckpointRetentionTicket.JournalName(requestId, 0),
+                        requestId, intent, bindMachine: true);
+                    if (admission == null)
+                        throw new InvalidOperationException("The checkpoint run was not found.");
                     var store = new CheckpointProgressStore(directory, plan, requestId, admission.RunId);
-                    return new CheckpointScanProgress(admission, store.ReadLatest());
+                    var progress = store.ReadLatest();
+                    CheckpointRetention.RequireCompleteOrUnretired(directory, requestId, progress);
+                    return new CheckpointScanProgress(admission, progress);
                 }
             }
         }
@@ -128,6 +151,7 @@ namespace ADAnalyzer.Assessment
         internal void Finish(DateTimeOffset now)
         {
             Advance(Progress.Finish(now));
+            CheckpointRetention.EnsureTicket(directory, store.ConfirmRetention(Admission, intent, Progress));
             ReleaseClaim(directory, claim);
         }
 
@@ -146,6 +170,7 @@ namespace ADAnalyzer.Assessment
             directory.Dispose();
             lease.Dispose();
             Array.Clear(claim, 0, claim.Length);
+            Array.Clear(intent, 0, intent.Length);
             disposed = true;
         }
 
@@ -166,19 +191,8 @@ namespace ADAnalyzer.Assessment
 
         private static byte[] MakeClaim(CheckpointDirectory directory, CheckpointReceipt admission, byte[] intent)
         {
-            using (var stream = new MemoryStream())
-            {
-                using (var writer = new BinaryWriter(stream, Bytes, true))
-                {
-                    writer.Write("ADAnalyzer.ActiveScan.v1");
-                    writer.Write(directory.OwnerSid);
-                    writer.Write(directory.StoreId);
-                    writer.Write(admission.RequestId.ToByteArray());
-                    writer.Write(admission.RunId.ToByteArray());
-                    writer.Write(intent);
-                }
-                return stream.ToArray();
-            }
+            return CheckpointActiveClaim.Encode(directory.OwnerSid, directory.StoreId,
+                admission.RequestId, admission.RunId, intent);
         }
 
         private static byte[] Fingerprint(CheckpointScanPlan plan)
@@ -196,6 +210,64 @@ namespace ADAnalyzer.Assessment
                 }
                 using (var hash = SHA256.Create())
                     return hash.ComputeHash(stream.GetBuffer(), 0, (int)stream.Length);
+            }
+        }
+    }
+
+    internal static class CheckpointActiveClaim
+    {
+        private const int GuidSize = 16;
+        private const int IntentSize = 32;
+        private const int TailSize = GuidSize * 2 + IntentSize;
+        private static readonly Encoding Bytes = new UTF8Encoding(false, true);
+
+        internal static byte[] Encode(string ownerSid, string storeId, Guid requestId, Guid runId, byte[] intent)
+        {
+            using (var stream = new MemoryStream())
+            {
+                using (var writer = new BinaryWriter(stream, Bytes, true))
+                {
+                    writer.Write("ADAnalyzer.ActiveScan.v1");
+                    writer.Write(ownerSid);
+                    writer.Write(storeId);
+                    writer.Write(requestId.ToByteArray());
+                    writer.Write(runId.ToByteArray());
+                    writer.Write(intent);
+                }
+                return stream.ToArray();
+            }
+        }
+
+        internal static bool TryDecode(byte[] payload, string ownerSid, string storeId,
+            out Guid requestId, out Guid runId, out byte[] intent)
+        {
+            requestId = Guid.Empty;
+            runId = Guid.Empty;
+            intent = null;
+            if (payload == null || payload.Length <= TailSize || payload.Length > 1024)
+                return false;
+
+            using (var stream = new MemoryStream(payload, payload.Length - TailSize, TailSize, false))
+            using (var reader = new BinaryReader(stream, Bytes))
+            {
+                var request = new Guid(reader.ReadBytes(GuidSize));
+                var run = new Guid(reader.ReadBytes(GuidSize));
+                if (request == Guid.Empty || run == Guid.Empty)
+                    return false;
+                var fingerprint = reader.ReadBytes(IntentSize);
+                // The canonical write format also binds the trusted SID and store, without using any caller path.
+                byte[] expected = Encode(ownerSid, storeId, request, run, fingerprint);
+                bool matches = StructuralComparisons.StructuralEqualityComparer.Equals(expected, payload);
+                Array.Clear(expected, 0, expected.Length);
+                if (!matches)
+                {
+                    Array.Clear(fingerprint, 0, fingerprint.Length);
+                    return false;
+                }
+                requestId = request;
+                runId = run;
+                intent = fingerprint;
+                return true;
             }
         }
     }

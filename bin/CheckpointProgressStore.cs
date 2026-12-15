@@ -53,11 +53,19 @@ namespace ADAnalyzer.Assessment
 
         internal CheckpointProgressRecord ReadLatest()
         {
+            return ReadLatest(null);
+        }
+
+        private CheckpointProgressRecord ReadLatest(byte[][] fingerprints)
+        {
             var latest = new CheckpointProgressRecord(runId);
             bool missing = false;
             for (int revision = 1; revision <= 5; revision++)
             {
-                byte[] clear = CheckpointStore.ReadProtected(directory, Name(revision), MaximumPayload);
+                byte[] fingerprint = null;
+                byte[] clear = fingerprints == null
+                    ? CheckpointStore.ReadProtected(directory, Name(revision), MaximumPayload)
+                    : CheckpointStore.ReadRetentionRecord(directory, Name(revision), MaximumPayload, out fingerprint);
                 if (clear == null)
                 {
                     missing = true;
@@ -70,6 +78,8 @@ namespace ADAnalyzer.Assessment
                     var next = Decode(clear, revision);
                     if (!next.Follows(latest))
                         throw new InvalidDataException("Checkpoint history contains inconsistent progress.");
+                    if (fingerprints != null)
+                        fingerprints[revision] = fingerprint;
                     latest = next;
                 }
                 finally
@@ -78,6 +88,27 @@ namespace ADAnalyzer.Assessment
                 }
             }
             return latest;
+        }
+
+        internal CheckpointRetentionTicket ConfirmRetention(CheckpointReceipt admission, byte[] intent,
+            CheckpointProgressRecord finished)
+        {
+            var fingerprints = new byte[6][];
+            var selected = CheckpointStore.ReadRetentionAdmission(directory,
+                CheckpointRetentionTicket.JournalName(requestId, 0), requestId, intent, out fingerprints[0]);
+            if (selected == null || selected.RunId != admission.RunId || selected.CreatedAt != admission.CreatedAt)
+                throw new InvalidDataException("The checkpoint admission no longer matches the settled journal.");
+
+            var confirmed = ReadLatest(fingerprints);
+            if (!confirmed.Matches(finished) || confirmed.Revision != 5 || !confirmed.FinishedAt.HasValue ||
+                confirmed.FinishedAt.Value < admission.CreatedAt)
+                throw new InvalidDataException("The checkpoint does not have an authenticated terminal finish.");
+            foreach (var receipt in confirmed.Completed)
+            {
+                if (receipt.ObservedAt.HasValue && confirmed.FinishedAt.Value < receipt.ObservedAt.Value)
+                    throw new InvalidDataException("The checkpoint finish precedes its settled observation.");
+            }
+            return new CheckpointRetentionTicket(requestId, runId, confirmed.FinishedAt.Value, fingerprints);
         }
 
         internal CheckpointProgressRecord Commit(CheckpointProgressRecord expected, CheckpointProgressRecord next)
@@ -168,8 +199,7 @@ namespace ADAnalyzer.Assessment
 
         private string Name(int revision)
         {
-            return requestId.ToString("N") + "." +
-                revision.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".progress";
+            return CheckpointRetentionTicket.JournalName(requestId, revision);
         }
     }
 }

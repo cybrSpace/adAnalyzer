@@ -74,7 +74,7 @@ namespace ADAnalyzer.Assessment
             Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
         {
             operation.RequireActive();
-            session = CheckpointSession.Open(plan, requestId, profile, resume);
+            session = CheckpointSession.Open(plan, requestId, profile, resume, () => operation.CancellationRequested);
             PublishProgress();
             int index = session.Progress.NextSubject;
             plan.RequireCurrentApproval(index, DateTimeOffset.UtcNow);

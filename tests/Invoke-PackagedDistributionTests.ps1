@@ -408,6 +408,9 @@ try {
                         'PASS packaged checkpoint original caller left completed work unacknowledged'
                         'PASS packaged checkpoint independently read unacknowledged work and resumed'
                         'PASS packaged checkpoint first publication failure preserved unresolved evidence'
+                        'PASS packaged checkpoint authenticated retirement resumed in a new process'
+                        'PASS packaged checkpoint retention cursor resumed after interrupted replacement'
+                        'PASS packaged checkpoint retention bounded wraparound and unsafe clock refusal'
                     )
                     'PackagedScanWorkerFixture.ps1' = @(
                         'PASS packaged worker bounded admission and detached intent'

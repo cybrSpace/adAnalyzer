@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$PackageRoot,
     [Parameter(Mandatory)][string]$FixtureRoot,
     [ValidateSet('Parent', 'Normal', 'Committed', 'InspectCommitted', 'Restarted', 'Unacknowledged',
-        'ResumeUnacknowledged', 'PreCommitFailure', 'InFlight', 'InspectHeld', 'InspectAbandoned')]
+        'ResumeUnacknowledged', 'PreCommitFailure', 'InFlight', 'InspectHeld', 'InspectAbandoned', 'RetirementRestarted')]
     [string]$Role = 'Parent',
     [guid]$RequestId
 )
@@ -41,6 +41,13 @@ $abandonedMarker = 'PASS packaged checkpoint unresolved provider attempt retaine
 $unacknowledgedMarker = 'PASS packaged checkpoint original caller left completed work unacknowledged'
 $resumeUnacknowledgedMarker = 'PASS packaged checkpoint independently read unacknowledged work and resumed'
 $preCommitMarker = 'PASS packaged checkpoint first publication failure preserved unresolved evidence'
+$retirementMarker = 'PASS packaged checkpoint authenticated retirement resumed in a new process'
+$retirementCursorMarker = 'PASS packaged checkpoint retention cursor resumed after interrupted replacement'
+$retirementBoundMarker = 'PASS packaged checkpoint retention bounded wraparound and unsafe clock refusal'
+$retirementStarted = Join-Path $FixtureRoot 'retirement.cutoff'
+$retirementCursorWitness = Join-Path $FixtureRoot 'retirement.cursor.witness'
+$retirementSentinel = Join-Path $privateRoot 'fixture-only.unmanaged'
+
 
 function Assert-ResumeFixture([bool]$Condition, [string]$Message) {
     if (-not $Condition) {
@@ -251,6 +258,90 @@ $firstTrace = $identityTrace + '|lookup:user|call:first|returned:first'
 $secondTrace = $identityTrace + '|lookup:user|call:second|returned:second'
 $heldTrace = $identityTrace + '|lookup:user|call:first'
 
+function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [switch]$Cancelled) {
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $static = [Reflection.BindingFlags]'NonPublic,Static'
+    $directory = $Store.GetType().GetMethod('Open', $instance).Invoke($Store.PSObject.BaseObject, $null)
+    try {
+        $lease = $directory.GetType().GetMethod('TryAcquireScanLease', $instance).Invoke(
+            $directory.PSObject.BaseObject, [object[]]@($false)
+        )
+        Assert-ResumeFixture ($null -ne $lease) 'The native retention probe could not acquire the protected scan lease.'
+        try {
+            $state = @{
+                First = $true
+                Start = $ObservedUtc
+                Elapsed = [Diagnostics.Stopwatch]::new()
+                Cancel = $Cancelled.IsPresent
+            }
+            $time = [Func[DateTimeOffset]]({
+                if ($state.First) {
+                    $state.First = $false
+                    $state.Elapsed.Start()
+                    return $state.Start
+                }
+                $state.Start + $state.Elapsed.Elapsed
+            }.GetNewClosure())
+            $cancel = [Func[bool]]({ $state.Cancel }.GetNewClosure())
+            $assembly = $Store.GetType().Assembly
+            $retention = $assembly.GetType('ADAnalyzer.Assessment.CheckpointRetention', $true)
+            $null = $retention.GetMethod('Sweep', $static).Invoke(
+                $null, [object[]]@($directory.PSObject.BaseObject, [guid]::Empty, $time, $cancel)
+            )
+        }
+        finally {
+            $lease.Dispose()
+        }
+    }
+    finally {
+        ([IDisposable]$directory).Dispose()
+    }
+}
+
+function Invoke-FixtureRetentionCursor($Store, [guid]$Anchor, [switch]$InterruptAfterOlderSlot) {
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $static = [Reflection.BindingFlags]'NonPublic,Static'
+    $directory = $Store.GetType().GetMethod('Open', $instance).Invoke($Store.PSObject.BaseObject, $null)
+    try {
+        $lease = $directory.GetType().GetMethod('TryAcquireScanLease', $instance).Invoke(
+            $directory.PSObject.BaseObject, [object[]]@($false)
+        )
+        Assert-ResumeFixture ($null -ne $lease) 'The cursor fixture could not acquire the store lease.'
+        try {
+            $assembly = $Store.GetType().Assembly
+            $storageType = $assembly.GetType('ADAnalyzer.Assessment.CheckpointRetentionCursorStore', $true)
+            $load = $storageType.GetMethod('TryRead', $static)
+            $readArguments = [object[]]@($directory.PSObject.BaseObject)
+            $storage = $load.Invoke($null, $readArguments)
+            Assert-ResumeFixture ($null -ne $storage) 'The protected cursor metadata did not authenticate.'
+            if ($Anchor -ne [guid]::Empty) {
+                $state = @{ Checks = 0; Interrupt = $InterruptAfterOlderSlot.IsPresent }
+                $canWrite = [Func[bool]]({
+                    $state.Checks++
+                    -not $state.Interrupt -or $state.Checks -le 2
+                }.GetNewClosure())
+                $advance = $storageType.GetMethod('TryAdvance', $instance)
+                $null = $advance.Invoke($storage.PSObject.BaseObject, [object[]]@($Anchor, $canWrite))
+                $storage = $load.Invoke($null, $readArguments)
+                Assert-ResumeFixture ($null -ne $storage) 'A cursor transition left no qualified generation.'
+            }
+            $cursor = $storageType.GetProperty('Cursor', $instance).GetValue($storage.PSObject.BaseObject)
+            $cursorType = $cursor.GetType()
+            [pscustomobject]@{
+                Version = $cursorType.GetProperty('Version', $instance).GetValue($cursor.PSObject.BaseObject)
+                Anchor = $cursorType.GetProperty('Anchor', $instance).GetValue($cursor.PSObject.BaseObject)
+                Slot = $cursorType.GetProperty('Slot', $instance).GetValue($cursor.PSObject.BaseObject)
+            }
+        }
+        finally {
+            $lease.Dispose()
+        }
+    }
+    finally {
+        ([IDisposable]$directory).Dispose()
+    }
+}
+
 if ($Role -ne 'Parent') {
     Assert-ResumeFixture ($RequestId -ne [guid]::Empty -and
         [IO.Directory]::Exists($privateRoot) -and [IO.File]::Exists($modulePath)) (
@@ -307,6 +398,11 @@ if ($Role -ne 'Parent') {
                 throw 'The parent did not stop its committed worker process.'
             }
 
+            $beforeMaintenance = @(Get-ResumeStoreWitness)
+            Invoke-FixtureCheckpointSweep $store ([DateTimeOffset]::UtcNow.AddDays(60))
+            Assert-ResumeFixture ((@(Get-ResumeStoreWitness) -join '|') -ceq ($beforeMaintenance -join '|')) (
+                'Retention during the live claim changed unfinished app-managed records.'
+            )
             $readback = $operations.ReadCheckpoint($plan, $RequestId, $store)
             Assert-ResumeProgress $readback 1 $false
             Assert-ResumeFixture ((Get-ResumeReceiptWitness $readback) -ceq (Get-ResumeReceiptWitness $started)) (
@@ -321,8 +417,166 @@ if ($Role -ne 'Parent') {
                 $first.AttemptId -ne $second.AttemptId -and $finished.FinishedAt -ge $finished.Completed[1].ObservedAt) (
                 'Finishing the run changed a prior receipt or did not bind the new attempt and termination.'
             )
+            $name = $RequestId.ToString('N')
+            $ticket = Join-Path $privateRoot ($name + '.retention')
+            $admission = Join-Path $privateRoot ($name + '.scan')
+            $third = Join-Path $privateRoot ($name + '.3.progress')
+            $firstRecord = Join-Path $privateRoot ($name + '.1.progress')
+            Assert-ResumeFixture ([IO.File]::Exists($ticket) -and
+                -not [IO.File]::Exists((Join-Path $privateRoot 'active.scan'))) (
+                'A completed production scan released its claim without committing the retention ticket.'
+            )
+
+            [IO.File]::WriteAllText($retirementSentinel, 'Fixture sentinel outside the checkpoint journal.')
+            $due = ([DateTimeOffset]$finished.FinishedAt).AddDays(30)
+            $beforeMaintenance = @(Get-ResumeStoreWitness | Where-Object { $_ -cnotlike 'retention.cursor.*|*' })
+            Invoke-FixtureCheckpointSweep $store ($due.AddTicks(-1))
+            $afterYoung = @(Get-ResumeStoreWitness)
+            $unchangedJournal = @($afterYoung | Where-Object { $_ -cnotlike 'retention.cursor.*|*' })
+            Assert-ResumeFixture (($unchangedJournal -join '|') -ceq ($beforeMaintenance -join '|')) (
+                'An early maintenance pass changed the still-retained checkpoint journal.'
+            )
+            Invoke-FixtureCheckpointSweep $store $due -Cancelled
+            Assert-ResumeFixture ((@(Get-ResumeStoreWitness) -join '|') -ceq ($afterYoung -join '|')) (
+                'A cancelled maintenance pass changed owned files or cursor progress.'
+            )
+            $held = [IO.File]::Open($third, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try {
+                Invoke-FixtureCheckpointSweep $store $due
+                Assert-ResumeFixture (-not [IO.File]::Exists($firstRecord) -and [IO.File]::Exists($third) -and
+                    [IO.File]::Exists($ticket) -and [IO.File]::Exists($admission) -and
+                    [IO.File]::Exists($retirementSentinel)) (
+                    'Partial native retirement failed to preserve its ticket, held child, admission or unrelated file.'
+                )
+            }
+            finally {
+                $held.Dispose()
+            }
+            $held = [IO.File]::Open($admission, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try {
+                Invoke-FixtureCheckpointSweep $store $due
+                Assert-ResumeFixture ([IO.File]::Exists($ticket) -and [IO.File]::Exists($admission) -and
+                    @([IO.Directory]::EnumerateFiles($privateRoot, ($name + '.*.progress'))).Count -eq 0) (
+                    'The admission hold did not leave a partially retired request with no progress files.'
+                )
+            }
+            finally {
+                $held.Dispose()
+            }
+            $firstCursor = Invoke-FixtureRetentionCursor $store
+            $advanced = Invoke-FixtureRetentionCursor $store -Anchor ([guid]::NewGuid())
+            Assert-ResumeFixture ($advanced.Version -eq $firstCursor.Version + 1 -and $advanced.Slot -ne $firstCursor.Slot -and
+                [IO.File]::Exists((Join-Path $privateRoot ('retention.cursor.' + $firstCursor.Slot))) -and
+                [IO.File]::Exists((Join-Path $privateRoot ('retention.cursor.' + $advanced.Slot)))) (
+                'Two protected cursor generations did not alternate or retain their predecessor.'
+            )
+            $interrupted = Invoke-FixtureRetentionCursor $store -Anchor ([guid]::NewGuid()) -InterruptAfterOlderSlot
+            Assert-ResumeFixture ($interrupted.Version -eq $advanced.Version -and $interrupted.Anchor -eq $advanced.Anchor -and
+                [IO.File]::Exists((Join-Path $privateRoot ('retention.cursor.' + $advanced.Slot))) -and
+                -not [IO.File]::Exists((Join-Path $privateRoot ('retention.cursor.' + $firstCursor.Slot)))) (
+                'An interruption after removing the older cursor discarded the newest confirmed progress.'
+            )
+            Write-ResumeWitness $retirementCursorWitness ($advanced.Version.ToString([Globalization.CultureInfo]::InvariantCulture) +
+                '|' + $advanced.Anchor.ToString('D'))
+            Write-ResumeWitness $retirementStarted ($due.ToString('o', [Globalization.CultureInfo]::InvariantCulture))
             Assert-ResumeTrace $Role ($firstTrace + '|' + $secondTrace)
             Write-Output $normalMarker
+            break
+        }
+        'RetirementRestarted' {
+            & (Join-Path $PSScriptRoot 'CheckpointRetentionCursorFixture.ps1') -Assembly ($store.GetType().Assembly)
+            $retainedCursor = Invoke-FixtureRetentionCursor $store
+            $cursorWitness = $retainedCursor.Version.ToString([Globalization.CultureInfo]::InvariantCulture) +
+                '|' + $retainedCursor.Anchor.ToString('D')
+            Assert-ResumeFixture ($cursorWitness -ceq [IO.File]::ReadAllText($retirementCursorWitness)) (
+                'The new process did not recover the newest confirmed cursor generation after interruption.'
+            )
+            $nextAnchor = [guid]::NewGuid()
+            $advanced = Invoke-FixtureRetentionCursor $store -Anchor $nextAnchor
+            Assert-ResumeFixture ($advanced.Version -eq $retainedCursor.Version + 1 -and
+                $advanced.Anchor -eq $nextAnchor -and $advanced.Slot -ne $retainedCursor.Slot) (
+                'The new process could not continue the interrupted cursor update.'
+            )
+            $name = $RequestId.ToString('N')
+            $ticket = Join-Path $privateRoot ($name + '.retention')
+            Assert-ResumeFixture ([IO.File]::Exists($ticket) -and [IO.File]::Exists($retirementSentinel) -and
+                [IO.File]::Exists((Join-Path $privateRoot ($name + '.scan'))) -and
+                @([IO.Directory]::EnumerateFiles($privateRoot, ($name + '.*.progress'))).Count -eq 0) (
+                'The new process did not receive a partially retired protected journal.'
+            )
+            $work = $operations.StartCheckpoint($plan, $RequestId, $store, $credential)
+            try {
+                Assert-ResumeRefusal { $operations.GetCheckpointResult($work) } 'The checkpoint is already finished and has outstanding retirement cleanup.'
+            }
+            finally {
+                $work.Dispose()
+            }
+            Assert-ResumeRefusal { $operations.ReadCheckpoint($plan, $RequestId, $store) } (
+                'The checkpoint is already finished and has outstanding retirement cleanup.'
+            )
+            Assert-ResumeFixture ([IO.File]::Exists($ticket)) 'An attempted reuse dropped the retirement authority.'
+            $due = [DateTimeOffset]::ParseExact(
+                [IO.File]::ReadAllText($retirementStarted), 'o', [Globalization.CultureInfo]::InvariantCulture
+            )
+            Assert-ResumeTrace $Role ''
+            $activeRequest = [guid]::NewGuid()
+            $activeOperation = $operations.StartCheckpoint($plan, $activeRequest, $store, $credential)
+            $activeProgress = Get-SettledResumeStep $selection $activeOperation
+            Assert-ResumeFixture ($activeProgress.RequestId -eq $activeRequest -and $activeProgress.Completed.Count -eq 1) (
+                'The unrelated checkpoint did not leave a genuine active claim.'
+            )
+
+            $activeName = $activeRequest.ToString('N')
+            $activeAdmission = Join-Path $privateRoot ($activeName + '.scan')
+            $heldAdmission = Join-Path $FixtureRoot 'fixture-only.active-admission.held'
+            # Temporarily remove only the fixture-owned admission to exercise a protected but unbound active claim.
+            [IO.File]::Move($activeAdmission, $heldAdmission)
+            try {
+                Invoke-FixtureCheckpointSweep $store $due
+                Assert-ResumeFixture ([IO.File]::Exists($ticket)) (
+                    'An active claim without its exact admission allowed retirement.'
+                )
+            }
+            finally {
+                [IO.File]::Move($heldAdmission, $activeAdmission)
+            }
+            Assert-ResumeTrace $Role $firstTrace
+            $beforeRetirement = @(Get-ResumeStoreWitness | Where-Object {
+                $_.StartsWith($activeName + '.', [StringComparison]::Ordinal) -or $_.StartsWith('active.scan|')
+            })
+            Assert-ResumeFixture ($beforeRetirement.Count -eq 4) 'The protected active run did not have its expected journal and claim.'
+
+            $contender = $operations.StartCheckpoint($plan, [guid]::NewGuid(), $store, $credential)
+            try {
+                Assert-ResumeRefusal { $operations.GetCheckpointResult($contender) } (
+                    'The approved store owns another unfinished scan.'
+                )
+            }
+            finally {
+                $contender.Dispose()
+            }
+            Assert-ResumeTrace $Role $firstTrace
+            Assert-ResumeFixture ([IO.File]::Exists($ticket)) 'The current UTC clock prematurely retired the fixture ticket.'
+
+            Invoke-FixtureCheckpointSweep $store $due
+            $afterRetirement = @(Get-ResumeStoreWitness | Where-Object {
+                $_.StartsWith($activeName + '.', [StringComparison]::Ordinal) -or $_.StartsWith('active.scan|')
+            })
+            Assert-ResumeFixture (-not [IO.File]::Exists($ticket) -and [IO.File]::Exists($retirementSentinel) -and
+                @([IO.Directory]::EnumerateFiles($privateRoot, ($name + '.*'))).Count -eq 0 -and
+                ($beforeRetirement -join '|') -ceq ($afterRetirement -join '|')) (
+                'The fresh native process did not retire only the unrelated terminal journal.'
+            )
+            Assert-ResumeRefusal { $operations.ReadCheckpoint($plan, $RequestId, $store) } 'The checkpoint run was not found.'
+            Assert-ResumeTrace $Role $firstTrace
+            $activeResume = $operations.Resume($plan, $activeRequest, $store, $credential)
+            $activeFinished = Get-SettledResumeStep $selection $activeResume
+            Assert-ResumeFixture ($activeFinished.RunId -eq $activeProgress.RunId -and $activeFinished.Completed.Count -eq 2) (
+                'The originally protected run could not resume after unrelated retirement.'
+            )
+            Assert-ResumeTrace $Role ($firstTrace + '|' + $secondTrace)
+            Write-Output $retirementMarker
+            Write-Output $retirementCursorMarker
             break
         }
         'Unacknowledged' {
@@ -709,8 +963,13 @@ function Invoke-ResumeFixtureUser {
     $overlay = $overlay.Replace('__FIRST_FILTER__', $firstFilter).Replace('__SECOND_FILTER__', $secondFilter)
     [IO.File]::AppendAllText((Join-Path $copiedPackage 'bin/AssessmentHost.ps1'), $overlay, [Text.UTF8Encoding]::new($false))
 
-    $normal = Start-ResumeFixtureChild Normal ([guid]::NewGuid())
+    $normalRequest = [guid]::NewGuid()
+    $normal = Start-ResumeFixtureChild Normal $normalRequest
     Assert-ResumeFixtureChild $normal Normal $normalMarker
+    $retirement = Start-ResumeFixtureChild RetirementRestarted $normalRequest
+    Assert-ResumeFixtureChild $retirement RetirementRestarted $retirementMarker
+    Assert-ResumeFixtureChild $retirement RetirementRestarted $retirementCursorMarker
+    Assert-ResumeFixtureChild $retirement RetirementRestarted $retirementBoundMarker
 
     $request = [guid]::NewGuid()
     $interrupted = Start-ResumeFixtureChild Committed $request
@@ -751,6 +1010,9 @@ function Invoke-ResumeFixtureUser {
     Write-Output $unacknowledgedMarker
     Write-Output $resumeUnacknowledgedMarker
     Write-Output $preCommitMarker
+    Write-Output $retirementMarker
+    Write-Output $retirementCursorMarker
+    Write-Output $retirementBoundMarker
 }
 finally {
     foreach ($child in $children) {
