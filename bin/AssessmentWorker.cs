@@ -430,17 +430,15 @@ namespace ADAnalyzer.Assessment
             finally
             {
                 operation.BeginCleanup();
-                bool clean = TryDispose(ref shell);
-                clean = TryDispose(ref runspace) && clean && !work.ModuleCleanupPending;
-                if (clean)
+                bool shellDisposed = TryDispose(ref shell);
+                bool runspaceDisposed = TryDispose(ref runspace);
+                var password = credential.Password;
+                // Retire the credential once the engine is closed, even if module removal was not acknowledged.
+                bool resourcesDisposed = shellDisposed && runspaceDisposed && TryDispose(ref password);
+                if (!resourcesDisposed || work.ModuleCleanupPending)
                 {
-                    var password = credential.Password;
-                    clean = TryDispose(ref password);
-                }
-                if (!clean)
-                {
-                    // A failed cleanup retains the charge and resources.
-                    Volatile.Write(ref retainedCleanup, new object[] { shell, runspace, credential });
+                    // Keep the charge and only the resources whose disposal is still uncertain.
+                    Volatile.Write(ref retainedCleanup, new object[] { shell, runspace, password });
                     outcome.CleanupPending = true;
                     if (outcome.Error == null)
                         outcome.Error = new InvalidOperationException("Packaged scan worker cleanup remains pending.");

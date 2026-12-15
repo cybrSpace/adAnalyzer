@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$PackageRoot,
     [Parameter(Mandatory)][string]$FixtureRoot,
-    [switch]$Measure
+    [switch]$Measure,
+    [switch]$CleanupFailure
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +39,7 @@ public static class PackagedScanFixture
     public static Type ProviderResultType { get; set; }
     public static bool Named { get; set; }
     public static bool Warn { get; set; }
+    public static bool FailCleanup { get; set; }
     public static bool AllowForeground { get; set; }
     public static object CallerCredential { get; set; }
     public static object WorkerCredential { get; set; }
@@ -229,7 +231,7 @@ function Assert-WorkerCredentialReleased([pscredential]$Caller) {
     }
     Assert-WorkerFixture ($failure -is [ObjectDisposedException] -and
         $Caller.Password.Length -eq 0 -and -not $Caller.Password.IsReadOnly()) (
-        'Settlement did not release the owned credential while preserving the caller credential.'
+        'Cleanup did not release the owned credential while preserving the caller credential.'
     )
 }
 
@@ -255,6 +257,10 @@ $script:FixtureIsWorker = [Management.Automation.Runspaces.Runspace]::DefaultRun
 if ($script:FixtureIsWorker) {
     $ExecutionContext.SessionState.Module.OnRemove = {
         [PackagedScanFixture]::Pause('Cleanup', [PackagedScanFixture]::Cleanup, [PackagedScanFixture]::ReleaseCleanup)
+        if ([PackagedScanFixture]::FailCleanup) {
+            [PackagedScanFixture]::Trace.Enqueue('CleanupFailure')
+            throw [InvalidOperationException]::new('Synthetic owned module cleanup did not complete.')
+        }
     }
     [PackagedScanFixture]::Pause('Preparation', [PackagedScanFixture]::Preparation, [PackagedScanFixture]::ReleasePreparation)
 }
@@ -392,6 +398,51 @@ function Invoke-FixtureWorkerUser {
     $credential = [pscredential]::new($profile.ReaderIdentity, [Security.SecureString]::new())
     [PackagedScanFixture]::CallerCredential = $credential
     [PackagedScanFixture]::Reset($false, $false)
+
+    if ($CleanupFailure) {
+        # This case holds the worker slot for the process lifetime, so run it in a separate child.
+        [PackagedScanFixture]::FailCleanup = $true
+        [PackagedScanFixture]::ReleaseCleanup.Reset()
+        $currentAssessment = (New-ADAnalyzer -WorkerProfile $profile -UseScanWorker).Assessment
+        $plan = $currentAssessment.Plan()
+        Assert-WorkerTrace ''
+
+        $currentOperation = $currentAssessment.Start($plan, $credential)
+        Wait-WorkerEvent ([PackagedScanFixture]::Cleanup) 'cleanup failure injection'
+        $observer = [PackagedScanFixture]::ObserveResult($currentAssessment, $currentOperation)
+        Wait-WorkerEvent ([PackagedScanFixture]::ObserverReady) 'cleanup failure result observation'
+        Assert-WorkerFixture (-not $observer.IsCompleted -and [PackagedScanFixture]::WorkerCredential.Password.IsReadOnly()) (
+            'The worker resolved its waiter or retired the credential before cleanup was released.'
+        )
+        $available = $currentAssessment.GetAvailableResult($currentOperation)
+        Assert-WorkerScan $available $plan $true
+        Assert-WorkerTrace 'Preparation|Identity|User|Cleanup'
+
+        [PackagedScanFixture]::ReleaseCleanup.Set()
+        $failure = Wait-WorkerResult $observer
+        Assert-WorkerFixture ($failure -is [InvalidOperationException] -and
+            $failure.Message -ceq 'The packaged scan worker failed.') 'The result waiter did not report the injected cleanup fault.'
+        Assert-WorkerCredentialReleased $credential
+
+        Assert-WorkerRefusal { $currentOperation.Dispose() } ([InvalidOperationException]) 'unsettled work'
+        Assert-WorkerRefusal { $currentAssessment.Start($plan, $credential) } ([InvalidOperationException]) 'capacity for pending cleanup'
+        Assert-WorkerFixture (-not $currentAssessment.Cancel($currentOperation)) 'Cancellation displaced the available result.'
+        $shutdown = $currentAssessment.Shutdown($currentOperation, [timespan]::Zero)
+        $pending = $currentAssessment.Status($currentOperation)
+        foreach ($status in $shutdown, $pending) {
+            Assert-WorkerFixture ($status -is [ADAnalyzer.Assessment.ScanProgress] -and
+                $status.Phase -ceq 'CleanupPending' -and $status.CleanupState -ceq 'Pending' -and
+                -not $status.Settled -and $status.ResultAvailable -and -not $status.CancellationRequested -and
+                $status.DirectoryReadAttempts -eq 2 -and $status.Admissions -eq 1) 'Cleanup failure lost ownership or changed scan progress.'
+        }
+        Assert-WorkerFixture ([object]::ReferenceEquals($available, $currentAssessment.GetAvailableResult($currentOperation))) (
+            'The result changed after the failed cleanup and subsequent operation calls.'
+        )
+        Assert-WorkerTrace 'Preparation|Identity|User|Cleanup|CleanupFailure'
+        $currentOperation = $null
+        'PASS packaged worker cleanup fault retires the credential and retains capacity'
+        return
+    }
 
     $cycle = @{}
     $cycle.Self = $cycle

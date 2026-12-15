@@ -433,6 +433,26 @@ try {
                         }
                     }
                 }
+
+                $cleanupArguments = @(
+                    '-NoLogo'
+                    '-NoProfile'
+                    '-NonInteractive'
+                    '-File'
+                    (Join-Path $PSScriptRoot 'PackagedScanWorkerFixture.ps1')
+                    '-PackageRoot'
+                    $package
+                    '-FixtureRoot'
+                    (Join-Path $temporaryRoot 'PackagedScanWorkerCleanupFailure')
+                    '-CleanupFailure'
+                )
+                $cleanupOutput = @(& $engine @cleanupArguments)
+                $cleanupExit = $LASTEXITCODE
+                $cleanupOutput | Write-Host
+                $marker = 'PASS packaged worker cleanup fault retires the credential and retains capacity'
+                if ($cleanupExit -ne 0 -or @($cleanupOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw 'The unpacked scan worker cleanup fault fixture did not execute successfully.'
+                }
             }
 
             if ($case -ceq 'Class') {
