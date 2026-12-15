@@ -15,6 +15,16 @@ namespace ADAnalyzer.Assessment
     {
         private const int MaximumBytes = 64 * 1024;
 
+        public static ArtifactSaveReceipt Save(PreparedAccountEvidence artifact, ArtifactSaveApproval approval)
+        {
+            return ArtifactSave.Execute(artifact, approval);
+        }
+
+        public static ArtifactSaveReceipt InspectSave(ArtifactSaveApproval approval)
+        {
+            return ArtifactSave.Inspect(approval);
+        }
+
         public static PreparedAccountEvidence Prepare(ScanResult scan, Guid subject,
             string artifactId, string artifactVersion)
         {

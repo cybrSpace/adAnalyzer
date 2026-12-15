@@ -284,6 +284,21 @@ Here `$reference` and `$candidate` are the two admitted evidence records, and `$
 
 The older `Compare-ADAnalyzerAssessment` workflow compares general assessment snapshots by their recorded identities and scope. A missing row does not establish remediation. `Complete` describes assessment completion, while individual findings describe observed compliance.
 
+### Save an approved local artifact
+
+On Windows, use a dedicated, already provisioned owner-only NTFS directory. Independently approve a new destination, the exact artifact ID, version and digest returned by `Prepare`, a stable request ID, the originating Windows SID and an approval deadline. Save creates one new file and refuses replacement.
+
+```powershell
+$saveApproval = [ADAnalyzer.Assessment.ArtifactSaveApproval]::new(
+    $approvedRequestId, $approvedArtifactId, $approvedArtifactVersion, $approvedArtifactSha256,
+    $approvedOutputPath, $approvedWindowsSid, $saveApprovalDeadline
+)
+$receipt = [ADAnalyzer.Assessment.Documents]::Save($preparedEvidence, $saveApproval)
+$receipt
+```
+
+After an interruption, use `[ADAnalyzer.Assessment.Documents]::InspectSave($saveApproval)` with the same independent selection and originating identity. Only an attributable `Published` receipt establishes confirmed publication. With current approval, resubmitting the exact settled Save can release its retained claim without rewriting the artifact. If the prior approval expired, obtain a fresh deadline for the same request and artifact selection. Preserve unresolved records for recovery. Matching bytes at the destination can also come from another writer. Save does not publish the separate origin proof.
+
 ## Controlled original-to-recheck workflow
 
 For Password never expires, `Assessment.PlanForOriginal(subjectGuid)` selects whose original can be issued from the existing bounded population. The later recheck targets the exact selected GUID. The production collector accepts origin evidence only when the selected finding is backed by a qualified receipt from the same dispatch. A selected finding can qualify when an unrelated row keeps the overall assessment Limited.

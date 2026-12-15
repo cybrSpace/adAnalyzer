@@ -395,6 +395,14 @@ try {
 
             if ($case -ceq 'Command' -and $windows) {
                 $workerWitnesses = [ordered]@{
+                    'PackagedArtifactSaveRecoveryFixture.ps1' = @(
+                        'PASS protected Save acknowledged and freshly recovered exact publication'
+                        'PASS protected Save freshly recovered publication after caller ignored result'
+                        'PASS protected Save process loss preserved ambiguous publication without retry'
+                        'PASS protected Save preserved identical bytes from a distinct competing actor'
+                        'PASS protected Save recovered terminal ownership without rewriting the artifact'
+                        'PASS protected Save held its selected directory through atomic publication'
+                    )
                     'PackagedCheckpointFixture.ps1' = @(
                         'PASS packaged checkpoint protected profile and idempotent admission'
                         'PASS packaged checkpoint same-host admission readback after process loss'

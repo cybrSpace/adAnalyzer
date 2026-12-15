@@ -323,6 +323,21 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        internal string GetProtectedChildIdentity(FileStream input, string name)
+        {
+            ValidateComponent(name, "name");
+            lock (gate)
+            {
+                RequireOwnerLocked();
+                var handle = input.SafeFileHandle;
+                var identity = VerifyObject(handle, Path.Combine(Root, name), false);
+                VerifyPrivateAcl(handle, owner);
+                return string.Format(CultureInfo.InvariantCulture, "{0:X8}/{1:X8}{2:X8}/{3:X8}{4:X8}",
+                    identity.VolumeSerial, identity.FileIndexHigh, identity.FileIndexLow,
+                    identity.CreationTime.dwHighDateTime, identity.CreationTime.dwLowDateTime);
+            }
+        }
+
         private void RequireStage(FileStream staged)
         {
             RequireOwnerLocked();
