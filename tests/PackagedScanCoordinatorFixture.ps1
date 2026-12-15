@@ -188,7 +188,9 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
     $startup.UserName = $Account.Name
     $startup.Domain = [Environment]::MachineName
     $startup.Password = $Account.Password
-    $startup.LoadUserProfile = $false
+    # Windows must resolve Documents for the disposable fixture user before PowerShell runs.
+    # -NoProfile skips PowerShell profile scripts and the hosted VM owns Windows profile teardown.
+    $startup.LoadUserProfile = $true
     $startup.UseShellExecute = $false
     $startup.CreateNoWindow = $true
     $startup.WorkingDirectory = $assets
@@ -208,6 +210,7 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
         Process = $process
         Role = $ClientRole
         Sid = $Account.Sid.Value
+        PhaseFile = Join-Path $Root ('phase-' + $ClientRole + '-' + $Request.ToString('N'))
         Out = $process.StandardOutput.ReadToEndAsync()
         Error = $process.StandardError.ReadToEndAsync()
     }
@@ -217,14 +220,21 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
 
 function Assert-CoordinatorClientExit($Entry) {
     $process = $Entry.Process
-    Assert-CoordinatorFixture ($process.WaitForExit(18000) -and $Entry.Out.Wait(2000) -and $Entry.Error.Wait(2000)) (
-        'A fixture-owned coordinator client did not exit within its watchdog.'
+    if (-not $process.WaitForExit(18000)) {
+        $phase = 'starting the shell or verifying native identity'
+        if ([IO.File]::Exists($Entry.PhaseFile)) {
+            $phase = [IO.File]::ReadAllText($Entry.PhaseFile)
+        }
+        throw ('The fixture-owned client did not exit within its watchdog for {0} while {1}.' -f $Entry.Role, $phase)
+    }
+    Assert-CoordinatorFixture ($Entry.Out.Wait(2000) -and $Entry.Error.Wait(2000)) (
+        'The exited fixture-owned client streams did not close for ' + $Entry.Role + '.'
     )
     $expected = '{0}|{1}|{2}|{3}|{4}' -f $Entry.Role, $Entry.Sid, $process.Id,
         $PSVersionTable.PSVersion, $PSVersionTable.PSEdition
     $diagnostic = $Entry.Error.Result.Trim()
-    if ($diagnostic.Length -gt 800) {
-        $diagnostic = $diagnostic.Substring(0, 800)
+    if ($diagnostic.Length -gt 2048) {
+        $diagnostic = $diagnostic.Substring(0, 2048)
     }
     Assert-CoordinatorFixture ($process.ExitCode -eq 0 -and $Entry.Out.Result.Trim() -ceq $expected -and
         $diagnostic.Length -eq 0) ('The exact coordinator client did not prove ' + $Entry.Role + '. ' + $diagnostic)

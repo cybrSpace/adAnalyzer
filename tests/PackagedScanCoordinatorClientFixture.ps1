@@ -47,9 +47,12 @@ catch {
 }
 Assert-ClientFixture $peerDenied 'The peer marker did not refuse this distinct Windows principal.'
 
+$phaseFile = Join-Path $PrivateRoot ('phase-' + $Role + '-' + $Request.ToString('N'))
+[IO.File]::WriteAllText($phaseFile, 'loading packaged types')
 . (Join-Path $PSScriptRoot 'bin/ADAnalyzer.ps1')
 Initialize-ADAnalyzerAssessmentTypes
 $client = [ADAnalyzer.Assessment.ScanCoordinatorClient]::new($CoordinatorSid)
+[IO.File]::WriteAllText($phaseFile, 'running coordinator requests')
 
 function Wait-ClientSettlement {
     $watch = [Diagnostics.Stopwatch]::StartNew()
