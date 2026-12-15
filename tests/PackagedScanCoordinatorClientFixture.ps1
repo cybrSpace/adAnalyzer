@@ -3,7 +3,6 @@ param(
     [Parameter(Mandatory)][ValidateSet('Hold', 'Blocked', 'CancelOwner', 'BlockedAfterCancel', 'SettledOwner', 'Complete',
         'OrphanedOwner', 'Expired')]
     [string]$Role,
-    [Parameter(Mandatory)][string]$AssetRoot,
     [Parameter(Mandatory)][string]$PrivateRoot,
     [Parameter(Mandatory)][string]$OtherRoot,
     [Parameter(Mandatory)][string]$ExpectedSid,
@@ -48,7 +47,7 @@ catch {
 }
 Assert-ClientFixture $peerDenied 'The peer marker did not refuse this distinct Windows principal.'
 
-. (Join-Path $AssetRoot 'bin/ADAnalyzer.ps1')
+. (Join-Path $PSScriptRoot 'bin/ADAnalyzer.ps1')
 Initialize-ADAnalyzerAssessmentTypes
 $client = [ADAnalyzer.Assessment.ScanCoordinatorClient]::new($CoordinatorSid)
 

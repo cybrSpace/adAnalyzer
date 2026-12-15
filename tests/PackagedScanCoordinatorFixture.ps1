@@ -81,8 +81,8 @@ finally {
 }
 
 $osModules = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/Modules'
-$accountManifest = Join-Path $osModules 'Microsoft.PowerShell.LocalAccounts/Microsoft.PowerShell.LocalAccounts.psd1'
-$null = Import-Module -Name $accountManifest -PassThru -ErrorAction Stop
+$accountModule = Join-Path $osModules 'Microsoft.PowerShell.LocalAccounts'
+$null = Import-Module -Name $accountModule -PassThru -ErrorAction Stop
 Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ScanCoordinatorFixtureState.cs') -ErrorAction Stop
 
 $accounts = [Collections.Generic.List[object]]::new()
@@ -179,10 +179,10 @@ function New-CoordinatorClientIdentity {
 function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [string]$PeerRoot,
     [guid]$Route, [guid]$Request, [guid]$ForeignRequest) {
     $entry = Join-Path $assets 'PackagedScanCoordinatorClientFixture.ps1'
-    $arguments = ('-NoLogo -NoProfile -NonInteractive -File "{0}" -Role "{1}" -AssetRoot "{2}" ' +
-        '-PrivateRoot "{3}" -OtherRoot "{4}" -ExpectedSid "{5}" -CoordinatorSid "{6}" ' +
-        '-Route "{7:D}" -Request "{8:D}" -ForeignRequest "{9:D}"') -f
-        $entry, $ClientRole, $assets, $Root, $PeerRoot, $Account.Sid.Value, $ownerSid.Value,
+    $arguments = ('-NoLogo -NoProfile -NonInteractive -File "{0}" -Role "{1}" ' +
+        '-PrivateRoot "{2}" -OtherRoot "{3}" -ExpectedSid "{4}" -CoordinatorSid "{5}" ' +
+        '-Route "{6:D}" -Request "{7:D}" -ForeignRequest "{8:D}"') -f
+        $entry, $ClientRole, $Root, $PeerRoot, $Account.Sid.Value, $ownerSid.Value,
         $Route, $Request, $ForeignRequest
     $startup = [Diagnostics.ProcessStartInfo]::new($engine, $arguments)
     $startup.UserName = $Account.Name
@@ -222,8 +222,12 @@ function Assert-CoordinatorClientExit($Entry) {
     )
     $expected = '{0}|{1}|{2}|{3}|{4}' -f $Entry.Role, $Entry.Sid, $process.Id,
         $PSVersionTable.PSVersion, $PSVersionTable.PSEdition
+    $diagnostic = $Entry.Error.Result.Trim()
+    if ($diagnostic.Length -gt 800) {
+        $diagnostic = $diagnostic.Substring(0, 800)
+    }
     Assert-CoordinatorFixture ($process.ExitCode -eq 0 -and $Entry.Out.Result.Trim() -ceq $expected -and
-        [string]::IsNullOrWhiteSpace($Entry.Error.Result)) ('The exact coordinator client did not prove ' + $Entry.Role + '.')
+        $diagnostic.Length -eq 0) ('The exact coordinator client did not prove ' + $Entry.Role + '. ' + $diagnostic)
 }
 
 function Assert-SyntheticTrace([string]$Trace) {
