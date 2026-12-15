@@ -326,19 +326,27 @@ namespace ADAnalyzer.Assessment
             Func<DirectoryRequest, object, UserPage> readUsers, string manifest,
             Action observeCaller, Action<string, string> emit)
         {
+            return CreatePackagedWorker(profile, readerIdentity, readIdentity, readUsers, manifest, observeCaller, emit, null);
+        }
+
+        public static Analyzer CreatePackagedWorker(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers, string manifest,
+            Action observeCaller, Action<string, string> emit, Action<InformationRecord> emitInformation)
+        {
             if (profile == null)
                 throw new ArgumentNullException("profile");
             profile.RequireWorkerProfile();
-            return new Analyzer(profile, readerIdentity, readIdentity, readUsers, manifest, observeCaller, emit);
+            return new Analyzer(profile, readerIdentity, readIdentity, readUsers, manifest, observeCaller, emit, emitInformation);
         }
 
         private Analyzer(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
             Func<DirectoryRequest, object, UserPage> readUsers, string manifest,
-            Action observeCaller, Action<string, string> emit)
+            Action observeCaller, Action<string, string> emit, Action<InformationRecord> emitInformation)
         {
             Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers, () => DateTimeOffset.UtcNow,
-                new ScanWorker(manifest, observeCaller, emit));
+                new ScanWorker(manifest, observeCaller, emit, emitInformation));
         }
     }
 

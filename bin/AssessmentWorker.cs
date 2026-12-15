@@ -36,7 +36,7 @@ namespace ADAnalyzer.Assessment
         private readonly object gate = new object();
         private readonly Plan callerPlan;
         private readonly TaskCompletionSource<WorkerCompletion> completion = new TaskCompletionSource<WorkerCompletion>();
-        private readonly List<KeyValuePair<string, string>> diagnostics = new List<KeyValuePair<string, string>>();
+        private readonly List<KeyValuePair<string, object>> diagnostics = new List<KeyValuePair<string, object>>();
         private string phase = "Preparing";
         private string cleanupState = "NotStarted";
         private Guid workerRunspace;
@@ -164,13 +164,41 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal void RecordDiagnostic(string stream, string message)
+        internal void RecordDiagnostic(string stream, object message)
         {
             lock (gate)
-                diagnostics.Add(new KeyValuePair<string, string>(stream, message));
+                diagnostics.Add(new KeyValuePair<string, object>(stream, message));
         }
 
-        private bool ReadDiagnostic(int position, out KeyValuePair<string, string> diagnostic)
+        internal void RecordInformation(InformationRecord information)
+        {
+            RecordDiagnostic("Information", CopyInformation(information));
+        }
+
+        private static InformationRecord CopyInformation(InformationRecord information)
+        {
+            // Keep the producer's message and tags without evaluating lazy host metadata.
+            object message = information.MessageData;
+            if (message != null && message.GetType() == typeof(HostInformationMessage))
+            {
+                var hostMessage = (HostInformationMessage)message;
+                message = new HostInformationMessage
+                {
+                    Message = hostMessage.Message,
+                    ForegroundColor = hostMessage.ForegroundColor,
+                    BackgroundColor = hostMessage.BackgroundColor,
+                    NoNewLine = hostMessage.NoNewLine
+                };
+            }
+            var detached = new InformationRecord(message, information.Source)
+            {
+                TimeGenerated = information.TimeGenerated
+            };
+            detached.Tags.AddRange(information.Tags);
+            return detached;
+        }
+
+        private bool ReadDiagnostic(int position, out KeyValuePair<string, object> diagnostic)
         {
             lock (gate)
             {
@@ -180,18 +208,26 @@ namespace ADAnalyzer.Assessment
                     return true;
                 }
             }
-            diagnostic = default(KeyValuePair<string, string>);
+            diagnostic = default(KeyValuePair<string, object>);
             return false;
         }
 
-        private void EmitDiagnostics(Action<string, string> emit, ref int position)
+        private void EmitDiagnostics(Action<string, string> emit,
+            Action<InformationRecord> emitInformation, ref int position)
         {
-            if (emit == null)
+            if (emit == null && emitInformation == null)
                 return;
-            KeyValuePair<string, string> diagnostic;
+            KeyValuePair<string, object> diagnostic;
             while (ReadDiagnostic(position, out diagnostic))
             {
-                emit(diagnostic.Key, diagnostic.Value);
+                var information = diagnostic.Value as InformationRecord;
+                if (information != null)
+                {
+                    if (emitInformation != null)
+                        emitInformation(CopyInformation(information));
+                }
+                else if (emit != null)
+                    emit(diagnostic.Key, (string)diagnostic.Value);
                 position++;
             }
         }
@@ -221,7 +257,8 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal ScanResult GetResult(Action observeCaller, Action<string, string> emit)
+        internal ScanResult GetResult(Action observeCaller, Action<string, string> emit,
+            Action<InformationRecord> emitInformation)
         {
             RequireIndependentCaller();
             WorkerCompletion outcome;
@@ -233,13 +270,13 @@ namespace ADAnalyzer.Assessment
                     do
                     {
                         observeCaller();
-                        EmitDiagnostics(emit, ref position);
+                        EmitDiagnostics(emit, emitInformation, ref position);
                     }
                     while (!completion.Task.Wait(50));
                     observeCaller();
                 }
                 outcome = completion.Task.GetAwaiter().GetResult();
-                EmitDiagnostics(emit, ref position);
+                EmitDiagnostics(emit, emitInformation, ref position);
             }
             catch
             {
@@ -299,18 +336,24 @@ namespace ADAnalyzer.Assessment
         internal ScanResult Result;
         internal Exception Error;
         internal bool CleanupPending;
-        internal void Capture(PSObject item, ScanOperation operation)
+        internal void Capture(PSObject item, ScanOperation operation, bool captureInformation)
         {
             var value = item.BaseObject;
             var verbose = value as VerboseRecord;
             var warning = value as WarningRecord;
             var debug = value as DebugRecord;
+            var information = value as InformationRecord;
             if (verbose != null)
                 operation.RecordDiagnostic("Verbose", verbose.Message);
             else if (warning != null)
                 operation.RecordDiagnostic("Warning", warning.Message);
             else if (debug != null)
                 operation.RecordDiagnostic("Debug", debug.Message);
+            else if (information != null)
+            {
+                if (captureInformation)
+                    operation.RecordInformation(information);
+            }
             else if (Result == null && value is ScanResult)
                 Result = (ScanResult)value;
             else
@@ -325,8 +368,10 @@ namespace ADAnalyzer.Assessment
         private readonly string manifest;
         private readonly Action observeCaller;
         private readonly Action<string, string> emit;
+        private readonly Action<InformationRecord> emitInformation;
 
-        internal ScanWorker(string manifest, Action observeCaller, Action<string, string> emit)
+        internal ScanWorker(string manifest, Action observeCaller, Action<string, string> emit,
+            Action<InformationRecord> emitInformation)
         {
             if (string.IsNullOrEmpty(manifest) || !Path.IsPathRooted(manifest) ||
                 Path.GetFileName(manifest) != "ADEnvironment.psd1")
@@ -335,6 +380,7 @@ namespace ADAnalyzer.Assessment
             this.manifest = manifest;
             this.observeCaller = observeCaller;
             this.emit = emit;
+            this.emitInformation = emitInformation;
         }
 
         private static void RequireStartupPolicy()
@@ -395,7 +441,8 @@ namespace ADAnalyzer.Assessment
         {
             // Observe foreground Stop while leaving the worker in charge of settlement.
             bool hasCaller = Runspace.DefaultRunspace != null;
-            return operation.GetResult(hasCaller ? observeCaller : null, hasCaller ? emit : null);
+            return operation.GetResult(hasCaller ? observeCaller : null, hasCaller ? emit : null,
+                hasCaller ? emitInformation : null);
         }
 
         private WorkerCompletion Execute(ScanWork work, PSCredential credential, ScanOperation operation)
@@ -414,10 +461,11 @@ namespace ADAnalyzer.Assessment
                 shell = PowerShell.Create();
                 shell.Runspace = runspace;
                 shell.AddScript(InvokeScan).AddArgument(manifest).AddArgument(work).AddArgument(credential);
+                bool captureInformation = emitInformation != null;
                 using (var output = new PSDataCollection<PSObject>())
                 {
                     // Capture diagnostics while the provider and cleanup still belong to this operation.
-                    output.DataAdded += (sender, added) => outcome.Capture(output[added.Index], operation);
+                    output.DataAdded += (sender, added) => outcome.Capture(output[added.Index], operation, captureInformation);
                     shell.Invoke<PSObject, PSObject>(null, output, null);
                 }
                 if (shell.HadErrors || outcome.Result == null)
@@ -483,7 +531,7 @@ $DebugPreference = 'Continue'
         Microsoft.PowerShell.Core\Remove-Module -ModuleInfo $module -ErrorAction Stop -Verbose:$false -Debug:$false
         $Work.CompleteModuleCleanup()
     }
-} 3>&1 4>&1 5>&1
+} 3>&1 4>&1 5>&1 6>&1
 ";
     }
 }

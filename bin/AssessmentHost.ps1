@@ -174,6 +174,13 @@ function New-ADAnalyzer {
     New-ADAnalyzerAssessmentInstance -Configuration $configuration
 }
 
+function Write-ADAnalyzerWorkerInformation {
+    [CmdletBinding()]
+    param([Management.Automation.InformationRecord]$Record)
+
+    $PSCmdlet.WriteInformation($Record)
+}
+
 function New-ADAnalyzerAssessmentInstance {
     [CmdletBinding(DefaultParameterSetName = 'Standard')]
     param(
@@ -219,8 +226,13 @@ function New-ADAnalyzerAssessmentInstance {
                 'Debug' { Write-Debug $Message }
             }
         }
+        $emitInformation = [Action[Management.Automation.InformationRecord]] {
+            param($Record)
+
+            Write-ADAnalyzerWorkerInformation $Record
+        }
         return [ADAnalyzer.Assessment.Analyzer]::CreatePackagedWorker(
-            $Configuration, $reader, $identity, $users, $manifest, $observeCaller, $emit
+            $Configuration, $reader, $identity, $users, $manifest, $observeCaller, $emit, $emitInformation
         )
     }
     [ADAnalyzer.Assessment.Analyzer]::new($Configuration, $reader, $identity, $users)

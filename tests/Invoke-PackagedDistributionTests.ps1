@@ -403,6 +403,8 @@ try {
                     )
                     'PackagedScanWorkerStopFixture.ps1' = @(
                         'PASS packaged worker foreground values, diagnostics and downstream cutoff'
+                        'PASS packaged worker ordered typed information and Ignore'
+                        'PASS packaged worker Write-Host replay isolation'
                         'PASS unpacked package scan worker foreground Stop and provider settlement'
                     )
                 }

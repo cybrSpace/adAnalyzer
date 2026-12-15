@@ -148,7 +148,7 @@ $workerPlan.UserRequest
 
 The worker parameter set uses `-WorkerProfile`. Use `-ProfilePath` or `-DirectoryProfile` for the ordinary factory. On the portable Class route, use the [ordinary Plan](#plan-a-bounded-account-assessment).
 
-Once the bounded read is approved, `$worker.Scan($workerPlan, $approvedReaderCredential)` emits provider diagnostics while the worker runs, then waits for cleanup and returns the typed result with the original Plan. PowerShell Stop ends the foreground wait. The worker retains ownership until any outstanding read and owned cleanup settle.
+Once the bounded read is approved, `$worker.Scan($workerPlan, $approvedReaderCredential)` emits provider diagnostics while the worker runs, then waits for cleanup and returns the typed result with the original Plan. The foreground information stream carries typed worker records, and the caller's information preference controls console display. PowerShell Stop ends the foreground wait. The worker retains ownership until any outstanding read and owned cleanup settle.
 
 For background execution, use `$worker.Start($workerPlan, $approvedReaderCredential)` and retain the returned operation. On the same analyzer, `Status(operation)` reports the phase, directory handoffs, result availability, and cleanup state. `GetAvailableResult(operation)` returns the published typed result or null immediately. `GetResult(operation)` waits for the terminal outcome. `Cancel(operation)` prevents subsequent application-controlled reads when accepted. An in-flight provider call can still finish, and a published result remains available during cleanup.
 

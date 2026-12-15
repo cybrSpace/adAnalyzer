@@ -20,6 +20,8 @@ public static class PackagedScanStopProbe
     public static bool EmitDiagnostics;
     public static bool DenyUser;
 
+    public static bool EmitHost { get; set; }
+
     public static void Reset(bool holdProvider, bool emitDiagnostics, bool denyUser)
     {
         string discarded;
@@ -31,6 +33,7 @@ public static class PackagedScanStopProbe
         else
             ReleaseProvider.Set();
         EmitDiagnostics = emitDiagnostics;
+        EmitHost = false;
         DenyUser = denyUser;
     }
 }
@@ -53,8 +56,11 @@ function Assert-ForegroundDiagnostics($Records, [string]$Scenario) {
         $Records[1] -is [Management.Automation.VerboseRecord] -and
         $Records[1].Message -ceq 'synthetic foreground identity verbose' -and
         $Records[2] -is [Management.Automation.DebugRecord] -and
-        $Records[2].Message -ceq 'synthetic foreground identity debug') (
-        "The $Scenario Warning, Verbose and Debug order or cardinality changed."
+        $Records[2].Message -ceq 'synthetic foreground identity debug' -and
+        $Records[3] -is [Management.Automation.InformationRecord] -and
+        [object]::Equals($Records[3].MessageData, [long]17) -and
+        ($Records[3].Tags -join '|') -ceq 'Fixture|Ordered') (
+        "The $Scenario Warning, Verbose, Debug and Information order or cardinality changed."
     )
 }
 
@@ -128,6 +134,11 @@ function Invoke-ScanStopRootReply {
         Write-Warning 'synthetic foreground identity warning'
         Write-Verbose 'synthetic foreground identity verbose'
         Write-Debug 'synthetic foreground identity debug'
+        Write-Information -MessageData ([long]19) -Tags 'Ignored' -InformationAction Ignore
+        Write-Information -MessageData ([long]17) -Tags 'Fixture', 'Ordered' -InformationAction Continue
+        if ([PackagedScanStopProbe]::EmitHost) {
+            Write-Host 'fixture replay host' -ForegroundColor Green -BackgroundColor Black -NoNewline
+        }
     }
     [PackagedScanStopProbe]::ProviderEntered.Set()
     if (-not [PackagedScanStopProbe]::ReleaseProvider.Wait(30000)) {
@@ -207,10 +218,37 @@ if ([Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId -ne [
             [PackagedScanStopProbe]::Trace.Enqueue('AfterResult')
         }
 
+        if ($Consumer -ceq 'Replay') {
+            $VerbosePreference = 'Continue'
+            $DebugPreference = 'Continue'
+            $operation = $analyzer.Assessment.Start($plan, $credential)
+            try {
+                $first = @(& { $analyzer.Assessment.GetResult($operation) } 3>&1 4>&1 5>&1 6>&1)
+                $firstHost = @($first | Where-Object {
+                    $_ -is [Management.Automation.InformationRecord] -and $_.Tags -ccontains 'PSHOST'
+                })
+                if ($firstHost.Count -ne 1 -or $firstHost[0].MessageData -isnot [Management.Automation.HostInformationMessage]) {
+                    throw 'The first result did not carry one native Write-Host record.'
+                }
+                $firstHost[0].MessageData.Message = 'caller changed host text'
+                $firstHost[0].MessageData.ForegroundColor = [ConsoleColor]::Red
+                $replay = @(& { $analyzer.Assessment.GetResult($operation) } 3>&1 4>&1 5>&1 6>&1)
+                [pscustomobject]@{
+                    Plan = $plan
+                    Records = $replay
+                    OriginalResult = $first[-1]
+                }
+            }
+            finally {
+                $operation.Dispose()
+            }
+            return
+        }
+
         if ($Consumer -ceq 'Stop') {
             $VerbosePreference = 'Continue'
             $DebugPreference = 'Continue'
-            & $scan 3>&1 4>&1 5>&1
+            & $scan 3>&1 4>&1 5>&1 6>&1
             return
         }
 
@@ -235,7 +273,7 @@ if ([Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId -ne [
         else {
             $VerbosePreference = 'Continue'
             $DebugPreference = 'Continue'
-            $records = @(& $scan 3>&1 4>&1 5>&1)
+            $records = @(& $scan 3>&1 4>&1 5>&1 6>&1)
         }
         [pscustomobject]@{
             Plan = $plan
@@ -261,9 +299,9 @@ if ([Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId -ne [
             $resultIndex = 0
             $expectedTrace = $providerTrace
             if ($diagnostics) {
-                Assert-ForegroundFixture ($result.Records.Count -eq 4) "The $mode $consumer returned an unexpected number of records."
+                Assert-ForegroundFixture ($result.Records.Count -eq 5) "The $mode $consumer returned an unexpected number of records."
                 Assert-ForegroundDiagnostics $result.Records "$mode $consumer"
-                $resultIndex = 3
+                $resultIndex = 4
                 $expectedTrace += '|AfterResult'
             }
             else {
@@ -292,6 +330,30 @@ if ([Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId -ne [
     }
 
     'PASS packaged worker foreground values, diagnostics and downstream cutoff'
+    'PASS packaged worker ordered typed information and Ignore'
+    [PackagedScanStopProbe]::Reset($false, $true, $false)
+    [PackagedScanStopProbe]::EmitHost = $true
+    $outer = [powershell]::Create()
+    $null = $outer.AddScript($foregroundScan).AddArgument($manifest).AddArgument('Worker').AddArgument('Replay')
+    $envelopes = @($outer.Invoke())
+    Assert-ForegroundFixture (-not $outer.HadErrors -and $envelopes.Count -eq 1 -and
+        $envelopes[0].Records.Count -eq 6) 'The Write-Host replay changed output cardinality.'
+    $replayed = $envelopes[0]
+    Assert-ForegroundDiagnostics $replayed.Records 'replayed worker'
+    $hostRecord = $replayed.Records[4]
+    Assert-ForegroundFixture ($hostRecord -is [Management.Automation.InformationRecord] -and
+        $hostRecord.Tags -ccontains 'PSHOST' -and $hostRecord.MessageData.Message -ceq 'fixture replay host' -and
+        $hostRecord.MessageData.ForegroundColor -eq [ConsoleColor]::Green -and
+        $hostRecord.MessageData.BackgroundColor -eq [ConsoleColor]::Black -and $hostRecord.MessageData.NoNewLine -and
+        [object]::ReferenceEquals($replayed.OriginalResult, $replayed.Records[5])) (
+        'The caller changed the owned Write-Host replay or scan result.'
+    )
+    Assert-ForegroundResult $replayed.Records[5] $replayed.Plan 'ReaderViewUnverified'
+    Assert-ForegroundTrace 'Identity|User|Cleanup'
+    $outer.Dispose()
+    $outer = $null
+    'PASS packaged worker Write-Host replay isolation'
+
     [PackagedScanStopProbe]::Reset($true, $true, $false)
     $outer = [powershell]::Create()
     $inputBuffer = [Management.Automation.PSDataCollection[psobject]]::new()
@@ -304,10 +366,10 @@ if ([Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId -ne [
     }
 
     $diagnosticsClock = [Diagnostics.Stopwatch]::StartNew()
-    while ($partial.Count -lt 3 -and -not $execution.IsCompleted -and $diagnosticsClock.ElapsedMilliseconds -lt 5000) {
+    while ($partial.Count -lt 4 -and -not $execution.IsCompleted -and $diagnosticsClock.ElapsedMilliseconds -lt 5000) {
         [Threading.Thread]::Sleep(10)
     }
-    Assert-ForegroundFixture ($partial.Count -eq 3 -and -not $execution.IsCompleted -and
+    Assert-ForegroundFixture ($partial.Count -eq 4 -and -not $execution.IsCompleted -and
         -not [PackagedScanStopProbe]::Cleanup.IsSet) 'The ordered diagnostics did not reach the foreground during the provider hold.'
     Assert-ForegroundDiagnostics $partial 'held worker'
     Assert-ForegroundTrace 'Identity'
@@ -330,7 +392,7 @@ if ([Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId -ne [
         throw 'Foreground Stop, cancellation handoff, or provider cleanup did not preserve the supported boundary.'
     }
     Assert-ForegroundTrace 'Identity|Cleanup'
-    Assert-ForegroundFixture ($partial.Count -eq 3) 'The stopped scan delivered a result or repeated a diagnostic.'
+    Assert-ForegroundFixture ($partial.Count -eq 4) 'The stopped scan delivered a result or repeated a diagnostic.'
     Assert-ForegroundDiagnostics $partial 'stopped worker'
     'PASS unpacked package scan worker foreground Stop and provider settlement'
 }
