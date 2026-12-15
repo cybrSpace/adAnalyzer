@@ -247,7 +247,7 @@ namespace ADAnalyzer.Assessment
                 admission.RequestId, admission.RunId, intent);
         }
 
-        private static byte[] Fingerprint(CheckpointScanPlan plan)
+        internal static byte[] Fingerprint(CheckpointScanPlan plan)
         {
             using (var stream = new MemoryStream())
             {

@@ -186,6 +186,40 @@ For background execution, use `$worker.Start($workerPlan, $approvedReaderCredent
 
 The process admits one worker scan at a time. The slot remains charged until resource settlement, including while cleanup is held or pending. From the owning caller, `Shutdown(operation, timeout)` requests cancellation when work is still active and waits up to the supplied `TimeSpan` from zero through 30 seconds. Check `Settled` after it returns. Dispose the operation only after settlement. A worker callback cannot wait on or dispose its own operation. An available result describes the observed evidence even if cleanup remains unsettled.
 
+### Coordinate scans on a shared Windows host
+
+Run the coordinator from a trusted operator process under a dedicated Windows identity. An administrator provisions the fixed local NTFS path returned by `[ADAnalyzer.Assessment.ScanCoordinator]::StoragePath` with a protected owner-only ACL granting full control to that identity. Keep this directory and use the same coordinator identity across operational restarts. The journal contains operation identity and status only. Provider credentials and checkpoint evidence stay with their existing owners.
+
+In the coordinator process, set `ADPS_LoadDefaultDrive` to `0` before importing the manifest. Build a packaged worker with an independently approved profile and reader, and independently select each permitted Windows operator SID and route ID. Initialize the new protected directory once, then start the listener.
+
+```powershell
+$env:ADPS_LoadDefaultDrive = '0'
+Import-Module $manifest
+$assessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $approvedProfile).Assessment
+$plan = $assessment.Plan()
+[ADAnalyzer.Assessment.ScanCoordinator]::InitializeStorage()
+$coordinator = [ADAnalyzer.Assessment.ScanCoordinator]::new()
+$coordinator.RegisterScan($approvedRouteId, $approvedOperatorSid, $assessment, $plan, $approvedReaderCredential)
+$coordinator.StartListening()
+```
+
+Keep the trusted process running while users work. Register every approved route before starting the listener. A checkpoint route uses `RegisterCheckpoint(route, operatorSid, assessment, plan, checkpointRequestId, storage, resume, credential)`. It binds the exact protected store and original checkpoint request owned by the coordinator identity. Use a new coordinator request ID for each separately approved step. An explicit Resume route uses the same original checkpoint request ID and store. A checkpoint with a settled step can wait for a later Resume without holding machine capacity.
+
+From an approved operator process, load the Class entry and independently select the coordinator's Windows SID. This client needs no directory credential.
+
+```powershell
+. (Join-Path $packageRoot 'bin/ADAnalyzer.ps1')
+Initialize-ADAnalyzerAssessmentTypes
+$client = [ADAnalyzer.Assessment.ScanCoordinatorClient]::new($approvedCoordinatorSid)
+$progress = $client.Start($approvedRouteId, $approvedRequestId)
+$progress = $client.Status($approvedRequestId)
+$progress = $client.Cancel($approvedRequestId)
+```
+
+Only one coordinated scan or checkpoint step can run at a time across Windows operators and stores. A competing start receives Busy before opening a store or invoking a provider. Cancel and client exit preserve that charge until the worker confirms settlement and the coordinator records it durably. Repeating the same request reads its reserved or terminal state. A broker restart keeps unresolved work charged and makes no new dispatch for it. The protected journal keeps a bounded history of 16,384 terminal receipts and refuses new work when that history is full. Preserve an unresolved journal for investigation. Broker-owned output can be read through `GetScanResult` or `GetCheckpointProgress` for the latest settled operation. Dispose the coordinator only after its locally owned work settles.
+
+The supported managed configuration directs operators through the coordinator and keeps provider credentials with the broker. Existing direct, standalone and legacy routes have their own supported behavior. Native AD and physical SYSVOL settlement, service installation and production credentials require separate qualification.
+
 ### Check two settings for one approved account
 
 Use the explicit account-pair route when one approved account read should check disabled state and next-logon password change together. Supply two exact named-user profiles for the same GUID, source, OU, reader and reader view. Set their RuleId values to ACCOUNT.DISABLED_STATE and ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING. An independent read approval supplies both exact profiles, its validity window and the maximum read duration.

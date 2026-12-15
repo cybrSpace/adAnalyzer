@@ -47,6 +47,7 @@ namespace ADAnalyzer.Assessment
 
         public Guid Id { get; private set; }
         internal object Owner { get; private set; }
+        internal Task Completion { get { return completion.Task; } }
 
         internal ScanOperation(object owner, Plan plan)
         {
@@ -437,7 +438,8 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("Set ADPS_LoadDefaultDrive to 0 before using the packaged scan worker.");
         }
 
-        internal ScanOperation Start(Plan plan, PSCredential credential, object owner, CheckpointStep checkpoint = null)
+        internal ScanOperation Start(Plan plan, PSCredential credential, object owner, CheckpointStep checkpoint = null,
+            Action beforeDispatch = null)
         {
             RequireStartupPolicy();
             SecureString password = null;
@@ -472,6 +474,8 @@ namespace ADAnalyzer.Assessment
                     };
                     operation.Complete(outcome, () => Capacity.Release());
                 }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                if (beforeDispatch != null)
+                    beforeDispatch();
                 task.Start(TaskScheduler.Default);
                 return operation;
             }

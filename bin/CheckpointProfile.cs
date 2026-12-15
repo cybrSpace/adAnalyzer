@@ -43,6 +43,11 @@ namespace ADAnalyzer.Assessment
             return CheckpointDirectory.Open(root);
         }
 
+        internal CheckpointDirectory OpenCoordinatorRoot()
+        {
+            return CheckpointDirectory.Open(root, coordinator: true);
+        }
+
         internal CheckpointDirectory OpenInstallationRoot()
         {
             return CheckpointDirectory.Open(root, true);
@@ -120,7 +125,7 @@ namespace ADAnalyzer.Assessment
                 identity.VolumeSerial, identity.FileIndexHigh, identity.FileIndexLow);
         }
 
-        internal static CheckpointDirectory Open(string root, bool allowSubdirectory = false)
+        internal static CheckpointDirectory Open(string root, bool allowSubdirectory = false, bool coordinator = false)
         {
             if (Environment.OSVersion.Platform != PlatformID.Win32NT)
                 throw new PlatformNotSupportedException("Protected checkpoint storage requires Windows.");
@@ -129,9 +134,14 @@ namespace ADAnalyzer.Assessment
             uint access = ReadControl | AddFile;
             if (allowSubdirectory)
                 access |= AddSubdirectory;
-            var handles = OpenExistingTree(root, access);
+            var handles = OpenExistingTree(root, access, coordinator);
             try
             {
+                if (coordinator)
+                {
+                    for (int index = 0; index < handles.Count - 1; index++)
+                        VerifyCoordinatorAncestor(handles[index], owner);
+                }
                 VerifyPrivateAcl(handles[handles.Count - 1], owner);
                 return new CheckpointDirectory(root, owner, handles);
             }
@@ -142,7 +152,7 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static List<SafeFileHandle> OpenExistingTree(string root, uint finalAccess)
+        private static List<SafeFileHandle> OpenExistingTree(string root, uint finalAccess, bool readAncestorSecurity = false)
         {
             string path = root.Substring(0, 3);
             if (GetDriveTypeW(path) != DriveFixed)
@@ -152,7 +162,8 @@ namespace ADAnalyzer.Assessment
             try
             {
                 // A directory-data handle participates in sharing checks.
-                var volume = CreateFileW(path, ListDirectory | ReadAttributes, ReadShare | WriteShare, IntPtr.Zero,
+                uint treeAccess = ListDirectory | ReadAttributes | (readAncestorSecurity ? ReadControl : 0);
+                var volume = CreateFileW(path, treeAccess, ReadShare | WriteShare, IntPtr.Zero,
                     3, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
                 handles.Add(volume);
                 if (volume.IsInvalid)
@@ -165,7 +176,7 @@ namespace ADAnalyzer.Assessment
                 foreach (string component in components)
                 {
                     path = Path.Combine(path, component);
-                    uint access = ListDirectory | ReadAttributes;
+                    uint access = treeAccess;
                     if (path == root)
                         access |= finalAccess;
                     var handle = OpenRelative(handles[handles.Count - 1], component, access,
@@ -595,6 +606,37 @@ namespace ADAnalyzer.Assessment
             }
             if ((directAccess & FullControl) != FullControl)
                 throw new UnauthorizedAccessException("Checkpoint storage requires full control for its originating Windows user.");
+        }
+
+        private static void VerifyCoordinatorAncestor(SafeFileHandle handle, SecurityIdentifier owner)
+        {
+            var descriptor = ReadObjectSecurity(handle);
+            const int replacementRights = FullControl & (int)(FileSystemRights.Delete |
+                FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
+                FileSystemRights.TakeOwnership | FileSystemRights.WriteAttributes |
+                FileSystemRights.WriteExtendedAttributes);
+            const int genericWriteOrAll = 0x50000000;
+            if (descriptor.DiscretionaryAcl == null || !IsCoordinatorAncestorOwner(descriptor.Owner, owner))
+                throw new UnauthorizedAccessException("The coordinator requires a system-managed storage path.");
+
+            foreach (GenericAce entry in descriptor.DiscretionaryAcl)
+            {
+                var ace = entry as CommonAce;
+                if (ace == null || (ace.AceType != AceType.AccessAllowed && ace.AceType != AceType.AccessDenied))
+                    throw new UnauthorizedAccessException("The coordinator storage ancestor has an unsupported access rule.");
+                if (ace.AceType == AceType.AccessAllowed && (ace.AceFlags & AceFlags.InheritOnly) == 0 &&
+                    (ace.AccessMask & (replacementRights | genericWriteOrAll)) != 0 &&
+                    !IsCoordinatorAncestorOwner(ace.SecurityIdentifier, owner))
+                    throw new UnauthorizedAccessException("An unapproved identity can replace a coordinator storage ancestor.");
+            }
+        }
+
+        private static bool IsCoordinatorAncestorOwner(SecurityIdentifier sid, SecurityIdentifier owner)
+        {
+            const string trustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+            return sid != null && (sid.Equals(owner) || sid.Value == trustedInstaller ||
+                sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) ||
+                sid.IsWellKnown(WellKnownSidType.LocalSystemSid));
         }
 
         private static RawSecurityDescriptor ReadObjectSecurity(SafeFileHandle handle)

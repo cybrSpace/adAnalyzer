@@ -1,0 +1,144 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateSet('Hold', 'Blocked', 'CancelOwner', 'BlockedAfterCancel', 'SettledOwner', 'Complete',
+        'OrphanedOwner', 'Expired')]
+    [string]$Role,
+    [Parameter(Mandatory)][string]$AssetRoot,
+    [Parameter(Mandatory)][string]$PrivateRoot,
+    [Parameter(Mandatory)][string]$OtherRoot,
+    [Parameter(Mandatory)][string]$ExpectedSid,
+    [Parameter(Mandatory)][string]$CoordinatorSid,
+    [Parameter(Mandatory)][guid]$Route,
+    [Parameter(Mandatory)][guid]$Request,
+    [Parameter(Mandatory)][guid]$ForeignRequest
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
+$env:ADPS_LoadDefaultDrive = '0'
+
+function Assert-ClientFixture([bool]$Condition, [string]$Message) {
+    if (-not $Condition) {
+        throw $Message
+    }
+}
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    Assert-ClientFixture ($identity.User.Value -ceq $ExpectedSid -and
+        -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) (
+        'The synthetic coordinator client did not run as its approved ordinary Windows account.'
+    )
+}
+finally {
+    $identity.Dispose()
+}
+Assert-ClientFixture ([IO.File]::ReadAllText((Join-Path $PrivateRoot 'scope.txt')) -ceq $ExpectedSid) (
+    'The client could not read its own private fixture marker.'
+)
+$peerDenied = $false
+try {
+    $peer = [IO.File]::Open((Join-Path $OtherRoot 'scope.txt'), [IO.FileMode]::Open, [IO.FileAccess]::Read)
+    $peer.Dispose()
+}
+catch {
+    $peerDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException]
+}
+Assert-ClientFixture $peerDenied 'The peer marker did not refuse this distinct Windows principal.'
+
+. (Join-Path $AssetRoot 'bin/ADAnalyzer.ps1')
+Initialize-ADAnalyzerAssessmentTypes
+$client = [ADAnalyzer.Assessment.ScanCoordinatorClient]::new($CoordinatorSid)
+
+function Wait-ClientSettlement {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $progress = $client.Status($Request)
+        if ($progress.Settled) {
+            return $progress
+        }
+        Assert-ClientFixture ($watch.ElapsedMilliseconds -lt 12000) 'The exact coordinator operation did not settle.'
+        Start-Sleep -Milliseconds 25
+    } while ($true)
+}
+
+try {
+    switch -CaseSensitive ($Role) {
+        'Expired' {
+            $refused = $client.Start($Route, $Request)
+            $status = $client.Status($Request)
+            Assert-ClientFixture ($refused.Phase -ceq 'Unavailable' -and $refused.DirectoryReadAttempts -eq 0 -and
+                $status.Phase -ceq 'Unknown') 'An expired approval did not fail before machine-wide reservation.'
+        }
+        'Hold' {
+            $accepted = $client.Start($Route, $Request)
+            Assert-ClientFixture (-not $accepted.Settled -and $accepted.Phase -cnotin @('Busy', 'Denied', 'Unknown', 'Unresolved')) (
+                'The approved first coordinator call was not admitted.'
+            )
+            $witness = Join-Path $PrivateRoot 'admitted'
+            [IO.File]::WriteAllText($witness, ('{0}|{1}|{2}' -f $PID, $ExpectedSid, $Request.ToString('D')))
+            Start-Sleep -Seconds 70
+            throw 'The operator child was not deliberately terminated.'
+        }
+        { $_ -cin 'Blocked', 'BlockedAfterCancel' } {
+            $hidden = $client.Status($ForeignRequest)
+            $rejected = $client.Cancel($ForeignRequest)
+            Assert-ClientFixture ($hidden.Phase -ceq 'Unknown' -and $hidden.DirectoryReadAttempts -eq 0 -and
+                -not $hidden.ResultAvailable -and $rejected.Phase -cin 'Unknown', 'Denied' -and
+                $rejected.DirectoryReadAttempts -eq 0 -and -not $rejected.CancellationRequested) (
+                'The peer control changed, or disclosed, an operation owned by another principal.'
+            )
+            $blocked = $client.Start($Route, $Request)
+            Assert-ClientFixture ($blocked.Phase -ceq 'Busy' -and $blocked.DirectoryReadAttempts -eq 0 -and
+                -not $blocked.ResultAvailable) 'A second principal did not receive the shared capacity refusal.'
+        }
+        'CancelOwner' {
+            $held = $client.Status($Request)
+            Assert-ClientFixture (-not $held.Settled -and -not $held.CancellationRequested -and
+                $held.DirectoryReadAttempts -eq 1 -and -not $held.ResultAvailable) (
+                'The first provider attempt was not held after its caller process exited.'
+            )
+            $cancel = $client.Cancel($Request)
+            $pending = $client.Status($Request)
+            Assert-ClientFixture ($cancel.CancellationRequested -and $pending.CancellationRequested -and
+                -not $pending.Settled -and $pending.DirectoryReadAttempts -eq 1 -and
+                -not $pending.ResultAvailable) 'Cancellation lost the outstanding provider and its shared slot.'
+        }
+        'SettledOwner' {
+            $terminal = Wait-ClientSettlement
+            Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and $terminal.DirectoryReadAttempts -eq 1 -and
+                $terminal.CancellationRequested) 'The cancelled operation did not retain its exact terminal disposition.'
+        }
+        'OrphanedOwner' {
+            $status = $client.Status($Request)
+            $replay = $client.Start($Route, $Request)
+            $cancel = $client.Cancel($Request)
+            foreach ($snapshot in $status, $replay, $cancel) {
+                Assert-ClientFixture ($snapshot.Phase -ceq 'Unresolved' -and -not $snapshot.Settled -and
+                    $null -eq $snapshot.DirectoryReadAttempts -and
+                    -not $snapshot.ResultAvailable -and -not $snapshot.CancellationRequested) (
+                    'The restarted coordinator did not retain the owner-visible unresolved reservation.'
+                )
+            }
+        }
+        'Complete' {
+            $accepted = $client.Start($Route, $Request)
+            Assert-ClientFixture ($accepted.Phase -cnotin @('Busy', 'Denied', 'Unknown', 'Unresolved')) (
+                'The second principal could not start after settlement.'
+            )
+            $terminal = Wait-ClientSettlement
+            Assert-ClientFixture ($terminal.Phase -ceq 'Completed' -and $terminal.DirectoryReadAttempts -eq 2 -and
+                $terminal.ResultAvailable -and -not $terminal.CancellationRequested) (
+                'The next approved scan did not produce its two bounded provider reads and usable result.'
+            )
+        }
+    }
+    [Console]::WriteLine(('{0}|{1}|{2}|{3}|{4}' -f $Role, $ExpectedSid, $PID, $PSVersionTable.PSVersion, $PSVersionTable.PSEdition))
+}
+finally {
+    if ($client -is [IDisposable]) {
+        $client.Dispose()
+    }
+}

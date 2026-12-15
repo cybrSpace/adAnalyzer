@@ -515,8 +515,8 @@ namespace ADAnalyzer.Assessment
             return RequireOperation(operation.Operation);
         }
 
-        private CheckpointScanOperation RunCheckpointStep(CheckpointScanPlan plan, Guid requestId,
-            CheckpointProfile storage, object credential, bool resume)
+        internal CheckpointScanOperation RunCheckpointStep(CheckpointScanPlan plan, Guid requestId,
+            CheckpointProfile storage, object credential, bool resume, Action beforeDispatch = null)
         {
             ValidateCheckpoint(plan, requestId, storage);
             var selected = credential as PSCredential;
@@ -529,10 +529,10 @@ namespace ADAnalyzer.Assessment
                 plan.RequireCurrentApproval(1, now);
             }
             var step = new CheckpointStep(plan, requestId, storage, resume);
-            return new CheckpointScanOperation(worker.Start(plan.Subject(0), selected, owner, step), step);
+            return new CheckpointScanOperation(worker.Start(plan.Subject(0), selected, owner, step, beforeDispatch), step);
         }
 
-        private void ValidateCheckpoint(CheckpointScanPlan plan, Guid requestId, CheckpointProfile storage)
+        internal void ValidateCheckpoint(CheckpointScanPlan plan, Guid requestId, CheckpointProfile storage)
         {
             RequireCheckpointWorker();
             if (plan == null || !ReferenceEquals(owner, plan.Owner))
@@ -602,7 +602,13 @@ namespace ADAnalyzer.Assessment
             return operation;
         }
 
-        private ScanOperation StartScan(Plan plan, object credential, string operation)
+        internal ScanOperation StartScan(Plan plan, object credential, string operation, Action beforeDispatch = null)
+        {
+            var selected = RequireWorkerCredential(plan, credential, operation);
+            return worker.Start(plan, selected, owner, beforeDispatch: beforeDispatch);
+        }
+
+        internal PSCredential RequireWorkerCredential(Plan plan, object credential, string operation)
         {
             if (worker == null)
                 throw new InvalidOperationException("Start requires an assessment configured for the packaged scan worker.");
@@ -611,7 +617,7 @@ namespace ADAnalyzer.Assessment
             var selected = credential as PSCredential;
             if (selected == null || !StringComparer.OrdinalIgnoreCase.Equals(profile.ReaderIdentity, selected.UserName))
                 throw new ArgumentException(operation + " requires the explicit credential selected by the plan.", "credential");
-            return worker.Start(plan, selected, owner);
+            return selected;
         }
 
         internal ScanResult ScanInWorker(Profile expected, Guid? subject, Guid? originalSubject,

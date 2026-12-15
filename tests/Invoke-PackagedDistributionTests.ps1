@@ -600,6 +600,12 @@ try {
                         'PASS unpacked package scan worker foreground Stop and provider settlement'
                     )
                 }
+                if ($env:GITHUB_ACTIONS -ceq 'true') {
+                    $workerWitnesses['PackagedScanCoordinatorFixture.ps1'] = @(
+                        'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
+                        'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
+                    )
+                }
                 foreach ($fixtureName in $workerWitnesses.Keys) {
                     $workerFixture = Join-Path $PSScriptRoot $fixtureName
                     # The child can keep a Windows DLL mapped until process exit.
@@ -615,6 +621,9 @@ try {
                         '-FixtureRoot'
                         $fixtureRoot
                     )
+                    if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1') {
+                        $workerArguments += '-HostedIdentityFixture'
+                    }
                     $workerOutput = @(& $engine @workerArguments)
                     $workerExit = $LASTEXITCODE
                     $workerOutput | Write-Host
