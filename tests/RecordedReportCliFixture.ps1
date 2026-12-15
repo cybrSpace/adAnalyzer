@@ -19,6 +19,79 @@ function Assert-ReleasedFile([string]$Path) {
     $exclusive.Dispose()
 }
 
+function Assert-RecordedRefusal {
+    param(
+        [string]$Entry,
+        [hashtable]$Selection,
+        [string]$Case,
+        [string]$Message,
+        [type]$Cause,
+        [switch]$Cold
+    )
+
+    $output = @(& $Entry @Selection -PassThru *>&1)
+    Assert-RecordedFixture ($LASTEXITCODE -eq 1 -and $output.Count -eq 1 -and
+        $output[0] -is [Management.Automation.ErrorRecord]) (
+        "Recorded launcher did not exit with one error for $Case."
+    )
+    if ($Message) {
+        Assert-RecordedFixture ($output[0].ToString() -like $Message) (
+            "Recorded launcher did not preserve the refusal for $Case."
+        )
+    }
+    if ($Cause) {
+        Assert-RecordedFixture ($Cause.IsInstanceOfType($output[0].Exception.GetBaseException())) (
+            "Recorded launcher did not preserve the native cause for $Case."
+        )
+    }
+    if ($Cold) {
+        Assert-RecordedFixture (-not ('ADAnalyzer.Assessment.Documents' -as [type])) (
+            "Recorded launcher reached the typed loader while refusing $Case."
+        )
+    }
+}
+
+function Measure-ProtectedRecordedSelection {
+    param(
+        [Func[string, IO.FileStream]]$Open,
+        [string]$Path,
+        [string]$Digest
+    )
+
+    try {
+        $stream = $Open.Invoke($Path)
+    }
+    catch {
+        $failure = $_.Exception.GetBaseException()
+        if ($failure -is [IO.IOException] -and
+            $failure.Message -ceq 'The opened file does not match the exact approved local source.') {
+            return 'held source refused'
+        }
+        throw 'The protected local reader could not classify the ordinary fixture selection.'
+    }
+
+    try {
+        Assert-RecordedFixture ($stream -is [IO.FileStream] -and $stream.CanRead -and
+            $stream.CanSeek -and -not $stream.CanWrite -and $stream.Position -eq 0) (
+            'The protected local reader did not return an owned read-only handle.'
+        )
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try {
+            $actual = [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+        }
+        finally {
+            $hash.Dispose()
+        }
+        Assert-RecordedFixture ($actual -ceq $Digest) 'The protected local reader did not open the approved fixture bytes.'
+    }
+    finally {
+        if ($null -ne $stream) {
+            $stream.Dispose()
+        }
+    }
+    return 'accepted'
+}
+
 $entry = Join-Path $RepositoryRoot 'bin/Start-ADAnalyzer.ps1'
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     $selection = @{
@@ -44,7 +117,7 @@ $link = Join-Path $temporary 'junction'
 try {
     $source = Join-Path $temporary 'source'
     $null = [IO.Directory]::CreateDirectory($source)
-    $leaf = 'approved evidence.json'
+    $leaf = 'approved evidence ' + [char]0x00E9 + '.json'
     $definition = [ordered]@{
         schemaVersion = 1
         artifactId = 'fixture-opaque-archive'
@@ -115,15 +188,28 @@ try {
         ArtifactSha256 = $digest
     }
     Assert-RecordedFixture (-not ('ADAnalyzer.Assessment.Documents' -as [type])) 'The CLI runner did not start cold.'
+    $missingPath = Join-Path $source 'missing.json'
     $unapproved = $selection.Clone()
+    $unapproved.ArtifactPath = $missingPath
     $unapproved.ArtifactSha256 = 'not-a-digest'
-    $refusal = @(& $entry @unapproved -PassThru 2>&1)
-    Assert-RecordedFixture ($LASTEXITCODE -eq 1 -and $refusal.Count -eq 1 -and
-        $refusal[0] -is [Management.Automation.ErrorRecord] -and
-        $refusal[0].ToString() -like '*approved ArtifactSha256*' -and
-        -not ('ADAnalyzer.Assessment.Documents' -as [type])) 'Invalid selection reached the typed assessment loader.'
+    Assert-RecordedRefusal $entry $unapproved 'malformed digest before missing path' '*approved ArtifactSha256*' -Cold
+    $unapproved.ArtifactSha256 = $digest
+    Assert-RecordedRefusal $entry $unapproved 'missing file' -Cause ([IO.FileNotFoundException]) -Cold
+    $unapproved.ArtifactPath = $source
+    Assert-RecordedRefusal $entry $unapproved 'directory' '*select an ordinary local file*' -Cold
+    $unapproved.ArtifactPath = $leaf
+    Assert-RecordedRefusal $entry $unapproved 'relative path' '*exact absolute path*' -Cold
+    $unapproved.ArtifactPath = Join-Path $link $leaf
+    Assert-RecordedRefusal $entry $unapproved 'existing junction' '*reparse point*' -Cold
+    Assert-RecordedFixture ($script:Attempts.Count -eq 0) 'Cold path refusal attempted forbidden work.'
+    Assert-ReleasedFile $path
+    'PASS recorded-report cold path refusals'
 
-    $report = & $entry @selection -PassThru
+    $reports = @(& $entry @selection -PassThru *>&1)
+    Assert-RecordedFixture ($LASTEXITCODE -eq 0 -and $reports.Count -eq 1) (
+        'The exact named artifact did not produce one report and empty diagnostic streams.'
+    )
+    $report = $reports[0]
     Assert-RecordedFixture ($LASTEXITCODE -eq 0 -and $report.GetType().FullName -ceq 'ADAnalyzer.Assessment.AccountEvidenceReport' -and
         $report.Execution -ceq 'Recorded' -and $report.Outcome -ceq 'Finding' -and $report.Coverage -ceq 'Limited' -and
         $report.EvaluationId -ceq 'fixture-recorded-evaluation' -and $report.Reason -ceq 'RecordedDecision' -and
@@ -133,23 +219,80 @@ try {
     )
     Assert-ReleasedFile $path
 
+    # Compare the existing protected owner after the launcher closes its own stream.
+    $protectedOwner = $report.GetType().Assembly.GetType('ADAnalyzer.Assessment.ApprovedLocalFile', $true)
+    $protectedMethod = $protectedOwner.GetMethod(
+        'Open', ([Reflection.BindingFlags]::NonPublic -bor [Reflection.BindingFlags]::Static),
+        $null, [type[]]@([string]), $null
+    )
+    Assert-RecordedFixture ($null -ne $protectedMethod -and $protectedMethod.ReturnType -eq [IO.FileStream]) (
+        'The fixture could not resolve the packaged protected local reader.'
+    )
+    $protectedOpen = $protectedMethod.CreateDelegate([Func[string, IO.FileStream]])
+    $protectedOutcome = Measure-ProtectedRecordedSelection -Open $protectedOpen -Path $path -Digest $digest
+    Assert-ReleasedFile $path
+    "PASS recorded-report protected owner canonical (launcher accepted; protected $protectedOutcome)"
+
+    $alternateDrive = [char]::ToLowerInvariant($path[0])
+    if ($alternateDrive -ceq $path[0]) {
+        $alternateDrive = [char]::ToUpperInvariant($path[0])
+    }
+    $spellings = [ordered]@{
+        'directory and leaf case' = (Join-Path (Join-Path $temporary 'SoUrCe') $leaf.Replace('approved', 'APPROVED'))
+        'drive letter case' = ([string]$alternateDrive + $path.Substring(1))
+    }
+    foreach ($case in $spellings.Keys) {
+        $alternate = $selection.Clone()
+        $alternate.ArtifactPath = $spellings[$case]
+        $alternatePath = $alternate.ArtifactPath
+
+        # The temp volume determines whether the alternate spelling reaches the exact-path check.
+        if (-not [IO.File]::Exists($alternatePath)) {
+            Assert-RecordedRefusal $entry $alternate $case -Cause ([IO.IOException])
+            $outcome = 'missing'
+        }
+        elseif ([IO.Path]::GetFullPath($alternatePath) -cne $alternatePath) {
+            Assert-RecordedRefusal $entry $alternate $case '*exact absolute path*'
+            $outcome = 'normalized spelling refused'
+        }
+        else {
+            $alternateReports = @(& $entry @alternate -PassThru *>&1)
+            Assert-RecordedFixture ($LASTEXITCODE -eq 0 -and $alternateReports.Count -eq 1 -and
+                $alternateReports[0].GetType() -eq $report.GetType() -and
+                $alternateReports[0].Execution -ceq $report.Execution -and
+                $alternateReports[0].Outcome -ceq $report.Outcome -and
+                $alternateReports[0].Coverage -ceq $report.Coverage -and
+                $alternateReports[0].EvaluationId -ceq $report.EvaluationId -and
+                $alternateReports[0].EvidenceSha256 -ceq $digest) (
+                "Recorded launcher did not report the same approved evidence for $case."
+            )
+            $outcome = 'accepted'
+        }
+        Assert-ReleasedFile $path
+        "PASS recorded-report alternate spelling $case ($outcome)"
+        if ($case -ceq 'directory and leaf case') {
+            $protectedOutcome = if ($outcome -ceq 'missing') {
+                'spelling unavailable'
+            }
+            else {
+                Measure-ProtectedRecordedSelection -Open $protectedOpen -Path $alternatePath -Digest $digest
+            }
+            Assert-ReleasedFile $path
+            "PASS recorded-report protected owner mixed case (launcher $outcome; protected $protectedOutcome)"
+        }
+    }
+
     $failures = @(
         @{ Field = 'ArtifactSha256'; Value = ('0' * 64); Message = '*approved bytes*' }
         @{ Field = 'ArtifactId'; Value = 'foreign-id'; Message = '*approved artifact version*' }
         @{ Field = 'ArtifactVersion'; Value = 'foreign-version'; Message = '*approved artifact version*' }
-        @{ Field = 'ArtifactPath'; Value = $leaf; Message = '*exact absolute path*' }
-        @{ Field = 'ArtifactPath'; Value = (Join-Path $link $leaf); Message = '*reparse point*' }
         @{ Field = 'OutputPath'; Value = (Join-Path $temporary 'never-published.json'); Message = '*only the artifact selection*' }
         @{ Field = 'Operation'; Value = 'report'; Message = '*require the recorded-report operation*' }
     )
     foreach ($failure in $failures) {
         $changed = $selection.Clone()
         $changed[$failure.Field] = $failure.Value
-        $output = @(& $entry @changed -PassThru 2>&1)
-        Assert-RecordedFixture ($LASTEXITCODE -eq 1 -and $output.Count -eq 1 -and
-            $output[0] -is [Management.Automation.ErrorRecord] -and $output[0].ToString() -like $failure.Message) (
-            "Recorded launcher did not refuse $($failure.Field) with the expected failure."
-        )
+        Assert-RecordedRefusal $entry $changed $failure.Field $failure.Message
         Assert-ReleasedFile $path
     }
     Assert-RecordedFixture ($script:Attempts.Count -eq 0 -and
