@@ -573,6 +573,8 @@ try {
                         'PASS packaged checkpoint independent first subject readback'
                         'PASS packaged checkpoint same-host Resume dispatched pending subject only'
                         'PASS packaged checkpoint prepared the exact settled subject without acquisition'
+                        'PASS packaged checkpoint enforced the exact 30 UTC day access boundary'
+                        'PASS packaged checkpoint preserved provisional recovery access without publication'
                         'PASS packaged checkpoint saved the independently approved resumed subject'
                         'PASS packaged checkpoint fresh Class report retained resumed Unknown and Limited'
                         'PASS packaged checkpoint competing owner refused while provider held'

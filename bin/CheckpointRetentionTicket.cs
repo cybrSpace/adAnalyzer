@@ -113,9 +113,20 @@ namespace ADAnalyzer.Assessment
 
         internal bool IsEligible(DateTimeOffset sweepStartedUtc, DateTimeOffset observedUtc)
         {
-            return sweepStartedUtc.Offset == TimeSpan.Zero && observedUtc.Offset == TimeSpan.Zero &&
-                observedUtc >= sweepStartedUtc && sweepStartedUtc >= FinishedUtc &&
-                sweepStartedUtc - FinishedUtc >= Retention;
+            return observedUtc.Offset == TimeSpan.Zero && observedUtc >= sweepStartedUtc &&
+                IsDue(FinishedUtc, sweepStartedUtc);
+        }
+
+        internal static bool IsDue(DateTimeOffset finishedUtc, DateTimeOffset observedUtc)
+        {
+            return finishedUtc.Offset == TimeSpan.Zero && observedUtc.Offset == TimeSpan.Zero &&
+                observedUtc >= finishedUtc && observedUtc - finishedUtc >= Retention;
+        }
+
+        internal void RequireUnexpired(DateTimeOffset observedUtc)
+        {
+            if (IsDue(FinishedUtc, observedUtc))
+                throw new InvalidOperationException("The finished checkpoint retention period has expired.");
         }
 
         // The caller holds the store lease and ticket. Discard must authenticate and delete through the same child handle.

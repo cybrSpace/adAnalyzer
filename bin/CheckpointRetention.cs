@@ -72,6 +72,38 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("The checkpoint is already finished and has outstanding retirement cleanup.");
         }
 
+        internal static void RequireReadable(CheckpointDirectory directory, CheckpointReceipt admission,
+            CheckpointProgressStore store, CheckpointProgressRecord progress, byte[] intent, DateTimeOffset observedUtc)
+        {
+            if (!progress.FinishedAt.HasValue || !CheckpointRetentionTicket.IsDue(progress.FinishedAt.Value, observedUtc))
+                return;
+
+            CheckpointRetentionTicket ticket;
+            try
+            {
+                using (var active = CheckpointStore.OpenExisting(directory, CheckpointSession.ActiveFile))
+                {
+                    Guid activeRequest;
+                    if (active != null &&
+                        (!TryGetActiveRequest(directory, active, out activeRequest) || admission.RequestId == activeRequest))
+                        return;
+                }
+                ticket = store.ConfirmRetention(admission, intent, progress);
+                RequireTicket(directory, ticket);
+            }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException ||
+                    error is CryptographicException || error is InvalidOperationException))
+                    throw;
+
+                // Keep existing recovery readback when the completed journal and retention authority cannot be paired.
+                return;
+            }
+
+            ticket.RequireUnexpired(observedUtc);
+        }
+
         internal static void Sweep(CheckpointDirectory directory, Guid selectedRequest, Func<DateTimeOffset> readClock,
             Func<bool> cancelled)
         {

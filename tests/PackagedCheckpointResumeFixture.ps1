@@ -57,6 +57,8 @@ $resumedApproval = Join-Path $FixtureRoot 'resumed approved selection'
 $preparedMarker = 'PASS packaged checkpoint prepared the exact settled subject without acquisition'
 $publishedMarker = 'PASS packaged checkpoint saved the independently approved resumed subject'
 $coldMarker = 'PASS packaged checkpoint fresh Class report retained resumed Unknown and Limited'
+$expiryMarker = 'PASS packaged checkpoint enforced the exact 30 UTC day access boundary'
+$recoveryAccessMarker = 'PASS packaged checkpoint preserved provisional recovery access without publication'
 
 
 function Assert-ResumeFixture([bool]$Condition, [string]$Message) {
@@ -144,7 +146,7 @@ function Get-ResumedSaveStoreWitness {
     }
 }
 
-function New-ResumePublicationFixtureRecord($Store, [string]$Name) {
+function New-ResumePublicationFixtureRecord($Store, [string]$Name, [byte[]]$Bytes) {
     $flags = [Reflection.BindingFlags]::Instance -bor [Reflection.BindingFlags]::NonPublic
     $open = $Store.GetType().GetMethod('Open', $flags)
     $directory = $open.Invoke($Store, @())
@@ -156,9 +158,12 @@ function New-ResumePublicationFixtureRecord($Store, [string]$Name) {
             $directory, [object[]]@($stageName, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
         )
         try {
+            if ($null -ne $Bytes) {
+                $stage.Write($Bytes, 0, $Bytes.Length)
+            }
             $stage.Flush($true)
             Assert-ResumeFixture ($publish.Invoke($directory, [object[]]@($stage, $Name))) (
-                'The fixture could not publish its owned empty fault record.'
+                'The fixture could not publish its owned fault record.'
             )
         }
         finally {
@@ -168,7 +173,8 @@ function New-ResumePublicationFixtureRecord($Store, [string]$Name) {
             $directory, [object[]]@($Name, [IO.FileMode]::Open, [IO.FileAccess]::Read)
         )
         try {
-            Assert-ResumeFixture ($observed.Length -eq 0) 'The fault record did not have its expected empty bytes.'
+            $expectedLength = if ($null -eq $Bytes) { 0 } else { $Bytes.Length }
+            Assert-ResumeFixture ($observed.Length -eq $expectedLength) 'The fault record did not have its expected size.'
         }
         finally {
             $observed.Dispose()
@@ -177,6 +183,73 @@ function New-ResumePublicationFixtureRecord($Store, [string]$Name) {
     finally {
         $directory.Dispose()
     }
+}
+
+function Invoke-ResumedAccessClock($Selected, [guid]$Id, [DateTimeOffset]$ObservedUtc,
+    [switch]$Prepare, [guid]$RunId, [guid]$EvaluationId) {
+    $flags = [Reflection.BindingFlags]::Static -bor [Reflection.BindingFlags]::NonPublic
+    $sessionType = $Selected.Store.GetType().Assembly.GetType('ADAnalyzer.Assessment.CheckpointSession', $true)
+    $readClock = [Func[DateTimeOffset]]({ $ObservedUtc }.GetNewClosure())
+    if ($Prepare) {
+        $method = $sessionType.GetMethod('PrepareEvidence', $flags)
+        $values = @($Selected.Plan, $Id, $Selected.Store, $RunId, $secondGuid, $EvaluationId,
+            $resumedArtifactId, $resumedArtifactVersion, $readClock)
+    }
+    else {
+        $signature = [type[]]@($Selected.Plan.GetType(), [guid], $Selected.Store.GetType(), [Func[DateTimeOffset]])
+        $method = $sessionType.GetMethod('Read', $flags, $null, $signature, $null)
+        $values = @($Selected.Plan, $Id, $Selected.Store, $readClock)
+    }
+    Assert-ResumeFixture ($null -ne $method) 'The existing checkpoint owner did not expose the internal clock seam.'
+    $method.Invoke($null, $values)
+}
+
+function Assert-ResumedAccessExpiry($Selected, [guid]$Id, $Finished, [byte[]]$ProtectedClaim) {
+    $receipt = $Finished.Completed[1]
+    $expires = ([DateTimeOffset]$Finished.FinishedAt).AddDays(30)
+    $baseline = @(Get-ResumeStoreWitness) -join '|'
+    $prepareArgs = @{ Prepare = $true; RunId = $Finished.RunId; EvaluationId = $receipt.EvaluationId }
+    $before = Invoke-ResumedAccessClock $Selected $Id ($expires.AddTicks(-1))
+    $prepared = Invoke-ResumedAccessClock $Selected $Id ($expires.AddTicks(-1)) @prepareArgs
+    Assert-ResumeFixture ($before.RunId -eq $Finished.RunId -and
+        $before.Completed[1].EvaluationId -eq $receipt.EvaluationId -and
+        $prepared.ArtifactId -ceq $resumedArtifactId) 'The retained record was not available immediately before expiry.'
+
+    foreach ($instant in $expires, $expires.AddTicks(1)) {
+        Assert-ResumeRefusal {
+            Invoke-ResumedAccessClock $Selected $Id $instant
+        } 'retention period has expired'
+        Assert-ResumeRefusal {
+            Invoke-ResumedAccessClock $Selected $Id $instant @prepareArgs
+        } 'retention period has expired'
+    }
+    Assert-ResumeFixture ((@(Get-ResumeStoreWitness) -join '|') -ceq $baseline) 'Expiry changed protected files.'
+
+    $claim = Join-Path $privateRoot 'active.scan'
+    Assert-ResumeFixture (-not [IO.File]::Exists($claim) -and $ProtectedClaim.Length -gt 0) (
+        'The controlled lost-cleanup probe requires a genuine earlier protected claim.'
+    )
+    New-ResumePublicationFixtureRecord $Selected.Store 'active.scan' $ProtectedClaim
+    try {
+        $recoveryBaseline = @(Get-ResumeStoreWitness) -join '|'
+        $historical = Invoke-ResumedAccessClock $Selected $Id ($expires.AddDays(1))
+        Assert-ResumeFixture ($historical.RunId -eq $Finished.RunId -and
+            $historical.Completed[1].EvaluationId -eq $receipt.EvaluationId) (
+            'A selected outstanding claim did not preserve its recovery readback.'
+        )
+        Assert-ResumeRefusal {
+            Invoke-ResumedAccessClock $Selected $Id ($expires.AddDays(1)) @prepareArgs
+        } 'retains an active claim'
+        Assert-ResumeFixture ((@(Get-ResumeStoreWitness) -join '|') -ceq $recoveryBaseline) (
+            'The retained claim was changed by disclosure or refusal.'
+        )
+    }
+    finally {
+        [IO.File]::Delete($claim)
+    }
+    Assert-ResumeFixture ((@(Get-ResumeStoreWitness) -join '|') -ceq $baseline) (
+        'The fixture-owned claim cleanup did not preserve the original journal.'
+    )
 }
 
 function New-ResumeSelection {
@@ -700,6 +773,10 @@ if ($Role -ne 'Parent') {
             } while (-not $status.Settled)
             Assert-ResumeFixture ($status.ResultAvailable -and $status.DirectoryReadAttempts -eq 2 -and
                 $status.CleanupState -ceq 'Complete') 'The unacknowledged step did not complete normally.'
+            $earlier = [guid]::ParseExact([IO.File]::ReadAllText($committedMarker).Split('|')[0], 'D')
+            Assert-ResumeRefusal {
+                Invoke-ResumedAccessClock $selection $earlier ([DateTimeOffset]::UtcNow.AddDays(31))
+            } 'retention period has expired'
             Assert-ResumeTrace $Role $firstTrace
             $operation.Dispose()
             # The original caller never consumes the committed result or reads its receipt.
@@ -735,6 +812,9 @@ if ($Role -ne 'Parent') {
                 break
             }
 
+            $protectedClaim = if ($Role -ceq 'Restarted') {
+                ,([IO.File]::ReadAllBytes((Join-Path $privateRoot 'active.scan')))
+            }
             $operation = $operations.Resume($plan, $RequestId, $store, $credential)
             $resumed = Get-SettledResumeStep $selection $operation
             Assert-ResumeProgress $resumed 2 $false
@@ -792,12 +872,18 @@ if ($Role -ne 'Parent') {
                         $operations.PrepareCheckpointEvidence($plan, $RequestId, $store, $after.RunId, $secondGuid,
                             $receipt.EvaluationId, $resumedArtifactId, $resumedArtifactVersion)
                     } 'finish has no confirmed retention record'
+                    $projected = Invoke-ResumedAccessClock $selection $RequestId (([DateTimeOffset]$after.FinishedAt).AddDays(30))
+                    Assert-ResumeFixture ($projected.RunId -eq $after.RunId -and
+                        $projected.Completed[1].EvaluationId -eq $receipt.EvaluationId) (
+                        'The absence of an authenticated retention ticket removed provisional recovery access.'
+                    )
                 }
                 finally {
                     [IO.File]::Move($heldTicket, $ticket)
                 }
                 $artifact = $operations.PrepareCheckpointEvidence($plan, $RequestId, $store, $after.RunId, $secondGuid,
                     $receipt.EvaluationId, $resumedArtifactId, $resumedArtifactVersion)
+                Assert-ResumedAccessExpiry $selection $RequestId $after $protectedClaim
                 $bytes = $artifact.GetBytes()
                 $sha256 = [Security.Cryptography.SHA256]::Create()
                 try {
@@ -824,6 +910,8 @@ if ($Role -ne 'Parent') {
                 ) -join '|'
                 Write-ResumeWitness $resumedSelection $witness
                 Write-Output $preparedMarker
+                Write-Output $expiryMarker
+                Write-Output $recoveryAccessMarker
                 Write-Output $restartMarker
             }
             break
@@ -1180,6 +1268,8 @@ function Invoke-ResumeFixtureUser {
     $restarted = Start-ResumeFixtureChild Restarted $request
     Assert-ResumeFixtureChild $restarted Restarted $restartMarker
     Assert-ResumeFixtureChild $restarted Restarted $preparedMarker
+    Assert-ResumeFixtureChild $restarted Restarted $expiryMarker
+    Assert-ResumeFixtureChild $restarted Restarted $recoveryAccessMarker
     $approved = Read-ResumedSelection $resumedSelection
     $committed = [IO.File]::ReadAllText($committedMarker).Split('|')
     Assert-ResumeFixture ($approved.Run -eq [guid]$committed[1] -and $approved.Evaluation -ne [guid]$committed[8] -and
@@ -1228,6 +1318,8 @@ function Invoke-ResumeFixtureUser {
     Write-Output $readbackMarker
     Write-Output $restartMarker
     Write-Output $preparedMarker
+    Write-Output $expiryMarker
+    Write-Output $recoveryAccessMarker
     Write-Output $publishedMarker
     Write-Output $coldMarker
     Write-Output $heldMarker

@@ -110,15 +110,23 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal static CheckpointScanProgress Read(CheckpointScanPlan plan, Guid requestId, CheckpointProfile profile)
+        internal static CheckpointScanProgress Read(CheckpointScanPlan plan, Guid requestId, CheckpointProfile profile,
+            Func<DateTimeOffset> readClock = null)
         {
             return Read(plan, requestId, profile, null, (directory, admission, store, progress, intent) =>
-                new CheckpointScanProgress(admission, progress));
+            {
+                if (progress.FinishedAt.HasValue)
+                {
+                    var observed = readClock == null ? DateTimeOffset.UtcNow : readClock();
+                    CheckpointRetention.RequireReadable(directory, admission, store, progress, intent, observed);
+                }
+                return new CheckpointScanProgress(admission, progress);
+            });
         }
 
         internal static PreparedAccountEvidence PrepareEvidence(CheckpointScanPlan plan, Guid requestId,
             CheckpointProfile profile, Guid runId, Guid subject, Guid evaluationId,
-            string artifactId, string artifactVersion)
+            string artifactId, string artifactVersion, Func<DateTimeOffset> readClock = null)
         {
             return Read(plan, requestId, profile, runId, (directory, admission, store, progress, intent) =>
             {
@@ -135,7 +143,9 @@ namespace ADAnalyzer.Assessment
                     if (active != null)
                         throw new InvalidOperationException("The approved checkpoint store retains an active claim.");
                 }
-                CheckpointRetention.RequireTicket(directory, store.ConfirmRetention(admission, intent, progress));
+                var ticket = store.ConfirmRetention(admission, intent, progress);
+                CheckpointRetention.RequireTicket(directory, ticket);
+                ticket.RequireUnexpired(readClock == null ? DateTimeOffset.UtcNow : readClock());
                 return Documents.PrepareCheckpointReceipt(plan.Subject(selected.Index).Profile, selected,
                     artifactId, artifactVersion);
             });
