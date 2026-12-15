@@ -54,17 +54,18 @@ namespace ADAnalyzer.Assessment
             this.dispatch = dispatch;
         }
 
-        internal DirectoryEvidence Collect(Plan plan, object credential, CancellationToken cancellation)
+        internal DirectoryEvidence Collect(Plan plan, object credential, CancellationToken cancellation,
+            ScanOperation execution = null)
         {
-            var budget = new DirectoryReadBudget(approval, cancellation);
+            var budget = new DirectoryReadBudget(approval, cancellation, execution);
             var identity = new DirectoryReadResponse(budget, plan, true);
-            Dispatch(plan.IdentityRequest, credential, identity);
+            Dispatch(plan.IdentityRequest, credential, identity, execution);
             if (!identity.SourceMatches)
                 return new DirectoryEvidence(plan, null, false, null, null, null,
                     identity.Refusal ?? "DirectoryIdentityUnavailable");
 
             var account = new DirectoryReadResponse(budget, plan, false);
-            Dispatch(plan.UserRequest, credential, account);
+            Dispatch(plan.UserRequest, credential, account, execution);
             var page = account.Refusal == null
                 ? new UserPage(account.Row == null ? null : new[] { account.Row }, true,
                     false, false, account.SettledAt)
@@ -73,12 +74,17 @@ namespace ADAnalyzer.Assessment
                 true, page, null, null, account.Refusal);
         }
 
-        private void Dispatch(DirectoryRequest request, object credential, DirectoryReadResponse response)
+        private void Dispatch(DirectoryRequest request, object credential, DirectoryReadResponse response,
+            ScanOperation execution)
         {
             try
             {
                 if (response.CanDispatch())
+                {
+                    if (execution != null)
+                        execution.BeforeDirectoryRead();
                     dispatch(request, credential, response);
+                }
             }
             finally
             {
@@ -91,19 +97,22 @@ namespace ADAnalyzer.Assessment
     {
         private readonly DirectoryReadApproval approval;
         private readonly CancellationToken cancellation;
+        private readonly ScanOperation execution;
         private readonly Stopwatch elapsed = Stopwatch.StartNew();
         private int remainingBytes = 4096;
         private DateTimeOffset lastCheck;
 
-        internal DirectoryReadBudget(DirectoryReadApproval approval, CancellationToken cancellation)
+        internal DirectoryReadBudget(DirectoryReadApproval approval, CancellationToken cancellation,
+            ScanOperation execution = null)
         {
             this.approval = approval;
             this.cancellation = cancellation;
+            this.execution = execution;
         }
 
         internal string ReadRefusal(DateTimeOffset now)
         {
-            if (cancellation.IsCancellationRequested)
+            if (cancellation.IsCancellationRequested || (execution != null && execution.CancellationRequested))
                 return "DirectoryReadCancelled";
             if (now < lastCheck)
                 return "DirectoryReadClockMovedBackward";

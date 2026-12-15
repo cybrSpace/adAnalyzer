@@ -115,6 +115,15 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        internal bool CancellationRequested
+        {
+            get
+            {
+                lock (gate)
+                    return cancelled;
+            }
+        }
+
         internal void RequireActive()
         {
             lock (gate)
@@ -154,12 +163,12 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal ScanResult PublishResult(ScanResult evaluation)
+        internal ScanResult PublishResult(ScanResult evaluation, bool preserveWorkerPlan = false)
         {
             lock (gate)
             {
                 RequireActive();
-                result = evaluation.WithPlan(callerPlan);
+                result = preserveWorkerPlan ? evaluation : evaluation.WithPlan(callerPlan);
                 return result;
             }
         }
@@ -296,27 +305,48 @@ namespace ADAnalyzer.Assessment
         private readonly Guid? subject;
         private readonly Guid? originalSubject;
         private readonly ScanOperation operation;
+        private readonly CheckpointStep checkpoint;
         private int executed;
 
         public Profile Profile { get; private set; }
         internal bool ModuleCleanupPending { get; private set; }
 
-        internal ScanWork(Plan plan, ScanOperation operation)
+        public bool UsesCheckpoint { get { return checkpoint != null; } }
+        internal CheckpointStep CheckpointOwnership { get { return checkpoint; } }
+
+        internal ScanWork(Plan plan, ScanOperation operation, CheckpointStep checkpoint = null)
         {
             Profile = plan.Profile;
             subject = plan.SubjectGuid;
             originalSubject = plan.OriginalSubjectGuid;
             this.operation = operation;
+            this.checkpoint = checkpoint;
         }
 
         public ScanResult Execute(Operations assessment, PSCredential credential)
         {
-            if (assessment == null || Interlocked.Exchange(ref executed, 1) != 0)
+            if (checkpoint != null || assessment == null || Interlocked.Exchange(ref executed, 1) != 0)
                 throw new InvalidOperationException("The worker requires one new assessment execution.");
 
             operation.RequireActive();
             var result = assessment.ScanInWorker(Profile, subject, originalSubject, credential, operation);
             return operation.PublishResult(result);
+        }
+
+        public ScanResult ExecuteCheckpoint(PSCredential credential,
+            Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
+        {
+            if (checkpoint == null || dispatch == null || Interlocked.Exchange(ref executed, 1) != 0)
+                throw new InvalidOperationException("The worker requires one new checkpoint step.");
+            operation.RequireActive();
+            var result = checkpoint.Execute(operation, credential, dispatch);
+            return operation.PublishResult(result, preserveWorkerPlan: true);
+        }
+
+        internal void CompleteCheckpoint()
+        {
+            if (checkpoint != null)
+                checkpoint.Complete();
         }
 
         public void BeginCleanup()
@@ -389,7 +419,7 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("Set ADPS_LoadDefaultDrive to 0 before using the packaged scan worker.");
         }
 
-        internal ScanOperation Start(Plan plan, PSCredential credential, object owner)
+        internal ScanOperation Start(Plan plan, PSCredential credential, object owner, CheckpointStep checkpoint = null)
         {
             RequireStartupPolicy();
             SecureString password = null;
@@ -413,7 +443,7 @@ namespace ADAnalyzer.Assessment
 
                 var workerCredential = new PSCredential(credential.UserName, password);
                 var operation = new ScanOperation(owner, plan);
-                var work = new ScanWork(plan, operation);
+                var work = new ScanWork(plan, operation, checkpoint);
                 var task = new Task<WorkerCompletion>(() => Execute(work, workerCredential, operation));
                 task.ContinueWith(ended =>
                 {
@@ -483,10 +513,26 @@ namespace ADAnalyzer.Assessment
                 var password = credential.Password;
                 // Retire the credential once the engine is closed, even if module removal was not acknowledged.
                 bool resourcesDisposed = shellDisposed && runspaceDisposed && TryDispose(ref password);
-                if (!resourcesDisposed || work.ModuleCleanupPending)
+                bool cleanupPending = !resourcesDisposed || work.ModuleCleanupPending;
+                if (!cleanupPending)
+                {
+                    try
+                    {
+                        work.CompleteCheckpoint();
+                    }
+                    catch (Exception error)
+                    {
+                        outcome.Error = new InvalidOperationException("The checkpoint could not confirm terminal settlement.",
+                            outcome.Error == null ? error : new AggregateException(outcome.Error, error));
+                        cleanupPending = true;
+                    }
+                }
+                if (cleanupPending)
                 {
                     // Keep the charge and only the resources whose disposal is still uncertain.
-                    Volatile.Write(ref retainedCleanup, new object[] { shell, runspace, password });
+                    Volatile.Write(ref retainedCleanup, work.UsesCheckpoint
+                        ? new object[] { shell, runspace, password, work.CheckpointOwnership }
+                        : new object[] { shell, runspace, password });
                     outcome.CleanupPending = true;
                     if (outcome.Error == null)
                         outcome.Error = new InvalidOperationException("Packaged scan worker cleanup remains pending.");
@@ -522,8 +568,18 @@ $DebugPreference = 'Continue'
         & $module {
             param($Work, $Credential)
 
-            $analyzer = New-ADAnalyzerAssessmentInstance -Configuration $Work.Profile
-            $Work.Execute($analyzer.Assessment, $Credential)
+            if ($Work.UsesCheckpoint) {
+                $dispatch = [Action[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryReadResponse]] {
+                    param($Request, [pscredential]$SelectedCredential, $Response)
+
+                    Invoke-ADAnalyzerAuthorizedDirectoryRead -Request $Request -Credential $SelectedCredential -Response $Response
+                }
+                $Work.ExecuteCheckpoint($Credential, $dispatch)
+            }
+            else {
+                $analyzer = New-ADAnalyzerAssessmentInstance -Configuration $Work.Profile
+                $Work.Execute($analyzer.Assessment, $Credential)
+            }
         } $Work $Credential
     }
     finally {

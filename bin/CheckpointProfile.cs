@@ -57,6 +57,7 @@ namespace ADAnalyzer.Assessment
         private const uint GenericWrite = 0x40000000;
         private const uint Existing = 1;
         private const uint New = 2;
+        private const uint ExistingOrNew = 3;
         private const uint DirectoryRequest = 0x1;
         private const uint NonDirectoryRequest = 0x40;
         private const uint Synchronous = 0x20;
@@ -71,6 +72,8 @@ namespace ADAnalyzer.Assessment
         private const int RenameInformation = 10;
         private const int FileDispositionInfo = 4;
         private const int NameCollision = unchecked((int)0xC0000035);
+        private const int SharingViolation = unchecked((int)0xC0000043);
+        private const string ScanLeaseName = "scan.lease";
 
         private readonly object gate = new object();
         private readonly List<SafeFileHandle> handles;
@@ -156,6 +159,43 @@ namespace ADAnalyzer.Assessment
             VerifyPrivateAcl(handles[handles.Count - 1], owner);
         }
 
+        internal SafeFileHandle TryAcquireScanLease(bool create = true)
+        {
+            lock (gate)
+            {
+                RequireOwnerLocked();
+                GCHandle security = default(GCHandle);
+                SafeFileHandle handle = null;
+                try
+                {
+                    if (create)
+                        security = GCHandle.Alloc(NewPrivateFileDescriptor(), GCHandleType.Pinned);
+                    // The worker keeps this handle and the approved directory until settlement.
+                    handle = OpenRelative(handles[handles.Count - 1], ScanLeaseName,
+                        GenericRead | ReadAttributes | ReadControl, 0, create ? ExistingOrNew : Existing, NonDirectoryRequest,
+                        security.IsAllocated ? security.AddrOfPinnedObject() : IntPtr.Zero, true);
+                    if (handle == null)
+                        return null;
+
+                    FileInformation information = VerifyObject(handle, Path.Combine(Root, ScanLeaseName), false);
+                    VerifyPrivateAcl(handle, owner);
+                    if (information.FileSizeHigh != 0 || information.FileSizeLow != 0)
+                        throw new IOException("The checkpoint scan lease must be an empty file.");
+
+                    SafeFileHandle lease = handle;
+                    handle = null;
+                    return lease;
+                }
+                finally
+                {
+                    if (handle != null)
+                        handle.Dispose();
+                    if (security.IsAllocated)
+                        security.Free();
+                }
+            }
+        }
+
         internal FileStream OpenChild(string name, FileMode mode, FileAccess access)
         {
             ValidateComponent(name, "name");
@@ -195,6 +235,40 @@ namespace ADAnalyzer.Assessment
                         handle.Dispose();
                     if (security.IsAllocated)
                         security.Free();
+                }
+            }
+        }
+
+        internal bool DiscardAuthenticatedChild(string name, Action<FileStream> authenticate)
+        {
+            ValidateComponent(name, "name");
+            if (authenticate == null)
+                throw new ArgumentNullException("authenticate");
+            lock (gate)
+            {
+                RequireOwnerLocked();
+                SafeFileHandle handle;
+                try
+                {
+                    handle = OpenRelative(handles[handles.Count - 1], name,
+                        GenericRead | ReadControl | DeleteAccess, 0, Existing, NonDirectoryRequest, IntPtr.Zero);
+                }
+                catch (FileNotFoundException)
+                {
+                    return false;
+                }
+                using (handle)
+                {
+                    VerifyObject(handle, Path.Combine(Root, name), false);
+                    VerifyPrivateAcl(handle, owner);
+                    using (var stream = new FileStream(handle, FileAccess.Read))
+                    {
+                        authenticate(stream);
+                        RequireOwnerLocked();
+                        VerifyPrivateAcl(handle, owner);
+                        Discard(handle);
+                    }
+                    return true;
                 }
             }
         }
@@ -337,7 +411,7 @@ namespace ADAnalyzer.Assessment
         }
 
         private static SafeFileHandle OpenRelative(SafeFileHandle parent, string name, uint access, uint share,
-            uint disposition, uint kind, IntPtr security)
+            uint disposition, uint kind, IntPtr security, bool allowContention = false)
         {
             IntPtr text = Marshal.StringToHGlobalUni(name);
             IntPtr buffer = IntPtr.Zero;
@@ -368,6 +442,8 @@ namespace ADAnalyzer.Assessment
                     return handle;
                 if (handle != null)
                     handle.Dispose();
+                if (allowContention && result == SharingViolation)
+                    return null;
                 if (result != 0 && disposition == Existing)
                 {
                     uint error = RtlNtStatusToDosError(result);
@@ -396,7 +472,7 @@ namespace ADAnalyzer.Assessment
                 throw new IOException("The checkpoint directory must be on a fixed local NTFS volume.");
         }
 
-        private static void VerifyObject(SafeFileHandle handle, string path, bool directory)
+        private static FileInformation VerifyObject(SafeFileHandle handle, string path, bool directory)
         {
             FileInformation information;
             if (!GetFileInformationByHandle(handle, out information))
@@ -418,6 +494,7 @@ namespace ADAnalyzer.Assessment
                 char.ToUpperInvariant(actual[4]) != expected[4] ||
                 string.CompareOrdinal(actual, 5, expected, 5, expected.Length - 5) != 0)
                 throw new IOException("The opened checkpoint path does not match its exact local name.");
+            return information;
         }
 
         private byte[] NewPrivateFileDescriptor()

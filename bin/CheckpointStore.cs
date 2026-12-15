@@ -35,50 +35,54 @@ namespace ADAnalyzer.Assessment
             byte[] intent = Fingerprint(plan);
             string fileName = requestId.ToString("N") + ".checkpoint";
             using (var directory = profile.Open())
+                return Admit(directory, fileName, requestId, intent);
+        }
+
+        internal static CheckpointReceipt Admit(CheckpointDirectory directory, string fileName,
+            Guid requestId, byte[] intent, bool bindMachine = false)
+        {
+            var existing = Read(directory, fileName, requestId, intent, bindMachine);
+            if (existing != null)
+                return existing;
+
+            var proposed = new CheckpointReceipt(requestId, Guid.NewGuid(), DateTimeOffset.UtcNow);
+            byte[] clear = Encode(directory, proposed, intent);
+            byte[] ciphertext;
+            try
             {
-                var existing = Read(directory, fileName, requestId, intent);
-                if (existing != null)
-                    return existing;
+                ciphertext = Protect(clear, bindMachine);
+            }
+            finally
+            {
+                Array.Clear(clear, 0, clear.Length);
+            }
 
-                var proposed = new CheckpointReceipt(requestId, Guid.NewGuid(), DateTimeOffset.UtcNow);
-                byte[] clear = Encode(directory, proposed, intent);
-                byte[] ciphertext;
+            try
+            {
+                Publish(directory, fileName, ciphertext);
+            }
+            catch (IOException commitError)
+            {
+                // A missing acknowledgement does not make another admission safe.
                 try
                 {
-                    ciphertext = UserDataProtection.Transform(clear, false, MaximumProtectedSize);
+                    existing = Read(directory, fileName, requestId, intent, bindMachine);
                 }
-                finally
+                catch (Exception readError)
                 {
-                    Array.Clear(clear, 0, clear.Length);
+                    throw new IOException("Checkpoint admission could not be reconciled.",
+                        new AggregateException(commitError, readError));
                 }
-
-                try
-                {
-                    Publish(directory, fileName, ciphertext);
-                }
-                catch (IOException commitError)
-                {
-                    // A missing acknowledgement does not make another admission safe.
-                    try
-                    {
-                        existing = Read(directory, fileName, requestId, intent);
-                    }
-                    catch (Exception readError)
-                    {
-                        throw new IOException("Checkpoint admission could not be reconciled.",
-                            new AggregateException(commitError, readError));
-                    }
-                    if (existing == null)
-                        throw;
-                    return existing;
-                }
-
-                // Read the authoritative file even when another invocation won the same request key.
-                existing = Read(directory, fileName, requestId, intent);
                 if (existing == null)
-                    throw new IOException("Checkpoint admission could not be confirmed.");
+                    throw;
                 return existing;
             }
+
+            // Read the authoritative file even when another invocation won the same request key.
+            existing = Read(directory, fileName, requestId, intent, bindMachine);
+            if (existing == null)
+                throw new IOException("Checkpoint admission could not be confirmed.");
+            return existing;
         }
 
         private static void Publish(CheckpointDirectory directory, string fileName, byte[] ciphertext)
@@ -112,8 +116,46 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static CheckpointReceipt Read(CheckpointDirectory directory, string fileName,
-            Guid requestId, byte[] intent)
+        internal static CheckpointReceipt Read(CheckpointDirectory directory, string fileName,
+            Guid requestId, byte[] intent, bool bindMachine = false)
+        {
+            byte[] clear = ReadProtected(directory, fileName, RecordSize, bindMachine);
+            if (clear == null)
+                return null;
+            try
+            {
+                return Decode(clear, directory, requestId, intent);
+            }
+            finally
+            {
+                Array.Clear(clear, 0, clear.Length);
+            }
+        }
+
+        internal static void PublishProtected(CheckpointDirectory directory, string fileName, byte[] clear)
+        {
+            Publish(directory, fileName, Protect(clear, true));
+        }
+
+        private static byte[] Protect(byte[] clear, bool bindMachine)
+        {
+            byte[] userProtected = UserDataProtection.Transform(clear, false, MaximumProtectedSize);
+            if (!bindMachine)
+                return userProtected;
+
+            // The outer scope binds roaming Windows identities to this host.
+            try
+            {
+                return UserDataProtection.Transform(userProtected, false, MaximumProtectedSize, localMachine: true);
+            }
+            finally
+            {
+                Array.Clear(userProtected, 0, userProtected.Length);
+            }
+        }
+
+        internal static byte[] ReadProtected(CheckpointDirectory directory, string fileName, int maximumOutput,
+            bool bindMachine = true)
         {
             directory.RequireOwner();
             FileStream input;
@@ -127,29 +169,33 @@ namespace ADAnalyzer.Assessment
             }
 
             using (input)
-            {
-                long length = input.Length;
-                if (length <= 0 || length > MaximumProtectedSize)
-                    throw new InvalidDataException("The stored checkpoint has an unsupported length.");
-                byte[] ciphertext = new byte[(int)length];
-                int position = 0;
-                while (position < ciphertext.Length)
-                {
-                    int amount = input.Read(ciphertext, position, ciphertext.Length - position);
-                    if (amount == 0)
-                        throw new EndOfStreamException("The stored checkpoint ended unexpectedly.");
-                    position += amount;
-                }
+                return ReadProtected(input, maximumOutput, bindMachine);
+        }
 
-                byte[] clear = UserDataProtection.Transform(ciphertext, true, RecordSize);
-                try
-                {
-                    return Decode(clear, directory, requestId, intent);
-                }
-                finally
-                {
-                    Array.Clear(clear, 0, clear.Length);
-                }
+        internal static byte[] ReadProtected(FileStream input, int maximumOutput, bool bindMachine = true)
+        {
+            long length = input.Length;
+            if (length <= 0 || length > MaximumProtectedSize)
+                throw new InvalidDataException("The stored checkpoint has an unsupported length.");
+            byte[] ciphertext = new byte[(int)length];
+            int position = 0;
+            while (position < ciphertext.Length)
+            {
+                int amount = input.Read(ciphertext, position, ciphertext.Length - position);
+                if (amount == 0)
+                    throw new EndOfStreamException("The stored checkpoint ended unexpectedly.");
+                position += amount;
+            }
+            if (!bindMachine)
+                return UserDataProtection.Transform(ciphertext, true, maximumOutput);
+            byte[] userProtected = UserDataProtection.Transform(ciphertext, true, MaximumProtectedSize);
+            try
+            {
+                return UserDataProtection.Transform(userProtected, true, maximumOutput);
+            }
+            finally
+            {
+                Array.Clear(userProtected, 0, userProtected.Length);
             }
         }
 
@@ -201,7 +247,7 @@ namespace ADAnalyzer.Assessment
                 return sha256.ComputeHash(StrictUtf8.GetBytes(directory.OwnerSid + "|" + directory.StoreId));
         }
 
-        private static byte[] Fingerprint(Plan plan)
+        internal static byte[] Fingerprint(Plan plan)
         {
             var profile = plan.Profile;
             using (var data = new MemoryStream())
@@ -245,6 +291,7 @@ namespace ADAnalyzer.Assessment
     internal static class UserDataProtection
     {
         private const uint ForbidPrompt = 1;
+        private const uint LocalMachine = 4;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct DataBlob
@@ -266,7 +313,7 @@ namespace ADAnalyzer.Assessment
         [DllImport("kernel32.dll", ExactSpelling = true)]
         private static extern IntPtr LocalFree(IntPtr memory);
 
-        internal static byte[] Transform(byte[] bytes, bool unprotect, int maximumOutput)
+        internal static byte[] Transform(byte[] bytes, bool unprotect, int maximumOutput, bool localMachine = false)
         {
             var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
             var output = new DataBlob();
@@ -275,7 +322,8 @@ namespace ADAnalyzer.Assessment
                 var input = new DataBlob { Length = bytes.Length, Data = pin.AddrOfPinnedObject() };
                 bool success = unprotect
                     ? CryptUnprotectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, ForbidPrompt, out output)
-                    : CryptProtectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, ForbidPrompt, out output);
+                    : CryptProtectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                        localMachine ? ForbidPrompt | LocalMachine : ForbidPrompt, out output);
                 if (!success)
                     throw new CryptographicException("Windows could not protect or open this checkpoint.",
                         new Win32Exception(Marshal.GetLastWin32Error()));

@@ -166,6 +166,34 @@ $receipt.RunId
 
 Save the request ID from the approved operation so you can retrieve the same receipt in a fresh process with the same Windows identity, checkpoint directory, and Plan settings. A different intent under that request ID is refused. The receipt records an undispatched admission. The checkpoint does not contain credentials or directory results.
 
+### Resume a bounded checkpoint scan
+
+Use the Windows manifest worker with an exact named disabled-state account profile. Supply a second distinct account profile for the same selected source, OU and reader. Obtain a separate current read approval for each profile. PlanCheckpoint freezes the ordered requests without reading the directory or checkpoint store.
+
+```powershell
+$manifest = Join-Path $packageRoot 'ADEnvironment.psd1'
+$env:ADPS_LoadDefaultDrive = '0'
+Import-Module $manifest
+$worker = (New-ADAnalyzer -UseScanWorker -WorkerProfile $firstAccountProfile).Assessment
+$plan = $worker.PlanCheckpoint($firstReadApproval, $secondAccountProfile, $secondReadApproval)
+$storage = [ADAnalyzer.Assessment.CheckpointProfile]::new($approvedCheckpointDirectory)
+
+$first = $worker.StartCheckpoint($plan, $approvedRequestId, $storage, $approvedReaderCredential)
+$firstProgress = $worker.GetCheckpointResult($first)
+$first.Dispose()
+```
+
+A successful first step has one committed subject result and one pending subject. Keep the selected directory, profiles and request ID. In a fresh process under the originating Windows identity, recreate the worker and exact plan, use a current approval for the pending subject, and select the same protected local store. ReadCheckpoint inspects committed progress without dispatching a directory request.
+
+```powershell
+$recorded = $worker.ReadCheckpoint($plan, $approvedRequestId, $storage)
+$second = $worker.Resume($plan, $approvedRequestId, $storage, $approvedReaderCredential)
+$result = $worker.GetCheckpointResult($second)
+$second.Dispose()
+```
+
+CheckpointStatus and CancelCheckpoint act on the process-local worker operation. LastCommittedProgress returns the latest published checkpoint from that operation while it is running. A worker that has not settled can still hold its slot. The approved store refuses another run while it owns unfinished work. An interrupted handoff with no committed result remains unresolved and is not automatically sent again. A recovered result keeps its original evidence binding and may carry Limited coverage. Native provider visibility and capacity are qualified separately.
+
 ### Plan the separately approved directory reader
 
 The foreground authorized reader accepts one exact `ACCOUNT.DISABLED_STATE` user or `COMPUTER.DISABLED_STATE` computer profile. Supply an independent approval that matches the profile, source, reader view, scope, and selected subject. Use the computer's approved OU and GUID for both the selected and approved computer profiles. `-DirectoryReadApproval` belongs to the ordinary `-DirectoryProfile` and `-ProfilePath` parameter sets. A factory call selects either this foreground reader or the worker. The same packaged manifest and safe startup settings apply.

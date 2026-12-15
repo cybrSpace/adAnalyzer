@@ -439,6 +439,110 @@ namespace ADAnalyzer.Assessment
             return EvaluateEvidence(plan, authorizedReader.Collect(plan, credential, cancellation));
         }
 
+        internal static ScanResult ScanCheckpointSubject(Plan selected, DirectoryReadApproval approval,
+            PSCredential credential, Action<DirectoryRequest, object, DirectoryReadResponse> dispatch,
+            ScanOperation execution)
+        {
+            var assessment = new Operations(selected.Profile,
+                input =>
+                {
+                    var supplied = input as PSCredential;
+                    return supplied == null ? null : supplied.UserName;
+                }, approval, dispatch);
+            var plan = assessment.Plan();
+            assessment.ValidateCredential(credential);
+            var evidence = assessment.authorizedReader.Collect(plan, credential, CancellationToken.None, execution);
+            return assessment.EvaluateEvidence(plan, evidence);
+        }
+
+        public CheckpointScanPlan PlanCheckpoint(DirectoryReadApproval firstApproval,
+            object secondProfile, DirectoryReadApproval secondApproval)
+        {
+            RequireCheckpointWorker();
+            return new CheckpointScanPlan(owner, profile, Profile.FromWorkerProfile(secondProfile),
+                firstApproval, secondApproval);
+        }
+
+        public CheckpointScanOperation StartCheckpoint(CheckpointScanPlan plan, Guid requestId,
+            CheckpointProfile storage, object credential)
+        {
+            return RunCheckpointStep(plan, requestId, storage, credential, false);
+        }
+
+        public CheckpointScanOperation Resume(CheckpointScanPlan plan, Guid requestId,
+            CheckpointProfile storage, object credential)
+        {
+            return RunCheckpointStep(plan, requestId, storage, credential, true);
+        }
+
+        public CheckpointScanProgress ReadCheckpoint(CheckpointScanPlan plan, Guid requestId, CheckpointProfile storage)
+        {
+            ValidateCheckpoint(plan, requestId, storage);
+            return CheckpointSession.Read(plan, requestId, storage);
+        }
+
+        public ScanProgress CheckpointStatus(CheckpointScanOperation operation)
+        {
+            return Status(RequireCheckpointOperation(operation));
+        }
+
+        public bool CancelCheckpoint(CheckpointScanOperation operation)
+        {
+            return Cancel(RequireCheckpointOperation(operation));
+        }
+
+        public ScanProgress ShutdownCheckpoint(CheckpointScanOperation operation, TimeSpan timeout)
+        {
+            return Shutdown(RequireCheckpointOperation(operation), timeout);
+        }
+
+        public CheckpointScanProgress GetCheckpointResult(CheckpointScanOperation operation)
+        {
+            GetResult(RequireCheckpointOperation(operation));
+            return operation.LastCommittedProgress;
+        }
+
+        private ScanOperation RequireCheckpointOperation(CheckpointScanOperation operation)
+        {
+            if (operation == null)
+                throw new ArgumentNullException("operation");
+            return RequireOperation(operation.Operation);
+        }
+
+        private CheckpointScanOperation RunCheckpointStep(CheckpointScanPlan plan, Guid requestId,
+            CheckpointProfile storage, object credential, bool resume)
+        {
+            ValidateCheckpoint(plan, requestId, storage);
+            var selected = credential as PSCredential;
+            if (selected == null || !StringComparer.OrdinalIgnoreCase.Equals(profile.ReaderIdentity, selected.UserName))
+                throw new ArgumentException("The checkpoint requires the exact approved reader credential.", "credential");
+            if (!resume)
+            {
+                var now = DateTimeOffset.UtcNow;
+                plan.RequireCurrentApproval(0, now);
+                plan.RequireCurrentApproval(1, now);
+            }
+            var step = new CheckpointStep(plan, requestId, storage, resume);
+            return new CheckpointScanOperation(worker.Start(plan.Subject(0), selected, owner, step), step);
+        }
+
+        private void ValidateCheckpoint(CheckpointScanPlan plan, Guid requestId, CheckpointProfile storage)
+        {
+            RequireCheckpointWorker();
+            if (plan == null || !ReferenceEquals(owner, plan.Owner))
+                throw new ArgumentException("Select a checkpoint plan issued by this assessment.", "plan");
+            if (requestId == Guid.Empty)
+                throw new ArgumentException("Select a nonempty logical request ID.", "requestId");
+            if (storage == null)
+                throw new ArgumentNullException("storage");
+        }
+
+        private void RequireCheckpointWorker()
+        {
+            if (worker == null)
+                throw new InvalidOperationException("Checkpoint requires the packaged scan worker.");
+        }
+
         public CheckpointReceipt Checkpoint(Plan plan, Guid requestId, CheckpointProfile storage)
         {
             if (worker == null)

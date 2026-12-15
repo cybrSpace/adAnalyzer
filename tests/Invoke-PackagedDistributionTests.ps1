@@ -399,6 +399,16 @@ try {
                         'PASS packaged checkpoint protected profile and idempotent admission'
                         'PASS packaged checkpoint same-host admission readback after process loss'
                     )
+                    'PackagedCheckpointResumeFixture.ps1' = @(
+                        'PASS packaged checkpoint acknowledged exact subject work'
+                        'PASS packaged checkpoint independent first subject readback'
+                        'PASS packaged checkpoint same-host Resume dispatched pending subject only'
+                        'PASS packaged checkpoint competing owner refused while provider held'
+                        'PASS packaged checkpoint unresolved provider attempt retained after process loss'
+                        'PASS packaged checkpoint original caller left completed work unacknowledged'
+                        'PASS packaged checkpoint independently read unacknowledged work and resumed'
+                        'PASS packaged checkpoint first publication failure preserved unresolved evidence'
+                    )
                     'PackagedScanWorkerFixture.ps1' = @(
                         'PASS packaged worker bounded admission and detached intent'
                         'PASS packaged worker self-dependent wait and disposal refusal'

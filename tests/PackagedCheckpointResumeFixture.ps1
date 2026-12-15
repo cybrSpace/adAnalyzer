@@ -1,0 +1,740 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$PackageRoot,
+    [Parameter(Mandatory)][string]$FixtureRoot,
+    [ValidateSet('Parent', 'Normal', 'Committed', 'InspectCommitted', 'Restarted', 'Unacknowledged',
+        'ResumeUnacknowledged', 'PreCommitFailure', 'InFlight', 'InspectHeld', 'InspectAbandoned')]
+    [string]$Role = 'Parent',
+    [guid]$RequestId
+)
+
+$ErrorActionPreference = 'Stop'
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    throw 'The packaged checkpoint Resume fixture requires Windows.'
+}
+
+$firstGuid = [guid]'01234567-89ab-4def-8080-28292a5cff00'
+$secondGuid = [guid]'fedcba98-7654-4321-9090-001122334455'
+$firstFilter = '(&(objectClass=user)(objectCategory=person)(objectGUID=\67\45\23\01\AB\89\EF\4D\80\80\28\29\2A\5C\FF\00))'
+$secondFilter = '(&(objectClass=user)(objectCategory=person)(objectGUID=\98\BA\DC\FE\54\76\21\43\90\90\00\11\22\33\44\55))'
+$sourceServer = 'dc.checkpoint.fixture.invalid'
+$readerIdentity = 'reader@checkpoint.fixture.invalid'
+$privateRoot = if ($Role -ceq 'PreCommitFailure') {
+    Join-Path $FixtureRoot 'publication failure store'
+}
+else {
+    Join-Path $FixtureRoot 'checkpoint store'
+}
+$copiedPackage = Join-Path $FixtureRoot 'fixture package'
+$modulePath = Join-Path $copiedPackage 'ADEnvironment.psd1'
+$committedMarker = Join-Path $FixtureRoot 'committed.ready'
+$inFlightMarker = Join-Path $FixtureRoot 'inflight.ready'
+$providerHeldMarker = Join-Path $FixtureRoot 'provider.held'
+$preCommitHeldMarker = Join-Path $FixtureRoot 'precommit.provider.held'
+$preCommitReleaseMarker = Join-Path $FixtureRoot 'precommit.provider.release'
+$unacknowledgedAttempt = Join-Path $FixtureRoot 'unacknowledged.attempt'
+$normalMarker = 'PASS packaged checkpoint acknowledged exact subject work'
+$readbackMarker = 'PASS packaged checkpoint independent first subject readback'
+$restartMarker = 'PASS packaged checkpoint same-host Resume dispatched pending subject only'
+$heldMarker = 'PASS packaged checkpoint competing owner refused while provider held'
+$abandonedMarker = 'PASS packaged checkpoint unresolved provider attempt retained after process loss'
+$unacknowledgedMarker = 'PASS packaged checkpoint original caller left completed work unacknowledged'
+$resumeUnacknowledgedMarker = 'PASS packaged checkpoint independently read unacknowledged work and resumed'
+$preCommitMarker = 'PASS packaged checkpoint first publication failure preserved unresolved evidence'
+
+function Assert-ResumeFixture([bool]$Condition, [string]$Message) {
+    if (-not $Condition) {
+        throw $Message
+    }
+}
+
+function Assert-ResumeRefusal([scriptblock]$Operation, [string]$Detail) {
+    $failure = $null
+    try {
+        $null = & $Operation
+    }
+    catch {
+        $failure = $_.Exception.ToString()
+    }
+    Assert-ResumeFixture ($null -ne $failure -and $failure.Contains($Detail)) (
+        'The checkpoint did not refuse the request for the expected reason: ' + $Detail
+    )
+}
+
+function Get-ResumeTracePath([string]$ReaderRole) {
+    Join-Path $FixtureRoot ($ReaderRole + '.provider')
+}
+
+function Assert-ResumeTrace([string]$ReaderRole, [string]$Expected) {
+    $path = Get-ResumeTracePath $ReaderRole
+    $actual = if ([IO.File]::Exists($path)) {
+        [IO.File]::ReadAllLines($path) -join '|'
+    }
+    else {
+        ''
+    }
+    Assert-ResumeFixture ($actual -ceq $Expected) ('Unexpected provider trace for ' + $ReaderRole + ': ' + $actual)
+}
+
+function Write-ResumeWitness([string]$Path, [string]$Value) {
+    $stage = $Path + '.stage'
+    [IO.File]::WriteAllText($stage, $Value)
+    [IO.File]::Move($stage, $Path)
+}
+
+function Get-ResumeStoreWitness {
+    $entries = @(Get-ChildItem -LiteralPath $privateRoot -Force | Sort-Object -Property Name)
+    Assert-ResumeFixture ($entries.Count -gt 1 -and @($entries | Where-Object Name -CEQ 'scan.lease').Count -eq 1) (
+        'The held store did not contain its expected lease and durable records.'
+    )
+    foreach ($entry in $entries) {
+        $digest = ''
+        # The lease file is exclusively open while the provider is held.
+        if (-not $entry.PSIsContainer -and $entry.Name -cne 'scan.lease') {
+            $digest = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash
+        }
+        '{0}|{1}|{2}|{3}' -f $entry.Name, $entry.Attributes, $entry.LastWriteTimeUtc.Ticks, $digest
+    }
+}
+
+function New-ResumePublicationFixtureRecord([string]$Path) {
+    [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $sid = $identity.User
+        $acl = [Security.AccessControl.FileSecurity]::new()
+        $acl.SetOwner($sid)
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, [Security.AccessControl.FileSystemRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow
+        ))
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    }
+    finally {
+        $identity.Dispose()
+    }
+}
+
+function New-ResumeSelection {
+    $first = @{
+        ProfileId = 'checkpoint-progress-fixture'
+        CheckId = 'checkpoint-progress-account-disabled'
+        RuleId = 'ACCOUNT.DISABLED_STATE'
+        DirectoryAuthority = 'checkpoint.fixture.invalid'
+        NamingContext = 'DC=checkpoint,DC=fixture,DC=invalid'
+        SourceId = 'checkpoint-progress-source'
+        Server = $sourceServer
+        ReaderViewId = 'checkpoint-progress-view'
+        ReaderIdentity = $readerIdentity
+        ScopeId = 'checkpoint-progress-scope'
+        SearchBase = 'OU=Reviewed,DC=checkpoint,DC=fixture,DC=invalid'
+        SubjectGuid = $firstGuid
+    }
+    $second = $first.Clone()
+    $second.SubjectGuid = $secondGuid
+    $operations = (New-ADAnalyzer -UseScanWorker -WorkerProfile $first).Assessment
+    $window = [IO.File]::ReadAllLines((Join-Path $FixtureRoot 'approval.window'))
+    $approval = @{
+        Profile = $first
+        ValidFrom = [DateTimeOffset]::ParseExact($window[0], 'o', [Globalization.CultureInfo]::InvariantCulture)
+        ValidThrough = [DateTimeOffset]::ParseExact($window[1], 'o', [Globalization.CultureInfo]::InvariantCulture)
+        MaximumDuration = [TimeSpan]::FromSeconds(30)
+    }
+    $firstApproval = [ADAnalyzer.Assessment.DirectoryReadApproval]::new($approval)
+    $approval.Profile = $second
+    $secondApproval = [ADAnalyzer.Assessment.DirectoryReadApproval]::new($approval)
+    $plan = $operations.PlanCheckpoint($firstApproval, $second, $secondApproval)
+
+    Assert-ResumeFixture ($plan.Requests.Count -eq 2 -and
+        $plan.Requests[0].PopulationFilter -ceq $firstFilter -and
+        $plan.Requests[1].PopulationFilter -ceq $secondFilter -and
+        $plan.Requests[0].PageSize -eq 1 -and $plan.Requests[1].PageSize -eq 1) (
+        'The inert checkpoint Plan did not freeze the two exact bounded requests in order.'
+    )
+    @{
+        Operations = $operations
+        Plan = $plan
+        Store = [ADAnalyzer.Assessment.CheckpointProfile]::new($privateRoot)
+        Credential = [pscredential]::new($readerIdentity, [Security.SecureString]::new())
+    }
+}
+
+function Assert-ResumeProgress($Progress, [int]$Count, [bool]$Unresolved) {
+    Assert-ResumeFixture ($null -ne $Progress -and
+        $Progress.RequestId -eq $RequestId -and $Progress.RunId -is [guid] -and
+        $Progress.RunId -ne [guid]::Empty -and $Progress.CreatedAt -gt [DateTimeOffset]::MinValue -and
+        $Progress.Completed.Count -eq $Count -and $Progress.UnresolvedDispatch -eq $Unresolved -and
+        -not $Progress.SettlementUnconfirmed -and (($null -ne $Progress.FinishedAt) -eq ($Count -eq 2))) (
+        'The authenticated checkpoint progress did not match the expected stage.'
+    )
+}
+
+function Assert-ResumeReceipt($Receipt, [int]$Index, [guid]$Subject, [bool]$Enabled) {
+    Assert-ResumeFixture ($Receipt.Index -eq $Index -and
+        $Receipt.AttemptId -is [guid] -and $Receipt.AttemptId -ne [guid]::Empty -and
+        $Receipt.SubjectGuid -eq $Subject -and $Receipt.ObservedAt -gt [DateTimeOffset]::MinValue -and
+        $Receipt.CaptureId -ne [guid]::Empty -and $Receipt.EvaluationId -ne [guid]::Empty -and
+        $Receipt.Coverage -ceq 'Limited' -and -not $Receipt.ReaderViewVerified -and -not $Receipt.TerminalPage -and
+        $Receipt.Result.ObjectGuid -eq $Subject -and $Receipt.Result.Enabled -is [bool] -and
+        $Receipt.Result.Enabled -eq $Enabled -and $Receipt.Result.Eligible -eq $true -and
+        $Receipt.Result.Outcome -ceq 'Unknown' -and $Receipt.Result.Reason -ceq 'ReaderViewUnverified' -and
+        $null -eq $Receipt.Result.PasswordNeverExpires) (
+        'The persisted work receipt changed raw mapper evidence or reported an unproved decision.'
+    )
+}
+
+function Get-ResumeReceiptWitness($Progress) {
+    $result = $Progress.Completed[0]
+    @(
+        $Progress.RequestId.ToString('D')
+        $Progress.RunId.ToString('D')
+        $Progress.CreatedAt.ToString('o')
+        $result.Index
+        $result.AttemptId.ToString('D')
+        $result.SubjectGuid.ToString('D')
+        $result.ObservedAt.ToString('o')
+        $result.CaptureId.ToString('D')
+        $result.EvaluationId.ToString('D')
+        $result.Coverage
+        $result.ReaderViewVerified
+        $result.TerminalPage
+        $result.Result.ObjectGuid.ToString('D')
+        $result.Result.Enabled
+        $result.Result.Eligible
+        $result.Result.Outcome
+        $result.Result.Reason
+    ) -join '|'
+}
+
+function Get-SettledResumeStep($Selection, $Operation) {
+    $progress = $Selection.Operations.GetCheckpointResult($Operation)
+    $status = $Selection.Operations.CheckpointStatus($Operation)
+    Assert-ResumeFixture ($status.Settled -and $status.ResultAvailable -and
+        $status.CleanupState -ceq 'Complete' -and $status.DirectoryReadAttempts -eq 2 -and
+        [object]::ReferenceEquals($progress, $Operation.LastCommittedProgress)) (
+        'The exact provider operation did not finish with two bounded acquisitions and owned cleanup.'
+    )
+    $Operation.Dispose()
+    $progress
+}
+
+$identityTrace = 'lookup:root|call:root|returned:root'
+$firstTrace = $identityTrace + '|lookup:user|call:first|returned:first'
+$secondTrace = $identityTrace + '|lookup:user|call:second|returned:second'
+$heldTrace = $identityTrace + '|lookup:user|call:first'
+
+if ($Role -ne 'Parent') {
+    Assert-ResumeFixture ($RequestId -ne [guid]::Empty -and
+        [IO.Directory]::Exists($privateRoot) -and [IO.File]::Exists($modulePath)) (
+        'The child requires the parent-owned local package, protected store and request.'
+    )
+    $env:ADPS_LoadDefaultDrive = '0'
+    $env:PSModulePath = Join-Path $PSHOME 'Modules'
+    $env:PSModuleAnalysisCachePath = Join-Path $FixtureRoot ($Role + '.modulecache')
+    $env:ADANALYZER_RESUME_FIXTURE_TRACE = Get-ResumeTracePath $Role
+    $env:ADANALYZER_RESUME_FIXTURE_PROVIDER_HELD = if ($Role -ceq 'PreCommitFailure') {
+        $preCommitHeldMarker
+    }
+    else {
+        $providerHeldMarker
+    }
+    $env:ADANALYZER_RESUME_FIXTURE_PROVIDER_RELEASE = $preCommitReleaseMarker
+    $env:ADANALYZER_RESUME_FIXTURE_ROLE = $Role
+    $env:ADANALYZER_RESUME_FIXTURE_FOREGROUND = [string][Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
+
+    $module = Import-Module -Name $modulePath -PassThru -DisableNameChecking
+    $factory = Get-Command -Name New-ADAnalyzer -CommandType Function
+    $factoryPath = Join-Path $copiedPackage 'bin/AssessmentHost.ps1'
+    Assert-ResumeFixture ($module.ExportedFunctions.ContainsKey('New-ADAnalyzer') -and
+        $factory.ScriptBlock.File -eq $factoryPath -and -not (Get-PSDrive -Name AD -ErrorAction SilentlyContinue)) (
+        'The test did not load the actual packaged factory without an ambient AD drive.'
+    )
+    $selection = New-ResumeSelection
+    $operations = $selection.Operations
+    $plan = $selection.Plan
+    $store = $selection.Store
+    $credential = $selection.Credential
+    Assert-ResumeTrace $Role ''
+
+    switch ($Role) {
+        { $_ -in 'Normal', 'Committed' } {
+            if ($Role -ceq 'Normal') {
+                & $module {
+                    try { $null = Get-ADAnalyzerDirectoryCommand -Name Get-ADGroup -AuthorizedReader }
+                    catch { }
+                }
+                Assert-ResumeTrace $Role 'refused:selector'
+                [IO.File]::Delete((Get-ResumeTracePath $Role))
+            }
+            $first = $operations.StartCheckpoint($plan, $RequestId, $store, $credential)
+            $started = Get-SettledResumeStep $selection $first
+            Assert-ResumeProgress $started 1 $false
+            Assert-ResumeReceipt $started.Completed[0] 0 $firstGuid $false
+            Assert-ResumeFixture ($started.Completed[0].AttemptId -eq $first.AttemptId) 'The first receipt was issued for the wrong attempt.'
+            Assert-ResumeTrace $Role $firstTrace
+
+            if ($Role -ceq 'Committed') {
+                Write-ResumeWitness $committedMarker (Get-ResumeReceiptWitness $started)
+                Start-Sleep -Seconds 120
+                throw 'The parent did not stop its committed worker process.'
+            }
+
+            $readback = $operations.ReadCheckpoint($plan, $RequestId, $store)
+            Assert-ResumeProgress $readback 1 $false
+            Assert-ResumeFixture ((Get-ResumeReceiptWitness $readback) -ceq (Get-ResumeReceiptWitness $started)) (
+                'Acknowledgment and durable readback differ.'
+            )
+            $second = $operations.Resume($plan, $RequestId, $store, $credential)
+            $finished = Get-SettledResumeStep $selection $second
+            Assert-ResumeProgress $finished 2 $false
+            Assert-ResumeReceipt $finished.Completed[1] 1 $secondGuid $true
+            Assert-ResumeFixture ((Get-ResumeReceiptWitness $finished) -ceq (Get-ResumeReceiptWitness $started) -and
+                $finished.Completed[1].AttemptId -eq $second.AttemptId -and
+                $first.AttemptId -ne $second.AttemptId -and $finished.FinishedAt -ge $finished.Completed[1].ObservedAt) (
+                'Finishing the run changed a prior receipt or did not bind the new attempt and termination.'
+            )
+            Assert-ResumeTrace $Role ($firstTrace + '|' + $secondTrace)
+            Write-Output $normalMarker
+            break
+        }
+        'Unacknowledged' {
+            $operation = $operations.StartCheckpoint($plan, $RequestId, $store, $credential)
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                Assert-ResumeFixture ($watch.Elapsed.TotalSeconds -lt 70) 'The first worker step did not settle.'
+                $status = $operations.CheckpointStatus($operation)
+                if (-not $status.Settled) {
+                    Start-Sleep -Milliseconds 25
+                }
+            } while (-not $status.Settled)
+            Assert-ResumeFixture ($status.ResultAvailable -and $status.DirectoryReadAttempts -eq 2 -and
+                $status.CleanupState -ceq 'Complete') 'The unacknowledged step did not complete normally.'
+            Assert-ResumeTrace $Role $firstTrace
+            $operation.Dispose()
+            # The original caller never consumes the committed result or reads its receipt.
+            Write-ResumeWitness $unacknowledgedAttempt ($operation.AttemptId.ToString('D'))
+            Write-Output $unacknowledgedMarker
+            break
+        }
+        { $_ -in 'InspectCommitted', 'Restarted', 'ResumeUnacknowledged' } {
+            $readback = $operations.ReadCheckpoint($plan, $RequestId, $store)
+            Assert-ResumeProgress $readback 1 $false
+            Assert-ResumeReceipt $readback.Completed[0] 0 $firstGuid $false
+            if ($Role -ceq 'ResumeUnacknowledged') {
+                $expectedAttempt = [guid]::ParseExact([IO.File]::ReadAllText($unacknowledgedAttempt), 'D')
+                Assert-ResumeFixture ($readback.Completed[0].AttemptId -eq $expectedAttempt) (
+                    'The independently recovered receipt did not belong to the original unacknowledged attempt.'
+                )
+                $expected = Get-ResumeReceiptWitness $readback
+            }
+            else {
+                $expected = [IO.File]::ReadAllText($committedMarker)
+                Assert-ResumeFixture ((Get-ResumeReceiptWitness $readback) -ceq $expected) (
+                    'The fresh process could not authenticate the exact committed first subject.'
+                )
+            }
+            Assert-ResumeTrace $Role ''
+            if ($Role -ceq 'InspectCommitted') {
+                Write-Output $readbackMarker
+                break
+            }
+
+            $operation = $operations.Resume($plan, $RequestId, $store, $credential)
+            $resumed = Get-SettledResumeStep $selection $operation
+            Assert-ResumeProgress $resumed 2 $false
+            Assert-ResumeReceipt $resumed.Completed[1] 1 $secondGuid $true
+            Assert-ResumeFixture ((Get-ResumeReceiptWitness $resumed) -ceq $expected -and
+                $resumed.Completed[1].AttemptId -eq $operation.AttemptId -and
+                $resumed.Completed[0].AttemptId -ne $operation.AttemptId -and
+                $resumed.Completed[0].EvaluationId -ne $resumed.Completed[1].EvaluationId -and
+                $resumed.Completed[0].CaptureId -ne $resumed.Completed[1].CaptureId -and
+                $resumed.FinishedAt -ge $resumed.Completed[1].ObservedAt) (
+                'Resume duplicated or rewrote prior evidence instead of settling the distinct pending work.'
+            )
+            $after = $operations.ReadCheckpoint($plan, $RequestId, $store)
+            Assert-ResumeProgress $after 2 $false
+            Assert-ResumeReceipt $after.Completed[1] 1 $secondGuid $true
+            Assert-ResumeFixture ((Get-ResumeReceiptWitness $after) -ceq $expected -and
+                $after.FinishedAt -eq $resumed.FinishedAt -and
+                $after.Completed[1].EvaluationId -eq $resumed.Completed[1].EvaluationId) (
+                'Terminal acknowledgment was not backed by the exact durable outcomes.'
+            )
+
+            $duplicate = $operations.Resume($plan, $RequestId, $store, $credential)
+            Assert-ResumeRefusal { $operations.GetCheckpointResult($duplicate) } 'already finished'
+            $duplicate.Dispose()
+            Assert-ResumeTrace $Role $secondTrace
+            if ($Role -ceq 'ResumeUnacknowledged') {
+                Write-Output $resumeUnacknowledgedMarker
+            }
+            else {
+                Write-Output $restartMarker
+            }
+            break
+        }
+        'PreCommitFailure' {
+            $operation = $operations.StartCheckpoint($plan, $RequestId, $store, $credential)
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while (-not [IO.File]::Exists($preCommitHeldMarker)) {
+                Assert-ResumeFixture ($watch.Elapsed.TotalSeconds -lt 70) 'The first raw provider did not reach the publication test barrier.'
+                Assert-ResumeFixture (-not $operations.CheckpointStatus($operation).Settled) 'The first step stopped before the publication test.'
+                Start-Sleep -Milliseconds 25
+            }
+            Assert-ResumeTrace $Role $heldTrace
+            $before = $operation.LastCommittedProgress
+            Assert-ResumeProgress $before 0 $true
+            $name = $RequestId.ToString('N')
+            $dispatch = Join-Path $privateRoot ($name + '.1.progress')
+            $destination = Join-Path $privateRoot ($name + '.2.progress')
+            $dispatchDigest = (Get-FileHash -LiteralPath $dispatch -Algorithm SHA256).Hash
+            New-ResumePublicationFixtureRecord $destination
+            $unexpectedDigest = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash
+            Write-ResumeWitness $preCommitReleaseMarker 'release'
+
+            Assert-ResumeRefusal { $operations.GetCheckpointResult($operation) } 'stored checkpoint has an unsupported length'
+            $status = $operations.CheckpointStatus($operation)
+            $after = $operation.LastCommittedProgress
+            Assert-ResumeProgress $after 0 $true
+            Assert-ResumeFixture ($status.Settled -and -not $status.ResultAvailable -and
+                $status.DirectoryReadAttempts -eq 2 -and $status.CleanupState -ceq 'Complete' -and
+                $after.RunId -eq $before.RunId -and
+                (Get-FileHash -LiteralPath $dispatch -Algorithm SHA256).Hash -ceq $dispatchDigest -and
+                (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ceq $unexpectedDigest -and
+                @([IO.Directory]::EnumerateFiles($privateRoot, ($name + '.*.progress'))).Count -eq 2) (
+                'Publication failure accepted work, retried, or disturbed the existing durable records.'
+            )
+            $operation.Dispose()
+            Assert-ResumeRefusal { $operations.ReadCheckpoint($plan, $RequestId, $store) } 'stored checkpoint has an unsupported length'
+
+            # Move only the fixture's inert empty record to preserve evidence and inspect the application-owned state.
+            $evidencePath = Join-Path $FixtureRoot 'unexpected-publication-record'
+            [IO.File]::Move($destination, $evidencePath)
+            $readback = $operations.ReadCheckpoint($plan, $RequestId, $store)
+            Assert-ResumeProgress $readback 0 $true
+            Assert-ResumeFixture ($readback.RunId -eq $before.RunId -and
+                (Get-FileHash -LiteralPath $evidencePath -Algorithm SHA256).Hash -ceq $unexpectedDigest) (
+                'The protected run or preserved fixture evidence changed after the refusal.'
+            )
+            Assert-ResumeTrace $Role $firstTrace
+            Write-Output $preCommitMarker
+            break
+        }
+        'InFlight' {
+            $operation = $operations.StartCheckpoint($plan, $RequestId, $store, $credential)
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while (-not [IO.File]::Exists($providerHeldMarker)) {
+                Assert-ResumeFixture ($watch.Elapsed.TotalSeconds -lt 70) 'Timed out waiting for the held synthetic provider.'
+                Assert-ResumeFixture (-not $operations.CheckpointStatus($operation).Settled) 'The scan settled before provider hold.'
+                Start-Sleep -Milliseconds 25
+            }
+            $status = $operations.CheckpointStatus($operation)
+            Assert-ResumeFixture (-not $status.Settled -and -not $status.ResultAvailable -and
+                $status.DirectoryReadAttempts -eq 2) 'Held provider did not leave the public operation unsettled.'
+            Assert-ResumeFixture ($operations.CancelCheckpoint($operation)) 'The held operation did not accept cancellation.'
+            $status = $operations.CheckpointStatus($operation)
+            Assert-ResumeFixture ($status.CancellationRequested -and -not $status.Settled -and
+                $status.DirectoryReadAttempts -eq 2) 'Cancellation changed ownership or initiated another provider request.'
+            $pending = $operation.LastCommittedProgress
+            Assert-ResumeProgress $pending 0 $true
+            Assert-ResumeTrace $Role $heldTrace
+            Write-ResumeWitness $inFlightMarker ($pending.RunId.ToString('D'))
+            Start-Sleep -Seconds 120
+            throw 'The parent did not stop its process while the synthetic provider was held.'
+        }
+        'InspectHeld' {
+            $before = @(Get-ResumeStoreWitness)
+            Assert-ResumeRefusal { $operations.ReadCheckpoint($plan, $RequestId, $store) } (
+                'approved store is handling an active scan'
+            )
+            $challenger = $operations.Resume($plan, $RequestId, $store, $credential)
+            Assert-ResumeRefusal { $operations.GetCheckpointResult($challenger) } 'already handling an active scan'
+            $challenger.Dispose()
+            Assert-ResumeRefusal { $operations.ReadCheckpoint($plan, $RequestId, $store) } (
+                'approved store is handling an active scan'
+            )
+            $after = @(Get-ResumeStoreWitness)
+            Assert-ResumeFixture (($before -join [Environment]::NewLine) -ceq ($after -join [Environment]::NewLine)) (
+                'A busy readback or refused owner changed the held checkpoint store.'
+            )
+            Assert-ResumeTrace $Role ''
+            Write-Output $heldMarker
+            break
+        }
+        'InspectAbandoned' {
+            $expected = [guid]::ParseExact([IO.File]::ReadAllText($inFlightMarker), 'D')
+            $readback = $operations.ReadCheckpoint($plan, $RequestId, $store)
+            Assert-ResumeProgress $readback 0 $true
+            Assert-ResumeFixture ($readback.RunId -eq $expected) 'Pending readback changed the run identity.'
+            $challenger = $operations.Resume($plan, $RequestId, $store, $credential)
+            Assert-ResumeRefusal { $operations.GetCheckpointResult($challenger) } 'unresolved directory read'
+            $challenger.Dispose()
+            $after = $operations.ReadCheckpoint($plan, $RequestId, $store)
+            Assert-ResumeProgress $after 0 $true
+            Assert-ResumeFixture ($after.RunId -eq $readback.RunId -and $after.CreatedAt -eq $readback.CreatedAt) (
+                'A refused owner disturbed the unresolved run.'
+            )
+            Assert-ResumeTrace $Role ''
+            Write-Output $abandonedMarker
+            break
+        }
+    }
+    $credential.Password.Dispose()
+    return
+}
+
+function New-ResumeFixtureStore([string]$Path) {
+    $null = [IO.Directory]::CreateDirectory($Path)
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $sid = $identity.User
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetOwner($sid)
+        $acl.SetAccessRuleProtection($true, $false)
+        $inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+            [Security.AccessControl.InheritanceFlags]::ObjectInherit
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, [Security.AccessControl.FileSystemRights]::FullControl, $inheritance,
+            [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow
+        ))
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    }
+    finally {
+        $identity.Dispose()
+    }
+}
+
+$engine = (Get-Process -Id $PID).Path
+$fixturePath = $MyInvocation.MyCommand.Path
+$children = [Collections.Generic.List[Diagnostics.Process]]::new()
+
+function Start-ResumeFixtureChild([string]$ChildRole, [guid]$Id) {
+    $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -PackageRoot "{1}" -FixtureRoot "{2}" -Role {3} -RequestId {4}' -f
+        $fixturePath, $PackageRoot, $FixtureRoot, $ChildRole, $Id.ToString('D')
+    $launch = @{
+        FilePath = $engine
+        ArgumentList = $arguments
+        PassThru = $true
+        RedirectStandardOutput = Join-Path $FixtureRoot ($ChildRole + '.out')
+        RedirectStandardError = Join-Path $FixtureRoot ($ChildRole + '.err')
+    }
+    $child = Start-Process @launch
+    $children.Add($child)
+    # Preserve the handle after exit in Windows PowerShell 5.1.
+    $null = $child.Handle
+    $child
+}
+
+function Assert-ResumeFixtureChild([Diagnostics.Process]$Child, [string]$ChildRole, [string]$Marker) {
+    Assert-ResumeFixture ($Child.WaitForExit(90000)) ('Timed out waiting for the ' + $ChildRole + ' child.')
+    $Child.WaitForExit()
+    $output = [IO.File]::ReadAllLines((Join-Path $FixtureRoot ($ChildRole + '.out')))
+    if ($Child.ExitCode -ne 0 -or @($output | Where-Object { $_ -ceq $Marker }).Count -ne 1) {
+        $detail = [IO.File]::ReadAllText((Join-Path $FixtureRoot ($ChildRole + '.err')))
+        throw ('The ' + $ChildRole + ' child did not prove its scenario. ' + $detail)
+    }
+}
+
+function Wait-ResumeWitness([Diagnostics.Process]$Child, [string]$ChildRole, [string]$Path) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [IO.File]::Exists($Path) -and -not $Child.HasExited) {
+        Assert-ResumeFixture ($watch.Elapsed.TotalSeconds -lt 85) ('Timed out waiting for ' + $ChildRole + ' readiness.')
+        Start-Sleep -Milliseconds 25
+    }
+    if ($Child.HasExited) {
+        $Child.WaitForExit()
+        $detail = [IO.File]::ReadAllText((Join-Path $FixtureRoot ($ChildRole + '.err')))
+        throw ('The ' + $ChildRole + ' child exited before independent readback. ' + $detail)
+    }
+}
+
+function Stop-ResumeFixtureChild([Diagnostics.Process]$Child) {
+    Assert-ResumeFixture (-not $Child.HasExited) 'The held fixture child exited before deliberate termination.'
+    $Child.Kill()
+    Assert-ResumeFixture ($Child.WaitForExit(10000)) 'The deliberately terminated fixture child did not exit.'
+}
+
+Assert-ResumeFixture (-not (Test-Path -LiteralPath $FixtureRoot)) 'Use a fresh parent-owned fixture directory.'
+$null = [IO.Directory]::CreateDirectory($FixtureRoot)
+try {
+    New-ResumeFixtureStore $privateRoot
+    New-ResumeFixtureStore (Join-Path $FixtureRoot 'publication failure store')
+    $now = [DateTimeOffset]::UtcNow
+    [IO.File]::WriteAllLines((Join-Path $FixtureRoot 'approval.window'), [string[]]@(
+        $now.AddMinutes(-1).ToString('o')
+        $now.AddMinutes(15).ToString('o')
+    ))
+    $null = [IO.Directory]::CreateDirectory($copiedPackage)
+    foreach ($name in 'ADEnvironment.psd1', 'README.md', 'bin', 'lib', 'profiles') {
+        Copy-Item -LiteralPath (Join-Path $PackageRoot $name) -Destination $copiedPackage -Recurse
+    }
+
+    $overlay = @'
+
+function Write-ResumeProviderTrace([string]$Line) {
+    [IO.File]::AppendAllText($env:ADANALYZER_RESUME_FIXTURE_TRACE, $Line + [Environment]::NewLine)
+}
+
+function Get-ADAnalyzerDirectoryCommand {
+    param([string]$Name, [switch]$AuthorizedReader)
+
+    $worker = [string][Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
+    if (-not $AuthorizedReader -or $worker -eq $env:ADANALYZER_RESUME_FIXTURE_FOREGROUND) {
+        Write-ResumeProviderTrace 'refused:selector'
+        throw 'The Resume fixture refuses provider lookup outside the authorized worker.'
+    }
+
+    switch -CaseSensitive ($Name) {
+        'Get-ADRootDSE' {
+            Write-ResumeProviderTrace 'lookup:root'
+            Get-Command -Name Invoke-ResumeFixtureRoot -CommandType Function
+        }
+        'Get-ADUser' {
+            Write-ResumeProviderTrace 'lookup:user'
+            Get-Command -Name Invoke-ResumeFixtureUser -CommandType Function
+        }
+        default {
+            Write-ResumeProviderTrace 'refused:selector'
+            throw 'The Resume fixture refused an unrelated provider selector.'
+        }
+    }
+}
+
+function Invoke-ResumeFixtureRoot {
+    [CmdletBinding()]
+    param([string]$Server, [pscredential]$Credential, [string[]]$Properties)
+
+    if ($PSBoundParameters.Count -ne 4 -or $PSBoundParameters.ErrorAction -ne 'Stop' -or
+        $Server -cne 'dc.checkpoint.fixture.invalid' -or $Credential.UserName -cne 'reader@checkpoint.fixture.invalid' -or
+        -not $Credential.Password.IsReadOnly() -or ($Properties -join '|') -cne 'dnsHostName|defaultNamingContext') {
+        Write-ResumeProviderTrace 'refused:root-arguments'
+        throw 'The Resume fixture refused an incorrect identity request.'
+    }
+    $script:ResumeFixtureWorkerCredential = $Credential
+    Write-ResumeProviderTrace 'call:root'
+    [pscustomobject]@{
+        DnsHostName = 'dc.checkpoint.fixture.invalid'
+        DefaultNamingContext = 'DC=checkpoint,DC=fixture,DC=invalid'
+    }
+    Write-ResumeProviderTrace 'returned:root'
+}
+
+function Invoke-ResumeFixtureUser {
+    [CmdletBinding()]
+    param([string]$Server, [pscredential]$Credential, [string[]]$Properties, [string]$SearchBase,
+        [string]$SearchScope, [string]$LDAPFilter, [int]$ResultPageSize, [int]$ResultSetSize)
+
+    if ($PSBoundParameters.Count -ne 9 -or $PSBoundParameters.ErrorAction -ne 'Stop' -or
+        $Server -cne 'dc.checkpoint.fixture.invalid' -or
+        -not [object]::ReferenceEquals($Credential, $script:ResumeFixtureWorkerCredential) -or
+        $SearchBase -cne 'OU=Reviewed,DC=checkpoint,DC=fixture,DC=invalid' -or $SearchScope -cne 'OneLevel' -or
+        $ResultPageSize -ne 1 -or $ResultSetSize -ne 1 -or
+        ($Properties -join '|') -cne 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName') {
+        Write-ResumeProviderTrace 'refused:user-arguments'
+        throw 'The Resume fixture refused an incorrect exact subject request.'
+    }
+
+    switch -CaseSensitive ($LDAPFilter) {
+        '__FIRST_FILTER__' {
+            $subject = 'first'
+            $guid = [guid]'01234567-89ab-4def-8080-28292a5cff00'
+            $control = 514
+        }
+        '__SECOND_FILTER__' {
+            $subject = 'second'
+            $guid = [guid]'fedcba98-7654-4321-9090-001122334455'
+            $control = 512
+        }
+        default {
+            Write-ResumeProviderTrace 'refused:subject-filter'
+            throw 'The Resume fixture refused an unselected subject.'
+        }
+    }
+
+    Write-ResumeProviderTrace ('call:' + $subject)
+    if ($env:ADANALYZER_RESUME_FIXTURE_ROLE -in 'InFlight', 'PreCommitFailure') {
+        $path = $env:ADANALYZER_RESUME_FIXTURE_PROVIDER_HELD
+        [IO.File]::WriteAllText(($path + '.stage'), $subject)
+        [IO.File]::Move(($path + '.stage'), $path)
+        if ($env:ADANALYZER_RESUME_FIXTURE_ROLE -ceq 'InFlight') {
+            Start-Sleep -Seconds 130
+            throw 'The synthetic provider was not interrupted by the fixture parent.'
+        }
+        $hold = [Diagnostics.Stopwatch]::StartNew()
+        while (-not [IO.File]::Exists($env:ADANALYZER_RESUME_FIXTURE_PROVIDER_RELEASE)) {
+            if ($hold.Elapsed.TotalSeconds -ge 25) {
+                Write-ResumeProviderTrace 'refused:publication-barrier'
+                throw 'The fixture did not release its provider before the collection budget.'
+            }
+            Start-Sleep -Milliseconds 25
+        }
+    }
+    [pscustomobject]@{
+        ObjectGUID = $guid
+        DistinguishedName = 'CN=' + $subject + ',OU=Reviewed,DC=checkpoint,DC=fixture,DC=invalid'
+        ObjectClass = @('top', 'person', 'organizationalPerson', 'user')
+        ObjectCategory = 'person'
+        UserAccountControl = $control
+    }
+    Write-ResumeProviderTrace ('returned:' + $subject)
+}
+'@
+    $overlay = $overlay.Replace('__FIRST_FILTER__', $firstFilter).Replace('__SECOND_FILTER__', $secondFilter)
+    [IO.File]::AppendAllText((Join-Path $copiedPackage 'bin/AssessmentHost.ps1'), $overlay, [Text.UTF8Encoding]::new($false))
+
+    $normal = Start-ResumeFixtureChild Normal ([guid]::NewGuid())
+    Assert-ResumeFixtureChild $normal Normal $normalMarker
+
+    $request = [guid]::NewGuid()
+    $interrupted = Start-ResumeFixtureChild Committed $request
+    Wait-ResumeWitness $interrupted Committed $committedMarker
+    $inspector = Start-ResumeFixtureChild InspectCommitted $request
+    Assert-ResumeFixtureChild $inspector InspectCommitted $readbackMarker
+    Assert-ResumeTrace Committed $firstTrace
+    Stop-ResumeFixtureChild $interrupted
+
+    $restarted = Start-ResumeFixtureChild Restarted $request
+    Assert-ResumeFixtureChild $restarted Restarted $restartMarker
+
+    $request = [guid]::NewGuid()
+    $unacknowledged = Start-ResumeFixtureChild Unacknowledged $request
+    Assert-ResumeFixtureChild $unacknowledged Unacknowledged $unacknowledgedMarker
+    $resumeUnacknowledged = Start-ResumeFixtureChild ResumeUnacknowledged $request
+    Assert-ResumeFixtureChild $resumeUnacknowledged ResumeUnacknowledged $resumeUnacknowledgedMarker
+
+    $request = [guid]::NewGuid()
+    $held = Start-ResumeFixtureChild InFlight $request
+    Wait-ResumeWitness $held InFlight $inFlightMarker
+    $competitor = Start-ResumeFixtureChild InspectHeld $request
+    Assert-ResumeFixtureChild $competitor InspectHeld $heldMarker
+    Assert-ResumeTrace InFlight $heldTrace
+    Stop-ResumeFixtureChild $held
+
+    $abandoned = Start-ResumeFixtureChild InspectAbandoned $request
+    Assert-ResumeFixtureChild $abandoned InspectAbandoned $abandonedMarker
+
+    $failedPublication = Start-ResumeFixtureChild PreCommitFailure ([guid]::NewGuid())
+    Assert-ResumeFixtureChild $failedPublication PreCommitFailure $preCommitMarker
+
+    Write-Output $normalMarker
+    Write-Output $readbackMarker
+    Write-Output $restartMarker
+    Write-Output $heldMarker
+    Write-Output $abandonedMarker
+    Write-Output $unacknowledgedMarker
+    Write-Output $resumeUnacknowledgedMarker
+    Write-Output $preCommitMarker
+}
+finally {
+    foreach ($child in $children) {
+        try {
+            if (-not $child.HasExited) {
+                $child.Kill()
+                Assert-ResumeFixture ($child.WaitForExit(10000)) 'A fixture child did not exit during cleanup.'
+            }
+        }
+        finally {
+            $child.Dispose()
+        }
+    }
+    Remove-Item -LiteralPath $FixtureRoot -Recurse -Force
+}
