@@ -88,6 +88,7 @@ Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ScanCoordinatorFixtureState.cs')
 $accounts = [Collections.Generic.List[object]]::new()
 $children = [Collections.Generic.List[object]]::new()
 $engine = (Get-Process -Id $PID).Path
+$desktopClient = $null
 $runMarker = 'ADAnalyzer ' + [guid]::NewGuid().ToString('N')
 $coordinator = $null
 $module = $null
@@ -179,12 +180,15 @@ function New-CoordinatorClientIdentity {
 function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [string]$PeerRoot,
     [guid]$Route, [guid]$Request, [guid]$ForeignRequest) {
     $entry = Join-Path $assets 'PackagedScanCoordinatorClientFixture.ps1'
-    $arguments = ('-NoLogo -NoProfile -NonInteractive -File "{0}" -Role "{1}" ' +
-        '-PrivateRoot "{2}" -OtherRoot "{3}" -ExpectedSid "{4}" -CoordinatorSid "{5}" ' +
-        '-Route "{6:D}" -Request "{7:D}" -ForeignRequest "{8:D}"') -f
-        $entry, $ClientRole, $Root, $PeerRoot, $Account.Sid.Value, $ownerSid.Value,
-        $Route, $Request, $ForeignRequest
-    $startup = [Diagnostics.ProcessStartInfo]::new($engine, $arguments)
+    $arguments = ('-Role "{0}" -PrivateRoot "{1}" -OtherRoot "{2}" -ExpectedSid "{3}" -CoordinatorSid "{4}" ' +
+        '-Route "{5:D}" -Request "{6:D}" -ForeignRequest "{7:D}"') -f
+        $ClientRole, $Root, $PeerRoot, $Account.Sid.Value, $ownerSid.Value, $Route, $Request, $ForeignRequest
+    $executable = $desktopClient
+    if ($null -eq $executable) {
+        $executable = $engine
+        $arguments = ('-NoLogo -NoProfile -NonInteractive -File "{0}" {1}' -f $entry, $arguments)
+    }
+    $startup = [Diagnostics.ProcessStartInfo]::new($executable, $arguments)
     $startup.UserName = $Account.Name
     $startup.Domain = [Environment]::MachineName
     $startup.Password = $Account.Password
@@ -194,6 +198,7 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
     $startup.UseShellExecute = $false
     $startup.CreateNoWindow = $true
     $startup.WorkingDirectory = $assets
+    $startup.RedirectStandardInput = $true
     $startup.RedirectStandardOutput = $true
     $startup.RedirectStandardError = $true
     $startup.EnvironmentVariables.Clear()
@@ -201,11 +206,13 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
         $startup.EnvironmentVariables[$name] = [Environment]::GetEnvironmentVariable($name)
     }
     $startup.EnvironmentVariables['PATH'] = $PSHOME + ';' + (Join-Path $env:WINDIR 'System32')
+    $startup.EnvironmentVariables['PSModulePath'] = Join-Path $PSHOME 'Modules'
     foreach ($name in 'TEMP', 'TMP') {
         $startup.EnvironmentVariables[$name] = $Root
     }
     $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $Root ('analysis-' + $ClientRole)
     $process = [Diagnostics.Process]::Start($startup)
+    $process.StandardInput.Close()
     $entryRecord = [pscustomobject]@{
         Process = $process
         Role = $ClientRole
@@ -230,8 +237,10 @@ function Assert-CoordinatorClientExit($Entry) {
     Assert-CoordinatorFixture ($Entry.Out.Wait(2000) -and $Entry.Error.Wait(2000)) (
         'The exited fixture-owned client streams did not close for ' + $Entry.Role + '.'
     )
-    $expected = '{0}|{1}|{2}|{3}|{4}' -f $Entry.Role, $Entry.Sid, $process.Id,
-        $PSVersionTable.PSVersion, $PSVersionTable.PSEdition
+    $engineMvid = [Management.Automation.PowerShell].Assembly.ManifestModule.ModuleVersionId
+    $expected = '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $Entry.Role, $Entry.Sid, $process.Id,
+        $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Environment]::Is64BitProcess,
+        [Environment]::Version, $engineMvid
     $diagnostic = $Entry.Error.Result.Trim()
     if ($diagnostic.Length -gt 2048) {
         $diagnostic = $diagnostic.Substring(0, 2048)
@@ -365,6 +374,13 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $PackageRoot 'bin') -Destination $assets -Recurse
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PackagedScanCoordinatorClientFixture.ps1') -Destination $assets
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        # Keep the actual manifest broker in powershell.exe. A runspace host gives the
+        # restricted client identities the same Desktop engine without console startup.
+        $desktopClient = Join-Path $assets 'ScanCoordinatorDesktopClient.exe'
+        Add-Type -Path (Join-Path $PSScriptRoot 'ScanCoordinatorDesktopClient.cs') `
+            -OutputAssembly $desktopClient -OutputType ConsoleApplication
+    }
 
     $env:ADPS_LoadDefaultDrive = '0'
     $env:PSModulePath = Join-Path $PSHOME 'Modules'
@@ -453,9 +469,11 @@ function Invoke-CoordinatorUserReply {
     $storageOwned = $true
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeStorage()
     $coordinator = [ADAnalyzer.Assessment.ScanCoordinator]::new()
-    $coordinatorType = $coordinator.GetType()
+    $coordinatorConstructor = $coordinator.GetType().GetConstructor([type[]]@())
     $storeA = [ADAnalyzer.Assessment.CheckpointProfile]::new($checkpointA)
     $storeB = [ADAnalyzer.Assessment.CheckpointProfile]::new($checkpointB)
+    $crashStorePath = Join-Path $FixtureRoot 'checkpoint after broker loss'
+    $crashStore = [ADAnalyzer.Assessment.CheckpointProfile]::new($crashStorePath)
     $resumeRoute = [guid]::NewGuid()
     $expired = New-CoordinatorFixtureRoute A ($approvalNow.AddHours(-1))
     $coordinator.RegisterCheckpoint($expired.Id, $a.Sid.Value, $expired.Assessment, $expired.Plan,
@@ -530,7 +548,6 @@ function Invoke-CoordinatorUserReply {
 
     $coordinator.Dispose()
     $coordinator = $null
-    $crashStorePath = Join-Path $FixtureRoot 'checkpoint after broker loss'
     New-CoordinatorDirectory $crashStorePath @() $null
     $crashRoot = Join-Path $FixtureRoot 'owned broker process'
     $crashRouteId = [guid]::NewGuid()
@@ -575,13 +592,11 @@ function Invoke-CoordinatorUserReply {
     $interrupted.Process.Kill()
     Assert-CoordinatorFixture ($interrupted.Process.WaitForExit(5000)) 'The owner fixture client did not stop.'
 
-    # A worker can load the same type name again. Reuse the types of the verified receiving objects.
-    $crashStore = [Activator]::CreateInstance($storeA.GetType(), [object[]]@($crashStorePath))
     $inflight = $routes.A.Assessment.ReadCheckpoint($routes.A.Plan, $crashCheckpointId, $crashStore)
     Assert-CoordinatorFixture ($inflight.UnresolvedDispatch -and $inflight.Completed.Count -eq 0) (
         'The stopped broker did not retain the unresolved provider dispatch in the real checkpoint journal.'
     )
-    $coordinator = [Activator]::CreateInstance($coordinatorType)
+    $coordinator = $coordinatorConstructor.Invoke([object[]]@())
     $coordinator.RegisterCheckpoint($crashRouteId, $a.Sid.Value, $routes.A.Assessment, $routes.A.Plan,
         $crashCheckpointId, $crashStore, $false, $routes.A.Credential)
     $coordinator.RegisterCheckpoint($routes.B.Id, $b.Sid.Value, $routes.B.Assessment, $routes.B.Plan,

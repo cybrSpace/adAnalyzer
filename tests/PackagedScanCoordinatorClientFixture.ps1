@@ -137,7 +137,10 @@ try {
             )
         }
     }
-    [Console]::WriteLine(('{0}|{1}|{2}|{3}|{4}' -f $Role, $ExpectedSid, $PID, $PSVersionTable.PSVersion, $PSVersionTable.PSEdition))
+    $engineMvid = [Management.Automation.PowerShell].Assembly.ManifestModule.ModuleVersionId
+    [Console]::WriteLine(('{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $Role, $ExpectedSid, $PID,
+            $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Environment]::Is64BitProcess,
+            [Environment]::Version, $engineMvid))
 }
 finally {
     if ($client -is [IDisposable]) {
