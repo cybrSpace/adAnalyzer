@@ -48,10 +48,10 @@ function Assert-ResumeFixture([bool]$Condition, [string]$Message) {
     }
 }
 
-function Assert-ResumeRefusal([scriptblock]$Operation, [string]$Detail, [string]$Boundary = 'request') {
+function Assert-ResumeRefusal([scriptblock]$Probe, [string]$Detail, [string]$Boundary = 'request') {
     $failure = $null
     try {
-        $null = & $Operation
+        $null = & $Probe
     }
     catch {
         $failure = $_.Exception.ToString()
