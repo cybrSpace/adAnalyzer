@@ -160,7 +160,9 @@ if ($Role -ne 'Parent') {
     $selection = [IO.File]::ReadAllText((Join-Path $coordination 'approved request.json')) | ConvertFrom-Json
     $bytes = [IO.File]::ReadAllBytes($seedPath)
     $request = [guid]::ParseExact($selection.RequestId, 'D')
-    $expiry = [DateTimeOffset]::ParseExact($selection.ValidThrough, 'o', [Globalization.CultureInfo]::InvariantCulture)
+    $expiryTicks = [long]::Parse($selection.ValidThroughUtcTicks, [Globalization.NumberStyles]::None,
+        [Globalization.CultureInfo]::InvariantCulture)
+    $expiry = [DateTimeOffset]::new($expiryTicks, [TimeSpan]::Zero)
     function New-ApprovedSave([guid]$Request, [string]$Sid) {
         [ADAnalyzer.Assessment.ArtifactSaveApproval]::new($Request, $selection.ArtifactId,
             $selection.ArtifactVersion, $selection.Sha256, $selection.Destination, $Sid, $expiry)
@@ -381,7 +383,9 @@ try {
             Sha256 = $digest
             Destination = Join-Path $store $leaf
             OwnerSid = $sid.Value
-            ValidThrough = [DateTimeOffset]::UtcNow.AddMinutes(25).ToString('o')
+            ValidThroughUtcTicks = [DateTimeOffset]::UtcNow.AddMinutes(25).UtcTicks.ToString(
+                [Globalization.CultureInfo]::InvariantCulture
+            )
         }
         [IO.File]::WriteAllText((Join-Path $coordination 'approved request.json'), ($descriptor | ConvertTo-Json -Compress))
     }
