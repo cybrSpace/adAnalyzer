@@ -118,11 +118,27 @@ namespace ADAnalyzer.Assessment
         {
             if (plan == null)
                 throw new ArgumentNullException("plan");
+            if (plan.Domain != null)
+                throw new ArgumentException("Evaluate the issued Domain collection with its configured checks.", "plan");
             return EvaluateAccount(plan.Profile, row, readerViewVerified, terminalPage, plan.SubjectGuid);
         }
 
         internal AccountResult EvaluateAccount(Profile profile, UserRecord row,
             bool readerViewVerified, bool terminalPage, Guid? subjectGuid)
+        {
+            return EvaluateAccount(profile, profile.AccountRule, profile.AllowPasswordNeverExpires, row,
+                readerViewVerified, terminalPage, subjectGuid);
+        }
+
+        internal AccountResult EvaluateDomainAccount(Profile profile, DomainCheck check, UserRecord row,
+            bool readerViewVerified, bool terminalPage)
+        {
+            return EvaluateAccount(profile, check.Rule, check.AllowPasswordNeverExpires, row,
+                readerViewVerified, terminalPage, null);
+        }
+
+        private AccountResult EvaluateAccount(Profile profile, AccountRule rule, bool allowPasswordNeverExpires,
+            UserRecord row, bool readerViewVerified, bool terminalPage, Guid? subjectGuid)
         {
             if (row == null || !row.ObjectGuid.HasValue)
                 return new AccountResult("Unknown", "SubjectIdentityUnverified");
@@ -130,7 +146,10 @@ namespace ADAnalyzer.Assessment
             var guid = row.ObjectGuid;
             if (subjectGuid.HasValue && guid != subjectGuid)
                 return new AccountResult("Unknown", "SubjectIdentityMismatch");
-            if (!DirectoryName.IsImmediateChild(row.DistinguishedName, profile.SearchBase))
+            bool inScope = profile.Domain == null
+                ? DirectoryName.IsImmediateChild(row.DistinguishedName, profile.SearchBase)
+                : DirectoryName.IsDomainAccount(row.DistinguishedName, profile.SearchBase);
+            if (!inScope)
                 return new AccountResult("Unknown", "SubjectOutOfScope", guid);
             if (row.ObjectClasses.Count == 0 || string.IsNullOrWhiteSpace(row.ObjectCategory))
                 return new AccountResult("Unknown", "SubjectKindUnverified", guid);
@@ -138,7 +157,6 @@ namespace ADAnalyzer.Assessment
             bool isPerson = DirectoryName.IsPersonCategory(row.ObjectCategory);
             bool isComputer = ContainsClass(row, "computer");
             bool isContact = ContainsClass(row, "contact");
-            var rule = profile.AccountRule;
             if (rule.TargetsComputer)
             {
                 if (!isComputer && isUser && isPerson && !isContact && readerViewVerified && terminalPage)
@@ -165,7 +183,8 @@ namespace ADAnalyzer.Assessment
             bool flagSet = rule.IsSet(control);
             if (rule.ReadsPasswordLastSet)
                 return EvaluateNextLogonPasswordChange(rule, row, enabled, flagSet, readerViewVerified, terminalPage);
-            return EvaluateSetting(profile, guid.Value, enabled, flagSet, readerViewVerified, terminalPage);
+            return EvaluateSetting(rule, allowPasswordNeverExpires, guid.Value, enabled, flagSet,
+                readerViewVerified, terminalPage);
         }
 
         private static AccountResult EvaluateNextLogonPasswordChange(AccountRule rule, UserRecord row, bool enabled,
@@ -194,7 +213,13 @@ namespace ADAnalyzer.Assessment
         internal AccountResult EvaluateSetting(Profile profile, Guid guid, bool enabled, bool flagSet,
             bool readerViewVerified, bool terminalPage)
         {
-            var rule = profile.AccountRule;
+            return EvaluateSetting(profile.AccountRule, profile.AllowPasswordNeverExpires, guid, enabled, flagSet,
+                readerViewVerified, terminalPage);
+        }
+
+        private static AccountResult EvaluateSetting(AccountRule rule, bool allowPasswordNeverExpires, Guid guid,
+            bool enabled, bool flagSet, bool readerViewVerified, bool terminalPage)
+        {
             bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
             if (!readerViewVerified)
                 return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires, eligible: true);
@@ -204,7 +229,7 @@ namespace ADAnalyzer.Assessment
                 return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires, eligible: true);
             bool isFinding = rule.IsFinding(flagSet);
             var observedReason = flagSet ? rule.SetReason : rule.ClearReason;
-            bool allowedByProfile = rule.IsPasswordNeverExpires && profile.AllowPasswordNeverExpires;
+            bool allowedByProfile = rule.IsPasswordNeverExpires && allowPasswordNeverExpires;
             if (isFinding && !allowedByProfile)
                 return new AccountResult("Finding", observedReason, guid, enabled, neverExpires, eligible: true);
             if (!terminalPage)
@@ -253,6 +278,10 @@ namespace ADAnalyzer.Assessment
             bool sourceMatches = identity != null && identity.Available &&
                 StringComparer.OrdinalIgnoreCase.Equals(identity.Server, profile.Server) &&
                 StringComparer.OrdinalIgnoreCase.Equals(identity.NamingContext, profile.NamingContext);
+            if (plan.Domain != null)
+                return new DirectoryEvidence(plan, DomainCollection.Capture(plan, credential, readUsers,
+                    identity, sourceMatches, execution));
+
             UserPage page = null;
             QualifiedAccountObservation original = null;
             DateTimeOffset? userReadStartedAt = null;
@@ -381,6 +410,7 @@ namespace ADAnalyzer.Assessment
             Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
             : this(profile, readerIdentity)
         {
+            RequireSingleCheck("The exact directory reader approval");
             readTime = () => DateTimeOffset.UtcNow;
             authorizedReader = new AuthorizedDirectoryReader(profile, approval, dispatch);
         }
@@ -402,6 +432,7 @@ namespace ADAnalyzer.Assessment
 
         public Plan PlanForOriginal(Guid subjectGuid)
         {
+            RequireSingleCheck("Original evidence preparation");
             if (subjectGuid == Guid.Empty)
                 throw new ArgumentException("Select one nonempty account subject GUID.", "subjectGuid");
             if (!profile.AccountRule.IsPasswordNeverExpires)
@@ -449,8 +480,10 @@ namespace ADAnalyzer.Assessment
             object secondProfile, DirectoryReadApproval secondApproval)
         {
             RequireCheckpointWorker();
-            return new CheckpointScanPlan(owner, profile, Profile.FromWorkerProfile(secondProfile),
-                firstApproval, secondApproval);
+            var second = Profile.FromWorkerProfile(secondProfile);
+            if (second.Domain != null)
+                throw new ArgumentException("Checkpoint requires exact single-check profiles.", "secondProfile");
+            return new CheckpointScanPlan(owner, profile, second, firstApproval, secondApproval);
         }
 
         public CheckpointScanOperation StartCheckpoint(CheckpointScanPlan plan, Guid requestId,
@@ -545,6 +578,7 @@ namespace ADAnalyzer.Assessment
 
         private void RequireCheckpointWorker()
         {
+            RequireSingleCheck("Checkpoint");
             if (worker == null)
                 throw new InvalidOperationException("Checkpoint requires the packaged scan worker.");
         }
@@ -554,6 +588,7 @@ namespace ADAnalyzer.Assessment
             if (worker == null)
                 throw new InvalidOperationException("Checkpoint requires the packaged scan worker.");
             ValidatePlan(plan, "Checkpoint");
+            RequireSingleCheck("Checkpoint");
             if (plan.OriginalSubjectGuid.HasValue || plan.AuthorizedRead)
                 throw new ArgumentException("Checkpoint requires an ordinary packaged worker plan.", "plan");
             if (requestId == Guid.Empty)
@@ -621,11 +656,14 @@ namespace ADAnalyzer.Assessment
         }
 
         internal ScanResult ScanInWorker(Profile expected, Guid? subject, Guid? originalSubject,
-            PSCredential credential, ScanOperation execution)
+            PSCredential credential, ScanOperation execution, Plan domainIntent = null)
         {
             if (!ReferenceEquals(expected, profile))
                 throw new ArgumentException("The worker assessment must use the approved profile.", "expected");
             var plan = new Plan(profile, owner, subject, originalSubject);
+            if ((plan.Domain == null) != (domainIntent == null) ||
+                (domainIntent != null && !domainIntent.MatchesDomainIntent(plan)))
+                throw new ArgumentException("The worker could not rebind the exact Domain plan.", "expected");
             ValidateCredential(credential);
             var evidence = collector.Collect(plan, credential, execution: execution);
             execution.BeforeEvaluation();
@@ -668,8 +706,15 @@ namespace ADAnalyzer.Assessment
             return EvaluateEvidence(plan, evidence);
         }
 
+        private void RequireSingleCheck(string operation)
+        {
+            if (profile.Domain != null)
+                throw new InvalidOperationException(operation + " requires an exact single-check profile.");
+        }
+
         public AccountRecheckPlan PlanRecheck(SavedAccountEvidence original, AccountRecheckSelection selection)
         {
+            RequireSingleCheck("Recheck");
             RequireExistingCollectionRoute();
             if (original == null)
                 throw new ArgumentNullException("original");
@@ -683,6 +728,7 @@ namespace ADAnalyzer.Assessment
 
         public AccountOriginPlan PlanOriginRecheck(AccountOriginSelection selection)
         {
+            RequireSingleCheck("Original recheck");
             if (selection == null)
                 throw new ArgumentNullException("selection");
             if (!profile.AccountRule.IsPasswordNeverExpires ||
@@ -798,6 +844,8 @@ namespace ADAnalyzer.Assessment
 
         internal static ScanResult EvaluateCaptured(Plan plan, DirectoryEvidence evidence, AccountSettingEvaluator evaluator)
         {
+            if (evidence.Domain != null)
+                return DomainEvaluation.Evaluate(plan, evidence.Domain, evaluator);
             if (evidence.ReadRefusal != null)
                 return Limited(plan, evidence.ReadRefusal, null, null);
             if (!evidence.SourceMatches)

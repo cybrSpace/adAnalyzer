@@ -518,6 +518,39 @@ try {
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
             }
 
+            $domainArguments = @(
+                '-NoLogo'
+                '-NoProfile'
+                '-NonInteractive'
+                '-File'
+                (Join-Path $PSScriptRoot 'PackagedDomainAssessmentFixture.ps1')
+                '-PackageRoot'
+                $package
+                '-FixtureRoot'
+                (Join-Path $temporaryRoot ('domain-' + $case))
+                '-Loader'
+                $case
+            )
+            $domainOutput = @(& $engine @domainArguments)
+            $domainExit = $LASTEXITCODE
+            $domainOutput | Write-Host
+            $domainMarkers = @(
+                "PASS packaged Domain shared decisions and structured report via $case"
+                "PASS packaged Domain standalone Collect and Evaluate via $case"
+                "PASS packaged Domain bounded partial and refused acquisition via $case"
+            )
+            if ($case -ceq 'Command') {
+                $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
+            }
+            if ($domainExit -ne 0) {
+                throw ('The packaged Domain assessment failed via ' + $case)
+            }
+            foreach ($marker in $domainMarkers) {
+                if (@($domainOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw ('Missing or repeated packaged Domain proof: ' + $marker)
+                }
+            }
+
             if ($windows) {
                 $copiedFileArguments = @(
                     '-NoLogo'

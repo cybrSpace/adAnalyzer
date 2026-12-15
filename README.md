@@ -165,9 +165,46 @@ $assessment.Results
 
 Evaluate reuses the immutable captured observation and makes no directory reads. Missing decisive facts, denied reads, or unproved coverage can leave a decision Unknown. A Limited assessment may still contain a qualified positive finding. The default native mapper gives Limited coverage when reader visibility or terminal paging is unproved. The opt-in named rule `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING` requests one additional account field. Qualified pending evidence describes the selected account at that observation and gives no reset-completion guarantee. Synthetic coverage against the packaged routes establishes behavior for the exercised inputs.
 
+### Inspect a bounded multi-check Domain plan
+
+The Domain profile freezes one explicit domain and reader, two account checks, and a page budget. Its check list stays separate from single-check profiles. This example uses synthetic identity values and only calls Plan.
+
+```powershell
+$domainProfile = @{
+    ProfileId          = 'domain-account-review'
+    Scope              = 'Domain'
+    DirectoryAuthority = 'example.invalid'
+    NamingContext      = 'DC=example,DC=invalid'
+    SourceId           = 'dc1.example.invalid'
+    Server             = 'dc1.example.invalid'
+    ReaderViewId       = 'reviewed-domain-reader'
+    ReaderIdentity     = 'reader@example.invalid'
+    ScopeId            = 'reviewed-domain'
+    SearchBase         = 'DC=example,DC=invalid'
+    PageSize           = 2
+    MaximumPages       = 2
+    Checks             = @(
+        @{
+            CheckId = 'expiry-review'
+            RuleId  = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+        }
+        @{
+            CheckId = 'required-review'
+            RuleId  = 'ACCOUNT.PASSWORD_NOT_REQUIRED'
+        }
+    )
+}
+$domainAssessment = (New-ADAnalyzer -DirectoryProfile $domainProfile).Assessment
+$domainPlan = $domainAssessment.Plan()
+$domainPlan.GetDomainSettings().Checks
+$domainPlan.UserRequest
+```
+
+A qualified typed page provider can supply a distinct continuation for each bounded reply. Both checks evaluate the same acquired users and account-control values. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
+
 ### Run a scan on the packaged worker
 
-In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. The worker accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:
+In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:
 
 ```powershell
 $env:ADPS_LoadDefaultDrive = '0'

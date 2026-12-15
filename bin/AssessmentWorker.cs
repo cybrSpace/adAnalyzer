@@ -305,6 +305,7 @@ namespace ADAnalyzer.Assessment
     {
         private readonly Guid? subject;
         private readonly Guid? originalSubject;
+        private readonly Plan domainIntent;
         private readonly ScanOperation operation;
         private readonly CheckpointStep checkpoint;
         private int executed;
@@ -320,6 +321,8 @@ namespace ADAnalyzer.Assessment
             Profile = plan.Profile;
             subject = plan.SubjectGuid;
             originalSubject = plan.OriginalSubjectGuid;
+            if (plan.Domain != null)
+                domainIntent = plan.DetachDomainIntent();
             this.operation = operation;
             this.checkpoint = checkpoint;
         }
@@ -330,7 +333,7 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("The worker requires one new assessment execution.");
 
             operation.RequireActive();
-            var result = assessment.ScanInWorker(Profile, subject, originalSubject, credential, operation);
+            var result = assessment.ScanInWorker(Profile, subject, originalSubject, credential, operation, domainIntent);
             return operation.PublishResult(result);
         }
 

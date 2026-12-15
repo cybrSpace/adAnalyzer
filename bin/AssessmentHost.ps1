@@ -7,6 +7,7 @@ function Initialize-ADAnalyzerAssessmentTypes {
     $compile = @{
         LiteralPath = @(
             Join-Path $PSScriptRoot 'AssessmentModel.cs'
+            Join-Path $PSScriptRoot 'DomainAssessment.cs'
             Join-Path $PSScriptRoot 'AssessmentOperations.cs'
             Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
             Join-Path $PSScriptRoot 'ArtifactSave.cs'
@@ -378,6 +379,11 @@ function Invoke-ADAnalyzerAuthorizedDirectoryRead {
 function Read-ADAnalyzerDirectoryIdentity {
     param($Request, [pscredential]$Credential)
 
+    if ($Request.Operation -ceq 'ReadDomainDirectoryIdentity') {
+        # Require a page-bearing provider before starting the Domain request.
+        return [ADAnalyzer.Assessment.DirectoryIdentity]::new($null, $null, $false)
+    }
+
     $command = Get-ADAnalyzerDirectoryCommand 'Get-ADRootDSE'
     if ($null -eq $command) {
         return [ADAnalyzer.Assessment.DirectoryIdentity]::new($null, $null, $false)
@@ -416,6 +422,11 @@ function Read-ADAnalyzerDirectoryIdentity {
 
 function Read-ADAnalyzerUserPage {
     param($Request, [pscredential]$Credential)
+
+    if ($Request.Operation -ceq 'ReadDomainUserPage') {
+        # Get-ADUser flattens paging and cannot supply bounded continuation or reader-view evidence.
+        return [ADAnalyzer.Assessment.UserPage]::new($null, $false, $false, $false, [datetimeoffset]::UtcNow)
+    }
 
     $command = Get-ADAnalyzerDirectoryCommand 'Get-ADUser'
     if ($null -eq $command) {
