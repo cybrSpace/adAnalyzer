@@ -11,6 +11,7 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
             Join-Path $PSScriptRoot 'ArtifactSave.cs'
             Join-Path $PSScriptRoot 'LocalFileAdmission.cs'
+            Join-Path $PSScriptRoot 'CopiedPreferenceInput.cs'
             Join-Path $PSScriptRoot 'AssessmentReports.cs'
             Join-Path $PSScriptRoot 'AssessmentRecheck.cs'
             Join-Path $PSScriptRoot 'AssessmentWorker.cs'

@@ -518,6 +518,39 @@ try {
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
             }
 
+            if ($windows) {
+                $copiedFileArguments = @(
+                    '-NoLogo'
+                    '-NoProfile'
+                    '-NonInteractive'
+                    '-File'
+                    (Join-Path $PSScriptRoot 'PackagedCopiedPreferenceFixture.ps1')
+                    '-PackageRoot'
+                    $package
+                    '-FixtureRoot'
+                    $temporaryRoot
+                    '-Mode'
+                    $case
+                )
+                $copiedFileOutput = @(& $engine @copiedFileArguments)
+                $copiedFileExit = $LASTEXITCODE
+                $copiedFileOutput | Write-Host
+                $copiedFileMarkers = @(
+                    'COPIED-PREFERENCE-OWNED-READ'
+                    'COPIED-PREFERENCE-FRESH-APPROVAL'
+                    'COPIED-PREFERENCE-RECORDED-MARKER'
+                    'COPIED-PREFERENCE-REFUSALS'
+                )
+                if ($copiedFileExit -ne 0) {
+                    throw ('The copied preference fixture failed via ' + $case)
+                }
+                foreach ($marker in $copiedFileMarkers) {
+                    if (@($copiedFileOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                        throw ('Missing or repeated copied preference proof via {0}: {1}' -f $case, $marker)
+                    }
+                }
+            }
+
             if ($case -ceq 'Command' -and $windows) {
                 $workerWitnesses = [ordered]@{
                     'PackagedArtifactSaveRecoveryFixture.ps1' = @(

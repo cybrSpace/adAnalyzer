@@ -383,6 +383,18 @@ $policy.UnparsedFiles
 
 Parsed settings describe configured policy. Scope, link applicability, and effective policy need their own evidence. During live collection the reader uses the selected server and checks directory and SYSVOL version agreement when available. When the default collected `GPT.INI` read observes malformed or repeated version metadata, it cannot establish agreement or credential absence, including when the directory version is unavailable. Known mismatches retain their diagnostic. Confirmed credential presence and offline parsing retain their behavior.
 
+On Windows, check one independently approved local copied Preferences XML file for stored credential presence. In a fresh process, disable the default directory drive before importing the manifest. Supply the exact path and the SHA-256 from the approved evidence record:
+
+```powershell
+$env:ADPS_LoadDefaultDrive = '0'
+Import-Module ./ADEnvironment.psd1
+Test-ADAnalyzerGpoPolicy -CopiedPreferencePath $approvedPath -ApprovedSha256 $approvedSha256
+```
+
+After loading `bin/ADAnalyzer.ps1`, use `[ADAnalyzerGpoPolicyEvaluator]::new().EvaluateApprovedCopiedFile($approvedPath, $approvedSha256)` for the same scoped decision. Use a separate owner-private folder on a fixed local NTFS volume. The folder and file must have protected permissions granting full control only to the current Windows identity. The file must be at most 1 MiB. The XML root is level 1 and no descendant node, including text or comments, may be deeper than level 64.
+
+The receipt identifies the opened file on this host. `Present` requires a nonempty `cpassword` in the approved, parsed bytes. A recorded `cpasswordPresent="true"` indicator without a raw value returns `Unknown` with a reason. `AbsentInSelectedFile` applies only to the selected copy. No credential value is returned. Directory authority, SYSVOL version, policy-tree coverage, and effective policy need separate evidence.
+
 The prerequisites command reports platform and package availability. Network checks require an explicit `-Online` request. The script's legacy `assess` and `report` modes collect. `plan` and `remediate` collect before producing a plan and can write it to an explicit output path. Neither applies an AD change. Legacy script exit `1` marks failure. Exit `2` covers a Partial result or failing or unreadable prerequisite checks. With `-FailOnFindings`, exit `3` indicates an unsuppressed Fail or Invalid finding after the earlier checks. The module function returns or throws without exiting its caller.
 
 Review a plan, its exact targets, and its proposed effects before any Apply. Apply requires an approved plan and journal destination. Undo uses guarded journal evidence. Both retain their own approval, scope, and postcondition checks. Preserve the reservation and journal after an uncertain operation. Reconcile the outcome before retrying or starting Undo. Report generation, evidence preparation, and Preview do not authorize effects. Protected artifact Save and durable recovery retain separate qualification.

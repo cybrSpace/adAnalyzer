@@ -260,10 +260,7 @@ class ADAnalyzerGpoReader {
     }
 
     hidden [Xml.XmlDocument] ReadXml([string]$Path) {
-        $settings = [Xml.XmlReaderSettings]::new()
-        $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-        $settings.XmlResolver = $null
-        $reader = [Xml.XmlReader]::Create($Path, $settings)
+        $reader = [Xml.XmlReader]::Create($Path, $this.NewXmlSettings())
         try {
             $xml = [Xml.XmlDocument]::new()
             $xml.XmlResolver = $null
@@ -273,6 +270,26 @@ class ADAnalyzerGpoReader {
         finally {
             $reader.Dispose()
         }
+    }
+
+    hidden [Xml.XmlDocument] ReadXml([IO.Stream]$Content) {
+        $reader = [Xml.XmlReader]::Create($Content, $this.NewXmlSettings())
+        try {
+            $xml = [Xml.XmlDocument]::new()
+            $xml.XmlResolver = $null
+            $xml.Load($reader)
+            return $xml
+        }
+        finally {
+            $reader.Dispose()
+        }
+    }
+
+    hidden [Xml.XmlReaderSettings] NewXmlSettings() {
+        $settings = [Xml.XmlReaderSettings]::new()
+        $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+        $settings.XmlResolver = $null
+        return $settings
     }
 
     hidden [object[]] ConvertSecurityOption([string]$Name, [object]$Value) {
