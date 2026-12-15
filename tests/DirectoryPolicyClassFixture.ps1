@@ -448,8 +448,12 @@ switch ($Case) {
         }
         $evaluator = [ADAnalyzerDirectoryPolicyEvaluator]::new()
         foreach ($quotaCase in @(
+                @{ Observed = [uint32]0; Expected = 0L; Status = 'Pass' },
                 @{ Observed = [uint32]10; Expected = [decimal]10.49; Status = 'Pass' },
                 @{ Observed = '11'; Expected = [decimal]10.49; Status = 'Fail' },
+                @{ Observed = [long][int]::MaxValue; Expected = 0L; Status = 'Fail' },
+                @{ Observed = [int]-1; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = [long]2147483648; Expected = 0L; Status = 'Unknown' },
                 @{ Observed = $null; Expected = [pscustomobject]@{ Missing = $true }; Status = 'Unknown' }
             )) {
             $script:ObservedQuota = $quotaCase.Observed
