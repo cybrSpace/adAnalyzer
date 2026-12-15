@@ -192,12 +192,16 @@ namespace ADAnalyzer.Assessment
         internal bool Matches(Profile candidate)
         {
             return ProfileId == candidate.ProfileId && CheckId == candidate.CheckId && RuleId == candidate.RuleId &&
-                DirectoryAuthority == candidate.DirectoryAuthority && SourceId == candidate.SourceId &&
+                MatchesReadContext(candidate) && AllowPasswordNeverExpires == candidate.AllowPasswordNeverExpires;
+        }
+
+        internal bool MatchesReadContext(Profile candidate)
+        {
+            return DirectoryAuthority == candidate.DirectoryAuthority && SourceId == candidate.SourceId &&
                 Server == candidate.Server && NamingContext == candidate.NamingContext &&
                 ReaderViewId == candidate.ReaderViewId &&
                 StringComparer.OrdinalIgnoreCase.Equals(ReaderIdentity, candidate.ReaderIdentity) &&
-                ScopeId == candidate.ScopeId && SearchBase == candidate.SearchBase &&
-                AllowPasswordNeverExpires == candidate.AllowPasswordNeverExpires;
+                ScopeId == candidate.ScopeId && SearchBase == candidate.SearchBase;
         }
     }
 
@@ -214,7 +218,7 @@ namespace ADAnalyzer.Assessment
         internal bool AuthorizedRead { get; private set; }
 
         internal Plan(Profile profile, object owner, Guid? subjectGuid = null, Guid? originalSubjectGuid = null,
-            bool authorizedRead = false)
+            bool authorizedRead = false, DirectoryRequest approvedUserRequest = null)
         {
             Profile = profile;
             Owner = owner;
@@ -222,7 +226,8 @@ namespace ADAnalyzer.Assessment
             OriginalSubjectGuid = originalSubjectGuid;
             AuthorizedRead = authorizedRead;
             IdentityRequest = new DirectoryRequest(profile, false, null);
-            UserRequest = new DirectoryRequest(profile, true, SubjectGuid, authorizedRead || profile.AccountRule.TargetsComputer ? 1 : 4);
+            UserRequest = approvedUserRequest ?? new DirectoryRequest(profile, true, SubjectGuid,
+                authorizedRead || profile.AccountRule.TargetsComputer ? 1 : 4);
             EvidenceBoundary = profile.AccountRule.TargetsComputer
                 ? "One selected source and reader, one OU level, one bounded computer page. "
                 : "One selected source and reader, one OU level, one bounded user page. ";
@@ -321,7 +326,8 @@ namespace ADAnalyzer.Assessment
         Missing,
         Invalid,
         Zero,
-        Dated
+        Dated,
+        Unavailable
     }
 
     public sealed class UserRecord
@@ -342,6 +348,12 @@ namespace ADAnalyzer.Assessment
         }
 
         public UserRecord(object guid, string dn, string[] classes, string category, object uac, object passwordLastSet)
+            : this(guid, dn, classes, category, uac, ClassifyPasswordLastSet(passwordLastSet))
+        {
+        }
+
+        internal UserRecord(object guid, string dn, string[] classes, string category, object uac,
+            PasswordLastSetState passwordLastSet)
         {
             Guid identity;
             if (guid is Guid)
@@ -362,10 +374,10 @@ namespace ADAnalyzer.Assessment
             else if (uac is long && (long)uac >= 0 && (long)uac <= uint.MaxValue)
                 UserAccountControl = (uint)(long)uac;
 
-            PasswordLastSet = ClassifyPasswordLastSet(passwordLastSet);
+            PasswordLastSet = passwordLastSet;
         }
 
-        private static PasswordLastSetState ClassifyPasswordLastSet(object value)
+        internal static PasswordLastSetState ClassifyPasswordLastSet(object value)
         {
             if (value == null)
                 return PasswordLastSetState.Missing;

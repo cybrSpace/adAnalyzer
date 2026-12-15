@@ -186,6 +186,25 @@ For background execution, use `$worker.Start($workerPlan, $approvedReaderCredent
 
 The process admits one worker scan at a time. The slot remains charged until resource settlement, including while cleanup is held or pending. From the owning caller, `Shutdown(operation, timeout)` requests cancellation when work is still active and waits up to the supplied `TimeSpan` from zero through 30 seconds. Check `Settled` after it returns. Dispose the operation only after settlement. A worker callback cannot wait on or dispose its own operation. An available result describes the observed evidence even if cleanup remains unsettled.
 
+### Check two settings for one approved account
+
+Use the explicit account-pair route when one approved account read should check disabled state and next-logon password change together. Supply two exact named-user profiles for the same GUID, source, OU, reader and reader view. Set their RuleId values to ACCOUNT.DISABLED_STATE and ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING. An independent read approval supplies both exact profiles, its validity window and the maximum read duration.
+
+```powershell
+$arguments = @{
+    DisabledProfile = $approvedDisabledProfile
+    NextLogonProfile = $approvedNextLogonProfile
+    DirectoryReadApproval = $approvedAccountPairRead
+}
+$pair = New-ADAnalyzerAccountReadPair @arguments
+$pairPlan = $pair.Plan()
+$decisions = $pair.Scan($pairPlan, $approvedReaderCredential)
+```
+
+Plan is inert. Scan admits the approved source identity lookup and at most one account page. Each rule receives the same observed capture and issues its own decision and evidence identity. Limited visibility and missing decisive data stay visible in the affected result. This route shares capacity with the scan worker in the process. The native approved reader still requires separate qualification.
+
+The Disabled and NextLogon results can each be prepared as their own evidence artifact. Select the exact ID, version and digest when opening a recorded result. The next-logon report displays the recorded decision and its uncertainty.
+
 ### Prepare a same-host checkpoint
 
 The Windows worker can admit a durable checkpoint for a selected Plan and logical request ID. Supply an existing dedicated local NTFS directory provisioned for the originating Windows identity. Keep the directory under that operator's custody. The packaged worker opens and verifies the directory when asked to admit a checkpoint.

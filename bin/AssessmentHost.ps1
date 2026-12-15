@@ -26,6 +26,7 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'CheckpointSession.cs'
             Join-Path $PSScriptRoot 'CheckpointStep.cs'
             Join-Path $PSScriptRoot 'AuthorizedDirectoryReader.cs'
+            Join-Path $PSScriptRoot 'AccountReadPair.cs'
         )
         ErrorAction = 'Stop'
     }
@@ -187,6 +188,32 @@ function New-ADAnalyzer {
     New-ADAnalyzerAssessmentInstance -Configuration $configuration
 }
 
+function New-ADAnalyzerAccountReadPair {
+    [CmdletBinding(PositionalBinding = $false)]
+    param(
+        [Parameter(Mandatory)][object]$DisabledProfile,
+        [Parameter(Mandatory)][object]$NextLogonProfile,
+        [Parameter(Mandatory)][object]$DirectoryReadApproval
+    )
+
+    Initialize-ADAnalyzerAssessmentTypes
+    $approval = [ADAnalyzer.Assessment.AccountReadPairApproval]::new($DirectoryReadApproval)
+    $reader = [Func[object, string]] {
+        param($InputObject)
+        if ($InputObject -is [pscredential]) {
+            $InputObject.UserName
+        }
+    }
+    $dispatch = [Action[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryReadResponse]] {
+        param($Request, [pscredential]$Credential, $Response)
+        Invoke-ADAnalyzerAuthorizedDirectoryRead -Request $Request -Credential $Credential -Response $Response
+    }
+
+    [ADAnalyzer.Assessment.AccountReadPair]::FromProfiles(
+        $DisabledProfile, $NextLogonProfile, $reader, $approval, $dispatch
+    )
+}
+
 function Write-ADAnalyzerWorkerInformation {
     [CmdletBinding()]
     param([Management.Automation.InformationRecord]$Record)
@@ -328,7 +355,14 @@ function Invoke-ADAnalyzerAuthorizedDirectoryRead {
             }
             elseif ($Response.TryObserveAccountIdentity($entry.ObjectGUID) -and
                 $Response.TryObserveAccountScope($entry.DistinguishedName)) {
-                $Response.ObserveAccount($entry.ObjectClass, $entry.ObjectCategory, $entry.UserAccountControl)
+                if ($Request.Properties.Contains('pwdLastSet')) {
+                    $Response.ObserveAccountWithPasswordLastSetMember(
+                        $entry.ObjectClass, $entry.ObjectCategory, $entry.UserAccountControl, $entry
+                    )
+                }
+                else {
+                    $Response.ObserveAccount($entry.ObjectClass, $entry.ObjectCategory, $entry.UserAccountControl)
+                }
             }
         }
     }

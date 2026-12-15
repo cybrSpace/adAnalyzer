@@ -176,6 +176,8 @@ namespace ADAnalyzer.Assessment
                 return new AccountResult("Unknown", "PasswordLastSetMissing", guid, enabled, eligible: true);
             if (row.PasswordLastSet == PasswordLastSetState.Invalid)
                 return new AccountResult("Unknown", "PasswordLastSetInvalid", guid, enabled, eligible: true);
+            if (row.PasswordLastSet == PasswordLastSetState.Unavailable)
+                return new AccountResult("Unknown", "PasswordLastSetUnavailable", guid, enabled, eligible: true);
             if (!readerViewVerified)
                 return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, eligible: true);
             if (!terminalPage)
@@ -423,19 +425,7 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("The cancellation-token Scan requires a foreground authorized reader.");
             ValidatePlan(plan, "Scan");
             ValidateCredential(credential);
-            var presented = credential as PSCredential;
-            if (presented != null)
-            {
-                try
-                {
-                    presented.Password.Copy().Dispose();
-                }
-                catch (ObjectDisposedException)
-                {
-                    throw new ArgumentException("Scan requires a usable explicit credential selected by the plan.",
-                        "credential");
-                }
-            }
+            AuthorizedDirectoryReader.RequireUsableCredential(credential);
             return EvaluateEvidence(plan, authorizedReader.Collect(plan, credential, cancellation));
         }
 
@@ -781,6 +771,11 @@ namespace ADAnalyzer.Assessment
 
         private ScanResult EvaluateEvidence(Plan plan, DirectoryEvidence evidence)
         {
+            return EvaluateCaptured(plan, evidence, evaluator);
+        }
+
+        internal static ScanResult EvaluateCaptured(Plan plan, DirectoryEvidence evidence, AccountSettingEvaluator evaluator)
+        {
             if (evidence.ReadRefusal != null)
                 return Limited(plan, evidence.ReadRefusal, null, null);
             if (!evidence.SourceMatches)
@@ -823,7 +818,7 @@ namespace ADAnalyzer.Assessment
             {
                 var result = row != null && row.ObjectGuid.HasValue && counts[row.ObjectGuid.Value] > 1
                     ? new AccountResult("Unknown", "SubjectIdentityAmbiguous", row.ObjectGuid)
-                    : evaluator.EvaluateAccount(evidence.Profile, row, page.ReaderViewVerified, page.Terminal, plan.SubjectGuid);
+                    : evaluator.EvaluateAccount(plan.Profile, row, page.ReaderViewVerified, page.Terminal, plan.SubjectGuid);
                 limited = limited || result.Outcome == "Unknown";
                 results.Add(result);
             }

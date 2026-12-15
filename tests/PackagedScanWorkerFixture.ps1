@@ -533,6 +533,31 @@ function Invoke-FixtureWorkerUser {
     Assert-WorkerRefusal { $other.Status($currentOperation) } ([ArgumentException]) 'issued by this assessment'
     Assert-DisposedWorkerCredential $other $foreignPlan $disposedCredential
     Assert-WorkerRefusal { $other.Start($foreignPlan, $credential) } ([InvalidOperationException]) 'at capacity'
+
+    $approvedDisabled = $profile.Clone()
+    $approvedDisabled.RuleId = 'ACCOUNT.DISABLED_STATE'
+    $approvedDisabled.SubjectGuid = [guid]'01234567-89ab-4def-8080-28292a5cff00'
+    $approvedNextLogon = $approvedDisabled.Clone()
+    $approvedNextLogon.RuleId = 'ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
+    $now = [DateTimeOffset]::UtcNow
+    $readApproval = @{
+        DisabledProfile = $approvedDisabled
+        NextLogonProfile = $approvedNextLogon
+        ValidFrom = $now.AddMinutes(-1)
+        ValidThrough = $now.AddMinutes(1)
+        MaximumDuration = [TimeSpan]::FromSeconds(20)
+    }
+    $arguments = @{
+        DisabledProfile = $approvedDisabled
+        NextLogonProfile = $approvedNextLogon
+        DirectoryReadApproval = $readApproval
+    }
+    $pair = New-ADAnalyzerAccountReadPair @arguments
+    $pairPlan = $pair.Plan()
+    Assert-WorkerRefusal { $pair.Scan($pairPlan, $credential) } ([InvalidOperationException]) 'at capacity'
+    Assert-WorkerTrace 'Preparation'
+    'PASS packaged pair refused while the scan worker owns capacity'
+
     Assert-WorkerFixture ($assessment.Cancel($currentOperation) -and -not $assessment.Cancel($currentOperation)) (
         'Cancellation during preparation was not responsive and single-winner.'
     )

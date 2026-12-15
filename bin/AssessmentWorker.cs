@@ -413,6 +413,24 @@ namespace ADAnalyzer.Assessment
             this.emitInformation = emitInformation;
         }
 
+        internal static IDisposable ReserveForegroundRead()
+        {
+            if (Volatile.Read(ref retainedCleanup) != null || !Capacity.Wait(0))
+                throw new InvalidOperationException("The packaged scan worker is at capacity.");
+            return new ForegroundReadReservation();
+        }
+
+        private sealed class ForegroundReadReservation : IDisposable
+        {
+            private int released;
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref released, 1) == 0)
+                    Capacity.Release();
+            }
+        }
+
         private static void RequireStartupPolicy()
         {
             if (Environment.GetEnvironmentVariable("ADPS_LoadDefaultDrive") != "0")

@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Management.Automation;
 using System.Threading;
 
 namespace ADAnalyzer.Assessment
@@ -9,6 +10,7 @@ namespace ADAnalyzer.Assessment
     public sealed class DirectoryReadApproval
     {
         private readonly Profile profile;
+        internal Profile SelectedProfile { get { return profile; } }
         internal ObservationWindow Window { get; private set; }
         internal TimeSpan MaximumDuration { get; private set; }
 
@@ -44,14 +46,42 @@ namespace ADAnalyzer.Assessment
 
         internal AuthorizedDirectoryReader(Profile profile, DirectoryReadApproval approval,
             Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
+            : this(approval, dispatch)
+        {
+            approval.Validate(profile);
+        }
+
+        internal AuthorizedDirectoryReader(Profile disabled, Profile nextLogon, AccountReadPairApproval approval,
+            Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
+            : this(approval == null ? null : approval.DirectoryApproval, dispatch)
+        {
+            approval.Validate(disabled, nextLogon);
+        }
+
+        private AuthorizedDirectoryReader(DirectoryReadApproval approval,
+            Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
         {
             if (approval == null)
                 throw new ArgumentNullException("approval");
             if (dispatch == null)
                 throw new ArgumentNullException("dispatch");
-            approval.Validate(profile);
             this.approval = approval;
             this.dispatch = dispatch;
+        }
+
+        internal static void RequireUsableCredential(object credential)
+        {
+            var presented = credential as PSCredential;
+            if (presented == null)
+                return;
+            try
+            {
+                presented.Password.Copy().Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new ArgumentException("Scan requires a usable explicit credential selected by the plan.", "credential");
+            }
         }
 
         internal DirectoryEvidence Collect(Plan plan, object credential, CancellationToken cancellation,
@@ -246,10 +276,63 @@ namespace ADAnalyzer.Assessment
 
         public void ObserveAccount(object classesValue, object categoryValue, object accountControl)
         {
+            ObserveAccountFacts(classesValue, categoryValue, accountControl, null);
+        }
+
+        public void ObserveAccountWithPasswordLastSet(object classesValue, object categoryValue,
+            object accountControl, object passwordLastSet)
+        {
+            ObserveAccountFacts(classesValue, categoryValue, accountControl, passwordLastSet);
+        }
+
+        public void ObserveAccountWithPasswordLastSetMember(object classesValue, object categoryValue,
+            object accountControl, object providerRow)
+        {
+            if (accountDn == null || !CanDispatch())
+                return;
+            if (!plan.Profile.AccountRule.ReadsPasswordLastSet)
+            {
+                ObserveAccount(classesValue, categoryValue, accountControl);
+                return;
+            }
+
+            var row = providerRow == null ? null : PSObject.AsPSObject(providerRow);
+            var member = row == null ? null : row.Properties["pwdLastSet"];
+            var dictionary = row != null && member == null ? row.BaseObject as IDictionary : null;
+            object passwordLastSet = null;
+            bool unavailable = false;
+            try
+            {
+                // ETS returns the getter failure here. PowerShell member syntax can collapse it into null.
+                if (member != null || dictionary != null)
+                {
+                    var value = member != null ? member.Value : dictionary["pwdLastSet"];
+                    if (!ReferenceEquals(value, System.Management.Automation.Internal.AutomationNull.Value))
+                    {
+                        var wrapped = value as PSObject;
+                        passwordLastSet = wrapped == null ? value : wrapped.BaseObject;
+                    }
+                }
+            }
+            catch (GetValueException error)
+            {
+                var cause = error.GetBaseException();
+                if (cause is PipelineStoppedException || cause is OperationCanceledException)
+                    throw;
+                unavailable = true;
+            }
+            ObserveAccountFacts(classesValue, categoryValue, accountControl, passwordLastSet, unavailable);
+        }
+
+        private void ObserveAccountFacts(object classesValue, object categoryValue,
+            object accountControl, object passwordLastSet, bool passwordLastSetUnavailable = false)
+        {
             if (accountDn == null || !CanDispatch())
                 return;
             var category = categoryValue as string;
-            if (!budget.IncludeText(category) || !budget.IncludeText(accountControl as string) || !budget.IncludeBytes(4))
+            bool readPasswordLastSet = plan.Profile.AccountRule.ReadsPasswordLastSet;
+            if (!budget.IncludeText(category) || !budget.IncludeText(accountControl as string) || !budget.IncludeBytes(4) ||
+                (readPasswordLastSet && (!budget.IncludeText(passwordLastSet as string) || !budget.IncludeBytes(8))))
             {
                 Refusal = "DirectoryReadResponseLimitExceeded";
                 return;
@@ -276,7 +359,10 @@ namespace ADAnalyzer.Assessment
                     classes.Add(name);
                 }
             }
-            Row = new UserRecord(accountGuid.Value, accountDn, classes.ToArray(), category, accountControl);
+            var lastSet = readPasswordLastSet && passwordLastSetUnavailable
+                ? PasswordLastSetState.Unavailable
+                : UserRecord.ClassifyPasswordLastSet(readPasswordLastSet ? passwordLastSet : null);
+            Row = new UserRecord(accountGuid.Value, accountDn, classes.ToArray(), category, accountControl, lastSet);
         }
 
         public void MarkUnavailable(bool denied)

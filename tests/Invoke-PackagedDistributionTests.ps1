@@ -409,6 +409,31 @@ try {
                 Write-Host 'PASS unpacked package inert preview explanations via Class'
             }
 
+            $pairFixture = Join-Path $PSScriptRoot 'PackagedAccountReadPairFixture.ps1'
+            $pairArguments = @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $pairFixture,
+                '-Root', $package, '-Route', $case, '-FixtureRoot', (Join-Path $temporaryRoot ('pair-' + $case))
+            )
+            $pairOutput = @(& $engine @pairArguments)
+            $pairExit = $LASTEXITCODE
+            $pairOutput | Write-Host
+            $pairMarkers = @(
+                'PASS cold approved pair artifact displayed ACCOUNT.DISABLED_STATE'
+                'PASS cold approved pair artifact displayed ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
+                ("PASS synthetic $case pair, 14 raw outcomes, cancellation, pre-admission and legacy selection, and six independent typed controls")
+            )
+            if ($windows -and $case -ceq 'Command') {
+                $pairMarkers += 'PASS Windows recorded-report launcher displayed paired next-logon uncertainty'
+            }
+            if ($pairExit -ne 0) {
+                throw 'The unpacked approved account pair fixture failed.'
+            }
+            foreach ($marker in $pairMarkers) {
+                if (@($pairOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw ('The unpacked approved account pair did not report ' + $marker)
+                }
+            }
+
             $assessmentCases = [ordered]@{
                 PasswordExpiryPackaged = 'PASS unpacked package password expiry Plan and Scan 5'
                 PasswordExpiryDirect = 'PASS unpacked package password expiry direct C# evaluator 11'
@@ -525,6 +550,7 @@ try {
                     )
                     'PackagedScanWorkerFixture.ps1' = @(
                         'PASS packaged worker bounded admission and detached intent'
+                        'PASS packaged pair refused while the scan worker owns capacity'
                         'PASS packaged worker self-dependent wait and disposal refusal'
                         'PASS packaged worker usable result while cleanup owns capacity'
                         'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
