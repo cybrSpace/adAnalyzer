@@ -453,6 +453,7 @@ function Invoke-CoordinatorUserReply {
     $storageOwned = $true
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeStorage()
     $coordinator = [ADAnalyzer.Assessment.ScanCoordinator]::new()
+    $coordinatorType = $coordinator.GetType()
     $storeA = [ADAnalyzer.Assessment.CheckpointProfile]::new($checkpointA)
     $storeB = [ADAnalyzer.Assessment.CheckpointProfile]::new($checkpointB)
     $resumeRoute = [guid]::NewGuid()
@@ -574,12 +575,13 @@ function Invoke-CoordinatorUserReply {
     $interrupted.Process.Kill()
     Assert-CoordinatorFixture ($interrupted.Process.WaitForExit(5000)) 'The owner fixture client did not stop.'
 
-    $crashStore = [ADAnalyzer.Assessment.CheckpointProfile]::new($crashStorePath)
+    # A worker can load the same type name again. Reuse the types of the verified receiving objects.
+    $crashStore = [Activator]::CreateInstance($storeA.GetType(), [object[]]@($crashStorePath))
     $inflight = $routes.A.Assessment.ReadCheckpoint($routes.A.Plan, $crashCheckpointId, $crashStore)
     Assert-CoordinatorFixture ($inflight.UnresolvedDispatch -and $inflight.Completed.Count -eq 0) (
         'The stopped broker did not retain the unresolved provider dispatch in the real checkpoint journal.'
     )
-    $coordinator = [ADAnalyzer.Assessment.ScanCoordinator]::new()
+    $coordinator = [Activator]::CreateInstance($coordinatorType)
     $coordinator.RegisterCheckpoint($crashRouteId, $a.Sid.Value, $routes.A.Assessment, $routes.A.Plan,
         $crashCheckpointId, $crashStore, $false, $routes.A.Credential)
     $coordinator.RegisterCheckpoint($routes.B.Id, $b.Sid.Value, $routes.B.Assessment, $routes.B.Plan,
