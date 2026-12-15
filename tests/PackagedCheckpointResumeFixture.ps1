@@ -186,7 +186,7 @@ function New-ResumePublicationFixtureRecord($Store, [string]$Name, [byte[]]$Byte
 }
 
 function Invoke-ResumedAccessClock($Selected, [guid]$Id, [DateTimeOffset]$ObservedUtc,
-    [switch]$Prepare, [guid]$RunId, [guid]$EvaluationId) {
+    [switch]$Prepare, [guid]$RunId = [guid]::Empty, [guid]$EvaluationId = [guid]::Empty) {
     $flags = [Reflection.BindingFlags]::Static -bor [Reflection.BindingFlags]::NonPublic
     $sessionType = $Selected.Store.GetType().Assembly.GetType('ADAnalyzer.Assessment.CheckpointSession', $true)
     $readClock = [Func[DateTimeOffset]]({ $ObservedUtc }.GetNewClosure())
