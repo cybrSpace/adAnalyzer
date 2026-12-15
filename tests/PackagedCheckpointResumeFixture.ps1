@@ -169,6 +169,13 @@ function Assert-ResumeProgress($Progress, [int]$Count, [bool]$Unresolved) {
     )
 }
 
+function Get-ResumeEligibility($Result) {
+    $flags = [Reflection.BindingFlags]::Instance -bor [Reflection.BindingFlags]::NonPublic
+    $property = $Result.GetType().GetProperty('Eligible', $flags)
+    Assert-ResumeFixture ($null -ne $property) 'The persisted result has no internal eligibility field.'
+    return $property.GetValue($Result, $null)
+}
+
 function Assert-ResumeReceipt($Receipt, [int]$Index, [guid]$Subject, [bool]$Enabled) {
     Assert-ResumeFixture ($Receipt.Index -eq $Index -and
         $Receipt.AttemptId -is [guid] -and $Receipt.AttemptId -ne [guid]::Empty -and
@@ -176,10 +183,13 @@ function Assert-ResumeReceipt($Receipt, [int]$Index, [guid]$Subject, [bool]$Enab
         $Receipt.CaptureId -ne [guid]::Empty -and $Receipt.EvaluationId -ne [guid]::Empty -and
         $Receipt.Coverage -ceq 'Limited' -and -not $Receipt.ReaderViewVerified -and -not $Receipt.TerminalPage -and
         $Receipt.Result.ObjectGuid -eq $Subject -and $Receipt.Result.Enabled -is [bool] -and
-        $Receipt.Result.Enabled -eq $Enabled -and $Receipt.Result.Eligible -eq $true -and
+        $Receipt.Result.Enabled -eq $Enabled -and (Get-ResumeEligibility $Receipt.Result) -eq $true -and
         $Receipt.Result.Outcome -ceq 'Unknown' -and $Receipt.Result.Reason -ceq 'ReaderViewUnverified' -and
         $null -eq $Receipt.Result.PasswordNeverExpires) (
-        'The persisted work receipt changed raw mapper evidence or reported an unproved decision.'
+        'The persisted work receipt changed raw mapper evidence or reported an unproved decision. ' +
+        ('Index={0}; Coverage={1}; ReaderVerified={2}; Terminal={3}; Outcome={4}; Reason={5}' -f
+            $Receipt.Index, $Receipt.Coverage, $Receipt.ReaderViewVerified, $Receipt.TerminalPage,
+            $Receipt.Result.Outcome, $Receipt.Result.Reason)
     )
 }
 
@@ -200,7 +210,7 @@ function Get-ResumeReceiptWitness($Progress) {
         $result.TerminalPage
         $result.Result.ObjectGuid.ToString('D')
         $result.Result.Enabled
-        $result.Result.Eligible
+        Get-ResumeEligibility $result.Result
         $result.Result.Outcome
         $result.Result.Reason
     ) -join '|'
