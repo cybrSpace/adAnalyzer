@@ -140,7 +140,7 @@ namespace ADAnalyzer.Assessment
                 if (coordinator)
                 {
                     for (int index = 0; index < handles.Count - 1; index++)
-                        VerifyCoordinatorAncestor(handles[index], owner);
+                        VerifyCoordinatorAncestor(handles[index], owner, index == handles.Count - 2);
                 }
                 VerifyPrivateAcl(handles[handles.Count - 1], owner);
                 return new CheckpointDirectory(root, owner, handles);
@@ -608,13 +608,14 @@ namespace ADAnalyzer.Assessment
                 throw new UnauthorizedAccessException("Checkpoint storage requires full control for its originating Windows user.");
         }
 
-        private static void VerifyCoordinatorAncestor(SafeFileHandle handle, SecurityIdentifier owner)
+        private static void VerifyCoordinatorAncestor(SafeFileHandle handle, SecurityIdentifier owner,
+            bool isProgramData)
         {
             var descriptor = ReadObjectSecurity(handle);
-            const int replacementRights = FullControl & (int)(FileSystemRights.Delete |
+            const int replacementRights = (int)(FileSystemRights.Delete |
                 FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
-                FileSystemRights.TakeOwnership | FileSystemRights.WriteAttributes |
-                FileSystemRights.WriteExtendedAttributes);
+                FileSystemRights.TakeOwnership);
+            const int attributeRights = (int)(FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes);
             const int genericWriteOrAll = 0x50000000;
             if (descriptor.DiscretionaryAcl == null || !IsCoordinatorAncestorOwner(descriptor.Owner, owner))
                 throw new UnauthorizedAccessException("The coordinator requires a system-managed storage path.");
@@ -624,8 +625,12 @@ namespace ADAnalyzer.Assessment
                 var ace = entry as CommonAce;
                 if (ace == null || (ace.AceType != AceType.AccessAllowed && ace.AceType != AceType.AccessDenied))
                     throw new UnauthorizedAccessException("The coordinator storage ancestor has an unsupported access rule.");
+                // The fixed ProgramData parent already contains a pinned child. NTFS refuses
+                // reparse creation on a nonempty directory, so retain the stock Users attributes ACE.
+                bool stockAttributes = isProgramData && ace.SecurityIdentifier.IsWellKnown(WellKnownSidType.BuiltinUsersSid);
+                int unsafeRights = replacementRights | genericWriteOrAll | (stockAttributes ? 0 : attributeRights);
                 if (ace.AceType == AceType.AccessAllowed && (ace.AceFlags & AceFlags.InheritOnly) == 0 &&
-                    (ace.AccessMask & (replacementRights | genericWriteOrAll)) != 0 &&
+                    (ace.AccessMask & unsafeRights) != 0 &&
                     !IsCoordinatorAncestorOwner(ace.SecurityIdentifier, owner))
                     throw new UnauthorizedAccessException("An unapproved identity can replace a coordinator storage ancestor.");
             }

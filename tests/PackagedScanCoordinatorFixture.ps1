@@ -88,7 +88,7 @@ Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ScanCoordinatorFixtureState.cs')
 $accounts = [Collections.Generic.List[object]]::new()
 $children = [Collections.Generic.List[object]]::new()
 $engine = (Get-Process -Id $PID).Path
-$runMarker = 'ADAnalyzer synthetic coordinator fixture ' + [guid]::NewGuid().ToString('N')
+$runMarker = 'ADAnalyzer ' + [guid]::NewGuid().ToString('N')
 $coordinator = $null
 $module = $null
 $credentials = [Collections.Generic.List[pscredential]]::new()
