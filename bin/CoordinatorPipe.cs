@@ -27,7 +27,7 @@ namespace ADAnalyzer.Assessment
         private const int CancelOperationNotFound = 1168;
         // GenericWrite includes FILE_CREATE_PIPE_INSTANCE. Request and grant individual rights instead.
         private const PipeAccessRights ClientRights = PipeAccessRights.ReadData | PipeAccessRights.WriteData |
-            PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize;
+            PipeAccessRights.ReadAttributes | PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize;
 
         internal static NamedPipeServerStream CreateServer(SecurityIdentifier owner, IEnumerable<string> operatorSids)
         {
@@ -107,7 +107,14 @@ namespace ADAnalyzer.Assessment
                 TokenImpersonationLevel.Identification, HandleInheritability.None);
             try
             {
-                client.Connect(TimeoutMilliseconds);
+                try
+                {
+                    client.Connect(TimeoutMilliseconds);
+                }
+                catch (UnauthorizedAccessException error)
+                {
+                    throw new UnauthorizedAccessException("Windows refused access to the coordinator connection.", error);
+                }
                 RequireOwner(client.SafePipeHandle, expectedOwner);
                 return client;
             }
