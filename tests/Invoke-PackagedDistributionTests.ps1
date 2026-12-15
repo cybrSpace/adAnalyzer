@@ -123,6 +123,104 @@ function Get-VerifiedPackageInventory {
     $inventoryText
 }
 
+function Test-ManagedInstallerPackage {
+    param(
+        [string]$OwnedRoot,
+        [string]$PackageRoot,
+        [string]$PackageArchive,
+        [string]$VerifiedInventory,
+        [string]$ProviderSha256,
+        $OrdinaryLoader
+    )
+
+    $installerSource = Join-Path $OwnedRoot 'installer source'
+    $installerArchive = Join-Path $OwnedRoot 'installer source.zip'
+    $null = Invoke-PackageGit @(
+        'archive', '--format=zip', ('--output=' + $installerArchive), $SourceTree, '--', 'installer',
+        'bin/CheckpointProfile.cs'
+    )
+    Expand-Archive -LiteralPath $installerArchive -DestinationPath $installerSource
+    $builder = Join-Path $installerSource 'installer/New-InstallerBootstrap.ps1'
+    $library = Join-Path $OwnedRoot 'InstallerFixture.dll'
+    $built = & $builder -OutputLibrary $library
+    if ($built.Edition -cne $PSVersionTable.PSEdition -or
+        $built.Engine -cne $PSVersionTable.PSVersion.ToString() -or
+        $built.Architecture -cne '64-bit' -or $built.Sha256 -cnotmatch '^[A-F0-9]{64}\z') {
+        throw 'The installer bootstrap did not build in the selected runtime.'
+    }
+
+    $manifest = Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'ADEnvironment.psd1')
+    $release = ([version]$manifest.ModuleVersion).ToString()
+    $readmeHash = $null
+    $records = @(
+        'ADANALYZER-PACKAGE/1'
+        'release=' + $release
+        foreach ($row in $VerifiedInventory.Split([char]10)) {
+            $path, $digest = $row.Split([char]9)
+            $file = [IO.FileInfo]::new((Join-Path $PackageRoot $path))
+            $digest + [char]9 + $file.Length.ToString([Globalization.CultureInfo]::InvariantCulture) + [char]9 + $path
+            if ($path -ceq 'README.md') {
+                $readmeHash = $digest
+            }
+        }
+    )
+    if (-not $readmeHash) {
+        throw 'The Git-verified package is missing the installer fixture README.'
+    }
+    $signedInput = Join-Path $OwnedRoot 'installer fixture.inventory'
+    [IO.File]::WriteAllText($signedInput, ($records -join [char]10) + [char]10, [Text.UTF8Encoding]::new($false))
+    $fixture = Join-Path $PSScriptRoot 'installer/Invoke-RemappedInstallerFixture.ps1'
+    $childArguments = @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $fixture,
+        '-OwnedRoot', $OwnedRoot, '-FixtureArchive', $PackageArchive,
+        '-IndependentInventory', $signedInput, '-BootstrapLibrary', $library, '-BootstrapSha256', $built.Sha256
+    )
+    foreach ($scope in 'CurrentUser', 'AllUsers') {
+        $results = @(& $engine @childArguments -Scope $scope -Mode Metadata)
+        $code = $LASTEXITCODE
+        $results | Write-Host
+        $wrongPin = "PASS remapped $scope wrong configured provider digest refused before any provider load"
+        $altered = "PASS remapped $scope refused altered provider bytes before package load"
+        $selected = "PASS remapped $scope selected signed staged provider Cmdlet metadata with no provider calls"
+        $receipts = @($results | Where-Object { $_ -clike 'BUNDLED_AD_INSTALLER_RECEIPT=*' })
+        if ($code -ne 0 -or $receipts.Count -ne 1 -or
+            @($results | Where-Object { $_ -ceq $wrongPin }).Count -ne 1 -or
+            @($results | Where-Object { $_ -ceq $altered }).Count -ne 1 -or
+            @($results | Where-Object { $_ -ceq $selected }).Count -ne 1) {
+            throw "The remapped $scope installer metadata fixture did not execute all required checks."
+        }
+        $receipt = ConvertFrom-Json -InputObject $receipts[0].Substring('BUNDLED_AD_INSTALLER_RECEIPT='.Length)
+        if ($receipt.Scope -cne $scope -or $receipt.Route -cne 'RemappedWindowsFixture' -or
+            $receipt.Sha256 -cne $ProviderSha256 -or $receipt.FullName -cne $OrdinaryLoader.FullName -or
+            $receipt.Mvid -cne $OrdinaryLoader.Mvid -or $receipt.Edition -cne $built.Edition -or
+            $receipt.PowerShellVersion -cne $built.Engine) {
+            throw "The remapped $scope installer loaded a different assembly or runtime."
+        }
+        $preloaded = @(& $engine @childArguments -Scope $scope -Mode Preloaded)
+        $code = $LASTEXITCODE
+        $preloaded | Write-Host
+        $marker = "PASS remapped $scope refused an inert preloaded provider before package load"
+        if ($code -ne 0 -or @($preloaded | Where-Object { $_ -ceq $marker }).Count -ne 1 -or
+            @($preloaded | Where-Object { $_ -clike 'BUNDLED_AD_INSTALLER_RECEIPT=*' }).Count -ne 0) {
+            throw "The remapped $scope installer did not safely refuse the preloaded assembly."
+        }
+    }
+
+    $results = @(& $engine @childArguments -Scope AllUsers -Mode Publication -ExpectedReadmeSha256 $readmeHash)
+    $code = $LASTEXITCODE
+    $results | Write-Host
+    foreach ($marker in @(
+            'PASS remapped admin staged signed AllUsers package and independently reopened its physical generation'
+            'PASS native no-replace collision preserved the accepted directory and ignored identical bytes at another identity'
+            'PASS actual restricted Windows reader token read signed package data and was denied mutation rights'
+        )) {
+        if ($code -ne 0 -or @($results | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+            throw "The remapped AllUsers publication fixture did not execute: $marker"
+        }
+    }
+    Write-Host 'PASS remapped signed Windows installer publication and loaded provider identity'
+}
+
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4E2D + ' ' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temporaryRoot)
 $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
@@ -200,6 +298,8 @@ try {
                 throw 'The manifest and direct binary selected different directory implementations.'
             }
             Write-Host 'PASS unpacked Windows bundled assembly identity via Manifest and Binary'
+            Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
+                -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
         }
 
         if ($case -in $cases) {

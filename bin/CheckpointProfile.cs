@@ -10,7 +10,11 @@ using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
+#if ADANALYZER_INSTALLER
+namespace ADAnalyzer.Packaging.Windows
+#else
 namespace ADAnalyzer.Assessment
+#endif
 {
     public sealed class CheckpointProfile
     {
@@ -39,17 +43,30 @@ namespace ADAnalyzer.Assessment
             return CheckpointDirectory.Open(root);
         }
 
+        internal CheckpointDirectory OpenInstallationRoot()
+        {
+            return CheckpointDirectory.Open(root, true);
+        }
+
+#if ADANALYZER_INSTALLER
+        internal CheckpointDirectory ProvisionCurrentUserInstallationRoot()
+        {
+            return CheckpointDirectory.ProvisionCurrentUserInstallationRoot(root);
+        }
+#endif
+
         private static bool IsDriveLetter(char value)
         {
             return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
         }
     }
 
-    internal sealed class CheckpointDirectory : IDisposable
+    internal sealed partial class CheckpointDirectory : IDisposable
     {
         private const uint ReadAttributes = 0x80;
         private const uint ListDirectory = 0x1;
         private const uint AddFile = 0x2;
+        private const uint AddSubdirectory = 0x4;
         private const uint DeleteAccess = 0x00010000;
         private const uint ReadControl = 0x00020000;
         private const uint Synchronize = 0x00100000;
@@ -83,11 +100,7 @@ namespace ADAnalyzer.Assessment
 
         private CheckpointDirectory(string path, SecurityIdentifier owner, List<SafeFileHandle> handles)
         {
-            FileInformation identity;
-            if (!GetFileInformationByHandle(handles[handles.Count - 1], out identity))
-                throw LastError("Could not bind the checkpoint directory identity.");
-            StoreId = string.Format(CultureInfo.InvariantCulture, "{0:X8}/{1:X8}{2:X8}",
-                identity.VolumeSerial, identity.FileIndexHigh, identity.FileIndexLow);
+            StoreId = ReadStoreId(handles[handles.Count - 1]);
             Root = path;
             OwnerSid = owner.Value;
             this.owner = owner;
@@ -98,12 +111,39 @@ namespace ADAnalyzer.Assessment
         internal string OwnerSid { get; private set; }
         internal string StoreId { get; private set; }
 
-        internal static CheckpointDirectory Open(string root)
+        private static string ReadStoreId(SafeFileHandle handle)
+        {
+            FileInformation identity;
+            if (!GetFileInformationByHandle(handle, out identity))
+                throw LastError("Could not bind the checkpoint directory identity.");
+            return string.Format(CultureInfo.InvariantCulture, "{0:X8}/{1:X8}{2:X8}",
+                identity.VolumeSerial, identity.FileIndexHigh, identity.FileIndexLow);
+        }
+
+        internal static CheckpointDirectory Open(string root, bool allowSubdirectory = false)
         {
             if (Environment.OSVersion.Platform != PlatformID.Win32NT)
                 throw new PlatformNotSupportedException("Protected checkpoint storage requires Windows.");
 
             SecurityIdentifier owner = CurrentOwner();
+            uint access = ReadControl | AddFile;
+            if (allowSubdirectory)
+                access |= AddSubdirectory;
+            var handles = OpenExistingTree(root, access);
+            try
+            {
+                VerifyPrivateAcl(handles[handles.Count - 1], owner);
+                return new CheckpointDirectory(root, owner, handles);
+            }
+            catch
+            {
+                CloseHandles(handles);
+                throw;
+            }
+        }
+
+        private static List<SafeFileHandle> OpenExistingTree(string root, uint finalAccess)
+        {
             string path = root.Substring(0, 3);
             if (GetDriveTypeW(path) != DriveFixed)
                 throw new IOException("The checkpoint directory must be on a fixed local NTFS volume.");
@@ -127,14 +167,13 @@ namespace ADAnalyzer.Assessment
                     path = Path.Combine(path, component);
                     uint access = ListDirectory | ReadAttributes;
                     if (path == root)
-                        access |= ReadControl | AddFile;
+                        access |= finalAccess;
                     var handle = OpenRelative(handles[handles.Count - 1], component, access,
                         ReadShare | WriteShare, Existing, DirectoryRequest, IntPtr.Zero);
                     handles.Add(handle);
                     VerifyObject(handle, path, true);
                 }
-                VerifyPrivateAcl(handles[handles.Count - 1], owner);
-                return new CheckpointDirectory(root, owner, handles);
+                return handles;
             }
             catch
             {
@@ -280,36 +319,43 @@ namespace ADAnalyzer.Assessment
             {
                 RequireStage(staged);
                 VerifyPrivateAcl(staged.SafeFileHandle, owner);
-
-                var name = destinationName.ToCharArray();
-                int nameOffset = Marshal.OffsetOf(typeof(FileRenameHeader), "FirstCharacter").ToInt32();
-                int bufferLength = nameOffset + (name.Length + 1) * sizeof(char);
-                IntPtr buffer = Marshal.AllocHGlobal(bufferLength);
-                try
-                {
-                    var header = new FileRenameHeader
-                    {
-                        ReplaceIfExists = 0,
-                        RootDirectory = handles[handles.Count - 1].DangerousGetHandle(),
-                        FileNameLength = (uint)(name.Length * sizeof(char))
-                    };
-                    Marshal.StructureToPtr(header, buffer, false);
-                    Marshal.Copy(name, 0, IntPtr.Add(buffer, nameOffset), name.Length);
-                    Marshal.WriteInt16(buffer, nameOffset + name.Length * sizeof(char), 0);
-                    IoStatus status;
-                    int result = NtSetInformationFile(staged.SafeFileHandle, out status, buffer,
-                        (uint)bufferLength, RenameInformation);
-                    if (result == NameCollision)
-                        return false;
-                    if (result != 0)
-                        throw NativeError("Could not commit the checkpoint without replacing an existing record.", result);
+                bool committed = RenameRelative(handles[handles.Count - 1], staged.SafeFileHandle, destinationName,
+                    "Could not commit the checkpoint without replacing an existing record.");
+                if (committed)
                     staging.Remove(staged);
-                    return true;
-                }
-                finally
+                return committed;
+            }
+        }
+
+        private static bool RenameRelative(SafeFileHandle parent, SafeFileHandle child, string destinationName,
+            string failureMessage)
+        {
+            var name = destinationName.ToCharArray();
+            int nameOffset = Marshal.OffsetOf(typeof(FileRenameHeader), "FirstCharacter").ToInt32();
+            int bufferLength = nameOffset + (name.Length + 1) * sizeof(char);
+            IntPtr buffer = Marshal.AllocHGlobal(bufferLength);
+            try
+            {
+                var header = new FileRenameHeader
                 {
-                    Marshal.FreeHGlobal(buffer);
-                }
+                    ReplaceIfExists = 0,
+                    RootDirectory = parent.DangerousGetHandle(),
+                    FileNameLength = (uint)(name.Length * sizeof(char))
+                };
+                Marshal.StructureToPtr(header, buffer, false);
+                Marshal.Copy(name, 0, IntPtr.Add(buffer, nameOffset), name.Length);
+                Marshal.WriteInt16(buffer, nameOffset + name.Length * sizeof(char), 0);
+                IoStatus status;
+                int result = NtSetInformationFile(child, out status, buffer, (uint)bufferLength, RenameInformation);
+                if (result == NameCollision)
+                    return false;
+                if (result != 0)
+                    throw NativeError(failureMessage, result);
+                return true;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
             }
         }
 
@@ -514,6 +560,11 @@ namespace ADAnalyzer.Assessment
 
         private byte[] NewPrivateFileDescriptor()
         {
+            return NewPrivateFileDescriptor(owner);
+        }
+
+        private static byte[] NewPrivateFileDescriptor(SecurityIdentifier owner)
+        {
             var acl = new RawAcl(2, 1);
             acl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, FullControl, owner, false, null));
             var descriptor = new RawSecurityDescriptor(
@@ -525,6 +576,28 @@ namespace ADAnalyzer.Assessment
         }
 
         private static void VerifyPrivateAcl(SafeFileHandle handle, SecurityIdentifier owner)
+        {
+            var descriptor = ReadObjectSecurity(handle);
+            var required = ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected;
+            if ((descriptor.ControlFlags & required) != required || !owner.Equals(descriptor.Owner) ||
+                descriptor.DiscretionaryAcl == null)
+                throw new UnauthorizedAccessException("Checkpoint storage requires a protected owner-only DACL.");
+
+            int directAccess = 0;
+            foreach (GenericAce entry in descriptor.DiscretionaryAcl)
+            {
+                var ace = entry as CommonAce;
+                if (ace == null || ace.AceType != AceType.AccessAllowed || !owner.Equals(ace.SecurityIdentifier) ||
+                    (ace.AceFlags & AceFlags.Inherited) != 0)
+                    throw new UnauthorizedAccessException("Checkpoint storage requires a protected owner-only DACL.");
+                if ((ace.AceFlags & AceFlags.InheritOnly) == 0)
+                    directAccess |= ace.AccessMask;
+            }
+            if ((directAccess & FullControl) != FullControl)
+                throw new UnauthorizedAccessException("Checkpoint storage requires full control for its originating Windows user.");
+        }
+
+        private static RawSecurityDescriptor ReadObjectSecurity(SafeFileHandle handle)
         {
             IntPtr address;
             uint result = GetSecurityInfo(handle, FileObject, OwnerAndDacl,
@@ -538,24 +611,7 @@ namespace ADAnalyzer.Assessment
                     throw new IOException("The checkpoint security descriptor has an unsupported size.");
                 var bytes = new byte[length];
                 Marshal.Copy(address, bytes, 0, bytes.Length);
-                var descriptor = new RawSecurityDescriptor(bytes, 0);
-                var required = ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected;
-                if ((descriptor.ControlFlags & required) != required || !owner.Equals(descriptor.Owner) ||
-                    descriptor.DiscretionaryAcl == null)
-                    throw new UnauthorizedAccessException("Checkpoint storage requires a protected owner-only DACL.");
-
-                int directAccess = 0;
-                foreach (GenericAce entry in descriptor.DiscretionaryAcl)
-                {
-                    var ace = entry as CommonAce;
-                    if (ace == null || ace.AceType != AceType.AccessAllowed || !owner.Equals(ace.SecurityIdentifier) ||
-                        (ace.AceFlags & AceFlags.Inherited) != 0)
-                        throw new UnauthorizedAccessException("Checkpoint storage requires a protected owner-only DACL.");
-                    if ((ace.AceFlags & AceFlags.InheritOnly) == 0)
-                        directAccess |= ace.AccessMask;
-                }
-                if ((directAccess & FullControl) != FullControl)
-                    throw new UnauthorizedAccessException("Checkpoint storage requires full control for its originating Windows user.");
+                return new RawSecurityDescriptor(bytes, 0);
             }
             finally
             {

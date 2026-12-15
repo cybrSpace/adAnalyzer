@@ -26,6 +26,38 @@ Extract the package to a trusted local directory and start a fresh PowerShell pr
 
 The bundled provider supports directory reads on Windows. Live directory acquisition requires an authorized reader, a reachable AD Web Services endpoint, and access to the requested directory objects. GPO collection also needs read access to SYSVOL. The Class loader supports offline operations without importing the provider. Start another process when changing package versions so already loaded types do not carry over.
 
+## Install a pinned Windows package
+
+The standalone Windows installer supports `CurrentUser` in LocalAppData and `AllUsers` in Program Files. AllUsers requires an elevated administrator process to install. Its package files are available to ordinary users for reading and execution. Keep the independently authenticated installer script and bootstrap DLL outside the installed generation.
+
+Build the bootstrap DLL from the approved installer sources with `installer/New-InstallerBootstrap.ps1 -OutputLibrary` and a new path. Run the builder with the PowerShell engine that will use the bootstrap. Build the normal payload ZIP from the same approved Git tree. Obtain independent approval for the installer script, exact bootstrap DLL SHA-256, inventory signer certificate SHA-256, and canonical inventory SHA-256. The signed inventory starts with `ADANALYZER-PACKAGE/1` and `release=<module version>`, followed by ordinal path-sorted rows of uppercase SHA-256, decimal length, and relative path separated by tabs. Use UTF-8 without a BOM and LF line endings. Keep fixture signing keys out of release artifacts.
+
+Set the approved input values in your process before installing. Choose a new generation GUID for an upgrade or repair. A generation already installed under that GUID is preserved.
+
+```powershell
+$selection = @{
+    Scope                  = 'CurrentUser'
+    BootstrapLibrary       = $approvedBootstrapPath
+    BootstrapLibrarySha256 = $approvedBootstrapSha256
+    SignedInventory        = $approvedInventoryPath
+    InventorySignerSha256  = $approvedSignerSha256
+    InventorySha256        = $approvedInventorySha256
+    Generation             = $approvedGenerationId
+}
+& ./installer/Install-ADAnalyzer.ps1 @selection -PackageArchive $approvedPackagePath
+```
+
+Retain the emitted staged witness outside the installation if you may need to verify an interrupted publication. Use the same independently approved inputs and pass that witness's `RootIdentity` and `DirectoryIdentity` to `-VerifyPublished`. Verification checks the exact generation without changing it.
+
+To verify provider first use, start a fresh Windows PowerShell process with `ADPS_LoadDefaultDrive=0`. Pass the independently approved provider SHA-256 explicitly. The verifier checks the staged bytes, loads the exact manifest, and reports the implementing assembly for the bundled commands without invoking those commands.
+
+```powershell
+$env:ADPS_LoadDefaultDrive = '0'
+& ./installer/Install-ADAnalyzer.ps1 @selection -VerifyProvider -ConfiguredProviderSha256 $approvedProviderSha256
+```
+
+Installer package checks use isolated remapped Windows locations and disposable fixture signers. They check native publication and loaded metadata in that scope. Installation at the production known folders and live directory or SYSVOL qualification require separate evidence.
+
 ## View an approved recorded report
 
 Obtain the exact file path, artifact ID, version, and SHA-256 through your independent approval process. Use that approved digest rather than deriving approval from the file you are about to open. Select a stable ordinary file in a trusted directory tree on a local fixed Windows drive. The launcher rejects network paths, links and reparse points, device paths, and path aliases outside its exact local path contract.
