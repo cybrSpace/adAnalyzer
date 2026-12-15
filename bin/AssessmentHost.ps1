@@ -12,6 +12,8 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'AssessmentReports.cs'
             Join-Path $PSScriptRoot 'AssessmentRecheck.cs'
             Join-Path $PSScriptRoot 'AssessmentWorker.cs'
+            Join-Path $PSScriptRoot 'CheckpointProfile.cs'
+            Join-Path $PSScriptRoot 'CheckpointStore.cs'
             Join-Path $PSScriptRoot 'AuthorizedDirectoryReader.cs'
         )
         ErrorAction = 'Stop'

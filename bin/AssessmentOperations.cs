@@ -439,6 +439,21 @@ namespace ADAnalyzer.Assessment
             return EvaluateEvidence(plan, authorizedReader.Collect(plan, credential, cancellation));
         }
 
+        public CheckpointReceipt Checkpoint(Plan plan, Guid requestId, CheckpointProfile storage)
+        {
+            if (worker == null)
+                throw new InvalidOperationException("Checkpoint requires the packaged scan worker.");
+            ValidatePlan(plan, "Checkpoint");
+            if (plan.OriginalSubjectGuid.HasValue || plan.AuthorizedRead)
+                throw new ArgumentException("Checkpoint requires an ordinary packaged worker plan.", "plan");
+            if (requestId == Guid.Empty)
+                throw new ArgumentException("Select a nonempty logical request ID.", "requestId");
+            if (storage == null)
+                throw new ArgumentNullException("storage");
+
+            return CheckpointStore.Admit(storage, plan, requestId);
+        }
+
         public ScanOperation Start(Plan plan, object credential)
         {
             return StartScan(plan, credential, "Start");

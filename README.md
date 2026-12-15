@@ -154,6 +154,18 @@ For background execution, use `$worker.Start($workerPlan, $approvedReaderCredent
 
 The process admits one worker scan at a time. The slot remains charged until resource settlement, including while cleanup is held or pending. From the owning caller, `Shutdown(operation, timeout)` requests cancellation when work is still active and waits up to the supplied `TimeSpan` from zero through 30 seconds. Check `Settled` after it returns. Dispose the operation only after settlement. A worker callback cannot wait on or dispose its own operation. An available result describes the observed evidence even if cleanup remains unsettled.
 
+### Prepare a same-host checkpoint
+
+The Windows worker can admit a durable checkpoint for a selected Plan and logical request ID. Supply an existing dedicated local NTFS directory provisioned for the originating Windows identity. Keep the directory under that operator's custody. The packaged worker opens and verifies the directory when asked to admit a checkpoint.
+
+```powershell
+$checkpointStorage = [ADAnalyzer.Assessment.CheckpointProfile]::new($approvedCheckpointDirectory)
+$receipt = $worker.Checkpoint($workerPlan, $approvedRequestId, $checkpointStorage)
+$receipt.RunId
+```
+
+Save the request ID from the approved operation so you can retrieve the same receipt in a fresh process with the same Windows identity, checkpoint directory, and Plan settings. A different intent under that request ID is refused. The receipt records an undispatched admission. The checkpoint does not contain credentials or directory results.
+
 ### Plan the separately approved directory reader
 
 The foreground authorized reader accepts one exact `ACCOUNT.DISABLED_STATE` user or `COMPUTER.DISABLED_STATE` computer profile. Supply an independent approval that matches the profile, source, reader view, scope, and selected subject. Use the computer's approved OU and GUID for both the selected and approved computer profiles. `-DirectoryReadApproval` belongs to the ordinary `-DirectoryProfile` and `-ProfilePath` parameter sets. A factory call selects either this foreground reader or the worker. The same packaged manifest and safe startup settings apply.

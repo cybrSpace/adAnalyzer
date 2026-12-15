@@ -395,6 +395,10 @@ try {
 
             if ($case -ceq 'Command' -and $windows) {
                 $workerWitnesses = [ordered]@{
+                    'PackagedCheckpointFixture.ps1' = @(
+                        'PASS packaged checkpoint protected profile and idempotent admission'
+                        'PASS packaged checkpoint same-host admission readback after process loss'
+                    )
                     'PackagedScanWorkerFixture.ps1' = @(
                         'PASS packaged worker bounded admission and detached intent'
                         'PASS packaged worker self-dependent wait and disposal refusal'
