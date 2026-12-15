@@ -749,7 +749,8 @@ function Assert-NativeAssessment(
     [string]$Stages,
     [string]$TerminalId,
     [bool]$Strict = $false,
-    [switch]$Observe
+    [switch]$Observe,
+    [switch]$ExpectedBoundedReport
 ) {
     $script:ScenarioName = $Scenario
     $script:Trace = [Collections.Generic.List[object]]::new()
@@ -786,6 +787,18 @@ function Assert-NativeAssessment(
                 $contextProperty = $item.PSObject.Properties['Context']
                 if ($null -ne $contextProperty -and $null -ne $contextProperty.Value) {
                     $contextProperty.Value.PSObject.Properties.Remove('IncludeGpo')
+                }
+            }
+        }
+        if ($ExpectedBoundedReport) {
+            # Only the failed report's data diagnostic changed. Compare native diagnostics as captured.
+            foreach ($stage in $trace) {
+                if ($stage.Stage -ceq 'Evaluation') {
+                    foreach ($row in $stage.Values.Rows) {
+                        if ($row.Id -ceq [string]$script:PolicyIds[1] -and -not $row.Readable -and $null -ne $row.Error) {
+                            $row.Error = 'The GPO report could not be read. Verify the report source and read access.'
+                        }
+                    }
                 }
             }
         }
@@ -955,7 +968,8 @@ function Assert-FixtureNativeIgnore([string]$Scenario, [string]$ProfilePath) {
         Set-Item -LiteralPath $functionPath -Value $accepted
         $installed = (Get-Command Get-ADAnalyzerAssessment -CommandType Function).ScriptBlock
         Assert-Fixture ($installed.ToString() -ceq $accepted.ToString()) 'The accepted native command was not installed.'
-        $expected = Assert-NativeAssessment $Scenario 'Ignore' $ProfilePath '' '' -Observe
+        $boundedReport = $Scenario -ceq 'ReportWriteError'
+        $expected = Assert-NativeAssessment $Scenario 'Ignore' $ProfilePath '' '' -Observe -ExpectedBoundedReport:$boundedReport
     }
     finally {
         Set-Item -LiteralPath $functionPath -Value $current

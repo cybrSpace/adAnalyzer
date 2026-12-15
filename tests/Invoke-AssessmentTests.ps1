@@ -3866,7 +3866,11 @@ try {
             Assert-True ($null -eq $result.Data.Directory.PSObject.Properties['HostChecks']) 'Unexpected host configuration in snapshot.'
             Assert-Equal 2 $result.Data.Policies.Count
             Assert-Equal '55555555-5555-5555-5555-555555555555' $result.Errors[0].Target
-            Assert-Equal 'fixture policy read failed' $result.Data.Policies[0].ReadError
+            $boundedReason = 'The GPO report could not be read. Verify the report source and read access.'
+            Assert-Equal $boundedReason $result.Data.Policies[0].ReadError
+            Assert-Equal $boundedReason $result.Errors[0].Message
+            $published = ConvertTo-Json -InputObject $result -Depth 32 -Compress
+            Assert-True (-not $published.Contains('fixture policy read failed')) 'The raw provider message reached the assessment.'
             Assert-True (
                 $null -eq $result.Data.Policies[0].Files -and $null -eq $result.Data.Policies[0].UnparsedFiles
             ) 'The unreadable report did not preserve null metadata.'
