@@ -43,7 +43,7 @@ $artifactSelection = @{
 $LASTEXITCODE
 ```
 
-The display includes `Execution: Recorded`, the recorded `Outcome`, `Coverage`, `Uncertainty`, and `NextSafeObservation`. When invoking the script inside PowerShell, use `-PassThru` for the report object. A separate `-File` process emits text on stdout. Exit `0` means the recorded report was admitted and rendered. Exit `1` means the script refused the request or encountered an error. A recorded Finding or Limited decision can render successfully. For a recorded Unknown with Limited coverage, the report explains a recognized missing fact, unverified reader view, incomplete capture, or unavailable rule while retaining the issued decision.
+The display includes `Execution: Recorded`, the recorded `Outcome`, `Coverage`, `Uncertainty`, and `NextSafeObservation`. When invoking the script inside PowerShell, use `-PassThru` for the report object. A separate `-File` process emits text on stdout. Exit `0` means the recorded report was admitted and rendered. Exit `1` means the script refused the request or encountered an error. A recorded Finding or Limited decision can render successfully. A recorded Unknown with Limited coverage retains the issued decision and can explain a recognized evidence limit. A recorded next-logon Unknown describes the uncertainty and points to a fresh comparable observation.
 
 `recorded-report` is a script operation. It accepts the artifact selection and optional `PassThru`. It makes no directory reads, reevaluates no rule, and publishes no files. It owns and disposes its read-only handle. The exported `Start-ADAnalyzer` function retains its existing operations.
 
