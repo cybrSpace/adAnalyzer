@@ -89,6 +89,9 @@ $accounts = [Collections.Generic.List[object]]::new()
 $children = [Collections.Generic.List[object]]::new()
 $engine = (Get-Process -Id $PID).Path
 $desktopClient = $null
+$compilerRoot = $null
+$compilerRootOwned = $false
+$compilerDirectories = @{}
 $runMarker = 'ADAnalyzer ' + [guid]::NewGuid().ToString('N')
 $coordinator = $null
 $module = $null
@@ -207,8 +210,12 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
     }
     $startup.EnvironmentVariables['PATH'] = $PSHOME + ';' + (Join-Path $env:WINDIR 'System32')
     $startup.EnvironmentVariables['PSModulePath'] = Join-Path $PSHOME 'Modules'
+    $childTemp = $Root
+    if ($compilerDirectories.ContainsKey($Account.Sid.Value)) {
+        $childTemp = $compilerDirectories[$Account.Sid.Value]
+    }
     foreach ($name in 'TEMP', 'TMP') {
-        $startup.EnvironmentVariables[$name] = $Root
+        $startup.EnvironmentVariables[$name] = $childTemp
     }
     $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $Root ('analysis-' + $ClientRole)
     $process = [Diagnostics.Process]::Start($startup)
@@ -380,6 +387,17 @@ try {
         $desktopClient = Join-Path $assets 'ScanCoordinatorDesktopClient.exe'
         Add-Type -Path (Join-Path $PSScriptRoot 'ScanCoordinatorDesktopClient.cs') `
             -OutputAssembly $desktopClient -OutputType ConsoleApplication
+
+        # Desktop CodeDOM needs an ASCII scratch path. The package stays in the Unicode fixture tree.
+        $compilerRoot = Join-Path $temporary ('coordinator-compiler-' + [guid]::NewGuid().ToString('N'))
+        Assert-CoordinatorFixture ($compilerRoot -cmatch '^[\x20-\x7e]+$') 'Desktop fixture compiler scratch must be ASCII.'
+        New-CoordinatorDirectory $compilerRoot @($a.Sid, $b.Sid) $null -ShallowRead
+        $compilerRootOwned = $true
+        foreach ($account in $accounts) {
+            $directory = Join-Path $compilerRoot $account.Name
+            New-CoordinatorDirectory $directory @() $account.Sid
+            $compilerDirectories[$account.Sid.Value] = $directory
+        }
     }
 
     $env:ADPS_LoadDefaultDrive = '0'
@@ -473,7 +491,7 @@ function Invoke-CoordinatorUserReply {
     $storeA = [ADAnalyzer.Assessment.CheckpointProfile]::new($checkpointA)
     $storeB = [ADAnalyzer.Assessment.CheckpointProfile]::new($checkpointB)
     $crashStorePath = Join-Path $FixtureRoot 'checkpoint after broker loss'
-    $crashStore = [ADAnalyzer.Assessment.CheckpointProfile]::new($crashStorePath)
+    $recoveryStorage = [ADAnalyzer.Assessment.CheckpointProfile]::new($crashStorePath)
     $resumeRoute = [guid]::NewGuid()
     $expired = New-CoordinatorFixtureRoute A ($approvalNow.AddHours(-1))
     $coordinator.RegisterCheckpoint($expired.Id, $a.Sid.Value, $expired.Assessment, $expired.Plan,
@@ -592,20 +610,20 @@ function Invoke-CoordinatorUserReply {
     $interrupted.Process.Kill()
     Assert-CoordinatorFixture ($interrupted.Process.WaitForExit(5000)) 'The owner fixture client did not stop.'
 
-    $inflight = $routes.A.Assessment.ReadCheckpoint($routes.A.Plan, $crashCheckpointId, $crashStore)
+    $inflight = $routes.A.Assessment.ReadCheckpoint($routes.A.Plan, $crashCheckpointId, $recoveryStorage)
     Assert-CoordinatorFixture ($inflight.UnresolvedDispatch -and $inflight.Completed.Count -eq 0) (
         'The stopped broker did not retain the unresolved provider dispatch in the real checkpoint journal.'
     )
     $coordinator = $coordinatorConstructor.Invoke([object[]]@())
     $coordinator.RegisterCheckpoint($crashRouteId, $a.Sid.Value, $routes.A.Assessment, $routes.A.Plan,
-        $crashCheckpointId, $crashStore, $false, $routes.A.Credential)
+        $crashCheckpointId, $recoveryStorage, $false, $routes.A.Credential)
     $coordinator.RegisterCheckpoint($routes.B.Id, $b.Sid.Value, $routes.B.Assessment, $routes.B.Plan,
         $routes.B.CheckpointRequest, $storeB, $true, $routes.B.Credential)
     $coordinator.StartListening()
     Assert-CoordinatorClientExit (Start-CoordinatorClient $a OrphanedOwner $pathA $pathB $crashRouteId $crashRequestId $afterCrashRequestId)
     Assert-CoordinatorClientExit (Start-CoordinatorClient $b Blocked $pathB $pathA $routes.B.Id $afterCrashRequestId $crashRequestId)
     Assert-SyntheticTrace 'A.Identity|B.Identity|B.User|B.Identity|B.User'
-    $afterRestart = $routes.A.Assessment.ReadCheckpoint($routes.A.Plan, $crashCheckpointId, $crashStore)
+    $afterRestart = $routes.A.Assessment.ReadCheckpoint($routes.A.Plan, $crashCheckpointId, $recoveryStorage)
     Assert-CoordinatorFixture ($afterRestart.UnresolvedDispatch -and $afterRestart.RunId -eq $inflight.RunId -and
         $afterRestart.Completed.Count -eq 0) 'Coordinator startup redispatched work or cleared an unresolved claim.'
     $orphanObserved = $true
@@ -643,6 +661,13 @@ finally {
         catch { $cleanup.Add('module cleanup') }
     }
     foreach ($secret in $credentials) { $secret.Password.Dispose() }
+    if ($compilerRootOwned -and $clientsExited) {
+        try {
+            Assert-OwnedFixtureTree $compilerRoot
+            Remove-Item -LiteralPath $compilerRoot -Recurse -Force
+        }
+        catch { $cleanup.Add('owned fixture compiler scratch cleanup') }
+    }
     foreach ($account in $accounts) {
         try {
             if (-not $clientsExited) {
