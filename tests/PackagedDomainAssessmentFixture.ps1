@@ -264,21 +264,42 @@ function Read-ADAnalyzerUserPage {
         $classes, 'person', $secondControl
     )
     if ($scenario -ceq 'OnePage') {
-        return [ADAnalyzer.Assessment.UserPage]::new(@($first, $second), $true, $true, $true, $observedAt)
+        return $Request.CaptureDomainPage(@($first, $second), $true, $true, $observedAt, $null)
     }
     if ($scenario -ceq 'Oversized') {
-        return [ADAnalyzer.Assessment.UserPage]::WithContinuation(@($first, $second), $true, $observedAt, 'fixture-page-two')
+        $reply = $Request.CaptureDomainPage(@($first, $second), $false, $true, $observedAt, 'fixture-page-two')
+        if ($reply.Rows.Count -ne 0) {
+            throw 'An oversized Domain reply retained rows before the collector received it.'
+        }
+        return $reply
+    }
+    if ($scenario -ceq 'UnboundPage') {
+        return [ADAnalyzer.Assessment.UserPage]::new(@($first), $true, $true, $true, $observedAt)
+    }
+    if ($scenario -ceq 'WrongKind') {
+        $wrongKind = [ADAnalyzer.Assessment.UserRecord]::new(
+            [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77', 'CN=Second,CN=Users,DC=domain,DC=fixture,DC=invalid',
+            [string[]]@('top', 'person', 'contact'), 'person', 0x220
+        )
+        return $Request.CaptureDomainPage(@($wrongKind), $true, $true, $observedAt, $null)
     }
     if ($null -eq $token) {
-        return [ADAnalyzer.Assessment.UserPage]::WithContinuation(@($first), $true, $observedAt, 'fixture-page-two')
+        return $Request.CaptureDomainPage(@($first), $false, $true, $observedAt, 'fixture-page-two')
     }
     if ($scenario -ceq 'DeniedPage') {
-        return [ADAnalyzer.Assessment.UserPage]::new($null, $false, $false, $false, $observedAt, 'DirectoryReadDenied')
+        return $Request.RefuseDomainPage($true)
     }
     if ($scenario -ceq 'RepeatedToken') {
-        return [ADAnalyzer.Assessment.UserPage]::WithContinuation(@($second), $true, $observedAt, 'fixture-page-two')
+        return $Request.CaptureDomainPage(@($second), $false, $true, $observedAt, 'fixture-page-two')
     }
-    [ADAnalyzer.Assessment.UserPage]::new(@($second), $true, $true, $true, $observedAt)
+    if ($scenario -ceq 'MalformedContinuation') {
+        $reply = $Request.CaptureDomainPage(@($second), $false, $true, $observedAt, ('x' * 4097))
+        if ($reply.Rows.Count -ne 0) {
+            throw 'A reply with an oversized continuation retained unsupported rows.'
+        }
+        return $reply
+    }
+    $Request.CaptureDomainPage(@($second), $true, $true, $observedAt, $null)
 }
 '@
     [IO.File]::AppendAllText($hostSource, $overlay, [Text.UTF8Encoding]::new($false))
@@ -380,7 +401,29 @@ function Read-ADAnalyzerUserPage {
     [DomainAssessmentFixture]::Reset('Oversized', 1)
     $oversized = $assessment.Scan($plan, $credential)
     Assert-DomainCollection $oversized 'Limited' 1 0 0
+    Assert-DomainFixture ($oversized.GetDomainEvaluation().Collection.Reason -ceq 'PageLimitExceeded') 'Missing bounded admission reason.'
     Assert-DomainReport $oversized 'Identity|Page:initial'
+
+    [DomainAssessmentFixture]::Reset('MalformedContinuation', 1)
+    $malformed = $assessment.Scan($plan, $credential)
+    Assert-DomainCollection $malformed 'Limited' 2 1 1
+    Assert-DomainFixture ($malformed.GetDomainEvaluation().Collection.Reason -ceq 'PageContinuationInvalid') 'Missing malformed continuation reason.'
+    Assert-DomainDecision $malformed 'expiry-fixture' $first 'Finding' 'PasswordNeverExpiresSet'
+    Assert-DomainReport $malformed $splitTrace
+
+    [DomainAssessmentFixture]::Reset('UnboundPage', 1)
+    $unbound = $assessment.Scan($plan, $credential)
+    Assert-DomainCollection $unbound 'Limited' 1 0 0
+    Assert-DomainFixture ($unbound.GetDomainEvaluation().Collection.Reason -ceq 'DirectoryPageBindingMismatch') 'An unbound reply was accepted.'
+    Assert-DomainReport $unbound 'Identity|Page:initial'
+
+    [DomainAssessmentFixture]::Reset('WrongKind', 1)
+    $wrongKind = $assessment.Scan($plan, $credential)
+    Assert-DomainCollection $wrongKind 'Limited' 1 1 1 'Complete'
+    Assert-DomainDecision $wrongKind 'expiry-fixture' $second 'Unknown' 'SubjectOutOfSelector'
+    Assert-DomainDecision $wrongKind 'password-required-fixture' $second 'Unknown' 'SubjectOutOfSelector'
+    Assert-DomainReport $wrongKind 'Identity|Page:initial'
+    'PASS packaged Domain request-bound admission and selector coverage via ' + $Loader
 
     [DomainAssessmentFixture]::Reset('WrongDirectory', 1)
     $wrongDirectory = $assessment.Scan($plan, $credential)

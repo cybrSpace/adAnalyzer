@@ -200,7 +200,7 @@ $domainPlan.GetDomainSettings().Checks
 $domainPlan.UserRequest
 ```
 
-A qualified typed page provider can supply a distinct continuation for each bounded reply. Both checks evaluate the same acquired users and account-control values. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
+A qualified typed page provider admits each reply through the active request, which checks the row limit before copying it. Both checks evaluate the same acquired users and account-control values. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and page coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
 
 ### Run a scan on the packaged worker
 

@@ -538,6 +538,7 @@ try {
                 "PASS packaged Domain shared decisions and structured report via $case"
                 "PASS packaged Domain standalone Collect and Evaluate via $case"
                 "PASS packaged Domain bounded partial and refused acquisition via $case"
+                "PASS packaged Domain request-bound admission and selector coverage via $case"
             )
             if ($case -ceq 'Command') {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'

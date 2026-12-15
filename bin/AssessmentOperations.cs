@@ -168,7 +168,11 @@ namespace ADAnalyzer.Assessment
             {
                 // Computer records can include the inherited user class. A partial class list proves neither kind.
                 if ((isComputer && !isPerson && !isContact) || (isContact && !isUser && !isComputer))
+                {
+                    if (profile.Domain != null)
+                        return new AccountResult("Unknown", "SubjectOutOfSelector", guid);
                     return new AccountResult("NotApplicable", "SubjectIsNotUser", guid, eligible: false);
+                }
                 if (!isUser || !isPerson || isComputer || isContact)
                     return new AccountResult("Unknown", "SubjectKindUnverified", guid);
             }

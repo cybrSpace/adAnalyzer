@@ -188,9 +188,10 @@ namespace ADAnalyzer.Assessment
                 if (execution != null)
                     execution.BeforeDirectoryRead();
 
-                var page = readPage(plan.UserRequest.ForContinuation(token), credential);
+                var request = plan.UserRequest.ForContinuation(token);
+                var page = readPage(request, credential);
                 calls++;
-                string refusal = ValidatePage(page, requested.PageSize, observedAt, seenTokens);
+                string refusal = ValidatePage(page, request, observedAt, seenTokens);
                 if (refusal != null)
                     return new DomainCollection(runId, rows, calls, batches, refusal);
 
@@ -212,19 +213,21 @@ namespace ADAnalyzer.Assessment
             return new DomainCollection(runId, rows, calls, batches, "PageBudgetExhausted");
         }
 
-        private static string ValidatePage(UserPage page, int pageSize, DateTimeOffset? prior,
+        private static string ValidatePage(UserPage page, DirectoryRequest request, DateTimeOffset? prior,
             HashSet<string> seenTokens)
         {
-            if (page == null || !page.Available)
-                return page != null && page.Denied ? "DirectoryReadDenied" : "DirectoryReadUnavailable";
-            if (page.Rows.Count > pageSize)
-                return "PageLimitExceeded";
+            if (page == null)
+                return "DirectoryReadUnavailable";
+            if (!ReferenceEquals(page.DomainRequest, request))
+                return "DirectoryPageBindingMismatch";
+            if (page.DomainPageRefusal != null)
+                return page.DomainPageRefusal;
+            if (!page.Available)
+                return page.Denied ? "DirectoryReadDenied" : "DirectoryReadUnavailable";
             if (page.ObservedAt == DateTimeOffset.MinValue || (prior.HasValue && page.ObservedAt < prior.Value))
                 return "ObservationTimeUnverified";
             if (page.Terminal)
                 return null;
-            if (page.NextToken == null)
-                return "PageContinuationUnavailable";
             if (!seenTokens.Add(page.NextToken))
                 return "PageContinuationRepeated";
             return null;

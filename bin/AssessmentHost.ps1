@@ -425,7 +425,7 @@ function Read-ADAnalyzerUserPage {
 
     if ($Request.Operation -ceq 'ReadDomainUserPage') {
         # Get-ADUser flattens paging and cannot supply bounded continuation or reader-view evidence.
-        return [ADAnalyzer.Assessment.UserPage]::new($null, $false, $false, $false, [datetimeoffset]::UtcNow)
+        return $Request.RefuseDomainPage($false)
     }
 
     $command = Get-ADAnalyzerDirectoryCommand 'Get-ADUser'

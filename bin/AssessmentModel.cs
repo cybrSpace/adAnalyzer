@@ -348,6 +348,25 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        public UserPage CaptureDomainPage(UserRecord[] rows, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, string nextToken)
+        {
+            RequireDomainPageRequest();
+            return UserPage.Capture(this, rows, terminal, readerViewVerified, observedAt, nextToken);
+        }
+
+        public UserPage RefuseDomainPage(bool denied)
+        {
+            RequireDomainPageRequest();
+            return UserPage.Refuse(this, denied);
+        }
+
+        private void RequireDomainPageRequest()
+        {
+            if (Operation != "ReadDomainUserPage")
+                throw new InvalidOperationException("Select a Domain user page request.");
+        }
+
         internal DirectoryRequest ForDispatch()
         {
             return (DirectoryRequest)MemberwiseClone();
@@ -482,15 +501,42 @@ namespace ADAnalyzer.Assessment
 
         internal DecisiveAccountObservation DecisiveObservation { get; private set; }
         internal string NextToken { get; private set; }
+        internal DirectoryRequest DomainRequest { get; private set; }
+        internal string DomainPageRefusal { get; private set; }
 
-        public static UserPage WithContinuation(UserRecord[] rows, bool readerViewVerified,
-            DateTimeOffset observedAt, string nextToken)
+        internal static UserPage Capture(DirectoryRequest request, UserRecord[] rows, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, string nextToken)
         {
-            if (string.IsNullOrEmpty(nextToken) || nextToken.Length > 4096)
-                throw new ArgumentException("The directory continuation is missing or exceeds its bound.", "nextToken");
-            var result = new UserPage(rows, true, false, readerViewVerified, observedAt);
-            result.NextToken = nextToken;
-            return result;
+            if (string.IsNullOrEmpty(nextToken))
+                nextToken = null;
+
+            string refusal = null;
+            if (rows != null && rows.Length > request.PageSize)
+                refusal = "PageLimitExceeded";
+            else if (nextToken != null && (nextToken.Length > 4096 || terminal))
+                refusal = "PageContinuationInvalid";
+            else if (!terminal && nextToken == null)
+                refusal = "PageContinuationUnavailable";
+
+            if (refusal != null)
+            {
+                return new UserPage(null, false, false, false, observedAt) {
+                    DomainRequest = request,
+                    DomainPageRefusal = refusal
+                };
+            }
+            return new UserPage(rows, true, terminal, readerViewVerified, observedAt) {
+                DomainRequest = request,
+                NextToken = nextToken
+            };
+        }
+
+        internal static UserPage Refuse(DirectoryRequest request, bool denied)
+        {
+            return new UserPage(null, false, false, false, DateTimeOffset.MinValue,
+                denied ? "DirectoryReadDenied" : null) {
+                DomainRequest = request
+            };
         }
 
         public UserPage(UserRecord[] rows, bool available, bool terminal,
