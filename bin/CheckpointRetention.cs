@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
@@ -19,6 +20,31 @@ namespace ADAnalyzer.Assessment
             {
                 CheckpointStore.EnsureProtected(directory, CheckpointRetentionTicket.Name(ticket.RequestId), expected,
                     MaximumTicketSize);
+            }
+            finally
+            {
+                Array.Clear(expected, 0, expected.Length);
+            }
+        }
+
+        internal static void RequireTicket(CheckpointDirectory directory, CheckpointRetentionTicket ticket)
+        {
+            byte[] expected = ticket.Encode(CheckpointStore.HashCustody(directory));
+            try
+            {
+                byte[] actual = CheckpointStore.ReadProtected(directory, CheckpointRetentionTicket.Name(ticket.RequestId),
+                    MaximumTicketSize);
+                if (actual == null)
+                    throw new InvalidOperationException("The checkpoint finish has no confirmed retention record.");
+                try
+                {
+                    if (!StructuralComparisons.StructuralEqualityComparer.Equals(expected, actual))
+                        throw new InvalidDataException("The checkpoint finish does not match the protected retention record.");
+                }
+                finally
+                {
+                    Array.Clear(actual, 0, actual.Length);
+                }
             }
             finally
             {

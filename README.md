@@ -247,6 +247,17 @@ CheckpointStatus and CancelCheckpoint act on the process-local worker operation.
 
 A finished checkpoint becomes eligible for retirement 30 UTC days after its confirmed finish. A later eligible Start or Resume in the same protected store checks a bounded batch of retirement receipts. A protected cursor resumes after the last examined receipt and wraps through the store. A maintenance pass reads directory names once and limits how many receipts it authenticates and retires. The store verifies any active claim against its admission and preserves that run. An unverified active claim pauses maintenance. Idle stores retain data until an eligible operation returns. An interrupted cleanup keeps its receipt and continues on a later maintenance opportunity. The store preserves unfinished runs and existing journals without a qualified retirement receipt. Inspection and worker status are read-only.
 
+To report one retained disabled-state observation from a finished checkpoint, independently select the request, run, subject and recorded evaluation IDs. Use the original Windows identity, exact local store and recreated worker Plan.
+
+```powershell
+$prepared = $worker.PrepareCheckpointEvidence(
+    $plan, $approvedRequestId, $storage, $approvedRunId, $approvedSubjectGuid,
+    $approvedEvaluationId, $artifactId, $artifactVersion
+)
+```
+
+Preparation checks the protected completion while holding the store and returns the original recorded decision as in-memory report bytes. It performs no directory acquisition or publication. A selected row without verified reader visibility remains Unknown and Limited. The route requires a recordable account observation and refuses an unfinished run or a store with an outstanding claim. Obtain separate Save approval for the exact returned digest and destination before publishing. A later recorded report requires its independently approved artifact selection.
+
 ### Plan the separately approved directory reader
 
 The foreground authorized reader accepts one exact `ACCOUNT.DISABLED_STATE` user or `COMPUTER.DISABLED_STATE` computer profile. Supply an independent approval that matches the profile, source, reader view, scope, and selected subject. Use the computer's approved OU and GUID for both the selected and approved computer profiles. `-DirectoryReadApproval` belongs to the ordinary `-DirectoryProfile` and `-ProfilePath` parameter sets. A factory call selects either this foreground reader or the worker. The same packaged manifest and safe startup settings apply.

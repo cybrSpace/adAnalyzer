@@ -112,6 +112,39 @@ namespace ADAnalyzer.Assessment
 
         internal static CheckpointScanProgress Read(CheckpointScanPlan plan, Guid requestId, CheckpointProfile profile)
         {
+            return Read(plan, requestId, profile, null, (directory, admission, store, progress, intent) =>
+                new CheckpointScanProgress(admission, progress));
+        }
+
+        internal static PreparedAccountEvidence PrepareEvidence(CheckpointScanPlan plan, Guid requestId,
+            CheckpointProfile profile, Guid runId, Guid subject, Guid evaluationId,
+            string artifactId, string artifactVersion)
+        {
+            return Read(plan, requestId, profile, runId, (directory, admission, store, progress, intent) =>
+            {
+                if (progress.Revision != 5 || !progress.FinishedAt.HasValue)
+                    throw new InvalidOperationException("The selected checkpoint run has not confirmed settlement.");
+
+                var selected = progress.Completed[0].SubjectGuid == subject
+                    ? progress.Completed[0] : progress.Completed[1];
+                if (selected.SubjectGuid != subject || selected.EvaluationId != evaluationId)
+                    throw new ArgumentException("The checkpoint evaluation does not match the approved subject and evaluation.");
+
+                using (var active = CheckpointStore.OpenExisting(directory, ActiveFile))
+                {
+                    if (active != null)
+                        throw new InvalidOperationException("The approved checkpoint store retains an active claim.");
+                }
+                CheckpointRetention.RequireTicket(directory, store.ConfirmRetention(admission, intent, progress));
+                return Documents.PrepareCheckpointReceipt(plan.Subject(selected.Index).Profile, selected,
+                    artifactId, artifactVersion);
+            });
+        }
+
+        private static T Read<T>(CheckpointScanPlan plan, Guid requestId, CheckpointProfile profile,
+            Guid? expectedRunId,
+            Func<CheckpointDirectory, CheckpointReceipt, CheckpointProgressStore, CheckpointProgressRecord, byte[], T> project)
+        {
             using (var directory = profile.Open())
             {
                 SafeFileHandle readLease;
@@ -128,14 +161,23 @@ namespace ADAnalyzer.Assessment
                     if (lease == null)
                         throw new InvalidOperationException("The approved store is handling an active scan.");
                     byte[] intent = Fingerprint(plan);
-                    var admission = CheckpointStore.Read(directory, CheckpointRetentionTicket.JournalName(requestId, 0),
-                        requestId, intent, bindMachine: true);
-                    if (admission == null)
-                        throw new InvalidOperationException("The checkpoint run was not found.");
-                    var store = new CheckpointProgressStore(directory, plan, requestId, admission.RunId);
-                    var progress = store.ReadLatest();
-                    CheckpointRetention.RequireCompleteOrUnretired(directory, requestId, progress);
-                    return new CheckpointScanProgress(admission, progress);
+                    try
+                    {
+                        var admission = CheckpointStore.Read(directory, CheckpointRetentionTicket.JournalName(requestId, 0),
+                            requestId, intent, bindMachine: true);
+                        if (admission == null)
+                            throw new InvalidOperationException("The checkpoint run was not found.");
+                        if (expectedRunId.HasValue && admission.RunId != expectedRunId.Value)
+                            throw new ArgumentException("The checkpoint admission does not match the approved run.", "runId");
+                        var store = new CheckpointProgressStore(directory, plan, requestId, admission.RunId);
+                        var progress = store.ReadLatest();
+                        CheckpointRetention.RequireCompleteOrUnretired(directory, requestId, progress);
+                        return project(directory, admission, store, progress, intent);
+                    }
+                    finally
+                    {
+                        Array.Clear(intent, 0, intent.Length);
+                    }
                 }
             }
         }

@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$PackageRoot,
     [Parameter(Mandatory)][string]$FixtureRoot,
     [ValidateSet('Parent', 'Normal', 'Committed', 'InspectCommitted', 'Restarted', 'Unacknowledged',
-        'ResumeUnacknowledged', 'PreCommitFailure', 'InFlight', 'InspectHeld', 'InspectAbandoned', 'RetirementRestarted')]
+        'ResumeUnacknowledged', 'PreCommitFailure', 'InFlight', 'InspectHeld', 'InspectAbandoned', 'RetirementRestarted',
+        'PublishResumed', 'ReportResumed')]
     [string]$Role = 'Parent',
     [guid]$RequestId
 )
@@ -47,6 +48,15 @@ $retirementBoundMarker = 'PASS packaged checkpoint retention bounded wraparound 
 $retirementStarted = Join-Path $FixtureRoot 'retirement.cutoff'
 $retirementCursorWitness = Join-Path $FixtureRoot 'retirement.cursor.witness'
 $retirementSentinel = Join-Path $privateRoot 'fixture-only.unmanaged'
+$resumedArtifactId = 'resumed-checkpoint-account'
+$resumedArtifactVersion = 'v1'
+$resumedSaveStore = Join-Path $FixtureRoot 'resumed report store'
+$resumedSavePath = Join-Path $resumedSaveStore 'selected.json'
+$resumedSelection = Join-Path $FixtureRoot 'resumed issued selection'
+$resumedApproval = Join-Path $FixtureRoot 'resumed approved selection'
+$preparedMarker = 'PASS packaged checkpoint prepared the exact settled subject without acquisition'
+$publishedMarker = 'PASS packaged checkpoint saved the independently approved resumed subject'
+$coldMarker = 'PASS packaged checkpoint fresh Class report retained resumed Unknown and Limited'
 
 
 function Assert-ResumeFixture([bool]$Condition, [string]$Message) {
@@ -90,6 +100,20 @@ function Write-ResumeWitness([string]$Path, [string]$Value) {
     [IO.File]::Move($stage, $Path)
 }
 
+function Read-ResumedSelection([string]$Path) {
+    $fields = [IO.File]::ReadAllText($Path).Split('|')
+    Assert-ResumeFixture ($fields.Count -eq 5 -and $fields[4] -cmatch '^[0-9a-f]{64}$') (
+        'The synthetic assessment approval did not contain one exact artifact selection.'
+    )
+    @{
+        Run = [guid]::ParseExact($fields[0], 'D')
+        Evaluation = [guid]::ParseExact($fields[1], 'D')
+        Capture = [guid]::ParseExact($fields[2], 'D')
+        Observed = [DateTimeOffset]::ParseExact($fields[3], 'o', [Globalization.CultureInfo]::InvariantCulture)
+        Digest = $fields[4]
+    }
+}
+
 function Get-ResumeStoreWitness {
     $entries = @(Get-ChildItem -LiteralPath $privateRoot -Force | Sort-Object -Property Name)
     Assert-ResumeFixture ($entries.Count -gt 1 -and @($entries | Where-Object Name -CEQ 'scan.lease').Count -eq 1) (
@@ -102,6 +126,21 @@ function Get-ResumeStoreWitness {
             $digest = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash
         }
         '{0}|{1}|{2}|{3}' -f $entry.Name, $entry.Attributes, $entry.LastWriteTimeUtc.Ticks, $digest
+    }
+}
+
+function Get-ResumedSaveStoreWitness {
+    $entries = @(Get-ChildItem -LiteralPath $resumedSaveStore -Force | Sort-Object -Property Name)
+    Assert-ResumeFixture (@($entries | Where-Object Name -CEQ 'selected.json').Count -eq 1) (
+        'The publication store did not contain its selected artifact.'
+    )
+    $unexpected = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Device
+    foreach ($entry in $entries) {
+        Assert-ResumeFixture (($entry.Attributes -band $unexpected) -eq 0) (
+            'The publication store contains an unexpected nonordinary child.'
+        )
+        '{0}|{1}|{2}|{3}|{4}' -f $entry.Name, $entry.Attributes, $entry.Length, $entry.LastWriteTimeUtc.Ticks,
+            (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash
     }
 }
 
@@ -344,6 +383,72 @@ function Invoke-FixtureRetentionCursor(
     finally {
         ([IDisposable]$directory).Dispose()
     }
+}
+
+if ($Role -ceq 'ReportResumed') {
+    Assert-ResumeFixture (-not [IO.Directory]::Exists($privateRoot) -and
+        -not ('ADAnalyzer.Assessment.Documents' -as [type])) 'The report receiver did not start cold without the originating store.'
+    $env:ADPS_LoadDefaultDrive = '0'
+    $env:PSModulePath = Join-Path $PSHOME 'Modules'
+    $env:PSModuleAnalysisCachePath = Join-Path $FixtureRoot ($Role + '.modulecache')
+    $approved = Read-ResumedSelection $resumedApproval
+    $script:coldAttempts = [Collections.Generic.List[string]]::new()
+    function Stop-ResumedReportEffect {
+        $script:coldAttempts.Add($MyInvocation.InvocationName)
+        throw 'The cold checkpoint report attempted forbidden work.'
+    }
+    foreach ($name in 'New-ADAnalyzer', 'Get-ADAnalyzerDirectoryCommand', 'Get-ADRootDSE', 'Get-ADUser',
+        'Read-ADAnalyzerDirectoryIdentity', 'Read-ADAnalyzerUserPage', 'Import-Module', 'Resolve-Path',
+        'Invoke-WebRequest', 'Invoke-RestMethod') {
+        Set-Alias -Name $name -Value Stop-ResumedReportEffect -Scope Script
+    }
+    try { Get-ADAnalyzerDirectoryCommand Get-ADUser } catch {}
+    try { Resolve-Path 'resumed-report:canary' } catch {}
+    Assert-ResumeFixture (($script:coldAttempts -join '|') -ceq 'Get-ADAnalyzerDirectoryCommand|Resolve-Path') (
+        'The prepared report observer missed a caught effect attempt.'
+    )
+    $script:coldAttempts.Clear()
+    . (Join-Path $PackageRoot 'bin/ADAnalyzer.ps1')
+    $entry = Get-Command -Name Open-ADAnalyzerAccountEvidence
+    Assert-ResumeFixture ($entry.ScriptBlock.File -ceq (Join-Path $PackageRoot 'bin/AssessmentHost.ps1')) (
+        'The report did not start through the exact unmodified Class loader.'
+    )
+    $inputStream = [IO.File]::Open($resumedSavePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try {
+        $selectionArgs = @{
+            InputStream = $inputStream
+            SourcePath = $resumedSavePath
+            Sha256 = $approved.Digest
+            ArtifactId = $resumedArtifactId
+            ArtifactVersion = $resumedArtifactVersion
+        }
+        $opened = & $entry @selectionArgs
+        Assert-ResumeFixture ($inputStream.CanRead -and $inputStream.Position -eq $inputStream.Length -and
+            $null -eq $opened.Evaluation -and $opened.Evidence.Recorded.Reason -ceq 'ReaderViewUnverified' -and
+            $opened.Evidence.ProvenanceIdentifier -ceq ('capture:' + $approved.Capture.ToString('D'))) (
+            'Cold Open did not preserve the exact recorded-only selection and borrowed handle.'
+        )
+    }
+    finally {
+        $inputStream.Dispose()
+    }
+    $report = [ADAnalyzer.Assessment.Reports]::ForOpened($opened)
+    Assert-ResumeFixture ($report.GetType().FullName -ceq 'ADAnalyzer.Assessment.AccountEvidenceReport' -and
+        $report.EvidenceSha256 -ceq $approved.Digest -and $report.EvaluationId -ceq $approved.Evaluation.ToString('D') -and
+        $report.ObservedAt.EqualsExact($approved.Observed) -and $report.ObjectGuid -eq $secondGuid -and
+        $report.ScopeId -ceq 'checkpoint-progress-scope' -and $report.SourceId -ceq 'checkpoint-progress-source' -and
+        $report.Execution -ceq 'Recorded' -and $report.Outcome -ceq 'Unknown' -and
+        $report.Coverage -ceq 'Limited' -and $report.Enabled -eq $true -and $null -eq $report.PasswordNeverExpires -and
+        $report.Uncertainty -ceq 'The saved observation lacks a verified reader view.') (
+        'The report changed the settled observation, exact selection, result or uncertainty.'
+    )
+    Assert-ResumeFixture ($script:coldAttempts.Count -eq 0 -and @(
+            [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object {
+                $_.GetName().Name -ceq 'Microsoft.ActiveDirectory.Management'
+            }
+        ).Count -eq 0) 'The cold report performed a guarded action or loaded the provider.'
+    $coldMarker
+    return
 }
 
 if ($Role -ne 'Parent') {
@@ -621,6 +726,11 @@ if ($Role -ne 'Parent') {
             }
             Assert-ResumeTrace $Role ''
             if ($Role -ceq 'InspectCommitted') {
+                Assert-ResumeRefusal {
+                    $operations.PrepareCheckpointEvidence($plan, $RequestId, $store, $readback.RunId, $firstGuid,
+                        $readback.Completed[0].EvaluationId, $resumedArtifactId, $resumedArtifactVersion)
+                } 'has not confirmed settlement'
+                Assert-ResumeTrace $Role ''
                 Write-Output $readbackMarker
                 break
             }
@@ -654,8 +764,91 @@ if ($Role -ne 'Parent') {
                 Write-Output $resumeUnacknowledgedMarker
             }
             else {
+                $receipt = $after.Completed[1]
+                $journalBefore = @(Get-ResumeStoreWitness) -join '|'
+                Assert-ResumeRefusal {
+                    $operations.PrepareCheckpointEvidence($plan, $RequestId, $store, [guid]::NewGuid(), $secondGuid,
+                        $receipt.EvaluationId, $resumedArtifactId, $resumedArtifactVersion)
+                } 'does not match the approved run'
+                Assert-ResumeRefusal {
+                    $operations.PrepareCheckpointEvidence($plan, $RequestId, $store, $after.RunId, $firstGuid,
+                        $receipt.EvaluationId, $resumedArtifactId, $resumedArtifactVersion)
+                } 'does not match the approved subject and evaluation'
+                $differentOwner = New-ResumeSelection
+                try {
+                    Assert-ResumeRefusal {
+                        $differentOwner.Operations.PrepareCheckpointEvidence($plan, $RequestId, $store, $after.RunId,
+                            $secondGuid, $receipt.EvaluationId, $resumedArtifactId, $resumedArtifactVersion)
+                    } 'plan issued by this assessment'
+                }
+                finally {
+                    $differentOwner.Credential.Password.Dispose()
+                }
+                $ticket = Join-Path $privateRoot ($RequestId.ToString('N') + '.retention')
+                $heldTicket = Join-Path $FixtureRoot 'resumed retained ticket'
+                [IO.File]::Move($ticket, $heldTicket)
+                try {
+                    Assert-ResumeRefusal {
+                        $operations.PrepareCheckpointEvidence($plan, $RequestId, $store, $after.RunId, $secondGuid,
+                            $receipt.EvaluationId, $resumedArtifactId, $resumedArtifactVersion)
+                    } 'finish has no confirmed retention record'
+                }
+                finally {
+                    [IO.File]::Move($heldTicket, $ticket)
+                }
+                $artifact = $operations.PrepareCheckpointEvidence($plan, $RequestId, $store, $after.RunId, $secondGuid,
+                    $receipt.EvaluationId, $resumedArtifactId, $resumedArtifactVersion)
+                $bytes = $artifact.GetBytes()
+                $sha256 = [Security.Cryptography.SHA256]::Create()
+                try {
+                    $observedDigest = [BitConverter]::ToString($sha256.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+                }
+                finally {
+                    $sha256.Dispose()
+                }
+                $fields = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+                $restricted = @('readerIdentity', 'recordedFindingId', 'collectionObservationId', 'credential')
+                Assert-ResumeFixture ($artifact.Sha256 -ceq $observedDigest -and [guid]$fields.subjectGuid -eq $secondGuid -and
+                    $fields.recordedEvaluationId -ceq $receipt.EvaluationId.ToString('D') -and
+                    $fields.recordedOutcome -ceq 'Unknown' -and $fields.recordedCoverage -ceq 'Limited' -and
+                    @($restricted | Where-Object { $_ -in $fields.PSObject.Properties.Name }).Count -eq 0 -and
+                    (@(Get-ResumeStoreWitness) -join '|') -ceq $journalBefore) 'Preparation changed evidence or wrote to the store.'
+                Assert-ResumeTrace $Role $secondTrace
+
+                $witness = @(
+                    $after.RunId.ToString('D')
+                    $receipt.EvaluationId.ToString('D')
+                    $receipt.CaptureId.ToString('D')
+                    $receipt.ObservedAt.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+                    $observedDigest
+                ) -join '|'
+                Write-ResumeWitness $resumedSelection $witness
+                Write-Output $preparedMarker
                 Write-Output $restartMarker
             }
+            break
+        }
+        'PublishResumed' {
+            $approved = Read-ResumedSelection $resumedApproval
+            $journalBefore = @(Get-ResumeStoreWitness) -join '|'
+            $artifact = $operations.PrepareCheckpointEvidence($plan, $RequestId, $store, $approved.Run, $secondGuid,
+                $approved.Evaluation, $resumedArtifactId, $resumedArtifactVersion)
+            Assert-ResumeFixture ($artifact.Sha256 -ceq $approved.Digest) 'Fresh preparation changed the approved bytes.'
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            try {
+                $save = [ADAnalyzer.Assessment.ArtifactSaveApproval]::new(
+                    [guid]::NewGuid(), $resumedArtifactId, $resumedArtifactVersion, $approved.Digest, $resumedSavePath,
+                    $identity.User.Value, [DateTimeOffset]::UtcNow.AddMinutes(5))
+                $receipt = [ADAnalyzer.Assessment.Documents]::Save($artifact, $save)
+                Assert-ResumeFixture ($receipt.Outcome -ceq 'Published' -and $receipt.PublicationAttributed -and
+                    $receipt.RequestId -eq $save.RequestId -and $receipt.DestinationState -ceq 'ApprovedBytes' -and
+                    (@(Get-ResumeStoreWitness) -join '|') -ceq $journalBefore) 'The protected Save did not publish the exact resumed result.'
+            }
+            finally {
+                $identity.Dispose()
+            }
+            Assert-ResumeTrace $Role ''
+            Write-Output $publishedMarker
             break
         }
         'PreCommitFailure' {
@@ -844,6 +1037,7 @@ $null = [IO.Directory]::CreateDirectory($FixtureRoot)
 try {
     New-ResumeFixtureStore $privateRoot
     New-ResumeFixtureStore (Join-Path $FixtureRoot 'publication failure store')
+    New-ResumeFixtureStore $resumedSaveStore
     $now = [DateTimeOffset]::UtcNow
     [IO.File]::WriteAllLines((Join-Path $FixtureRoot 'approval.window'), [string[]]@(
         $now.AddMinutes(-1).ToString('o')
@@ -985,6 +1179,30 @@ function Invoke-ResumeFixtureUser {
 
     $restarted = Start-ResumeFixtureChild Restarted $request
     Assert-ResumeFixtureChild $restarted Restarted $restartMarker
+    Assert-ResumeFixtureChild $restarted Restarted $preparedMarker
+    $approved = Read-ResumedSelection $resumedSelection
+    $committed = [IO.File]::ReadAllText($committedMarker).Split('|')
+    Assert-ResumeFixture ($approved.Run -eq [guid]$committed[1] -and $approved.Evaluation -ne [guid]$committed[8] -and
+        -not [IO.File]::Exists($resumedSavePath)) 'The receiver selection did not bind the separately resumed subject.'
+    Write-ResumeWitness $resumedApproval ([IO.File]::ReadAllText($resumedSelection))
+    [IO.File]::Delete($resumedSelection)
+    $publisher = Start-ResumeFixtureChild PublishResumed $request
+    Assert-ResumeFixtureChild $publisher PublishResumed $publishedMarker
+    $publishedDigest = (Get-FileHash -LiteralPath $resumedSavePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Assert-ResumeFixture ($publishedDigest -ceq $approved.Digest) 'The published bytes did not match the independent approval.'
+    $reportFiles = @(Get-ResumedSaveStoreWitness) -join '|'
+    $relocated = Join-Path $FixtureRoot 'fixture isolated checkpoint store'
+    [IO.Directory]::Move($privateRoot, $relocated)
+    try {
+        $receiver = Start-ResumeFixtureChild ReportResumed $request
+        Assert-ResumeFixtureChild $receiver ReportResumed $coldMarker
+        Assert-ResumeFixture ((@(Get-ResumedSaveStoreWitness) -join '|') -ceq $reportFiles) (
+            'The cold receiver modified its selected publication store.'
+        )
+    }
+    finally {
+        [IO.Directory]::Move($relocated, $privateRoot)
+    }
 
     $request = [guid]::NewGuid()
     $unacknowledged = Start-ResumeFixtureChild Unacknowledged $request
@@ -1009,6 +1227,9 @@ function Invoke-ResumeFixtureUser {
     Write-Output $normalMarker
     Write-Output $readbackMarker
     Write-Output $restartMarker
+    Write-Output $preparedMarker
+    Write-Output $publishedMarker
+    Write-Output $coldMarker
     Write-Output $heldMarker
     Write-Output $abandonedMarker
     Write-Output $unacknowledgedMarker

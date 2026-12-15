@@ -471,6 +471,22 @@ namespace ADAnalyzer.Assessment
             return CheckpointSession.Read(plan, requestId, storage);
         }
 
+        public PreparedAccountEvidence PrepareCheckpointEvidence(CheckpointScanPlan plan, Guid requestId,
+            CheckpointProfile storage, Guid runId, Guid subject, Guid evaluationId,
+            string artifactId, string artifactVersion)
+        {
+            ValidateCheckpoint(plan, requestId, storage);
+            if (runId == Guid.Empty || subject == Guid.Empty || evaluationId == Guid.Empty)
+                throw new ArgumentException("Select the exact checkpoint run, subject and recorded evaluation.");
+            if (plan.Subject(0).SubjectGuid != subject && plan.Subject(1).SubjectGuid != subject)
+                throw new ArgumentException("Select a subject in the approved checkpoint plan.", "subject");
+            if (!SavedFields.IsText(artifactId) || !SavedFields.IsText(artifactVersion))
+                throw new ArgumentException("Select an artifact ID and version.");
+
+            return CheckpointSession.PrepareEvidence(plan, requestId, storage, runId, subject, evaluationId,
+                artifactId, artifactVersion);
+        }
+
         public ScanProgress CheckpointStatus(CheckpointScanOperation operation)
         {
             return Status(RequireCheckpointOperation(operation));

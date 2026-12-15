@@ -61,6 +61,28 @@ namespace ADAnalyzer.Assessment
             if (selected == null)
                 throw new ArgumentException("The selected account was not observed in this evaluation.", "subject");
 
+            return WritePrepared(profile, ruleVersion, subject, scan.ObservedAt.Value, selected,
+                scan.ReaderViewVerified, scan.TerminalPage, scan.CaptureId, scan.EvaluationId,
+                scan.Status, artifactId, artifactVersion);
+        }
+
+        internal static PreparedAccountEvidence PrepareCheckpointReceipt(Profile profile, CheckpointWorkReceipt receipt,
+            string artifactId, string artifactVersion)
+        {
+            if (!receipt.ObservedAt.HasValue || receipt.CaptureId == Guid.Empty || receipt.EvaluationId == Guid.Empty ||
+                receipt.Result.Eligible != true || receipt.Result.ObjectGuid != receipt.SubjectGuid)
+                throw new ArgumentException("The checkpoint does not contain a recordable observation for the selected account.");
+
+            return WritePrepared(profile, CheckpointProgressStore.RecordedRuleVersion, receipt.SubjectGuid,
+                receipt.ObservedAt.Value, receipt.Result, receipt.ReaderViewVerified, receipt.TerminalPage,
+                receipt.CaptureId, receipt.EvaluationId, receipt.Coverage, artifactId, artifactVersion);
+        }
+
+        private static PreparedAccountEvidence WritePrepared(Profile profile, string ruleVersion,
+            Guid subject, DateTimeOffset observedAt, AccountResult selected, bool readerViewVerified,
+            bool terminalPage, Guid captureId, Guid evaluationId, string coverage,
+            string artifactId, string artifactVersion)
+        {
             byte[] bytes;
             using (var output = new MemoryStream())
             {
@@ -84,16 +106,16 @@ namespace ADAnalyzer.Assessment
                     WriteText(writer, "searchBase", profile.SearchBase);
                     WriteBoolean(writer, "allowPasswordNeverExpires", profile.AllowPasswordNeverExpires);
                     WriteText(writer, "subjectGuid", subject.ToString("D"));
-                    WriteText(writer, "observedAt", scan.ObservedAt.Value.ToString("o", CultureInfo.InvariantCulture));
+                    WriteText(writer, "observedAt", observedAt.ToString("o", CultureInfo.InvariantCulture));
                     WriteBoolean(writer, "eligible", selected.Eligible);
                     WriteBoolean(writer, "enabled", selected.Enabled);
                     WriteBoolean(writer, "flagSet", selected.PasswordNeverExpires);
-                    WriteBoolean(writer, "readerViewVerified", scan.ReaderViewVerified);
-                    WriteBoolean(writer, "terminalCoverageVerified", scan.TerminalPage);
-                    WriteText(writer, "provenanceIdentifier", "capture:" + scan.CaptureId.ToString("D"));
-                    WriteText(writer, "recordedEvaluationId", scan.EvaluationId.ToString("D"));
+                    WriteBoolean(writer, "readerViewVerified", readerViewVerified);
+                    WriteBoolean(writer, "terminalCoverageVerified", terminalPage);
+                    WriteText(writer, "provenanceIdentifier", "capture:" + captureId.ToString("D"));
+                    WriteText(writer, "recordedEvaluationId", evaluationId.ToString("D"));
                     WriteText(writer, "recordedOutcome", selected.Outcome);
-                    WriteText(writer, "recordedCoverage", scan.Status);
+                    WriteText(writer, "recordedCoverage", coverage);
                     WriteText(writer, "recordedReason", selected.Reason);
                     writer.WriteEndElement();
                 }
@@ -103,7 +125,7 @@ namespace ADAnalyzer.Assessment
             }
 
             return new PreparedAccountEvidence(artifactId, artifactVersion, ComputeSha256(bytes, bytes.Length), bytes,
-                scan.EvaluationId, subject);
+                evaluationId, subject);
         }
 
         public static PreparedAccountOrigin PrepareOrigin(ScanResult scan, PreparedAccountEvidence artifact)

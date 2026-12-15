@@ -10,6 +10,8 @@ namespace ADAnalyzer.Assessment
     internal sealed class CheckpointProgressStore
     {
         private const int Version = 1;
+        // Version 1 checkpoint subjects were issued only by the disabled-state v1 rule.
+        internal const string RecordedRuleVersion = "disabled-state-v1";
         private const int MaximumPayload = 4096;
         private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
         private readonly CheckpointDirectory directory;
