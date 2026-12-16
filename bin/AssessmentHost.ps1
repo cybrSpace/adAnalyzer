@@ -423,8 +423,8 @@ function Read-ADAnalyzerDirectoryIdentity {
 function Read-ADAnalyzerUserPage {
     param($Request, [pscredential]$Credential)
 
-    if ($Request.Operation -ceq 'ReadDomainUserPage') {
-        # Get-ADUser flattens paging and cannot supply bounded continuation or reader-view evidence.
+    if ($Request.Operation -cin 'ReadDomainUserPage', 'ReadDomainComputerPage') {
+        # The native commands cannot supply bounded continuation or reader-view evidence.
         return $Request.RefuseDomainPage($false)
     }
 

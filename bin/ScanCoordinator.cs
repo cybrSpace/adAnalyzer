@@ -196,6 +196,8 @@ namespace ADAnalyzer.Assessment
             if (assessment == null)
                 throw new ArgumentNullException("assessment");
             assessment.RequireWorkerCredential(plan, credential, "RegisterScan");
+            if (plan.Domain != null && plan.Domain.ExplicitFamilies != null)
+                throw new InvalidOperationException("Explicit Domain object families are not qualified for coordinator registration.");
             Register(new Route(route, operatorSid, assessment, plan, null, Guid.Empty, null, false, credential));
         }
 

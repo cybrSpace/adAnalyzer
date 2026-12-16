@@ -79,6 +79,23 @@ function New-DomainFixtureProfile([int]$PageSize = 1, [int]$MaximumPages = 2) {
     }
 }
 
+function New-SelectedFamilyProfile([string[]]$Families) {
+    $profile = New-DomainFixtureProfile 2 2
+    $profile.ObjectFamilies = $Families
+    $profile.Checks = @(
+        if ($Families -ccontains 'Users') {
+            $profile.Checks
+        }
+        if ($Families -ccontains 'Computers') {
+            @{
+                CheckId = 'computer-disabled-fixture'
+                RuleId = 'COMPUTER.DISABLED_STATE'
+            }
+        }
+    )
+    $profile
+}
+
 function Assert-DomainPlan($Plan, [int]$PageSize, [int]$MaximumPages) {
     Assert-DomainFixture ($Plan.GetType().FullName -ceq 'ADAnalyzer.Assessment.Plan' -and
         $Plan.GetDomainSettings().PageSize -eq $PageSize -and $Plan.GetDomainSettings().MaximumPages -eq $MaximumPages -and
@@ -204,6 +221,7 @@ try {
 
 $script:DomainFixtureWorker = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId -ne [DomainAssessmentFixture]::CallerRunspace
 $script:DomainFixtureNormalIdentity = (Get-Command Read-ADAnalyzerDirectoryIdentity -CommandType Function).ScriptBlock
+$script:DomainFixtureNormalPage = (Get-Command Read-ADAnalyzerUserPage -CommandType Function).ScriptBlock
 if ($script:DomainFixtureWorker) {
     [DomainAssessmentFixture]::WorkerReady.Set()
     if (-not [DomainAssessmentFixture]::ReleaseWorker.Wait([timespan]::FromSeconds(20))) {
@@ -264,6 +282,9 @@ function Read-ADAnalyzerDirectoryIdentity {
 function Read-ADAnalyzerUserPage {
     param($Request, [pscredential]$Credential)
 
+    if ([DomainAssessmentFixture]::Scenario.StartsWith('Families', [StringComparison]::Ordinal)) {
+        return Read-DomainFamilyFixture $Request $Credential
+    }
     $token = $Request.ContinuationToken
     if ($null -eq $token) {
         [DomainAssessmentFixture]::Attempts.Enqueue('Page:initial')
@@ -293,8 +314,12 @@ function Read-ADAnalyzerUserPage {
     if ($scenario -ceq 'MissingAttribute' -or $scenario -ceq 'MissingAttributeWide') {
         $secondControl = $null
     }
+    $secondGuid = [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77'
+    if ($scenario -ceq 'LegacyDuplicateIdentity') {
+        $secondGuid = $first.ObjectGuid
+    }
     $second = [ADAnalyzer.Assessment.UserRecord]::new(
-        [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77', 'CN=Second,CN=Users,DC=domain,DC=fixture,DC=invalid',
+        $secondGuid, 'CN=Second,CN=Users,DC=domain,DC=fixture,DC=invalid',
         $classes, 'person', $secondControl
     )
     if ($scenario -ceq 'OnePage' -or $scenario -ceq 'MissingAttributeWide') {
@@ -340,6 +365,68 @@ function Read-ADAnalyzerUserPage {
     $readerViewVerified = $scenario -cne 'LastReaderUnverified'
     $Request.CaptureDomainPage(@($second), $true, $readerViewVerified, $observedAt, $null)
 }
+
+function Read-DomainFamilyFixture {
+    param($Request, [pscredential]$Credential)
+
+    Assert-DomainProviderEnvelope $Request $Credential
+    $computer = $Request.Operation -ceq 'ReadDomainComputerPage'
+    $filter = '(&(objectClass=user)(objectCategory=person))'
+    $family = 'Users'
+    if ($computer) {
+        $filter = '(&(objectClass=computer)(objectCategory=computer))'
+        $family = 'Computers'
+    }
+    if ($Request.Operation -cnotin 'ReadDomainUserPage', 'ReadDomainComputerPage' -or
+        $Request.ScopeId -cne 'domain-fixture-scope' -or $Request.SearchScope -cne 'Subtree' -or
+        $Request.SearchBase -cne 'DC=domain,DC=fixture,DC=invalid' -or
+        $Request.PopulationFilter -cne $filter -or $null -ne $Request.ContinuationToken -or
+        $Request.PageSize -ne 2 -or
+        ($Request.Properties -join '|') -cne 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName') {
+        [DomainAssessmentFixture]::Attempts.Enqueue('InvalidFamilyPage')
+        throw 'The synthetic provider received an unapproved object family request.'
+    }
+    [DomainAssessmentFixture]::Attempts.Enqueue($family)
+    $scenario = [DomainAssessmentFixture]::Scenario
+    if ($scenario -ceq 'FamiliesHeldPage') {
+        return & $script:DomainFixtureNormalPage -Request $Request -Credential $Credential
+    }
+    $observedAt = [datetimeoffset]'2030-01-02T10:00:04Z'
+    $user = [ADAnalyzer.Assessment.UserRecord]::new(
+        [guid]'7625a91e-510d-4083-813b-210dfa6eda0c', 'CN=User,OU=People,DC=domain,DC=fixture,DC=invalid',
+        [string[]]@('top', 'person', 'user'), 'Person', 0x10200
+    )
+    if (-not $computer) {
+        if ($scenario -ceq 'FamiliesDeniedUsers') {
+            return $Request.RefuseDomainPage($true)
+        }
+        if ($scenario -ceq 'FamiliesPageBudget') {
+            return $Request.CaptureDomainPage(@($user), $false, $true, $observedAt, 'unread-unused-page')
+        }
+        return $Request.CaptureDomainPage(@($user), $true, $true, $observedAt, $null)
+    }
+    if ($scenario -ceq 'FamiliesWrongKind') {
+        return $Request.CaptureDomainPage(@($user), $true, $true, $observedAt, $null)
+    }
+    $computerGuid = [guid]'25cad928-04c9-4382-bfd0-e146516a9574'
+    if ($scenario -ceq 'FamiliesConflict') {
+        $computerGuid = $user.ObjectGuid
+    }
+    $computerClasses = [string[]]@('top', 'person', 'organizationalPerson', 'user', 'computer')
+    $disabled = [ADAnalyzer.Assessment.UserRecord]::new(
+        $computerGuid, 'CN=Disabled,OU=Computers,DC=domain,DC=fixture,DC=invalid',
+        $computerClasses, 'Computer', 0x1002
+    )
+    $enabledGuid = [guid]'2c2fdff8-c53b-47d6-ace2-a00773ddcffd'
+    if ($scenario -ceq 'FamiliesDuplicateComputers') {
+        $enabledGuid = $computerGuid
+    }
+    $enabled = [ADAnalyzer.Assessment.UserRecord]::new(
+        $enabledGuid, 'CN=Enabled,CN=Computers,DC=domain,DC=fixture,DC=invalid',
+        $computerClasses, 'Computer', 0x1000
+    )
+    $Request.CaptureDomainPage(@($disabled, $enabled), $true, $true, $observedAt, $null)
+}
 '@
     [IO.File]::AppendAllText($hostSource, $overlay, [Text.UTF8Encoding]::new($false))
     $env:ADPS_LoadDefaultDrive = '0'
@@ -377,6 +464,17 @@ function Read-ADAnalyzerUserPage {
     Assert-CompleteDomainDecisions $scan
     Assert-DomainReport $scan $splitTrace
     Assert-DomainGuidance $scan $splitTrace @()
+
+    [DomainAssessmentFixture]::Reset('LegacyDuplicateIdentity', 1)
+    $legacyDuplicate = $assessment.Scan($plan, $credential)
+    Assert-DomainAttempts $splitTrace
+    Assert-DomainCollection $legacyDuplicate 'Limited' 2 2 2 'Complete'
+    foreach ($check in $legacyDuplicate.GetDomainEvaluation().Checks) {
+        Assert-DomainFixture (($check.Results.Outcome -join '|') -ceq 'Unknown|Unknown' -and
+            ($check.Results.Reason -join '|') -ceq 'SubjectIdentityAmbiguous|SubjectIdentityAmbiguous') (
+            'The unannotated Domain route no longer distinguishes collection coverage from evaluator ambiguity.'
+        )
+    }
 
     [DomainAssessmentFixture]::Reset('OnePage', 2)
     $alternate = (New-ADAnalyzer -DirectoryProfile (New-DomainFixtureProfile 2)).Assessment
@@ -575,6 +673,158 @@ function Read-ADAnalyzerUserPage {
     'PASS packaged Domain bounded partial and refused acquisition via ' + $Loader
     'PASS packaged Domain issued scope and row guidance via ' + $Loader
 
+    [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
+    $familyProfile = New-SelectedFamilyProfile @('Users', 'Computers')
+    $mixedAssessment = (New-ADAnalyzer -DirectoryProfile $familyProfile).Assessment
+    $mixedPlan = $mixedAssessment.Plan()
+    Assert-DomainAttempts ''
+    $familyProfile.ObjectFamilies[0] = 'not-the-issued-selection'
+    Assert-DomainFixture (
+        ($mixedPlan.GetDomainSettings().GetObjectFamilies() -join '|') -ceq 'Users|Computers' -and
+        ($mixedPlan.GetDomainRequests().Operation -join '|') -ceq 'ReadDomainUserPage|ReadDomainComputerPage'
+    ) 'The mixed Plan did not detach the selected families and actual requests.'
+    $mixed = $mixedAssessment.Scan($mixedPlan, $credential)
+    Assert-DomainAttempts 'Identity|Users|Computers'
+    $mixedEvaluation = $mixed.GetDomainEvaluation()
+    $familyEvidence = $mixedEvaluation.Collection.GetFamilyEvidence()
+    Assert-DomainFixture ($mixed.Status -ceq 'Complete' -and
+        ($familyEvidence.ObjectFamily -join '|') -ceq 'Users|Computers' -and
+        ($familyEvidence.ObservedRowCount -join '|') -ceq '1|2' -and
+        @($familyEvidence | Where-Object { $_.Coverage -cne 'Complete' -or
+                -not $_.ReaderViewVerified -or -not $_.TerminalPage }).Count -eq 0 -and
+        ($mixedEvaluation.Checks[2].Results.Outcome -join '|') -ceq 'Finding|ScopedNonfinding' -and
+        ($mixedEvaluation.Checks[2].Results.Reason -join '|') -ceq 'ComputerDisabledSet|ComputerDisabledClear' -and
+        ($mixedEvaluation.Checks[0].Results.ObjectGuid -join '|') -ceq '7625a91e-510d-4083-813b-210dfa6eda0c' -and
+        [object]::ReferenceEquals($mixedEvaluation, [ADAnalyzer.Assessment.Reports]::ForDomainScan($mixed).Evaluation)) (
+        'The selected families did not share the issued source or evaluate their own typed rows.'
+    )
+    Assert-DomainAttempts 'Identity|Users|Computers'
+
+    foreach ($selectedFamily in 'Users', 'Computers') {
+        [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
+        $selectedAssessment = (New-ADAnalyzer -DirectoryProfile (New-SelectedFamilyProfile @($selectedFamily))).Assessment
+        $selected = $selectedAssessment.Scan($selectedAssessment.Plan(), $credential)
+        Assert-DomainAttempts ('Identity|' + $selectedFamily)
+        Assert-DomainFixture ($selected.Status -ceq 'Complete' -and
+            $selected.GetDomainEvaluation().Collection.RunId -ne $mixedEvaluation.Collection.RunId) (
+            'A single-family execution included unwanted work or reused a run.'
+        )
+    }
+
+    foreach ($scenario in 'FamiliesDeniedUsers', 'FamiliesWrongKind', 'FamiliesConflict', 'FamiliesPageBudget') {
+        [DomainAssessmentFixture]::Reset($scenario, 2)
+        $limited = $mixedAssessment.Scan($mixedPlan, $credential).GetDomainEvaluation()
+        $evidence = $limited.Collection.GetFamilyEvidence()
+        Assert-DomainAttempts 'Identity|Users|Computers'
+        Assert-DomainFixture ($limited.Status -ceq 'Limited' -and $limited.Collection.ProviderPageCalls -eq 2) (
+            'An incomplete selection hid uncertainty or exceeded the total page cap.'
+        )
+        if ($scenario -ceq 'FamiliesConflict') {
+            Assert-DomainFixture ($evidence[0].Reason -ceq 'SubjectIdentityAmbiguous' -and
+                $evidence[1].Reason -ceq 'SubjectIdentityAmbiguous' -and
+                $limited.Checks[0].Results[0].Outcome -ceq 'Unknown' -and
+                $limited.Checks[2].Results[0].Outcome -ceq 'Unknown') 'A contradictory identity supported a definite result.'
+        }
+        elseif ($scenario -ceq 'FamiliesWrongKind') {
+            Assert-DomainFixture ($evidence[0].Coverage -ceq 'Complete' -and
+                $evidence[1].Reason -ceq 'DomainFamilyEvidenceUnverified' -and -not $evidence[1].TerminalPage -and
+                $limited.Checks[2].Results.Count -eq 0) 'A different object family was admitted as computer evidence.'
+        }
+        else {
+            $reason = if ($scenario -ceq 'FamiliesDeniedUsers') { 'DirectoryReadDenied' } else { 'PageBudgetExhausted' }
+            Assert-DomainFixture ($evidence[0].Reason -ceq $reason -and -not $evidence[0].TerminalPage -and
+                $evidence[1].Coverage -ceq 'Complete' -and
+                ($limited.Checks[2].Results.Outcome -join '|') -ceq 'Finding|ScopedNonfinding') (
+                'Incomplete user acquisition hid independently completed computer evidence.'
+            )
+        }
+    }
+
+    [DomainAssessmentFixture]::Reset('FamiliesDuplicateComputers', 2)
+    $duplicate = $mixedAssessment.Scan($mixedPlan, $credential).GetDomainEvaluation()
+    $duplicateEvidence = $duplicate.Collection.GetFamilyEvidence()
+    Assert-DomainAttempts 'Identity|Users|Computers'
+    Assert-DomainFixture ($duplicate.Status -ceq 'Limited' -and
+        $duplicateEvidence[0].Coverage -ceq 'Complete' -and
+        $duplicateEvidence[1].Coverage -ceq 'Limited' -and
+        $duplicateEvidence[1].Reason -ceq 'SubjectIdentityAmbiguous' -and
+        $duplicateEvidence[1].TerminalPage -and $duplicateEvidence[1].ReaderViewVerified -and
+        ($duplicate.Checks[2].Results.Outcome -join '|') -ceq 'Unknown|Unknown' -and
+        ($duplicate.Checks[2].Results.Reason -join '|') -ceq 'SubjectIdentityAmbiguous|SubjectIdentityAmbiguous') (
+        'A completed family reply with repeated stable identity did not retain terminal and ambiguous evidence independently.'
+    )
+    'PASS packaged Domain distinguishes terminal and ambiguous family evidence via ' + $Loader
+
+    [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
+    $rowBudget = New-SelectedFamilyProfile @('Computers', 'Users')
+    $rowBudget.MaximumRows = 2
+    $bounded = (New-ADAnalyzer -DirectoryProfile $rowBudget).Assessment
+    $boundedResult = $bounded.Scan($bounded.Plan(), $credential).GetDomainEvaluation()
+    $boundedEvidence = $boundedResult.Collection.GetFamilyEvidence()
+    Assert-DomainAttempts 'Identity|Computers|Users'
+    Assert-DomainFixture ($boundedResult.Collection.ObservedRowCount -eq 2 -and
+        $boundedEvidence[0].Coverage -ceq 'Complete' -and
+        $boundedEvidence[1].Reason -ceq 'RowBudgetExhausted' -and -not $boundedEvidence[1].TerminalPage) (
+        'The shared row cap admitted a partial family page or altered a completed family.'
+    )
+
+    [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
+    foreach ($invalidFamily in @(
+            @{ Families = @(); Checks = 'Both' }
+            @{ Families = @('Users', 'Users'); Checks = 'Both' }
+            @{ Families = @('Users', 'Groups'); Checks = 'Both' }
+            @{ Families = 'Computers'; Checks = 'Both' }
+            @{ Families = @('Users'); Checks = 'Both' }
+            @{ Families = @('Users', 'Computers'); Checks = 'Users' }
+        )) {
+        $invalidProfile = New-SelectedFamilyProfile @('Users', 'Computers')
+        $invalidProfile.ObjectFamilies = $invalidFamily.Families
+        if ($invalidFamily.Checks -ceq 'Users') {
+            $invalidProfile.Checks = (New-DomainFixtureProfile).Checks
+        }
+        $refusal = $null
+        try {
+            $null = New-ADAnalyzer -DirectoryProfile $invalidProfile
+        }
+        catch {
+            $refusal = $_.Exception.GetBaseException()
+        }
+        Assert-DomainFixture ($refusal -is [ArgumentException]) 'An unsupported family or its checks were admitted.'
+    }
+    Assert-DomainAttempts ''
+
+    $malformedComputers = New-SelectedFamilyProfile @('Computers')
+    $malformedComputers.Checks = $malformedComputers.Checks[0]
+    $unexpectedSubject = New-SelectedFamilyProfile @('Computers')
+    $unexpectedSubject.SubjectGuid = [guid]'25cad928-04c9-4382-bfd0-e146516a9574'
+    $invalidComputerProfiles = @(
+        @{ Profile = $malformedComputers; Field = 'Checks'; Message = 'The selected object families require a native array' }
+        @{ Profile = $unexpectedSubject; Field = 'SubjectGuid'; Message = 'Explicit Domain profiles select object families' }
+    )
+    foreach ($invalidComputerProfile in $invalidComputerProfiles) {
+        $refusal = $null
+        try {
+            $null = New-ADAnalyzer -DirectoryProfile $invalidComputerProfile.Profile
+        }
+        catch {
+            $refusal = $_.Exception.GetBaseException()
+        }
+        Assert-DomainFixture ($refusal -is [ArgumentException] -and $refusal.ParamName -ceq $invalidComputerProfile.Field -and
+            $refusal.Message.StartsWith($invalidComputerProfile.Message, [StringComparison]::Ordinal)) (
+            'Invalid computer-family input lost its precise admission diagnostic.'
+        )
+    }
+    Assert-DomainAttempts ''
+
+    [DomainAssessmentFixture]::Reset('FamiliesHeldPage', 2)
+    $held = $mixedAssessment.Scan($mixedPlan, $credential)
+    Assert-DomainAttempts 'Identity|Users|Computers'
+    Assert-DomainFixture ($held.Status -ceq 'Limited' -and
+        ($held.GetDomainEvaluation().Collection.GetFamilyEvidence().Reason -join '|') -ceq 'DirectoryReadUnavailable|DirectoryReadUnavailable') (
+        'A selected Domain family bypassed the held default transport.'
+    )
+    'PASS packaged Domain selected object family evaluation via ' + $Loader
+
     if ($Loader -ceq 'Command') {
         [DomainAssessmentFixture]::Reset('SplitPage', 1)
         $computed = [pscustomobject]@{
@@ -667,6 +917,165 @@ function Read-ADAnalyzerUserPage {
             $workerOperation = $null
         }
         'PASS packaged Domain detached worker intent and refused changed rebind'
+
+        [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
+        $managedProfile = New-SelectedFamilyProfile @('Computers', 'Users')
+        $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $managedProfile).Assessment
+        $mixedWorkPlan = $workerAssessment.Plan()
+        Assert-DomainAttempts ''
+        $coordinator = [ADAnalyzer.Assessment.ScanCoordinator]::new()
+        try {
+            $refusal = $null
+            try {
+                $coordinator.RegisterScan([guid]::NewGuid(), 'S-1-5-21-1-2-3-1001', $workerAssessment,
+                    $mixedWorkPlan, $credential)
+            }
+            catch {
+                $refusal = $_.Exception.GetBaseException()
+            }
+            Assert-DomainFixture ($refusal -is [InvalidOperationException] -and
+                $refusal.Message.Contains('not qualified for coordinator registration')) (
+                'Mixed family work reached the coordinator reservation boundary.'
+            )
+        }
+        finally {
+            $coordinator.Dispose()
+        }
+        Assert-DomainAttempts ''
+
+        [DomainAssessmentFixture]::ReleaseWorker.Reset()
+        $workerOperation = $workerAssessment.Start($mixedWorkPlan, $credential)
+        Assert-DomainFixture ([DomainAssessmentFixture]::WorkerReady.Wait([timespan]::FromSeconds(20))) (
+            'The packaged explicit-family worker did not reach its preparation barrier.'
+        )
+        $managedProfile.ObjectFamilies[0] = 'Users'
+        $managedProfile.Checks[0].CheckId = 'changed-after-intake'
+        Assert-DomainAttempts ''
+        [DomainAssessmentFixture]::ReleaseWorker.Set()
+        $mixedWorkerResult = $workerAssessment.GetResult($workerOperation)
+        $workerEvidence = $mixedWorkerResult.GetDomainEvaluation().Collection.GetFamilyEvidence()
+        Assert-DomainAttempts 'Identity|Computers|Users'
+        Assert-DomainFixture (
+            $mixedWorkerResult.Status -ceq 'Complete' -and
+            [object]::ReferenceEquals($mixedWorkerResult.Plan, $mixedWorkPlan) -and
+            ($workerEvidence.ObjectFamily -join '|') -ceq 'Computers|Users' -and
+            [DomainAssessmentFixture]::ProviderRunspace -ne [DomainAssessmentFixture]::CallerRunspace -and
+            $workerAssessment.Status($workerOperation).DirectoryReadAttempts -eq 3
+        ) 'Worker did not retain exact family order or performed unrelated acquisition.'
+        $workerOperation.Dispose()
+        $workerOperation = $null
+
+        [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
+        [DomainAssessmentFixture]::ReplacementProfile = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile(
+            (New-SelectedFamilyProfile @('Users', 'Computers'))
+        )
+        $workerOperation = $workerAssessment.Start($mixedWorkPlan, $credential)
+        $failure = $null
+        try {
+            $null = $workerAssessment.GetResult($workerOperation)
+        }
+        catch {
+            $failure = $_.Exception.GetBaseException()
+        }
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture ($null -ne $failure -and [DomainAssessmentFixture]::ReplacementUsed -and
+            $progress.Settled -and $progress.DirectoryReadAttempts -eq 0 -and -not $progress.ResultAvailable) (
+            'The worker accepted reordered family intent or dispatched before refusing it.'
+        )
+        Assert-DomainAttempts ''
+        $workerOperation.Dispose()
+        $workerOperation = $null
+        'PASS packaged Domain detached object families and held coordination'
+
+        $mixedWorker = $workerAssessment
+        $legacyWorker = (New-ADAnalyzer -UseScanWorker -WorkerProfile (New-DomainFixtureProfile)).Assessment
+        foreach ($drift in 'LegacyAlias', 'FamilyAlias', 'FamilyOrder', 'FamilyContinuation', 'FamilySelector') {
+            $workerAssessment = $mixedWorker
+            if ($drift -ceq 'LegacyAlias') {
+                [DomainAssessmentFixture]::Reset('SplitPage', 1)
+                $workerAssessment = $legacyWorker
+            }
+            else {
+                [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
+            }
+            $originalPlan = $workerAssessment.Plan()
+            $changedPlan = $workerAssessment.Plan()
+            $requests = $changedPlan.GetDomainRequests()
+            $setAlias = $changedPlan.GetType().GetProperty('UserRequest').GetSetMethod($true)
+            $setRequests = $changedPlan.GetType().GetProperty(
+                'DomainRequests', [Reflection.BindingFlags]'NonPublic,Instance'
+            ).GetSetMethod($true)
+            $continueRequest = $requests[0].GetType().GetMethod(
+                'ForContinuation', [Reflection.BindingFlags]'NonPublic,Instance'
+            )
+            switch ($drift) {
+                { $_ -in 'LegacyAlias', 'FamilyAlias' } {
+                    $changedRequest = $continueRequest.Invoke($requests[0], [object[]]@('unapproved-fixture-token'))
+                    $setAlias.Invoke($changedPlan, [object[]]@($changedRequest))
+                    Assert-DomainFixture (-not [object]::ReferenceEquals($changedPlan.UserRequest, $requests[0]) -and
+                        $changedPlan.UserRequest.ContinuationToken -ceq 'unapproved-fixture-token') (
+                        'The fixture did not isolate the changed request alias.'
+                    )
+                }
+                'FamilyOrder' {
+                    $swapped = [ADAnalyzer.Assessment.DirectoryRequest[]]@($requests[1], $requests[0])
+                    $replacement = [Collections.ObjectModel.ReadOnlyCollection[ADAnalyzer.Assessment.DirectoryRequest]]::new($swapped)
+                    $setRequests.Invoke($changedPlan, [object[]]@(, $replacement))
+                    $setAlias.Invoke($changedPlan, [object[]]@($swapped[0]))
+                    Assert-DomainFixture (
+                        ($changedPlan.GetDomainRequests().Operation -join '|') -ceq 'ReadDomainUserPage|ReadDomainComputerPage' -and
+                        [object]::ReferenceEquals($changedPlan.UserRequest, $swapped[0])
+                    ) 'The fixture did not change only family request order and its consistent alias.'
+                }
+                'FamilyContinuation' {
+                    $changedRequest = $continueRequest.Invoke($requests[1], [object[]]@('unapproved-fixture-token'))
+                    $changed = [ADAnalyzer.Assessment.DirectoryRequest[]]@($requests[0], $changedRequest)
+                    $replacement = [Collections.ObjectModel.ReadOnlyCollection[ADAnalyzer.Assessment.DirectoryRequest]]::new($changed)
+                    $setRequests.Invoke($changedPlan, [object[]]@(, $replacement))
+                    Assert-DomainFixture ($changedPlan.GetDomainRequests()[1].ContinuationToken -ceq 'unapproved-fixture-token' -and
+                        $null -eq $changedPlan.UserRequest.ContinuationToken) 'The fixture did not change only the second family request.'
+                }
+                'FamilySelector' {
+                    $setSelector = $requests[1].GetType().GetProperty('PopulationFilter').GetSetMethod($true)
+                    $setSelector.Invoke($requests[1], [object[]]@('unapproved-fixture-selector'))
+                    Assert-DomainFixture ($changedPlan.GetDomainRequests()[1].PopulationFilter -ceq 'unapproved-fixture-selector' -and
+                        $originalPlan.GetDomainRequests()[1].PopulationFilter -cne 'unapproved-fixture-selector') (
+                        'The fixture did not isolate the changed selector from the original plan.'
+                    )
+                }
+            }
+            Assert-DomainFixture ([object]::ReferenceEquals($changedPlan.Profile, $originalPlan.Profile)) (
+                'The structural worker probe did not retain the same approved Profile.'
+            )
+            Assert-DomainAttempts ''
+            $workerOperation = $workerAssessment.Start($changedPlan, $credential)
+            $failure = $null
+            try {
+                $null = $workerAssessment.GetResult($workerOperation)
+            }
+            catch {
+                $failure = $_.Exception
+            }
+            $structuralRefusal = $false
+            for ($cause = $failure; $null -ne $cause; $cause = $cause.InnerException) {
+                if ($cause -is [ArgumentException] -and $cause.ParamName -ceq 'expected' -and
+                    $cause.Message.StartsWith('The worker could not rebind the exact Domain plan.', [StringComparison]::Ordinal)) {
+                    $structuralRefusal = $true
+                }
+            }
+            $progress = $workerAssessment.Status($workerOperation)
+            Assert-DomainFixture ($structuralRefusal -and [DomainAssessmentFixture]::WorkerReady.IsSet -and
+                -not [DomainAssessmentFixture]::ReplacementUsed -and $progress.Admissions -eq 1 -and $progress.Settled -and
+                $progress.Phase -ceq 'Failed' -and $progress.CleanupState -ceq 'Complete' -and
+                $progress.DirectoryReadAttempts -eq 0 -and -not $progress.ResultAvailable) (
+                "Same-profile request drift ($drift) did not fail the exact structural worker guard before provider use."
+            )
+            Assert-DomainAttempts ''
+            $workerOperation.Dispose()
+            $workerOperation = $null
+        }
+        'PASS packaged Domain worker rejected same-profile request drift before provider I/O'
+        'PASS packaged Domain worker rejected explicit family request drift before provider I/O'
     }
 }
 finally {

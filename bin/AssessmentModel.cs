@@ -237,10 +237,16 @@ namespace ADAnalyzer.Assessment
         public DirectoryRequest UserRequest { get; private set; }
         public string EvidenceBoundary { get; private set; }
         internal DomainSettings Domain { get { return Profile.Domain; } }
+        internal ReadOnlyCollection<DirectoryRequest> DomainRequests { get; private set; }
 
         public DomainSettings GetDomainSettings()
         {
             return Domain;
+        }
+
+        public ReadOnlyCollection<DirectoryRequest> GetDomainRequests()
+        {
+            return DomainRequests;
         }
 
         internal object Owner { get; private set; }
@@ -261,6 +267,21 @@ namespace ADAnalyzer.Assessment
                 Domain != null ? Domain.PageSize : authorizedRead || profile.AccountRule.TargetsComputer ? 1 : 4);
             if (Domain != null)
             {
+                if (Domain.ExplicitFamilies != null)
+                {
+                    var requests = new List<DirectoryRequest>(Domain.ExplicitFamilies.Count);
+                    foreach (string family in Domain.ExplicitFamilies)
+                    {
+                        requests.Add(family == "Users" ? UserRequest :
+                            new DirectoryRequest(profile, true, null, Domain.PageSize, domainComputer: true));
+                    }
+                    DomainRequests = requests.AsReadOnly();
+                    UserRequest = DomainRequests[0];
+                    EvidenceBoundary = "One selected domain and reader, with bounded pages for the selected object families. " +
+                        "Population coverage is established separately for each family.";
+                    return;
+                }
+                DomainRequests = Array.AsReadOnly(new[] { UserRequest });
                 EvidenceBoundary = "One selected domain and reader, with bounded user pages. " +
                     "Decisions apply to observed users. Population coverage requires a verified view and a terminal page.";
                 return;
@@ -279,17 +300,42 @@ namespace ADAnalyzer.Assessment
         {
             var intent = (Plan)MemberwiseClone();
             intent.Owner = null;
+            if (!HasConsistentDomainRequests())
+            {
+                // Preserve the mismatch for the worker's existing pre-dispatch refusal.
+                intent.UserRequest = null;
+                intent.DomainRequests = null;
+                return intent;
+            }
             intent.IdentityRequest = IdentityRequest.ForDispatch();
-            intent.UserRequest = UserRequest.ForDispatch();
+            var requests = new List<DirectoryRequest>(DomainRequests.Count);
+            foreach (var request in DomainRequests)
+                requests.Add(request.ForDispatch());
+            intent.DomainRequests = requests.AsReadOnly();
+            intent.UserRequest = intent.DomainRequests[0];
             return intent;
         }
 
         internal bool MatchesDomainIntent(Plan candidate)
         {
-            return candidate != null && Domain != null && Profile.Matches(candidate.Profile) &&
-                SubjectGuid == candidate.SubjectGuid && OriginalSubjectGuid == candidate.OriginalSubjectGuid &&
-                AuthorizedRead == candidate.AuthorizedRead && EvidenceBoundary == candidate.EvidenceBoundary &&
-                IdentityRequest.Matches(candidate.IdentityRequest) && UserRequest.Matches(candidate.UserRequest);
+            if (candidate == null || Domain == null || !Profile.Matches(candidate.Profile) ||
+                !HasConsistentDomainRequests() || !candidate.HasConsistentDomainRequests() ||
+                SubjectGuid != candidate.SubjectGuid || OriginalSubjectGuid != candidate.OriginalSubjectGuid ||
+                AuthorizedRead != candidate.AuthorizedRead || EvidenceBoundary != candidate.EvidenceBoundary ||
+                !IdentityRequest.Matches(candidate.IdentityRequest) || DomainRequests.Count != candidate.DomainRequests.Count)
+                return false;
+            for (int index = 0; index < DomainRequests.Count; index++)
+            {
+                if (!DomainRequests[index].Matches(candidate.DomainRequests[index]))
+                    return false;
+            }
+            return true;
+        }
+
+        private bool HasConsistentDomainRequests()
+        {
+            return UserRequest != null && DomainRequests != null && DomainRequests.Count != 0 &&
+                ReferenceEquals(UserRequest, DomainRequests[0]);
         }
     }
 
@@ -310,7 +356,8 @@ namespace ADAnalyzer.Assessment
         private string continuationToken;
         public string ContinuationToken { get { return continuationToken; } }
 
-        internal DirectoryRequest(Profile profile, bool users, Guid? subjectGuid, int pageSize = 4)
+        internal DirectoryRequest(Profile profile, bool users, Guid? subjectGuid, int pageSize = 4,
+            bool domainComputer = false)
         {
             DirectoryAuthority = profile.DirectoryAuthority;
             SourceId = profile.SourceId;
@@ -319,8 +366,8 @@ namespace ADAnalyzer.Assessment
             ReaderIdentity = profile.ReaderIdentity;
             if (users)
             {
-                bool computer = profile.AccountRule.TargetsComputer;
-                Operation = profile.Domain != null ? "ReadDomainUserPage" :
+                bool computer = domainComputer || profile.AccountRule.TargetsComputer;
+                Operation = profile.Domain != null ? (computer ? "ReadDomainComputerPage" : "ReadDomainUserPage") :
                     computer ? "ReadScopedComputerPage" : "ReadScopedUserPage";
                 ScopeId = profile.ScopeId;
                 SearchBase = profile.SearchBase;
@@ -363,7 +410,7 @@ namespace ADAnalyzer.Assessment
 
         private void RequireDomainPageRequest()
         {
-            if (Operation != "ReadDomainUserPage")
+            if (Operation != "ReadDomainUserPage" && Operation != "ReadDomainComputerPage")
                 throw new InvalidOperationException("Select a Domain user page request.");
         }
 

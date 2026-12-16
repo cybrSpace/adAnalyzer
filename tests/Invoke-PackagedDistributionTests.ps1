@@ -542,9 +542,14 @@ try {
                 "PASS packaged Domain bounded partial and refused acquisition via $case"
                 "PASS packaged Domain request-bound admission and selector coverage via $case"
                 "PASS packaged Domain issued scope and row guidance via $case"
+                "PASS packaged Domain selected object family evaluation via $case"
+                "PASS packaged Domain distinguishes terminal and ambiguous family evidence via $case"
             )
             if ($case -ceq 'Command') {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
+                $domainMarkers += 'PASS packaged Domain detached object families and held coordination'
+                $domainMarkers += 'PASS packaged Domain worker rejected same-profile request drift before provider I/O'
+                $domainMarkers += 'PASS packaged Domain worker rejected explicit family request drift before provider I/O'
             }
             if ($domainExit -ne 0) {
                 throw ('The packaged Domain assessment failed via ' + $case)

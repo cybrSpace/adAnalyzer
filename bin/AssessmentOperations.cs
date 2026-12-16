@@ -242,7 +242,7 @@ namespace ADAnalyzer.Assessment
                 isFinding ? "AllowedByProfile" : observedReason, guid, enabled, neverExpires, eligible: true);
         }
 
-        private static bool ContainsClass(UserRecord row, string name)
+        internal static bool ContainsClass(UserRecord row, string name)
         {
             foreach (string objectClass in row.ObjectClasses)
             {
