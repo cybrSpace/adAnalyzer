@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Native', 'Construction', 'Standalone', 'Direct', 'Isolation', 'NativeStrictContinue')]
+    [ValidateSet('Native', 'Construction', 'Standalone', 'Direct', 'Isolation', 'NativeStrictContinue', 'OrdinalIdentity')]
     [string]$Case,
     [Parameter(Mandatory)][string]$RepositoryRoot
 )
@@ -927,6 +927,48 @@ function Invoke-DirectComparisonFixtures {
             $comparison.DifferenceRunId.Metadata.Label -ceq 'ordinary run metadata'
         ) 'The result retained shared mutable run metadata.'
     }
+}
+
+if ($Case -eq 'OrdinalIdentity') {
+    Test-Fixture 'ordinally distinct targets survive the key union on both routes' {
+        $savedCulture = [Globalization.CultureInfo]::CurrentCulture
+        try {
+            [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
+            $pair = New-ComparisonPair
+            $composed = 'Caf' + [char]0xe9
+            $decomposed = 'Cafe' + [char]0x301
+            Assert-Fixture (-not [StringComparer]::OrdinalIgnoreCase.Equals($composed, $decomposed)) 'The target spellings must remain distinct.'
+            $pair.Reference.Checks = @(
+                New-ComparisonFinding 'FIXTURE.CHECK' $composed 'Pass' $null
+                New-ComparisonFinding 'FIXTURE.CHECK' 'north' 'Pass' $null
+            )
+            $pair.Difference.Checks = @(
+                New-ComparisonFinding 'FIXTURE.CHECK' $composed 'Pass' $null
+                New-ComparisonFinding 'FIXTURE.CHECK' $decomposed 'Pass' $null
+                New-ComparisonFinding 'FIXTURE.CHECK' 'north' 'Pass' $null
+            )
+
+            foreach ($route in 'Command', 'Class') {
+                $result = if ($route -ceq 'Command') {
+                    Compare-ADAnalyzerAssessment @pair
+                }
+                else {
+                    ([ADAnalyzerAssessmentComparer]::new()).Compare($pair.Reference, $pair.Difference)
+                }
+                $new = @($result.Changes | Where-Object Change -CEQ 'New')
+                Assert-Fixture (
+                    $result.Changes.Count -eq 3 -and $result.Summary.New -eq 1 -and
+                    $result.Summary.Unchanged -eq 2 -and $new.Count -eq 1 -and
+                    [StringComparer]::Ordinal.Equals($new[0].Target, $decomposed)
+                ) "$route dropped a distinct target or counted a shared target twice."
+            }
+        }
+        finally {
+            [Globalization.CultureInfo]::CurrentCulture = $savedCulture
+        }
+    }
+    'PASS assessment comparer ' + $Case + ' ' + $script:passed
+    return
 }
 
 if ($Case -eq 'NativeStrictContinue') {

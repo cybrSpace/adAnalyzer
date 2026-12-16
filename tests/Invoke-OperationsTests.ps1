@@ -3752,6 +3752,7 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         Standalone = 3
         Direct = 8
         Isolation = 2
+        OrdinalIdentity = 1
     }
     foreach ($case in $assessmentComparerCases.Keys) {
         Invoke-Test ('Assessment comparer API: ' + $case) {

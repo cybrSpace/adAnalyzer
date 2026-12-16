@@ -35,7 +35,7 @@ class ADAnalyzerAssessmentComparer {
             DifferenceDomainSid = $differenceSid
         }
         $changes = @(
-            foreach ($key in @(@($oldMap.Keys) + @($newMap.Keys) | Sort-Object -Unique)) {
+            foreach ($key in $this.GetComparisonKeys($oldMap, $newMap)) {
                 $hasOld = $oldMap.ContainsKey($key)
                 $hasNew = $newMap.ContainsKey($key)
                 $old = @(
@@ -241,6 +241,21 @@ class ADAnalyzerAssessmentComparer {
             $Map[$key] = [Collections.ArrayList]::new()
         }
         return $Map[$key]
+    }
+
+    hidden [string[]] GetComparisonKeys([hashtable]$Reference, [hashtable]$Difference) {
+        $keys = [Collections.Generic.List[string]]::new()
+        foreach ($key in $Reference.Keys) {
+            $keys.Add($key)
+        }
+
+        # Map membership defines identity. Sorting can consider distinct strings equal.
+        foreach ($key in $Difference.Keys) {
+            if (-not $Reference.ContainsKey($key)) {
+                $keys.Add($key)
+            }
+        }
+        return @($keys | Sort-Object)
     }
 
     hidden [hashtable] ClassifyPresence([bool]$HasBefore, [bool]$HasAfter) {
@@ -1399,7 +1414,7 @@ function Compare-ADAnalyzerAssessment {
     $failureStatuses = $comparer.FailureStatuses()
     $adequateStatuses = $comparer.AdequateStatuses()
     $changes = @(
-        foreach ($key in @(@($maps[0].Keys) + @($maps[1].Keys) | Sort-Object -Unique)) {
+        foreach ($key in $comparer.GetComparisonKeys($maps[0], $maps[1])) {
             $old = @(
                 if ($maps[0].ContainsKey($key)) {
                     $maps[0][$key]
