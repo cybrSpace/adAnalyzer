@@ -2010,6 +2010,18 @@ function New-CompositionRegistryResponse([string]$Scenario) {
         'Success' {
             $result.ReturnValue = [uint32]0
         }
+        'MissingStringValue' {
+            $result.ReturnValue = [uint32]0
+            $result.Remove('sValue')
+        }
+        'NullStringValue' {
+            $result.ReturnValue = [uint32]0
+            $result.sValue = $null
+        }
+        'EmptyStringValue' {
+            $result.ReturnValue = [uint32]0
+            $result.sValue = ''
+        }
         'Absent' {
             $result.ReturnValue = [uint32]2
         }
@@ -2099,7 +2111,7 @@ function Assert-CompositionRegistryReturnRows(
         ($later.Status -join ',') -ceq 'Observed,Observed' -and ($later.Value -join ',') -ceq 'NTP,NTP'
     ) "$Label changed known absence or a later registry result."
 
-    $expected = if ($Scenario -ceq 'Success') {
+    $expected = if ($Scenario -cin 'Success', 'EmptyStringValue') {
         'Observed'
     }
     else {
@@ -2111,6 +2123,9 @@ function Assert-CompositionRegistryReturnRows(
     $expectedValue = if ($Scenario -ceq 'Success') {
         'fixture provider value'
     }
+    elseif ($Scenario -ceq 'EmptyStringValue') {
+        ''
+    }
     Assert-Fixture (
         $primary[0].Value -ceq $expectedValue -and
         ($null -ne $expectedValue -or $null -eq $primary[0].Value)
@@ -2118,6 +2133,9 @@ function Assert-CompositionRegistryReturnRows(
 
     $typedCases = @{
         Success = 0
+        MissingStringValue = 0
+        NullStringValue = 0
+        EmptyStringValue = 0
         Absent = 2
         AccessDenied = 5
         UnexpectedFailure = 87
@@ -2206,7 +2224,7 @@ function Assert-CompositionRegistryReturnCoverage([object]$Assessment, [object]$
     Assert-CompositionRegistryReturnRows $Assessment.Data.Directory.Hosts $Scenario 'Composed route'
     Assert-CompositionRegistryReturnRows $Report.Data.Directory.Hosts $Scenario 'Saved JSON' -FromJson
 
-    $expectedCoverage = if ($Scenario -cin 'Success', 'Absent') {
+    $expectedCoverage = if ($Scenario -cin 'Success', 'EmptyStringValue', 'Absent') {
         'Collected'
     }
     else {
@@ -2910,7 +2928,8 @@ if ($Case -eq 'HostRegistryReturnCodes') {
     $failures = [Collections.Generic.List[string]]::new()
     foreach ($scenario in @(
             'Success', 'Absent', 'AccessDenied', 'UnexpectedFailure', 'NullCode', 'MissingCode',
-            'TextZero', 'SingletonZero', 'MissingDwordValue', 'NullQwordValue'
+            'TextZero', 'SingletonZero', 'MissingDwordValue', 'NullQwordValue',
+            'MissingStringValue', 'NullStringValue', 'EmptyStringValue'
         )) {
         try {
             Test-Fixture ('returned registry response ' + $scenario) {

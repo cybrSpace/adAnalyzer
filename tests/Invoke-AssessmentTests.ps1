@@ -4067,7 +4067,7 @@ $assessmentCollectorCases = [ordered]@{
     Composition = 9
     GpoVersionCoverage = 42
     HostRegistryCoverage = 1
-    HostRegistryReturnCodes = 10
+    HostRegistryReturnCodes = 13
 }
 foreach ($case in $assessmentCollectorCases.Keys) {
     Test-Assessment ('assessment collector API: ' + $case) {

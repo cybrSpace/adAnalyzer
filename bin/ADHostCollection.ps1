@@ -353,15 +353,9 @@ class ADAnalyzerHostCollector {
         $value = $null
         if ($this.RegistryReturnCodeIs($returnCode, 0)) {
             $property = $this.RegistryValueProperty($Type)
-            if ($Type -in 4, 11) {
-                # DWORD and QWORD getters return their data separately from the status code.
-                $value = Get-ADAnalyzerDirectoryObservationField $Result $property
-                if ($null -ne $value) {
-                    $status = 'Observed'
-                }
-            }
-            else {
-                $value = $Result.$property
+            # A successful provider status does not establish that it returned a value.
+            $value = Get-ADAnalyzerDirectoryObservationField $Result $property
+            if ($null -ne $value) {
                 $status = 'Observed'
             }
         }
