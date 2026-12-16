@@ -79,7 +79,7 @@ class ADAnalyzerAssessmentComparer {
     }
 
     hidden [hashtable] IndexSnapshot([object]$Snapshot, [ADAnalyzerEvidenceProjector]$Projector) {
-        $map = @{}
+        $map = $this.NewComparisonIndex()
         $rows = @(Get-ADAnalyzerOperationValue $Snapshot ($this.CheckNames()) @())
         foreach ($row in $rows) {
             if ($null -eq $row) {
@@ -233,6 +233,11 @@ class ADAnalyzerAssessmentComparer {
 
     hidden [bool] HasLiteralRegistryIdentity([object]$Path, [object]$ValueName) {
         return $Path -is [string] -and $ValueName -is [string]
+    }
+
+    hidden [hashtable] NewComparisonIndex() {
+        # Use stable key equality on every supported PowerShell engine.
+        return [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     }
 
     hidden [Collections.ArrayList] GetOrCreateBucket([hashtable]$Map, [string]$Rule, [string]$Target) {
@@ -1353,7 +1358,10 @@ function Compare-ADAnalyzerAssessment {
         throw 'Cannot compare different recorded directory domain SIDs as configuration drift'
     }
 
-    $maps = @(@{}, @{})
+    $maps = @(
+        $comparer.NewComparisonIndex()
+        $comparer.NewComparisonIndex()
+    )
     foreach ($pair in @(@($before, 0), @($after, 1))) {
         $rows = @(Get-ADAnalyzerOperationValue $pair[0] ($comparer.CheckNames()) @())
         foreach ($row in $rows) {
