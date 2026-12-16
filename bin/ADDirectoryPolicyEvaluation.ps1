@@ -712,7 +712,11 @@ class ADAnalyzerDirectoryPolicyEvaluator {
             elseif ($null -eq $unconstrained -and $null -eq $protocol) {
                 'Unknown'
             }
-            elseif ((Get-ADAnalyzerDirectoryField $object 'DelegationSchemaStatus') -ne 'Collected') {
+            elseif (
+                (Get-ADAnalyzerDirectoryField $object 'DelegationSchemaStatus') -ne 'Collected' -or
+                $null -eq $unconstrained -or
+                $null -eq $protocol
+            ) {
                 'Unknown'
             }
             else {
