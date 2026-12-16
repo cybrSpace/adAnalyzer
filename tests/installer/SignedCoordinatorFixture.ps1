@@ -113,7 +113,7 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
         ([IO.File]::GetAttributes($inputs.Bootstrap) -band [IO.FileAttributes]::ReparsePoint) -eq 0) (
         'The signed coordinator fixture requires the owned preflight bootstrap.'
     )
-    $dir = Join-Path $Root 'approved'
+    $dir = [IO.Path]::Combine($Root, 'approved')
     New-CoordinatorDirectory $Root @() $null
     New-CoordinatorDirectory $dir @() $null
     $env:ADPS_LoadDefaultDrive = '0'
@@ -156,7 +156,7 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
         $archive.Dispose()
     }
 
-    $installedPath = Join-Path $dir $generation.ToString('N')
+    $installedPath = [IO.Path]::Combine($dir, $generation.ToString('N'))
     $readme = Join-Path $installedPath 'README.md'
     Assert-CoordinatorPackageReadLock $readme $false
     $lease = $packageType.GetMethod('OpenApprovedRoot', $static).Invoke(
