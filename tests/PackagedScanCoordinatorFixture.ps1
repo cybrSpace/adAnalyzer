@@ -630,6 +630,14 @@ function Add-CoordinatorFixturePhase([string]$Root, [string]$Phase) {
     $stream.Dispose()
 }
 
+function Wait-CoordinatorFixtureSignal([string]$Path, [string]$MissingMessage) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [IO.File]::Exists($Path)) {
+        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 25000) $MissingMessage
+        Start-Sleep -Milliseconds 25
+    }
+}
+
 function Wait-CoordinatorWitness($Child, [string]$Path, [string]$Barrier, [int]$TimeoutMilliseconds = 30000,
     $RequiredClient = $null) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -646,7 +654,7 @@ function Wait-CoordinatorWitness($Child, [string]$Path, [string]$Barrier, [int]$
     $phase = 'before-owned-root'
     foreach ($name in @(
             'ordinary-root', 'ordinary-manifest', 'ordinary-listening',
-            'scheduled-root', 'scheduled-manifest', 'scheduled-listening', 'scheduled-admitted', 'scheduled-page',
+            'scheduled-root', 'scheduled-manifest', 'scheduled-listening', 'scheduled-trigger', 'scheduled-admitted', 'scheduled-page',
             'signed-root', 'signed-published', 'signed-metadata', 'signed-listening', 'signed-negative-receipt'
         )) {
         if ([IO.File]::Exists([IO.Path]::Combine($root, 'broker-phase-' + $name))) {
@@ -733,6 +741,19 @@ try {
             $coordinator.RegisterScan($CrashRoute, $CrashOperator, $selected.Assessment, $selected.Plan, $selected.Credential)
             $coordinator.StartListening()
             Add-CoordinatorFixturePhase $FixtureRoot 'scheduled-listening'
+            Assert-SyntheticTrace ''
+            $ready = Join-Path $FixtureRoot 'scheduled-ready'
+            $temporaryReady = Join-Path $FixtureRoot 'scheduled-ready-writing'
+            [IO.File]::WriteAllText($temporaryReady, [string]$PID)
+            [IO.File]::Move($temporaryReady, $ready)
+
+            # Cold startup finishes before the parent starts the provider-hold check.
+            $trigger = Join-Path $FixtureRoot 'scheduled-trigger'
+            Wait-CoordinatorFixtureSignal $trigger 'The scheduled fixture did not receive its exact dispatch trigger.'
+            Assert-CoordinatorFixture ([IO.File]::ReadAllText($trigger) -ceq $CrashOccurrence.ToString('D')) (
+                'The scheduled fixture received a trigger for another occurrence.'
+            )
+            Add-CoordinatorFixturePhase $FixtureRoot 'scheduled-trigger'
             $occurrence = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($CrashRoute, $CrashOccurrence, $dueUtc)
             $queued = $coordinator.QueueScheduledScan($occurrence)
             Assert-CoordinatorFixture ($queued.Phase -ceq 'Pending' -and $queued.DeadlineUtc -eq $dueUtc.AddHours(4)) (
@@ -1765,6 +1786,18 @@ function Invoke-CoordinatorUserReply {
         $crashDueUtc.ToString('o', $culture), $scheduledStorageDigest, $scheduledCrashWaiterId
     $crashAttempted = $true
     $scheduledBroker = Start-CoordinatorCrashChild $scheduledCrashArguments
+    $ready = Join-Path $scheduledCrashRoot 'scheduled-ready'
+    Wait-CoordinatorWitness $scheduledBroker $ready 'scheduled-listening' -TimeoutMilliseconds 60000
+    Assert-CoordinatorFixture ([IO.File]::ReadAllText($ready) -ceq [string]$scheduledBroker.Process.Id -and
+        -not [IO.File]::Exists((Join-Path $storagePath 'coordinator.active')) -and
+        -not [IO.File]::Exists((Join-Path $storagePath 'coordinator.pending'))) (
+        'The scheduled child admitted work before receiving its exact dispatch trigger.'
+    )
+    $trigger = Join-Path $scheduledCrashRoot 'scheduled-trigger'
+    $temporaryTrigger = Join-Path $scheduledCrashRoot 'scheduled-trigger-writing'
+    [IO.File]::WriteAllText($temporaryTrigger, $scheduledCrashId.ToString('D'))
+    [IO.File]::Move($temporaryTrigger, $trigger)
+
     $scheduledWitness = Join-Path $scheduledCrashRoot 'scheduled-outstanding'
     Wait-CoordinatorWitness $scheduledBroker $scheduledWitness 'scheduled-provider-held'
     $expectedWitness = '{0}|{1:D}|{2:D}|{3}|{4}|{5}|{6:D}|{7}|{8}|Domain.Identity|Domain.Page1' -f
