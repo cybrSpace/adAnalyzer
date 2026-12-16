@@ -1332,6 +1332,20 @@ exit $LASTEXITCODE
             Assert-True ($manifest.FunctionsToExport -contains $name) "Missing public command $name"
         }
     }
+    Invoke-Test 'manifest regeneration preserves the shipped command exports' {
+        $root = Join-Path $temporary 'generated-manifest'
+        $directory = Join-Path $root 'etc'
+        $null = [IO.Directory]::CreateDirectory($directory)
+        $generator = Join-Path $directory 'CreateModuleManifest.ps1'
+        Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'etc/CreateModuleManifest.ps1') -Destination $generator
+        & $generator
+
+        $shipped = Import-PowerShellDataFile (Join-Path $RepositoryRoot 'ADEnvironment.psd1')
+        $generated = Import-PowerShellDataFile (Join-Path $root 'ADEnvironment.psd1')
+        Assert-True (($shipped.FunctionsToExport -join '|') -ceq ($generated.FunctionsToExport -join '|')) (
+            'Manifest generation changed the shipped public command exports.'
+        )
+    }
 }
 finally {
     Remove-Item -LiteralPath $temporary -Recurse -Force -WhatIf:$false -Confirm:$false
