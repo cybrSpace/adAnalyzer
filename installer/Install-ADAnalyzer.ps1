@@ -15,8 +15,12 @@ param(
 
     [Parameter(Mandatory, ParameterSetName = 'Install')][string]$PackageArchive,
     [Parameter(Mandatory, ParameterSetName = 'Verify')][switch]$VerifyPublished,
-    [Parameter(Mandatory, ParameterSetName = 'Verify')][string]$RootIdentity,
-    [Parameter(Mandatory, ParameterSetName = 'Verify')][string]$DirectoryIdentity
+    [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [Parameter(ParameterSetName = 'Provider')]
+    [string]$RootIdentity,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [Parameter(ParameterSetName = 'Provider')]
+    [string]$DirectoryIdentity
 )
 
 Set-StrictMode -Version Latest
@@ -35,8 +39,20 @@ if (($PSCmdlet.ParameterSetName -ceq 'Verify' -and -not $VerifyPublished) -or
     ($PSCmdlet.ParameterSetName -ceq 'Provider' -and -not $VerifyProvider)) {
     throw [ArgumentException]::new('Select the explicit package verification operation.')
 }
-if ($PSCmdlet.ParameterSetName -ceq 'Provider' -and $env:ADPS_LoadDefaultDrive -cne '0') {
-    throw [InvalidOperationException]::new('Start the verification process with ADPS_LoadDefaultDrive set to 0.')
+$hasRootIdentity = $PSBoundParameters.ContainsKey('RootIdentity')
+$hasDirectoryIdentity = $PSBoundParameters.ContainsKey('DirectoryIdentity')
+$hasPhysicalWitness = $hasRootIdentity -and $hasDirectoryIdentity
+if ($PSCmdlet.ParameterSetName -ceq 'Provider') {
+    if ($hasRootIdentity -ne $hasDirectoryIdentity) {
+        throw [ArgumentException]::new('Select both physical installation identities for witnessed provider verification.')
+    }
+    if ($hasPhysicalWitness -and ($RootIdentity -cnotmatch '^[0-9A-F]{8}/[0-9A-F]{16}\z' -or
+            $DirectoryIdentity -cnotmatch '^[0-9A-F]{8}/[0-9A-F]{16}\z')) {
+        throw [ArgumentException]::new('Select exact Windows directory identities for witnessed provider verification.')
+    }
+    if ($env:ADPS_LoadDefaultDrive -cne '0') {
+        throw [InvalidOperationException]::new('Start the verification process with ADPS_LoadDefaultDrive set to 0.')
+    }
 }
 
 function Open-BootstrapInput {
@@ -140,12 +156,28 @@ $verifyMethod = $inventoryType.GetMethod('VerifySigned', [type[]]@([byte[]], [st
 $inventory = $verifyMethod.Invoke($null, [object[]]@($inventoryBytes, $InventorySignerSha256, $InventorySha256))
 $hasProviderPin = $PSBoundParameters.ContainsKey('ConfiguredProviderSha256')
 
+if ($hasPhysicalWitness) {
+    $constructor = $witnessType.GetConstructor([type[]]@([guid], [string], [string], [string]))
+    $witness = $constructor.Invoke([object[]]@(
+        $Generation, $RootIdentity, $DirectoryIdentity, $InventorySha256.ToUpperInvariant()
+    ))
+}
+
 if ($PSCmdlet.ParameterSetName -ceq 'Provider') {
     $packageType = $library.GetType('ADAnalyzer.Packaging.PinnedPackage', $true, $false)
-    $lookupTypes = [type[]]@($inventoryType, [guid], [string])
-    $lease = $packageType.GetMethod(('Open' + $Scope), $lookupTypes).Invoke(
-        $null, [object[]]@($inventory, $Generation, $ConfiguredProviderSha256)
-    )
+    if ($hasPhysicalWitness) {
+        $scopeType = $library.GetType('ADAnalyzer.Packaging.InstallationScope', $true, $false)
+        $lookupTypes = [type[]]@($scopeType, $inventoryType, $witnessType, [string])
+        $lease = $packageType.GetMethod('OpenPublished', $lookupTypes).Invoke(
+            $null, [object[]]@([Enum]::Parse($scopeType, $Scope), $inventory, $witness, $ConfiguredProviderSha256)
+        )
+    }
+    else {
+        $lookupTypes = [type[]]@($inventoryType, [guid], [string])
+        $lease = $packageType.GetMethod(('Open' + $Scope), $lookupTypes).Invoke(
+            $null, [object[]]@($inventory, $Generation, $ConfiguredProviderSha256)
+        )
+    }
     try {
         $metadataType = $library.GetType('ADAnalyzer.Packaging.ProviderMetadata', $true, $false)
         $inspect = $metadataType.GetMethod('Inspect', [type[]]@($packageType, [string]))
@@ -166,11 +198,6 @@ if ($PSCmdlet.ParameterSetName -ceq 'Provider') {
 }
 
 if ($PSCmdlet.ParameterSetName -ceq 'Verify') {
-    $constructor = $witnessType.GetConstructor([type[]]@([guid], [string], [string], [string]))
-    $witness = $constructor.Invoke([object[]]@(
-        $Generation, $RootIdentity, $DirectoryIdentity, $InventorySha256.ToUpperInvariant()
-    ))
-
     $types = @($inventoryType, $witnessType)
     $arguments = @($inventory, $witness)
     if ($hasProviderPin) {

@@ -56,6 +56,14 @@ $env:ADPS_LoadDefaultDrive = '0'
 & ./installer/Install-ADAnalyzer.ps1 @selection -VerifyProvider -ConfiguredProviderSha256 $approvedProviderSha256
 ```
 
+To bind the assembly check to the physical installation you previously approved, pass both witness identities to the same command. The verifier holds that exact root and generation during metadata inspection. An identical copy at a different identity is refused before provider import.
+
+```powershell
+& ./installer/Install-ADAnalyzer.ps1 @selection -VerifyProvider `
+    -ConfiguredProviderSha256 $approvedProviderSha256 `
+    -RootIdentity $approvedWitness.RootIdentity -DirectoryIdentity $approvedWitness.DirectoryIdentity
+```
+
 Installer package checks use isolated remapped Windows locations and disposable fixture signers. They check native publication and loaded metadata in that scope. Installation at the production known folders and live directory or SYSVOL qualification require separate evidence.
 
 ## View an approved recorded report

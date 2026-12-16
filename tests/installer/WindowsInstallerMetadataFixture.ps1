@@ -52,6 +52,9 @@ $library = [Reflection.Assembly]::Load($libraryBytes)
 $inventoryType = $library.GetType('ADAnalyzer.Packaging.PackageInventory', $true)
 $installer = $library.GetType(('ADAnalyzer.Packaging.' + $Scope + 'Installer'), $true)
 $packageType = $library.GetType('ADAnalyzer.Packaging.PinnedPackage', $true)
+$scopeType = $library.GetType('ADAnalyzer.Packaging.InstallationScope', $true)
+$witnessType = $library.GetType('ADAnalyzer.Packaging.InstallWitness', $true)
+$selectedScope = [Enum]::Parse($scopeType, $Scope)
 $metadataType = $library.GetType('ADAnalyzer.Packaging.ProviderMetadata', $true)
 $inventoryBytes = [IO.File]::ReadAllBytes($IndependentInventory)
 $signed = & (Join-Path $PSScriptRoot 'New-FixtureInventorySignature.ps1') -CanonicalInventory $inventoryBytes
@@ -115,15 +118,32 @@ function Open-RemappedVerificationLease {
     return $open.Invoke($null, [object[]]@($packageRoot, $inventory, $Pin, $true, $witness.DirectoryIdentity))
 }
 
+function Open-WitnessedVerificationLease([object]$PublishedWitness, [string]$Pin) {
+    $packageType.GetMethod('OpenPublishedRoot', $internals).Invoke(
+        $null, [object[]]@($selectedScope, $installRoot, $inventory, $PublishedWitness.PSObject.BaseObject, $Pin)
+    )
+}
+
+function New-VerificationWitness([guid]$Selected, [string]$RootIdentity, [string]$DirectoryIdentity, [string]$Digest) {
+    $constructor = $witnessType.GetConstructor([type[]]@([guid], [string], [string], [string]))
+    $constructor.Invoke([object[]]@($Selected, $RootIdentity, $DirectoryIdentity, $Digest))
+}
+
 function Assert-VerificationRefusal {
     param(
         [string]$Pin,
         [type]$ErrorType,
-        [string]$Message
+        [string]$Message,
+        [object]$PublishedWitness
     )
 
     try {
-        $unexpected = Open-RemappedVerificationLease -Pin $Pin
+        $unexpected = if ($null -eq $PublishedWitness) {
+            Open-RemappedVerificationLease -Pin $Pin
+        }
+        else {
+            Open-WitnessedVerificationLease $PublishedWitness $Pin
+        }
         if ($null -ne $unexpected) {
             $unexpected.Dispose()
         }
@@ -150,6 +170,7 @@ if ($TestPreloadedProvider) {
     $null = $placeholder.DefineDynamicModule('InertFixtureIdentity')
     $reason = 'Use a fresh host without a previously loaded directory provider.'
     Assert-VerificationRefusal $expectedPin ([InvalidOperationException]) $reason
+    Assert-VerificationRefusal $expectedPin ([InvalidOperationException]) $reason $witness
     $providers = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object {
         $_.GetName().Name -ieq $identity.Name
     })
@@ -305,7 +326,112 @@ finally {
 }
 Write-Output "PASS remapped $Scope refused altered provider bytes before package load"
 
-$lease = Open-RemappedVerificationLease -Pin $expectedPin
+# Both generations come from the identical independently signed inventory and archive.
+$copyGeneration = [guid]::NewGuid()
+$copyArchive = [IO.File]::OpenRead($FixtureArchive)
+try {
+    $copyStage = $stageMethod.Invoke($null, [object[]]@($installRoot, $inventory, $copyArchive, $copyGeneration, $expectedPin))
+    try {
+        $copyWitness = $copyStage.Witness
+        $copyReceipt = $copyStage.Publish()
+    }
+    finally {
+        $copyStage.Dispose()
+    }
+}
+finally {
+    $copyArchive.Dispose()
+}
+if ($copyReceipt.Generation -ne $copyGeneration -or $copyReceipt.InventorySha256 -cne $receipt.InventorySha256 -or
+    $copyWitness.RootIdentity -cne $witness.RootIdentity -or $copyWitness.DirectoryIdentity -ceq $witness.DirectoryIdentity) {
+    throw 'The copied-generation control did not preserve the release at a different physical identity.'
+}
+
+$wrongRoot = New-VerificationWitness $generation $copyWitness.DirectoryIdentity $witness.DirectoryIdentity $signed.Inventory
+$copiedDirectory = New-VerificationWitness $copyGeneration $witness.RootIdentity $witness.DirectoryIdentity $signed.Inventory
+$releasePrefix = if ($signed.Inventory[0] -ceq '0') { '1' } else { '0' }
+$unapprovedInventory = $releasePrefix + $signed.Inventory.Substring(1)
+$wrongRelease = New-VerificationWitness $generation $witness.RootIdentity $witness.DirectoryIdentity $unapprovedInventory
+Assert-VerificationRefusal $expectedPin ([UnauthorizedAccessException]) (
+    'The staged release differs from the independently approved inventory.'
+) $wrongRelease
+Assert-VerificationRefusal $wrongPin ([UnauthorizedAccessException]) (
+    'The configured provider pin differs from the approved release.'
+) $wrongRoot
+Assert-VerificationRefusal $expectedPin ([UnauthorizedAccessException]) (
+    'The selected installation root differs from the staged root.'
+) $wrongRoot
+Assert-VerificationRefusal $expectedPin ([UnauthorizedAccessException]) (
+    'The installed directory differs from the staged object.'
+) $copiedDirectory
+Assert-NoProvider
+
+$launcher = Join-Path ([IO.Path]::GetDirectoryName($BootstrapLibrary)) 'installer source/installer/Install-ADAnalyzer.ps1'
+$missing = Join-Path $root 'preflight-must-not-open'
+$cliInputs = @{
+    Scope = $Scope
+    BootstrapLibrary = $missing
+    BootstrapLibrarySha256 = $BootstrapSha256
+    SignedInventory = $missing
+    InventorySignerSha256 = $signed.Signer
+    InventorySha256 = $signed.Inventory
+    Generation = $generation
+    ConfiguredProviderSha256 = $expectedPin
+}
+$cliCases = @(
+    @{ Arguments = @{ RootIdentity = $witness.RootIdentity }; Message =
+        'Select both physical installation identities for witnessed provider verification.' }
+    @{ Arguments = @{ DirectoryIdentity = $witness.DirectoryIdentity }; Message =
+        'Select both physical installation identities for witnessed provider verification.' }
+    @{ Arguments = @{ RootIdentity = 'invalid'; DirectoryIdentity = $witness.DirectoryIdentity }; Message =
+        'Select exact Windows directory identities for witnessed provider verification.' }
+)
+foreach ($case in $cliCases) {
+    $arguments = $case.Arguments
+    $failure = $null
+    try {
+        $null = & $launcher @cliInputs @arguments -VerifyProvider
+    }
+    catch {
+        $failure = $_.Exception.GetBaseException()
+    }
+    if ($failure -isnot [ArgumentException] -or $failure.Message -cne $case.Message -or [IO.File]::Exists($missing)) {
+        throw 'The installer CLI did not reject an incomplete or invalid witness before opening input.'
+    }
+    Assert-NoProvider
+}
+
+# Existing published verification and the unwitnessed lease remain separate from metadata inspection.
+$verify = $installer.GetMethod('VerifyPublishedInRoot', $internals)
+if ($Scope -ceq 'AllUsers') {
+    $existingReceipt = $verify.Invoke($null, [object[]]@($installRoot, $inventory, $witness, $expectedPin))
+}
+else {
+    $profileType = $library.GetType('ADAnalyzer.Packaging.Windows.CheckpointProfile', $true)
+    $profile = $profileType.GetConstructor([type[]]@([string])).Invoke([object[]]@($installRoot))
+    $openRoot = $profileType.GetMethod('Open', [Reflection.BindingFlags]'NonPublic,Instance')
+    $opened = $openRoot.Invoke($profile, @())
+    try {
+        $existingReceipt = $verify.Invoke($null, [object[]]@($opened, $inventory, $witness, $expectedPin))
+    }
+    finally {
+        $opened.Dispose()
+    }
+}
+if ($existingReceipt.Generation -ne $generation -or $existingReceipt.InventorySha256 -cne $signed.Inventory) {
+    throw 'The existing published-witness verification changed while adding provider attestation.'
+}
+Assert-NoProvider
+$ordinaryLease = Open-RemappedVerificationLease -Pin $expectedPin
+try {
+    Assert-NoProvider
+}
+finally {
+    $ordinaryLease.Dispose()
+}
+Write-Output "PASS remapped $Scope refused wrong or copied published witnesses before provider load"
+
+$lease = Open-WitnessedVerificationLease $witness $expectedPin
 try {
     $provider = $inspect.Invoke($null, [object[]]@($lease, $PSHOME))
     if ($provider.ModuleVersionId -eq [guid]::Empty -or
@@ -328,3 +454,4 @@ finally {
     $lease.Dispose()
 }
 Write-Output "PASS remapped $Scope selected signed staged provider Cmdlet metadata with no provider calls"
+Write-Output "PASS remapped $Scope attested provider metadata under the exact held published witness"

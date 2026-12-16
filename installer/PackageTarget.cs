@@ -134,6 +134,47 @@ namespace ADAnalyzer.Packaging
             return OpenAllUsers(inventory, approvedGeneration, null);
         }
 
+        public static PinnedPackage OpenPublished(InstallationScope scope, PackageInventory inventory,
+            InstallWitness witness, string configuredProviderSha256)
+        {
+            if (scope != InstallationScope.CurrentUser && scope != InstallationScope.AllUsers)
+                throw new ArgumentOutOfRangeException("scope");
+            if (scope == InstallationScope.AllUsers &&
+                (Environment.OSVersion.Platform != PlatformID.Win32NT || !Environment.Is64BitProcess))
+                throw new PlatformNotSupportedException("All-users package selection requires a 64-bit Windows host.");
+
+            string installRoot = scope == InstallationScope.CurrentUser
+                ? PackageTarget.PlanInstallation(scope)
+                : PackageTarget.KnownRoot(scope);
+            return OpenPublishedRoot(scope, installRoot, inventory, witness, configuredProviderSha256);
+        }
+
+        internal static PinnedPackage OpenPublishedRoot(InstallationScope scope, string installRoot,
+            PackageInventory inventory, InstallWitness witness, string configuredProviderSha256)
+        {
+            if (string.IsNullOrEmpty(configuredProviderSha256))
+                throw new ArgumentException("Select the independently approved provider digest.", "configuredProviderSha256");
+            InstallStage.RequireInventory(inventory, witness, configuredProviderSha256);
+
+            if (scope == InstallationScope.AllUsers)
+                return OpenApprovedAllUsersRoot(installRoot, inventory, witness.Generation, configuredProviderSha256,
+                    true, witness.RootIdentity, witness.DirectoryIdentity);
+            if (scope != InstallationScope.CurrentUser)
+                throw new ArgumentOutOfRangeException("scope");
+
+            string folder = witness.Generation.ToString("N");
+            return OpenVerifiedPackage(Path.Combine(installRoot, folder), inventory, configuredProviderSha256, true,
+                package =>
+                {
+                    // Keep the witnessed root pinned while opening and verifying the generation under it.
+                    var selectedRoot = new CurrentUserReadDirectory(installRoot);
+                    package.directories.Add(selectedRoot);
+                    if (selectedRoot.Identity != witness.RootIdentity)
+                        throw new UnauthorizedAccessException("The selected installation root differs from the staged root.");
+                    return selectedRoot.OpenDirectory(folder);
+                }, witness.DirectoryIdentity);
+        }
+
         internal static PinnedPackage OpenApprovedRoot(string generationRoot, PackageInventory inventory,
             string configuredProviderSha256, bool requireFreshProviderHost = true,
             string expectedDirectoryIdentity = null)
