@@ -1620,9 +1620,18 @@ function Invoke-CoordinatorUserReply {
         Start-CoordinatorClient $b DomainAttestationRejected $pathB $pathA $signedRoute $requestSignedNegative $requestSigned
     )
     Wait-CoordinatorWitness $signedChild (Join-Path $signedBrokerRoot 'positive-ready')
-    Assert-CoordinatorClientExit (
-        Start-CoordinatorClient $b DomainComplete $pathB $pathA $signedRoute $requestSigned $requestSignedNegative
-    )
+    try {
+        Assert-CoordinatorClientExit (
+            Start-CoordinatorClient $b DomainComplete $pathB $pathA $signedRoute $requestSigned $requestSignedNegative
+        )
+    }
+    catch {
+        throw [InvalidOperationException]::new('The signed coordinator client failed before observing replay.', $_.Exception)
+    }
+    $acknowledgement = Join-Path $signedBrokerRoot 'positive-client-observed'
+    $temporaryAcknowledgement = Join-Path $signedBrokerRoot 'positive-client-writing'
+    [IO.File]::WriteAllText($temporaryAcknowledgement, $requestSigned.ToString('D'))
+    [IO.File]::Move($temporaryAcknowledgement, $acknowledgement)
     $signedMarker = 'PASS signed remapped coordinator held the approved package through actual worker settlement'
     Assert-CoordinatorFixture ($signedChild.Process.WaitForExit(18000) -and $signedChild.Out.Wait(2000) -and
         $signedChild.Error.Wait(2000)) 'The signed broker fixture did not settle and exit.'

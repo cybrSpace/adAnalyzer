@@ -96,10 +96,10 @@ function Assert-CoordinatorPackageReadLock([string]$Readme, [bool]$Pinned) {
     Assert-CoordinatorFixture ($closed -eq (-not $Pinned)) 'The signed package custody boundary lost or retained its README lock.'
 }
 
-function Wait-SignedCoordinatorReceipt([string]$Receipt) {
+function Wait-SignedCoordinatorSignal([string]$Path, [string]$MissingMessage) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    while (-not [IO.File]::Exists($Receipt)) {
-        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 25000) 'The signed broker did not publish its exact durable receipt.'
+    while (-not [IO.File]::Exists($Path)) {
+        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 25000) $MissingMessage
         Start-Sleep -Milliseconds 25
     }
 }
@@ -187,7 +187,7 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
         [IO.File]::WriteAllText((Join-Path $Root 'listening'), 'negative')
 
         $negativeReceipt = Join-Path $store ('complete-' + ([guid]$inputs.Negative).ToString('N') + '.receipt')
-        Wait-SignedCoordinatorReceipt $negativeReceipt
+        Wait-SignedCoordinatorSignal $negativeReceipt 'The signed broker did not publish its refusal receipt.'
         Assert-SyntheticTrace 'Installed.AttestationRefused'
         Assert-CoordinatorFixture ($null -eq $installedCoordinator.GetScanResult([guid]$inputs.Negative)) (
             'Wrong provider identity returned a result before directory I/O.'
@@ -207,13 +207,19 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
         }
         $request = [guid]$inputs.Request
         $receiptPath = Join-Path $store ('complete-' + $request.ToString('N') + '.receipt')
-        Wait-SignedCoordinatorReceipt $receiptPath
+        Wait-SignedCoordinatorSignal $receiptPath 'The signed broker did not publish its exact durable receipt.'
         $scan = $installedCoordinator.GetScanResult($request)
         Assert-CoordinatorFixture ($null -ne $scan -and $scan.Status -ceq 'Complete' -and
             $scan.GetDomainEvaluation().Collection.ProviderPageCalls -eq 2) (
             'The admitted installed worker did not settle its complete two-page result.'
         )
         Assert-SyntheticTrace 'Installed.AttestationRefused|Installed.Attested|Domain.Identity|Domain.Page1|Domain.Page2'
+        # Keep serving status and replay while the independent client observes the settled result.
+        $acknowledgement = Join-Path $Root 'positive-client-observed'
+        Wait-SignedCoordinatorSignal $acknowledgement 'The signed broker did not receive its client observation.'
+        Assert-CoordinatorFixture ([IO.File]::ReadAllText($acknowledgement) -ceq $request.ToString('D')) (
+            'The signed broker received an observation for a different request.'
+        )
         Assert-CoordinatorPackageReadLock $readme $true
         $installedCoordinator.Dispose()
         $installedCoordinator = $null
