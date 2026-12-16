@@ -91,24 +91,7 @@ class ADAnalyzerAssessmentEngine {
     }
 
     hidden [object] QualifyCredentialAbsence([object]$Check, [string]$Message) {
-        if ($Check.RuleId -cne 'GPO.Preferences.CPassword' -or
-            $Check.Status -cne 'Pass' -or $Check.Observed -isnot [bool] -or $Check.Observed) {
-            return $Check
-        }
-
-        $evidence = $Check.Evidence
-        if ($evidence -isnot [hashtable] -or $evidence['SecretPresent'] -isnot [bool] -or
-            $evidence['SecretPresent']) {
-            return $Check
-        }
-
-        $qualified = $Check.PSObject.Copy()
-        $qualified.Evidence = $evidence.Clone()
-        $qualified.Evidence['SecretPresent'] = $null
-        $qualified.Observed = $null
-        $qualified.Status = 'Unknown'
-        $qualified.Message = $Message
-        return $qualified
+        return (Set-ADAnalyzerUnverifiedCredentialAbsence $Check 'GPO.Preferences.CPassword' $Message)
     }
 
     hidden [object] EvaluateCore(

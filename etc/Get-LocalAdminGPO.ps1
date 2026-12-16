@@ -163,6 +163,7 @@ class ADAnalyzerLocalAdminPolicyInventory {
             $reportFrame = @{
                 Record = $report
             }
+            $versionMismatch = $false
             if (((Test-ADAnalyzerOptionalSecretRecordMember $reportFrame 'ReadError') -and $report.ReadError) -or
                 $null -eq $report.Policy) {
                 $errorType = $null
@@ -179,9 +180,13 @@ class ADAnalyzerLocalAdminPolicyInventory {
                     $report.Policy
                 }
                 $checks = $evaluator.Evaluate($report.Gpo, $policy, $profile)
+                $versionMismatch = -not $offline -and $this.HasObservedVersionMismatch($report)
             }
             foreach ($check in $checks) {
                 if ($this.IncludesRule($check.RuleId) -or $this.IncludesCategory($check.Category)) {
+                    if ($versionMismatch) {
+                        $check = $this.QualifyCredentialAbsence($check)
+                    }
                     $this.PopulateRow($check, $metadata, $id, ([string]$report.Gpo.DisplayName), $offline)
                     $rows.Add($projector.Project($check))
                 }
@@ -267,6 +272,20 @@ class ADAnalyzerLocalAdminPolicyInventory {
                 ErrorType = $ErrorType
             }
         }
+    }
+
+    hidden [bool] HasObservedVersionMismatch([object]$Report) {
+        $marker = $Report.PSObject.Properties['VersionMismatch']
+        if ($marker -isnot [Management.Automation.PSNoteProperty]) {
+            return $false
+        }
+        $mismatch = $marker.Value
+        return $mismatch -is [bool] -and $mismatch
+    }
+
+    hidden [object] QualifyCredentialAbsence([object]$Check) {
+        $message = 'Credential absence could not be established because the directory and SYSVOL versions differ.'
+        return (Set-ADAnalyzerUnverifiedCredentialAbsence $Check 'GPO.Preferences.CPassword' $message)
     }
 
     hidden [bool] IncludesRule([object]$RuleId) {
@@ -410,6 +429,7 @@ function Get-ADAnalyzerLocalAdminGpo {
             $reportFrame = @{
                 Record = $report
             }
+            $versionMismatch = $false
             if (((Test-ADAnalyzerOptionalSecretRecordMember $reportFrame 'ReadError') -and $report.ReadError) -or
                 $null -eq $report.Policy) {
                 $errorType = $null
@@ -429,8 +449,12 @@ function Get-ADAnalyzerLocalAdminGpo {
                 $checks = @(Test-ADAnalyzerGpoPolicy -Gpo $report.Gpo -Policy $policy -Profile $profile | Where-Object {
                         $inventory.IncludesRule($_.RuleId) -or $inventory.IncludesCategory($_.Category)
                     })
+                $versionMismatch = -not $offline -and $inventory.HasObservedVersionMismatch($report)
             }
             foreach ($check in $checks) {
+                if ($versionMismatch) {
+                    $check = $inventory.QualifyCredentialAbsence($check)
+                }
                 $inventory.PopulateRow($check, $metadata, $id, ([string]$report.Gpo.DisplayName), $offline)
                 ConvertTo-ADAnalyzerSafeData $check
             }
