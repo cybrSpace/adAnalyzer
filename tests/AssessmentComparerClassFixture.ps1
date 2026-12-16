@@ -1000,13 +1000,34 @@ if ($Case -eq 'MultisetIdentity') {
                     $normalized = $comparer.NormalizeValue($members, 'Members')
                     $result = $comparer.Compare($pair.Reference, $pair.Difference)
                 }
+                $normalizedType = if ($null -eq $normalized) {
+                    '<null>'
+                }
+                else {
+                    $normalized.GetType().FullName
+                }
+                $actualMemberCount = if ($null -eq $normalized) {
+                    0
+                }
+                else {
+                    $normalized.Count
+                }
+                $actualNullCount = @($normalized | Where-Object {
+                        [StringComparer]::Ordinal.Equals($_, 'null')
+                    }).Count
+                $actualRecordCount = @($normalized | Where-Object {
+                        [StringComparer]::Ordinal.Equals($_, '{"Label":"fixture"}')
+                    }).Count
+                $membershipMessage = (
+                    '{0} changed the shape or membership of normalized evidence. ' +
+                    'Type {1}; members {2} of {3}; nulls {4} of {5}; expected records {6} of 1.'
+                ) -f $route, $normalizedType, $actualMemberCount, $expectedMemberCount,
+                    $actualNullCount, $expectedNullCount, $actualRecordCount
                 Assert-Fixture (
-                    $normalized.GetType() -eq [object[]] -and $normalized.Count -eq $expectedMemberCount -and
-                    @($normalized | Where-Object {
-                            [StringComparer]::Ordinal.Equals($_, 'null')
-                        }).Count -eq $expectedNullCount -and
-                    @($normalized | Where-Object { [StringComparer]::Ordinal.Equals($_, '{"Label":"fixture"}') }).Count -eq 1
-                ) "$route changed the shape or membership of normalized evidence."
+                    $null -ne $normalized -and $normalized.GetType() -eq [object[]] -and
+                    $actualMemberCount -eq $expectedMemberCount -and $actualNullCount -eq $expectedNullCount -and
+                    $actualRecordCount -eq 1
+                ) $membershipMessage
                 Assert-Fixture (
                     [StringComparer]::Ordinal.Equals(
                         ($normalized -join [char]10),

@@ -1218,7 +1218,10 @@ class ADAnalyzerAssessmentComparer {
     hidden [object[]] OrderSerializedMultiset([string[]]$Members) {
         # Bind serializer output as strings and use the final comparison's collation.
         [array]::Sort($Members, [Collections.IComparer][StringComparer]::InvariantCulture)
-        return @($Members)
+        # Desktop can preserve a typed array through an array subexpression.
+        $ordered = [Array]::CreateInstance([object], $Members.Length)
+        [Array]::Copy($Members, $ordered, $Members.Length)
+        return $ordered
     }
 
     hidden [object] NormalizeValue([object]$Value, [string]$Field) {
