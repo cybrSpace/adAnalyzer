@@ -202,7 +202,12 @@ namespace ADAnalyzer.Assessment
 
         internal void Finish(DateTimeOffset now)
         {
-            Advance(Progress.Finish(now));
+            var terminal = Progress.Finish(now);
+            var firstObservedAt = terminal.Completed[0].ObservedAt;
+            if (now < Admission.CreatedAt || (firstObservedAt.HasValue && now < firstObservedAt.Value))
+                throw new InvalidOperationException("The checkpoint finish precedes its admission or a settled observation.");
+
+            Advance(terminal);
             CheckpointRetention.EnsureTicket(directory, store.ConfirmRetention(Admission, intent, Progress));
             ReleaseClaim(directory, claim);
         }

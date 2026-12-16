@@ -388,10 +388,26 @@ if ($ambiguous.Status -cne 'Unknown' -or $ambiguous.Observed.MetadataStatus -cne
 $snapshotHash = (Get-FileHash -LiteralPath $reportFile -Algorithm SHA256).Hash
 if ($Case -ceq 'Command') {
     $plan = New-ADAnalyzerRemediationPlan -Assessment $reportFile -Profile $profile
-    $effects = & $commandScope { $script:PackageEffectAttempts.Count }
 }
 else {
     $plan = [ADAnalyzerRemediationPlanner]::new().CreatePlan($reportFile, $profile)
+}
+
+$loadCheckpointTypes = {
+    Initialize-ADAnalyzerAssessmentTypes
+    [ADAnalyzer.Assessment.CheckpointReceipt].Assembly
+}
+$checkpointAssembly = if ($null -ne $commandScope) {
+    & $commandScope $loadCheckpointTypes
+}
+else {
+    & $loadCheckpointTypes
+}
+& (Join-Path $PSScriptRoot 'CheckpointFinishClockFixture.ps1') -Assembly $checkpointAssembly
+if ($null -ne $commandScope) {
+    $effects = & $commandScope { $script:PackageEffectAttempts.Count }
+}
+else {
     $effects = $script:PackageEffectAttempts.Count
     $binary = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq 'Microsoft.ActiveDirectory.Management' })
     if ($binary.Count) {

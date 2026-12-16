@@ -313,6 +313,7 @@ try {
                 Smoke = @(
                     ('PASS unpacked package deferred host coverage via ' + $case)
                     ('PASS unpacked package offline report and plan via ' + $case)
+                    'PASS unpacked checkpoint finish clock before journal publication'
                 )
                 CollectLinked = @(
                     ('PASS unpacked package linked assessment collection via ' + $case)
