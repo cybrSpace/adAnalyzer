@@ -1707,7 +1707,8 @@ function Invoke-CoordinatorUserReply {
     $brokerChild = Start-CoordinatorCrashChild $arguments
     $brokerProcess = $brokerChild.Process
     $crashAttempted = $true
-    Wait-CoordinatorWitness $brokerChild (Join-Path $crashRoot 'listening') 'checkpoint-listening'
+    # Allow cold manifest and listener startup before starting the provider-hold check.
+    Wait-CoordinatorWitness $brokerChild (Join-Path $crashRoot 'listening') 'checkpoint-listening' -TimeoutMilliseconds 60000
     $interrupted = Start-CoordinatorClient $a Hold $pathA $pathB $crashRouteId $crashRequestId $afterCrashRequestId
     $admittedPath = Join-Path $pathA 'admitted'
     Wait-CoordinatorWitness $brokerChild (Join-Path $crashRoot 'outstanding') 'checkpoint-provider-held' -RequiredClient $interrupted
