@@ -562,9 +562,11 @@ try {
                 "PASS packaged Domain Group inventory qualification, coverage and shared limits via $case"
                 "PASS packaged Domain GPO metadata acquisition, identity and coverage via $case"
                 "PASS packaged Domain explicit shared capacity admission via $case"
+                "PASS packaged Domain automatic paging, partial replies and pressure limits via $case"
             )
             if ($case -ceq 'Command') {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
+                $domainMarkers += 'PASS packaged Domain automatic worker cancellation and readmission'
                 $domainMarkers += 'PASS packaged Domain detached object families and held coordination'
                 $domainMarkers += 'PASS packaged Domain worker rejected same-profile request drift before provider I/O'
                 $domainMarkers += 'PASS packaged Domain worker rejected explicit family request drift before provider I/O'
@@ -659,6 +661,7 @@ try {
                     'CoordinatorFamilyIntentFixture.ps1' = @(
                         'PASS five fixed legacy coordinator route intent digests'
                         'PASS explicit-family canonical digest, same-intent replay key and 22 independent mismatch controls'
+                        'PASS automatic Domain paging preserves distinct scheduled intent'
                         'PASS zero provider attempts'
                     )
                     'PackagedScanWorkerStopFixture.ps1' = @(

@@ -196,7 +196,7 @@ namespace ADAnalyzer.Assessment
             if (assessment == null)
                 throw new ArgumentNullException("assessment");
             assessment.RequireWorkerCredential(plan, credential, "RegisterScan");
-            if (plan.Domain != null && plan.Domain.ExplicitFamilies != null)
+            if (plan.Domain != null && (plan.Domain.ExplicitFamilies != null || plan.Domain.UsesAutomaticPaging()))
             {
                 var approved = new Plan(plan.Profile, plan.Owner, plan.SubjectGuid, plan.OriginalSubjectGuid,
                     plan.AuthorizedRead);
@@ -876,6 +876,8 @@ namespace ADAnalyzer.Assessment
                         writer.Write(domain.PageSize);
                         writer.Write(domain.MaximumPages);
                         writer.Write(domain.MaximumRows);
+                        if (domain.UsesAutomaticPaging())
+                            writer.Write("ADAnalyzer.AutomaticPaging.v1");
                         writer.Write(domain.Checks.Count);
                         foreach (var check in domain.Checks)
                         {

@@ -279,5 +279,17 @@ foreach ($name in $controls.Keys) {
 Assert-Intent ((Get-FamilyDigest $controls.OnlyUsers) -cne $legacyExpected.Domain) 'Explicit and implicit Users reused one digest.'
 Assert-Intent ($controls.Count -eq 22) 'Required mismatch controls are incomplete.'
 'PASS explicit-family canonical digest, same-intent replay key and 22 independent mismatch controls'
+$automaticProfile = New-FamilyDefinition @('Users', 'Computers')
+$automaticProfile.Remove('MaximumPages')
+$autoDigest = Get-FamilyDigest ((New-WorkerOps $automaticProfile).Plan())
+$autoEntry = New-ScheduledRecordKey (ConvertFrom-Hex $autoDigest)
+$autoCopy = Get-FamilyDigest ((New-WorkerOps $automaticProfile.Clone()).Plan())
+$automaticProfile.PageSize = 2
+$resized = Get-FamilyDigest ((New-WorkerOps $automaticProfile).Plan())
+Assert-Intent ($autoDigest -ceq $autoCopy -and $autoDigest -cne $resized -and
+    $autoDigest -cne $digest -and -not [bool]$requestMatch.Invoke($admitted, [object[]]@($autoEntry))) (
+    'Automatic and explicitly limited schedules must be distinct and reproducible.'
+)
+'PASS automatic Domain paging preserves distinct scheduled intent'
 Assert-Intent ($script:ProviderAttempts -eq 0) 'An inert candidate control touched a provider.'
 'PASS zero provider attempts'

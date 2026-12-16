@@ -175,7 +175,7 @@ Evaluate reuses the immutable captured observation and makes no directory reads.
 
 ### Inspect a bounded multi-check Domain plan
 
-The Domain profile freezes one explicit domain and reader, two account checks, and a page budget. Its check list stays separate from single-check profiles. This example uses synthetic identity values and only calls Plan.
+Select the domain, reader, object families and checks. Scan follows each family’s continuation until the provider returns a terminal page. You can reuse the same Plan as the population grows or shrinks. This example uses synthetic identity values and only calls Plan.
 
 ```powershell
 $domainProfile = @{
@@ -189,8 +189,7 @@ $domainProfile = @{
     ReaderIdentity     = 'reader@example.invalid'
     ScopeId            = 'reviewed-domain'
     SearchBase         = 'DC=example,DC=invalid'
-    PageSize           = 2
-    MaximumPages       = 2
+    ObjectFamilies     = @('Users')
     Checks             = @(
         @{
             CheckId = 'expiry-review'
@@ -205,12 +204,15 @@ $domainProfile = @{
 $domainAssessment = (New-ADAnalyzer -DirectoryProfile $domainProfile).Assessment
 $domainPlan = $domainAssessment.Plan()
 $domainPlan.GetDomainSettings().Checks
+$domainPlan.GetDomainSettings().UsesAutomaticPaging()
 $domainPlan.UserRequest
 ```
 
-An explicit `ObjectFamilies` array can select `Users`, `Computers`, `Groups`, and `GPOs` in the desired collection order. Select at least one supported check for each selected account family. Users support the two checks shown above. Computers support `COMPUTER.DISABLED_STATE`. Groups and GPOs are inventory only. A plan that selects only inventory families uses `Checks = @()`. For example, set `ObjectFamilies = @("GPOs")` for a GPO inventory. `$domainPlan.GetDomainRequests()` shows the ordered directory requests. Each family uses its own continuation and evidence within the shared page and row limits. The collector reserves one initial page request for each remaining family. Inspect `$scan.GetDomainEvaluation().Collection.GetFamilyEvidence()` for the admitted observations, terminal replies, and limitations for each family. The packaged typed paths exercise these selections with synthetic replies. The Windows coordinator binds the original ordered family selection and every request when it replays an ordinary or scheduled scan. For example, use one approved profile for interactive Users and Groups and another for scheduled Computers and GPOs. Each scan covers its own approved families and reader observation. Native Domain paging and SYSVOL acquisition require separate qualification.
+An explicit `ObjectFamilies` array can select `Users`, `Computers`, `Groups`, and `GPOs` in the desired collection order. Select at least one supported check for each selected account family. Users support the two checks shown above. Computers support `COMPUTER.DISABLED_STATE`. Groups and GPOs are inventory only. A plan that selects only inventory families uses `Checks = @()`. For example, set `ObjectFamilies = @("GPOs")` for a GPO inventory. `$domainPlan.GetDomainRequests()` shows the ordered directory requests. Each family uses its own continuation and evidence. A short or empty page can have a successor. Inspect `$scan.GetDomainEvaluation().Collection.GetFamilyEvidence()` for the admitted observations, terminal replies, and limitations for each family. The packaged typed paths exercise these selections with synthetic replies. The Windows coordinator binds the original ordered family selection and every request when it replays an ordinary or scheduled scan. For example, use one approved profile for interactive Users and Groups and another for scheduled Computers and GPOs. Each scan covers its own approved families and reader observation. Native Domain paging and SYSVOL acquisition require separate qualification.
 
-Profiles that omit `MaximumRows` retain the 32-page limit. A qualified typed provider can use an explicit `MaximumRows` of up to 100,000 and `MaximumPages` of up to 1,024. A Plan selecting multiple explicit families can request a larger shared row budget within its configured page size times maximum page count. At 128 rows and 1,024 pages the limit is 131,072. Plan freezes both limits before acquisition. A page that exceeds the remaining row budget is refused as a whole, leaving earlier accepted batches available and coverage Limited.
+**Automatic paging.** Omit both `MaximumPages` and `MaximumRows`. No population estimate or count query is needed. The default `PageSize` is 128 and you can select a smaller positive size. `UsesAutomaticPaging()` returns true and both total limits read as zero to indicate omission. Supplying zero explicitly is invalid. A scan stops a family after 32 consecutive empty nonterminal replies or when a whole page would exceed the shared 512 MiB estimated evidence budget. The estimate charges for retained text, continuations, batches, rows and decision storage. Actual process memory varies. Automatic paging also refuses an account page before parsing if a distinguished name or category exceeds 4,096 characters or an account has more than 16 classes. Check `GetFamilyEvidence()` for `PageFieldLimitExceeded`, `PageProgressUnavailable` or `EvidenceBudgetExhausted`. Prior accepted batches remain available with Limited coverage. Completion describes the observed pages and reader view. A changing directory can prevent a point-in-time population claim.
+
+**Explicit limits.** To require a fixed ceiling, supply `PageSize` and `MaximumPages` (up to 32). With `MaximumRows` supplied, the page ceiling can be up to 1,024. The row ceiling is 100,000 for a single family. Multiple explicit families can request more within their page envelope. The collector reserves one initial page request per remaining family. A page exceeding the remaining row budget is refused as a whole. These limits stay bound to the approved Plan and scheduled occurrence.
 
 A qualified typed page provider admits each reply through the active request, which checks the row limit before copying it. The two user checks evaluate the same acquired users and account-control values. A computer check evaluates only the admitted computers. The Domain report’s `GetGroups()` method returns the directory GUID and distinguished name of each verified, unambiguous Group observation in collection order. Inspect the Group family’s coverage before interpreting that inventory. Group discovery does not read or evaluate membership. `GetGpos()` returns verified directory object GUIDs, policy GUIDs, and distinguished names from the selected domain’s policy container. This inventory does not read policy files, resolve links, or evaluate effective policy. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and page coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
 

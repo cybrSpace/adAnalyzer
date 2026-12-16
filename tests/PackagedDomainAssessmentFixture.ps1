@@ -23,6 +23,8 @@ public static class DomainAssessmentFixture
     public static readonly ConcurrentQueue<string> Attempts = new ConcurrentQueue<string>();
     public static readonly ManualResetEventSlim WorkerReady = new ManualResetEventSlim(false);
     public static readonly ManualResetEventSlim ReleaseWorker = new ManualResetEventSlim(true);
+    public static readonly ManualResetEventSlim PageHeld = new ManualResetEventSlim(false);
+    public static readonly ManualResetEventSlim ReleasePage = new ManualResetEventSlim(true);
     public static Guid CallerRunspace { get; set; }
     public static Guid ProviderRunspace { get; set; }
     public static string Scenario { get; private set; }
@@ -44,6 +46,8 @@ public static class DomainAssessmentFixture
         ReplacementUsed = false;
         GroupReceipt = null;
         GpoReceipt = null;
+        PageHeld.Reset();
+        ReleasePage.Set();
         WorkerReady.Reset();
         ReleaseWorker.Set();
     }
@@ -299,19 +303,64 @@ function Read-ADAnalyzerUserPage {
         [DomainAssessmentFixture]::Attempts.Enqueue('Page:' + $token)
     }
     Assert-DomainProviderEnvelope $Request $Credential
+    $scenario = [DomainAssessmentFixture]::Scenario
+    $automatic = $scenario.StartsWith('Dynamic', [StringComparison]::Ordinal)
     if ($Request.Operation -cne 'ReadDomainUserPage' -or $Request.ScopeId -cne 'domain-fixture-scope' -or
         $Request.SearchBase -cne 'DC=domain,DC=fixture,DC=invalid' -or $Request.SearchScope -cne 'Subtree' -or
         $Request.PopulationFilter -cne '(&(objectClass=user)(objectCategory=person))' -or
         ($Request.Properties -join '|') -cne 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName' -or
         $Request.PageSize -ne [DomainAssessmentFixture]::ExpectedPageSize -or
-        ($null -ne $token -and $token -cne 'fixture-page-two')) {
+        (-not $automatic -and $null -ne $token -and $token -cne 'fixture-page-two')) {
         [DomainAssessmentFixture]::Attempts.Enqueue('InvalidPage')
         throw 'The synthetic provider received an unapproved Domain page request.'
     }
 
-    $scenario = [DomainAssessmentFixture]::Scenario
     $observedAt = [datetimeoffset]'2030-01-02T10:00:04Z'
     $classes = [string[]]@('top', 'person', 'organizationalPerson', 'user')
+    if ($automatic) {
+        $number = [DomainAssessmentFixture]::Attempts.Count - 1
+        $expected = if ($number -gt 1) { 'cursor-' + ($number - 1) }
+        if ($number -gt 1025 -or $token -cne $expected) {
+            throw 'Unexpected continuation or extra read in the automatic paging fixture.'
+        }
+        $next = 'cursor-' + $number
+        if ($scenario -ceq 'DynamicHeld') {
+            [DomainAssessmentFixture]::PageHeld.Set()
+            if (-not [DomainAssessmentFixture]::ReleasePage.Wait([timespan]::FromSeconds(20))) {
+                throw 'The held automatic page was never released.'
+            }
+        }
+        if ($scenario -ceq 'DynamicStall' -or ($number -eq 2 -and $scenario -ceq 'DynamicSparse')) {
+            if ($number -gt 32) {
+                throw 'An empty provider was queried past the progress guard.'
+            }
+            return $Request.CaptureDomainPage(@(), $false, $true, $observedAt, $next)
+        }
+        if ($scenario -ceq 'DynamicLongName') {
+            $dn = 'CN=Long,' + ('OU=x,' * 1024) + 'DC=domain,DC=fixture,DC=invalid'
+            $oversized = [ADAnalyzer.Assessment.UserRecord]::new(
+                [guid]'65ac5dcb-60ba-4baf-9484-2be115132587', $dn, $classes, 'Person', 512
+            )
+            return $Request.CaptureDomainPage(@($oversized), $true, $true, $observedAt, $null)
+        }
+        if ($scenario -ceq 'DynamicCharge' -and $number -eq 2) {
+            # Share one string in the fixture so the logical input crosses the limit without a large allocation.
+            $text = 'x' * 2097152
+            $wide = [ADAnalyzer.Assessment.UserRecord]::new(
+                [guid]'d33ec322-1159-4030-afec-4a21fa79977e', 'CN=Wide,DC=domain,DC=fixture,DC=invalid',
+                [string[]]@('top', 'person', 'user', $text), 'Person', 512
+            )
+            return $Request.CaptureDomainPage((@($wide) * 128), $true, $true, $observedAt, $null)
+        }
+        $id = [guid]('00000001-0000-4000-8000-{0:x12}' -f $number)
+        $row = [ADAnalyzer.Assessment.UserRecord]::new(
+            $id, "CN=Row$number,DC=domain,DC=fixture,DC=invalid", $classes, 'Person', 512
+        )
+        if ($number -eq 1025) {
+            return $Request.CaptureDomainPage(@($row), $true, $true, $observedAt, $null)
+        }
+        return $Request.CaptureDomainPage(@($row), $false, $true, $observedAt, $next)
+    }
     $first = [ADAnalyzer.Assessment.UserRecord]::new(
         [guid]'7625a91e-510d-4083-813b-210dfa6eda0c', 'CN=First,OU=Nested,DC=domain,DC=fixture,DC=invalid',
         $classes, 'person', 0x10200
@@ -1201,6 +1250,134 @@ function Read-ADAnalyzerGpoPage {
     Assert-DomainAttempts ''
     'PASS packaged Domain explicit shared capacity admission via ' + $Loader
 
+    [DomainAssessmentFixture]::Reset('DynamicSparse', 128)
+    $automaticProfile = New-SelectedFamilyProfile @('Users')
+    $automaticProfile.Remove('MaximumPages')
+    $automaticProfile.Remove('PageSize')
+    $automatic = (New-ADAnalyzer -DirectoryProfile $automaticProfile).Assessment
+    $automaticPlan = $automatic.Plan()
+    Assert-DomainPlan $automaticPlan 128 0
+    Assert-DomainFixture ($automaticPlan.GetDomainSettings().UsesAutomaticPaging() -and
+        $automaticPlan.GetDomainSettings().GetMaximumRows() -eq 0 -and
+        -not $expandedPlan.GetDomainSettings().UsesAutomaticPaging()) 'The Plan lost the paging policy.'
+    Assert-DomainAttempts ''
+    $automaticProfile.MaximumPages = 1
+    $sparse = $automatic.Scan($automaticPlan, $credential)
+    Assert-DomainCollection $sparse 'Complete' 1025 1025 1024
+    $sparseCollection = $sparse.GetDomainEvaluation().Collection
+    Assert-DomainFixture ($sparseCollection.Batches[1].RowCount -eq 0 -and
+        $sparseCollection.Batches[2].FirstRowIndex -eq 1 -and
+        $sparseCollection.GetFamilyEvidence()[0].TerminalPage -and
+        ($sparse.GetDomainEvaluation().Checks[0].Results.Count -eq 1024 -and
+            $sparse.GetDomainEvaluation().Checks[1].Results.Count -eq 1024)) 'Short or empty pages changed the approved scope.'
+    Assert-DomainDecision $sparse 'expiry-fixture' ([guid]'00000001-0000-4000-8000-000000000401') 'ScopedNonfinding' 'PasswordNeverExpiresClear'
+    Assert-DomainFixture ([DomainAssessmentFixture]::Attempts.Count -eq 1026) 'Unexpected provider work after terminal coverage.'
+
+    [DomainAssessmentFixture]::Reset('DynamicStall', 128)
+    $stalled = $automatic.Scan($automaticPlan, $credential)
+    Assert-DomainCollection $stalled 'Limited' 32 31 0
+    Assert-DomainFixture ($stalled.GetDomainEvaluation().Collection.Reason -ceq 'PageProgressUnavailable' -and
+        [DomainAssessmentFixture]::Attempts.Count -eq 33) 'Empty nonterminal replies bypassed the progress guard.'
+
+    [DomainAssessmentFixture]::Reset('DynamicLongName', 128)
+    $longName = $automatic.Scan($automaticPlan, $credential)
+    Assert-DomainFixture ($longName.GetDomainEvaluation().Collection.Reason -ceq 'PageFieldLimitExceeded') (
+        'An oversized account selector reached automatic Domain evaluation.'
+    )
+    Assert-DomainCollection $longName 'Limited' 1 0 0
+    Assert-DomainAttempts 'Identity|Page:initial'
+
+    [DomainAssessmentFixture]::Reset('DynamicCharge', 128)
+    $refusedPage = $automatic.Scan($automaticPlan, $credential)
+    Assert-DomainCollection $refusedPage 'Limited' 2 1 1
+    $refusedReport = [ADAnalyzer.Assessment.Reports]::ForDomainScan($refusedPage)
+    Assert-DomainFixture ($refusedReport.GetGuidance()[0].Reason -ceq 'EvidenceBudgetExhausted' -and
+        -not $refusedReport.Evaluation.Collection.GetFamilyEvidence()[0].TerminalPage -and
+        $refusedReport.Evaluation.Checks[0].Results[0].Outcome -ceq 'Unknown' -and
+        $refusedReport.Evaluation.Checks[1].Results[0].Outcome -ceq 'Unknown') (
+        'A refused terminal page exposed partial data or implied absence.'
+    )
+    Assert-DomainAttempts 'Identity|Page:initial|Page:cursor-1'
+
+    [DomainAssessmentFixture]::Reset('SplitPage', 1)
+    $continuationProfile = New-DomainFixtureProfile
+    $continuationProfile.Remove('MaximumPages')
+    $byResponse = (New-ADAnalyzer -DirectoryProfile $continuationProfile).Assessment
+    $byResponsePlan = $byResponse.Plan()
+    $dynamicEvidence = $byResponse.Collect($byResponsePlan, $credential)
+    Assert-CompleteDomainDecisions ($byResponse.Evaluate($byResponsePlan, $dynamicEvidence))
+    $rejected = $null
+    try {
+        $null = $assessment.Evaluate($plan, $dynamicEvidence)
+    }
+    catch {
+        $rejected = $_.Exception.GetBaseException()
+    }
+    Assert-DomainFixture ($rejected -is [ArgumentException] -and $rejected.ParamName -ceq 'evidence') (
+        'An explicitly bounded Plan accepted evidence acquired under a different paging policy.'
+    )
+    Assert-DomainAttempts $splitTrace
+    [DomainAssessmentFixture]::Reset('RepeatedToken', 1)
+    $cycle = $byResponse.Scan($byResponsePlan, $credential)
+    Assert-DomainCollection $cycle 'Limited' 2 1 1
+    Assert-DomainFixture ($cycle.GetDomainEvaluation().Collection.Reason -ceq 'PageContinuationRepeated') (
+        'A repeated continuation was reissued under automatic paging.'
+    )
+    Assert-DomainAttempts $splitTrace
+    [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
+    $mixedAutomatic = New-SelectedFamilyProfile @('Users', 'Computers')
+    $mixedAutomatic.Remove('MaximumPages')
+    $byFamily = (New-ADAnalyzer -DirectoryProfile $mixedAutomatic).Assessment
+    $familyScan = $byFamily.Scan($byFamily.Plan(), $credential)
+    Assert-DomainFixture ($familyScan.Status -ceq 'Complete' -and
+        ($familyScan.GetDomainEvaluation().Collection.GetFamilyEvidence().ObservedRowCount -join '|') -ceq '1|2') (
+        'The automatic scan lost a selected family.'
+    )
+    Assert-DomainAttempts 'Identity|Users|Computers'
+
+    [DomainAssessmentFixture]::Reset('FamiliesGposComplete', 2)
+    $allFamilies = New-SelectedFamilyProfile @('Users', 'Groups', 'Computers', 'GPOs')
+    $allFamilies.Remove('MaximumPages')
+    $combined = (New-ADAnalyzer -DirectoryProfile $allFamilies).Assessment
+    $combinedPlan = $combined.Plan()
+    Assert-DomainAttempts ''
+    $observed = $combined.Collect($combinedPlan, $credential)
+    $combinedReport = [ADAnalyzer.Assessment.Reports]::ForDomainScan($combined.Evaluate($combinedPlan, $observed))
+    Assert-DomainFixture ($combinedReport.Evaluation.Status -ceq 'Complete' -and
+        $combinedReport.GetGroups().Count -eq 2 -and $combinedReport.GetGpos().Count -eq 2 -and
+        ($combinedReport.Evaluation.Collection.GetFamilyEvidence().ObservedRowCount -join '|') -ceq '1|2|2|2') (
+        'An automatic scan lost evidence or shared a continuation between families.'
+    )
+    Assert-DomainAttempts 'Identity|Users|Groups:initial|Groups:next|Computers|GPOs:initial|GPOs:next'
+    [DomainAssessmentFixture]::Reset('FamiliesGroupsDenied', 2)
+    $partial = $combined.Scan($combinedPlan, $credential).GetDomainEvaluation()
+    $coverage = $partial.Collection.GetFamilyEvidence()
+    Assert-DomainFixture ($partial.Status -ceq 'Limited' -and $coverage[1].Reason -ceq 'DirectoryReadDenied' -and
+        ($coverage.Coverage -join '|') -ceq 'Complete|Limited|Complete|Complete') (
+        'A denied continuation hid the failure or prevented independent work.'
+    )
+    Assert-DomainAttempts 'Identity|Users|Groups:initial|Groups:next|Computers|GPOs:initial|GPOs:next'
+
+    [DomainAssessmentFixture]::Reset('SplitPage', 1)
+    foreach ($invalid in @(@{ MaximumPages = 0 }, @{ MaximumPages = $null }, @{ MaximumRows = 1 },
+            @{ PageSize = 0 }, @{ PageSize = '128' }, @{ PageSize = 129 })) {
+        $invalidProfile = New-DomainFixtureProfile
+        $invalidProfile.Remove('MaximumPages')
+        foreach ($field in $invalid.Keys) {
+            $invalidProfile[$field] = $invalid[$field]
+        }
+        $rejected = $null
+        try {
+            $null = New-ADAnalyzer -DirectoryProfile $invalidProfile
+        }
+        catch {
+            $rejected = $_.Exception.GetBaseException()
+        }
+        Assert-DomainFixture ($rejected -is [ArgumentException]) 'An invalid explicit limit selected automatic paging.'
+    }
+    Assert-DomainAttempts ''
+    'PASS packaged Domain automatic paging, partial replies and pressure limits via ' + $Loader
+
     if ($Loader -ceq 'Command') {
         [DomainAssessmentFixture]::Reset('SplitPage', 1)
         $computed = [pscustomobject]@{
@@ -1261,11 +1438,14 @@ function Read-ADAnalyzerGpoPage {
         $workerOperation.Dispose()
         $workerOperation = $null
 
-        foreach ($change in 'Check', 'RowBudget') {
+        foreach ($change in 'Check', 'RowBudget', 'Automatic') {
             [DomainAssessmentFixture]::Reset('SplitPage', 1)
             $changedProfile = New-DomainFixtureProfile
             if ($change -ceq 'Check') {
                 $changedProfile.Checks[0].AllowPasswordNeverExpires = $true
+            }
+            elseif ($change -ceq 'Automatic') {
+                $changedProfile.Remove('MaximumPages')
             }
             else {
                 $changedProfile.MaximumRows = 1
@@ -1547,9 +1727,41 @@ function Read-ADAnalyzerGpoPage {
         $workerOperation.Dispose()
         $workerOperation = $null
         'PASS packaged Domain GPO metadata worker retained admitted intent'
+
+        [DomainAssessmentFixture]::Reset('DynamicHeld', 1)
+        [DomainAssessmentFixture]::ReleasePage.Reset()
+        $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $continuationProfile).Assessment
+        $dynamicPlan = $workerAssessment.Plan()
+        Assert-DomainAttempts ''
+        $workerOperation = $workerAssessment.Start($dynamicPlan, $credential)
+        Assert-DomainFixture ([DomainAssessmentFixture]::PageHeld.Wait([timespan]::FromSeconds(20))) (
+            'The worker did not reach the first automatic page.'
+        )
+        Assert-DomainFixture ($workerAssessment.Cancel($workerOperation) -and
+            -not $workerAssessment.Status($workerOperation).Settled) 'A held page falsely settled on cancellation.'
+        [DomainAssessmentFixture]::ReleasePage.Set()
+        $null = $workerAssessment.Shutdown($workerOperation, [timespan]::FromSeconds(25))
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture ($progress.Settled -and $progress.CancellationRequested -and
+            $progress.DirectoryReadAttempts -eq 2 -and -not $progress.ResultAvailable) 'Cancelled scan dispatched a later page.'
+        Assert-DomainAttempts 'Identity|Page:initial'
+        $workerOperation.Dispose()
+        $workerOperation = $null
+
+        [DomainAssessmentFixture]::Reset('SplitPage', 1)
+        $workerOperation = $workerAssessment.Start($dynamicPlan, $credential)
+        $workerResult = $workerAssessment.GetResult($workerOperation)
+        Assert-CompleteDomainDecisions $workerResult
+        Assert-DomainAttempts $splitTrace
+        Assert-DomainFixture ($workerAssessment.Status($workerOperation).Settled -and
+            [object]::ReferenceEquals($workerResult.Plan, $dynamicPlan)) 'Automatic worker admission did not recover.'
+        $workerOperation.Dispose()
+        $workerOperation = $null
+        'PASS packaged Domain automatic worker cancellation and readmission'
     }
 }
 finally {
+    [DomainAssessmentFixture]::ReleasePage.Set()
     [DomainAssessmentFixture]::ReleaseWorker.Set()
     if ($null -ne $workerOperation) {
         $null = $workerAssessment.Shutdown($workerOperation, [timespan]::FromSeconds(25))

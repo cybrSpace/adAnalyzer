@@ -73,24 +73,10 @@ namespace ADAnalyzer.Assessment
 
         internal DomainSettings(IDictionary fields)
         {
-            PageSize = TakeLimit(fields, "PageSize", MaximumPageSize);
-            bool usesExpandedBudget = fields.Contains("MaximumRows");
-            MaximumPages = TakeLimit(fields, "MaximumPages", usesExpandedBudget ? ExpandedPageLimit : StandardPageLimit);
-            int pageRowCapacity = PageSize * MaximumPages;
-            int rowLimit = ExpandedRowLimit;
-            object requestedRows = fields["MaximumRows"];
-            if (requestedRows is int && (int)requestedRows > ExpandedRowLimit && fields.Contains("ObjectFamilies"))
-            {
-                // Increase only explicit multi-family budgets, within the Plan's existing page envelope.
-                ExplicitFamilies = TakeFamilies(fields);
-                if (ExplicitFamilies.Count > 1)
-                    rowLimit = Math.Max(ExpandedRowLimit, pageRowCapacity);
-            }
-
-            MaximumRows = usesExpandedBudget ? TakeLimit(fields, "MaximumRows", rowLimit) : pageRowCapacity;
+            ReadPagingPolicy(fields);
             if (fields.Contains("ObjectFamilies"))
                 ExplicitFamilies = TakeFamilies(fields);
-            if (ExplicitFamilies != null && MaximumPages < ExplicitFamilies.Count)
+            if (!UsesAutomaticPaging() && ExplicitFamilies != null && MaximumPages < ExplicitFamilies.Count)
                 throw new ArgumentException("MaximumPages must allow an initial request for every selected object family.");
 
             object input = fields["Checks"];
@@ -125,6 +111,37 @@ namespace ADAnalyzer.Assessment
 
             Checks = checks.AsReadOnly();
             fields.Remove("Checks");
+        }
+
+        private void ReadPagingPolicy(IDictionary fields)
+        {
+            if (!fields.Contains("MaximumPages") && !fields.Contains("MaximumRows"))
+            {
+                // Zero is reserved for omitted totals. Explicit limits must still be positive.
+                PageSize = fields.Contains("PageSize") ? TakeLimit(fields, "PageSize", MaximumPageSize) : MaximumPageSize;
+                return;
+            }
+
+            PageSize = TakeLimit(fields, "PageSize", MaximumPageSize);
+            bool usesExpandedBudget = fields.Contains("MaximumRows");
+            MaximumPages = TakeLimit(fields, "MaximumPages", usesExpandedBudget ? ExpandedPageLimit : StandardPageLimit);
+            int pageRowCapacity = PageSize * MaximumPages;
+            int rowLimit = ExpandedRowLimit;
+            object requestedRows = fields["MaximumRows"];
+            if (requestedRows is int && (int)requestedRows > ExpandedRowLimit && fields.Contains("ObjectFamilies"))
+            {
+                // Increase only explicit multi-family budgets, within the Plan's existing page envelope.
+                ExplicitFamilies = TakeFamilies(fields);
+                if (ExplicitFamilies.Count > 1)
+                    rowLimit = Math.Max(ExpandedRowLimit, pageRowCapacity);
+            }
+
+            MaximumRows = usesExpandedBudget ? TakeLimit(fields, "MaximumRows", rowLimit) : pageRowCapacity;
+        }
+
+        public bool UsesAutomaticPaging()
+        {
+            return MaximumPages == 0;
         }
 
         public int GetMaximumRows()
@@ -238,6 +255,7 @@ namespace ADAnalyzer.Assessment
     {
         Guid? ObjectGuid { get; }
         string ObjectFamily { get; }
+        long TextLength { get; }
         bool IsInScope(string searchBase);
     }
 
@@ -272,6 +290,7 @@ namespace ADAnalyzer.Assessment
         }
 
         string IInventoryRecord.ObjectFamily { get { return "Groups"; } }
+        long IInventoryRecord.TextLength { get { return (long)DistinguishedName.Length + category.Length; } }
 
         bool IInventoryRecord.IsInScope(string searchBase)
         {
@@ -335,6 +354,7 @@ namespace ADAnalyzer.Assessment
         }
 
         string IInventoryRecord.ObjectFamily { get { return "GPOs"; } }
+        long IInventoryRecord.TextLength { get { return DistinguishedName.Length; } }
 
         bool IInventoryRecord.IsInScope(string searchBase)
         {
@@ -491,6 +511,69 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // Bound the retained evidence across all families without guessing the population.
+    // These estimates reserve space for indexes, decisions and guidance. Actual memory use varies.
+    internal sealed class DomainBufferBudget
+    {
+        internal const int EmptyPageLimit = 32;
+        private long remaining = 512L * 1024 * 1024;
+
+        // Check selector sizes before parsing names or walking the class hierarchy.
+        internal static bool HasBoundedSelectors(DomainPage page)
+        {
+            if (page.Accounts == null)
+                return true;
+
+            foreach (var account in page.Accounts)
+            {
+                if (account == null)
+                    continue;
+                if ((account.DistinguishedName != null && account.DistinguishedName.Length > 4096) ||
+                    (account.ObjectCategory != null && account.ObjectCategory.Length > 4096) ||
+                    account.ObjectClasses.Count > 16)
+                    return false;
+            }
+            return true;
+        }
+
+        internal bool TryReserve(DomainPage page)
+        {
+            long charge = 256L + TextBytes(page.NextToken);
+            if (page.Inventory != null)
+            {
+                foreach (var item in page.Inventory)
+                    charge += 512L + sizeof(char) * item.TextLength;
+            }
+            else
+            {
+                foreach (var account in page.Accounts)
+                {
+                    charge += 1024L;
+                    if (account == null)
+                        continue;
+
+                    charge += TextBytes(account.DistinguishedName) + TextBytes(account.ObjectCategory);
+                    foreach (var name in account.ObjectClasses)
+                    {
+                        charge += 32L + TextBytes(name);
+                        if (charge > remaining)
+                            return false;
+                    }
+                }
+            }
+
+            if (charge > remaining)
+                return false;
+            remaining -= charge;
+            return true;
+        }
+
+        private static long TextBytes(string value)
+        {
+            return value == null ? 0L : (long)value.Length * sizeof(char);
+        }
+    }
+
     public sealed class DomainCollection
     {
         public Guid RunId { get; private set; }
@@ -558,12 +641,13 @@ namespace ADAnalyzer.Assessment
                 return new DomainCollection(runId, rows, batches, families);
             }
 
+            var buffer = requested.UsesAutomaticPaging() ? new DomainBufferBudget() : null;
             int pagesRemaining = requested.MaximumPages;
             var requests = plan.DomainRequests;
             for (int index = 0; index < requests.Count; index++)
             {
                 // A populated first family cannot consume the remaining families' first request.
-                int pageLimit = pagesRemaining - (requests.Count - index - 1);
+                int pageLimit = buffer == null ? pagesRemaining - (requests.Count - index - 1) : 0;
                 string name = selectedFamilies[index];
                 Func<DirectoryRequest, DomainPage> readPage = request => DomainPage.FromAccounts(readAccounts(request, credential));
                 if (name == "Groups")
@@ -582,9 +666,11 @@ namespace ADAnalyzer.Assessment
                         return page == null ? null : page.Evidence;
                     };
                 }
-                var family = CaptureFamily(name, requests[index], requested, pageLimit, readPage, rows, batches, execution);
+                var family = CaptureFamily(name, requests[index], requested, pageLimit, buffer,
+                    readPage, rows, batches, execution);
                 families.Add(family);
-                pagesRemaining -= family.ProviderPageCalls;
+                if (buffer == null)
+                    pagesRemaining -= family.ProviderPageCalls;
             }
             var ambiguousSubjects = requested.ExplicitFamilies == null
                 ? null : MarkAmbiguousFamilies(rows, families);
@@ -594,7 +680,7 @@ namespace ADAnalyzer.Assessment
         }
 
         private static DomainFamilyEvidence CaptureFamily(string family, DirectoryRequest issuedRequest,
-            DomainSettings requested, int pageLimit, Func<DirectoryRequest, DomainPage> readPage,
+            DomainSettings requested, int pageLimit, DomainBufferBudget buffer, Func<DirectoryRequest, DomainPage> readPage,
             List<DomainRow> rows, List<DomainBatch> batches, ScanOperation execution)
         {
             int firstRow = rows.Count;
@@ -606,7 +692,8 @@ namespace ADAnalyzer.Assessment
             bool terminalPage = false;
             string reason = "PageBudgetExhausted";
             string token = null;
-            while (calls < pageLimit)
+            int emptyPages = 0;
+            while (buffer != null || calls < pageLimit)
             {
                 if (execution != null)
                     execution.BeforeDirectoryRead();
@@ -619,15 +706,36 @@ namespace ADAnalyzer.Assessment
                     break;
 
                 // Accept a whole bound page or retain only the previously admitted batches.
-                if (page.RowCount > requested.MaximumRows - rows.Count)
+                if (buffer == null && page.RowCount > requested.MaximumRows - rows.Count)
                 {
                     reason = "RowBudgetExhausted";
+                    break;
+                }
+                if (buffer != null && !DomainBufferBudget.HasBoundedSelectors(page))
+                {
+                    reason = "PageFieldLimitExceeded";
                     break;
                 }
                 if (requested.ExplicitFamilies != null && !MatchesFamily(page, family, request.SearchBase))
                 {
                     reason = "DomainFamilyEvidenceUnverified";
                     break;
+                }
+
+                if (buffer != null)
+                {
+                    // A short page can have a successor. Only the provider can signal the end.
+                    emptyPages = page.RowCount == 0 ? emptyPages + 1 : 0;
+                    if (!page.Terminal && emptyPages >= DomainBufferBudget.EmptyPageLimit)
+                    {
+                        reason = "PageProgressUnavailable";
+                        break;
+                    }
+                    if (!buffer.TryReserve(page))
+                    {
+                        reason = "EvidenceBudgetExhausted";
+                        break;
+                    }
                 }
 
                 readerViewVerified = page.ReaderViewVerified && (batches.Count == firstBatch || readerViewVerified);
@@ -966,6 +1074,12 @@ namespace ADAnalyzer.Assessment
                     return "Confirm the returned object family, identity and location before accepting this page.";
                 case "ObservationTimeUnverified":
                     return "Verify the observation times and order of the directory pages.";
+                case "PageFieldLimitExceeded":
+                    return "Check the returned account names, categories and class counts against the supported bounds.";
+                case "PageProgressUnavailable":
+                    return "Check why the provider returned consecutive empty pages without a terminal reply.";
+                case "EvidenceBudgetExhausted":
+                    return "Review the size of the returned evidence or select fewer object families in one assessment.";
                 case "PageBudgetExhausted":
                     return "Review whether an independently approved page budget can cover the same scope.";
                 case "RowBudgetExhausted":
