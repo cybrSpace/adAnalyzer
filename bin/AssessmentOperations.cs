@@ -258,11 +258,12 @@ namespace ADAnalyzer.Assessment
         private readonly Func<DirectoryRequest, object, DirectoryIdentity> readIdentity;
         private readonly Func<DirectoryRequest, object, UserPage> readUsers;
         private readonly Func<DirectoryRequest, object, GroupPage> readGroups;
+        private readonly Func<DirectoryRequest, object, GpoPage> readGpos;
         private readonly Func<DateTimeOffset> readTime;
 
         internal DirectoryCollector(Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
             Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime,
-            Func<DirectoryRequest, object, GroupPage> readGroups)
+            Func<DirectoryRequest, object, GroupPage> readGroups, Func<DirectoryRequest, object, GpoPage> readGpos)
         {
             if (readIdentity == null)
                 throw new ArgumentNullException("readIdentity");
@@ -271,6 +272,7 @@ namespace ADAnalyzer.Assessment
             this.readIdentity = readIdentity;
             this.readUsers = readUsers;
             this.readGroups = readGroups;
+            this.readGpos = readGpos;
             this.readTime = readTime;
         }
 
@@ -287,7 +289,7 @@ namespace ADAnalyzer.Assessment
                 StringComparer.OrdinalIgnoreCase.Equals(identity.NamingContext, profile.NamingContext);
             if (plan.Domain != null)
                 return new DirectoryEvidence(plan, DomainCollection.Capture(plan, credential, readUsers, readGroups,
-                    identity, sourceMatches, execution));
+                    readGpos, identity, sourceMatches, execution));
 
             UserPage page = null;
             QualifiedAccountObservation original = null;
@@ -351,15 +353,24 @@ namespace ADAnalyzer.Assessment
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
             Func<DirectoryRequest, object, UserPage> readUsers, Func<DirectoryRequest, object, GroupPage> readGroups)
         {
-            return new Analyzer(profile, readerIdentity, readIdentity, readUsers, readGroups);
+            return CreateWithInventoryReaders(profile, readerIdentity, readIdentity, readUsers, readGroups, null);
+        }
+
+        public static Analyzer CreateWithInventoryReaders(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers, Func<DirectoryRequest, object, GroupPage> readGroups,
+            Func<DirectoryRequest, object, GpoPage> readGpos)
+        {
+            return new Analyzer(profile, readerIdentity, readIdentity, readUsers, readGroups, readGpos);
         }
 
         private Analyzer(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
-            Func<DirectoryRequest, object, UserPage> readUsers, Func<DirectoryRequest, object, GroupPage> readGroups)
+            Func<DirectoryRequest, object, UserPage> readUsers, Func<DirectoryRequest, object, GroupPage> readGroups,
+            Func<DirectoryRequest, object, GpoPage> readGpos)
         {
             Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers, () => DateTimeOffset.UtcNow,
-                readGroups: readGroups);
+                readGroups: readGroups, readGpos: readGpos);
         }
 
         public static Analyzer CreateAuthorizedReader(Profile profile, Func<object, string> readerIdentity,
@@ -396,20 +407,31 @@ namespace ADAnalyzer.Assessment
             Func<DirectoryRequest, object, UserPage> readUsers, Func<DirectoryRequest, object, GroupPage> readGroups,
             string manifest, Action observeCaller, Action<string, string> emit, Action<InformationRecord> emitInformation)
         {
+            return CreatePackagedWorker(profile, readerIdentity, readIdentity, readUsers, readGroups, null, manifest,
+                observeCaller, emit, emitInformation);
+        }
+
+        public static Analyzer CreatePackagedWorker(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers, Func<DirectoryRequest, object, GroupPage> readGroups,
+            Func<DirectoryRequest, object, GpoPage> readGpos, string manifest,
+            Action observeCaller, Action<string, string> emit, Action<InformationRecord> emitInformation)
+        {
             if (profile == null)
                 throw new ArgumentNullException("profile");
             profile.RequireWorkerProfile();
-            return new Analyzer(profile, readerIdentity, readIdentity, readUsers, readGroups, manifest,
+            return new Analyzer(profile, readerIdentity, readIdentity, readUsers, readGroups, readGpos, manifest,
                 observeCaller, emit, emitInformation);
         }
 
         private Analyzer(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
             Func<DirectoryRequest, object, UserPage> readUsers, Func<DirectoryRequest, object, GroupPage> readGroups,
-            string manifest, Action observeCaller, Action<string, string> emit, Action<InformationRecord> emitInformation)
+            Func<DirectoryRequest, object, GpoPage> readGpos, string manifest,
+            Action observeCaller, Action<string, string> emit, Action<InformationRecord> emitInformation)
         {
             Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers, () => DateTimeOffset.UtcNow,
-                new ScanWorker(manifest, observeCaller, emit, emitInformation), readGroups);
+                new ScanWorker(manifest, observeCaller, emit, emitInformation), readGroups, readGpos);
         }
     }
 
@@ -427,14 +449,16 @@ namespace ADAnalyzer.Assessment
         internal Operations(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
             Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime, ScanWorker worker = null,
-            Func<DirectoryRequest, object, GroupPage> readGroups = null)
+            Func<DirectoryRequest, object, GroupPage> readGroups = null, Func<DirectoryRequest, object, GpoPage> readGpos = null)
             : this(profile, readerIdentity)
         {
             if (profile.AccountRule.TargetsComputer)
                 throw new ArgumentException("The selected computer requires a foreground authorized directory reader.", "profile");
             if (profile.Domain != null && profile.Domain.IncludesGroups && readGroups == null)
                 throw new ArgumentException("The selected Group inventory requires a bounded Group reader.", "readGroups");
-            collector = new DirectoryCollector(readIdentity, readUsers, readTime, readGroups);
+            if (profile.Domain != null && profile.Domain.IncludesGpos && readGpos == null)
+                throw new ArgumentException("The selected GPO inventory requires a bounded GPO reader.", "readGpos");
+            collector = new DirectoryCollector(readIdentity, readUsers, readTime, readGroups, readGpos);
             if (readTime == null)
                 throw new ArgumentNullException("readTime");
             this.readTime = readTime;

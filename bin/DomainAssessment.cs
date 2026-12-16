@@ -59,6 +59,12 @@ namespace ADAnalyzer.Assessment
         internal int MaximumRows { get; private set; }
         internal ReadOnlyCollection<string> ExplicitFamilies { get; private set; }
         internal bool IncludesGroups { get { return ExplicitFamilies != null && ExplicitFamilies.Contains("Groups"); } }
+        internal bool IncludesGpos { get { return ExplicitFamilies != null && ExplicitFamilies.Contains("GPOs"); } }
+
+        internal static bool IsInventoryFamily(string family)
+        {
+            return family == "Groups" || family == "GPOs";
+        }
 
         public ReadOnlyCollection<string> GetObjectFamilies()
         {
@@ -88,9 +94,9 @@ namespace ADAnalyzer.Assessment
             var definitions = (object[])input;
             if (ExplicitFamilies == null && definitions.Length != 2)
                 throw new ArgumentException("Select two distinct supported Domain checks.", "Checks");
-            bool groupsOnly = ExplicitFamilies != null && ExplicitFamilies.Count == 1 &&
-                ExplicitFamilies[0] == "Groups";
-            if (ExplicitFamilies != null && ((!groupsOnly && definitions.Length < 1) || definitions.Length > 3))
+            bool inventoryOnly = ExplicitFamilies != null &&
+                System.Linq.Enumerable.All(ExplicitFamilies, IsInventoryFamily);
+            if (ExplicitFamilies != null && ((!inventoryOnly && definitions.Length < 1) || definitions.Length > 3))
                 throw new ArgumentException("Select one to three checks for the requested object families.", "Checks");
 
             var checks = new List<DomainCheck>(definitions.Length);
@@ -106,7 +112,7 @@ namespace ADAnalyzer.Assessment
                 checks.Add(check);
             }
             if (ExplicitFamilies != null && !checkedFamilies.SetEquals(
-                System.Linq.Enumerable.Where(ExplicitFamilies, family => family != "Groups")))
+                System.Linq.Enumerable.Where(ExplicitFamilies, family => !IsInventoryFamily(family))))
                 throw new ArgumentException("The Domain checks must match the selected object families.", "Checks");
 
             Checks = checks.AsReadOnly();
@@ -195,14 +201,14 @@ namespace ADAnalyzer.Assessment
             if (input == null || (input.GetType() != typeof(object[]) && input.GetType() != typeof(string[])))
                 throw new ArgumentException("ObjectFamilies requires a native array.", "ObjectFamilies");
             var selected = (object[])input;
-            if (selected.Length < 1 || selected.Length > 3)
-                throw new ArgumentException("Select up to three supported object families.", "ObjectFamilies");
+            if (selected.Length < 1 || selected.Length > 4)
+                throw new ArgumentException("Select up to four supported object families.", "ObjectFamilies");
 
             var families = new List<string>(selected.Length);
             foreach (object selection in selected)
             {
                 var family = selection as string;
-                if ((family != "Users" && family != "Computers" && family != "Groups") || families.Contains(family))
+                if ((family != "Users" && family != "Computers" && !IsInventoryFamily(family)) || families.Contains(family))
                     throw new ArgumentException("ObjectFamilies must contain distinct supported family names.", "ObjectFamilies");
                 families.Add(family);
             }
@@ -220,7 +226,14 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    public sealed class GroupRecord
+    internal interface IInventoryRecord
+    {
+        Guid? ObjectGuid { get; }
+        string ObjectFamily { get; }
+        bool IsInScope(string searchBase);
+    }
+
+    public sealed class GroupRecord : IInventoryRecord
     {
         private readonly bool groupClass;
         private readonly string category;
@@ -250,12 +263,14 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal bool IsInDomain(string namingContext)
+        string IInventoryRecord.ObjectFamily { get { return "Groups"; } }
+
+        bool IInventoryRecord.IsInScope(string searchBase)
         {
             return ObjectGuid.HasValue && ObjectGuid.Value != Guid.Empty && groupClass &&
                 DistinguishedName != null && DistinguishedName.Length <= 4096 &&
                 category != null && category.Length <= 4096 && DirectoryName.IsGroupCategory(category) &&
-                DirectoryName.IsDomainObject(DistinguishedName, namingContext);
+                DirectoryName.IsDomainObject(DistinguishedName, searchBase);
         }
     }
 
@@ -271,17 +286,75 @@ namespace ADAnalyzer.Assessment
         internal static GroupPage Capture(DirectoryRequest request, GroupRecord[] rows, bool terminal,
             bool readerViewVerified, DateTimeOffset observedAt, string nextToken)
         {
-            string refusal = DomainPage.ObserveCapture(request, rows == null ? 0 : rows.Length, terminal, ref nextToken);
-            if (refusal != null)
-                return new GroupPage(DomainPage.Unavailable(request, false, refusal));
-            var captured = Array.AsReadOnly(rows == null ? new GroupRecord[0] : (GroupRecord[])rows.Clone());
-            return new GroupPage(new DomainPage(request, true, false, terminal, readerViewVerified, observedAt,
-                nextToken, null, null, captured));
+            return new GroupPage(DomainPage.CaptureInventory(request, rows, terminal, readerViewVerified, observedAt, nextToken));
         }
 
         internal static GroupPage Refuse(DirectoryRequest request, bool denied)
         {
             return new GroupPage(DomainPage.Unavailable(request, denied, null));
+        }
+    }
+
+    public sealed class GpoRecord : IInventoryRecord
+    {
+        private readonly bool policyClass;
+
+        public Guid? ObjectGuid { get; private set; }
+        public Guid? PolicyGuid { get; private set; }
+        public string DistinguishedName { get; private set; }
+
+        public GpoRecord(Guid? objectGuid, string policyName, string distinguishedName, string[] objectClasses)
+        {
+            ObjectGuid = objectGuid;
+            DistinguishedName = distinguishedName;
+            Guid policy;
+            if (policyName != null && policyName.Length == 38 && Guid.TryParseExact(policyName, "B", out policy))
+                PolicyGuid = policy;
+            if (objectClasses != null && objectClasses.Length <= 16)
+            {
+                foreach (string value in objectClasses)
+                {
+                    if (StringComparer.OrdinalIgnoreCase.Equals(value, "groupPolicyContainer"))
+                        policyClass = true;
+                    else if (!StringComparer.OrdinalIgnoreCase.Equals(value, "top") &&
+                        !StringComparer.OrdinalIgnoreCase.Equals(value, "container"))
+                    {
+                        policyClass = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        string IInventoryRecord.ObjectFamily { get { return "GPOs"; } }
+
+        bool IInventoryRecord.IsInScope(string searchBase)
+        {
+            return ObjectGuid.HasValue && ObjectGuid.Value != Guid.Empty && policyClass &&
+                PolicyGuid.HasValue && PolicyGuid.Value != Guid.Empty &&
+                DistinguishedName != null && DistinguishedName.Length <= 4096 &&
+                DirectoryName.IsPolicyObject(DistinguishedName, searchBase, PolicyGuid.Value);
+        }
+    }
+
+    public sealed class GpoPage
+    {
+        internal DomainPage Evidence { get; private set; }
+
+        private GpoPage(DomainPage evidence)
+        {
+            Evidence = evidence;
+        }
+
+        internal static GpoPage Capture(DirectoryRequest request, GpoRecord[] rows, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, string nextToken)
+        {
+            return new GpoPage(DomainPage.CaptureInventory(request, rows, terminal, readerViewVerified, observedAt, nextToken));
+        }
+
+        internal static GpoPage Refuse(DirectoryRequest request, bool denied)
+        {
+            return new GpoPage(DomainPage.Unavailable(request, denied, null));
         }
     }
 
@@ -296,12 +369,12 @@ namespace ADAnalyzer.Assessment
         internal string NextToken { get; private set; }
         internal string DomainPageRefusal { get; private set; }
         internal ReadOnlyCollection<UserRecord> Accounts { get; private set; }
-        internal ReadOnlyCollection<GroupRecord> Groups { get; private set; }
-        internal int RowCount { get { return Groups == null ? Accounts.Count : Groups.Count; } }
+        internal IReadOnlyList<IInventoryRecord> Inventory { get; private set; }
+        internal int RowCount { get { return Inventory == null ? Accounts.Count : Inventory.Count; } }
 
         internal DomainPage(DirectoryRequest request, bool available, bool denied, bool terminal, bool readerViewVerified,
             DateTimeOffset observedAt, string nextToken, string refusal, ReadOnlyCollection<UserRecord> accounts,
-            ReadOnlyCollection<GroupRecord> groups)
+            IReadOnlyList<IInventoryRecord> inventory)
         {
             DomainRequest = request;
             Available = available;
@@ -312,7 +385,7 @@ namespace ADAnalyzer.Assessment
             NextToken = nextToken;
             DomainPageRefusal = refusal;
             Accounts = accounts;
-            Groups = groups;
+            Inventory = inventory;
         }
 
         internal static DomainPage FromAccounts(UserPage page)
@@ -321,6 +394,18 @@ namespace ADAnalyzer.Assessment
                 return null;
             return new DomainPage(page.DomainRequest, page.Available, page.Denied, page.Terminal, page.ReaderViewVerified,
                 page.ObservedAt, page.NextToken, page.DomainPageRefusal, page.Rows, null);
+        }
+
+        internal static DomainPage CaptureInventory<T>(DirectoryRequest request, T[] rows, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, string nextToken) where T : class, IInventoryRecord
+        {
+            string refusal = ObserveCapture(request, rows == null ? 0 : rows.Length, terminal, ref nextToken);
+            if (refusal != null)
+                return Unavailable(request, false, refusal);
+
+            var captured = Array.AsReadOnly(rows == null ? new T[0] : (T[])rows.Clone());
+            return new DomainPage(request, true, false, terminal, readerViewVerified, observedAt, nextToken,
+                null, null, captured);
         }
 
         internal static DomainPage Unavailable(DirectoryRequest request, bool denied, string refusal)
@@ -389,12 +474,12 @@ namespace ADAnalyzer.Assessment
             TerminalPage = terminalPage;
         }
 
-        internal DomainFamilyEvidence WithIdentityConflict()
+        internal DomainFamilyEvidence WithIdentityConflict(string reason = "SubjectIdentityAmbiguous")
         {
             if (Reason != null)
                 return this;
             return new DomainFamilyEvidence(ObjectFamily, FirstRowIndex, ObservedRowCount, ProviderPageCalls,
-                AcceptedBatchCount, ObservedAt, "SubjectIdentityAmbiguous", ReaderViewVerified, TerminalPage);
+                AcceptedBatchCount, ObservedAt, reason, ReaderViewVerified, TerminalPage);
         }
     }
 
@@ -447,7 +532,7 @@ namespace ADAnalyzer.Assessment
 
         internal static DomainCollection Capture(Plan plan, object credential,
             Func<DirectoryRequest, object, UserPage> readAccounts, Func<DirectoryRequest, object, GroupPage> readGroups,
-            DirectoryIdentity identity,
+            Func<DirectoryRequest, object, GpoPage> readGpos, DirectoryIdentity identity,
             bool sourceMatches, ScanOperation execution)
         {
             var rows = new List<DomainRow>();
@@ -481,12 +566,22 @@ namespace ADAnalyzer.Assessment
                         return page == null ? null : page.Evidence;
                     };
                 }
+                else if (name == "GPOs")
+                {
+                    readPage = request =>
+                    {
+                        var page = readGpos(request, credential);
+                        return page == null ? null : page.Evidence;
+                    };
+                }
                 var family = CaptureFamily(name, requests[index], requested, pageLimit, readPage, rows, batches, execution);
                 families.Add(family);
                 pagesRemaining -= family.ProviderPageCalls;
             }
             var ambiguousSubjects = requested.ExplicitFamilies == null
                 ? null : MarkAmbiguousFamilies(rows, families);
+            if (requested.IncludesGpos)
+                MarkAmbiguousPolicies(rows, families, ambiguousSubjects);
             return new DomainCollection(runId, rows, batches, families, ambiguousSubjects);
         }
 
@@ -529,10 +624,10 @@ namespace ADAnalyzer.Assessment
 
                 readerViewVerified = page.ReaderViewVerified && (batches.Count == firstBatch || readerViewVerified);
                 batches.Add(new DomainBatch(batches.Count + 1, rows.Count, page));
-                if (page.Groups != null)
+                if (page.Inventory != null)
                 {
-                    foreach (var group in page.Groups)
-                        rows.Add(new DomainGroupRow(group, page.ReaderViewVerified));
+                    foreach (var item in page.Inventory)
+                        rows.Add(new DomainInventoryRow(item, page.ReaderViewVerified));
                 }
                 else
                 {
@@ -546,7 +641,7 @@ namespace ADAnalyzer.Assessment
                     terminalPage = true;
                     if (!readerViewVerified)
                         reason = "ReaderViewUnverified";
-                    else if (rows.Count == firstRow && family != "Groups")
+                    else if (rows.Count == firstRow && !DomainSettings.IsInventoryFamily(family))
                         reason = "NoSubjectsObserved";
                     break;
                 }
@@ -559,13 +654,13 @@ namespace ADAnalyzer.Assessment
 
         private static bool MatchesFamily(DomainPage page, string family, string namingContext)
         {
-            if (family == "Groups")
+            if (DomainSettings.IsInventoryFamily(family))
             {
-                if (page.Groups == null)
+                if (page.Inventory == null)
                     return false;
-                foreach (var group in page.Groups)
+                foreach (var item in page.Inventory)
                 {
-                    if (group == null || !group.IsInDomain(namingContext))
+                    if (item == null || item.ObjectFamily != family || !item.IsInScope(namingContext))
                         return false;
                 }
                 return true;
@@ -620,6 +715,31 @@ namespace ADAnalyzer.Assessment
             return ambiguousSubjects;
         }
 
+        private static void MarkAmbiguousPolicies(List<DomainRow> rows, List<DomainFamilyEvidence> families,
+            HashSet<Guid> ambiguousSubjects)
+        {
+            int familyIndex = families.FindIndex(family => family.ObjectFamily == "GPOs");
+            var gpos = families[familyIndex];
+            var firstObjectForPolicy = new Dictionary<Guid, Guid>();
+            bool conflict = false;
+            int end = gpos.FirstRowIndex + gpos.ObservedRowCount;
+            for (int index = gpos.FirstRowIndex; index < end; index++)
+            {
+                var gpo = (GpoRecord)((DomainInventoryRow)rows[index]).Record;
+                Guid firstObject;
+                if (firstObjectForPolicy.TryGetValue(gpo.PolicyGuid.Value, out firstObject))
+                {
+                    ambiguousSubjects.Add(firstObject);
+                    ambiguousSubjects.Add(gpo.ObjectGuid.Value);
+                    conflict = true;
+                }
+                else
+                    firstObjectForPolicy.Add(gpo.PolicyGuid.Value, gpo.ObjectGuid.Value);
+            }
+            if (conflict)
+                families[familyIndex] = gpos.WithIdentityConflict("PolicyIdentityAmbiguous");
+        }
+
         private static string ValidatePage(DomainPage page, DirectoryRequest request, DateTimeOffset? prior,
             HashSet<string> seenTokens)
         {
@@ -663,15 +783,15 @@ namespace ADAnalyzer.Assessment
         internal override Guid? ObjectGuid { get { return Account == null ? null : Account.ObjectGuid; } }
     }
 
-    internal sealed class DomainGroupRow : DomainRow
+    internal sealed class DomainInventoryRow : DomainRow
     {
-        internal DomainGroupRow(GroupRecord group, bool readerViewVerified) : base(readerViewVerified)
+        internal DomainInventoryRow(IInventoryRecord record, bool readerViewVerified) : base(readerViewVerified)
         {
-            Group = group;
+            Record = record;
         }
 
-        internal GroupRecord Group { get; private set; }
-        internal override Guid? ObjectGuid { get { return Group.ObjectGuid; } }
+        internal IInventoryRecord Record { get; private set; }
+        internal override Guid? ObjectGuid { get { return Record.ObjectGuid; } }
     }
 
     public sealed class DomainCheckResult
@@ -773,21 +893,31 @@ namespace ADAnalyzer.Assessment
 
         public ReadOnlyCollection<GroupRecord> GetGroups()
         {
-            var groups = new List<GroupRecord>();
+            return GetInventory<GroupRecord>("Groups");
+        }
+
+        public ReadOnlyCollection<GpoRecord> GetGpos()
+        {
+            return GetInventory<GpoRecord>("GPOs");
+        }
+
+        private ReadOnlyCollection<T> GetInventory<T>(string name) where T : class, IInventoryRecord
+        {
+            var inventory = new List<T>();
             var collection = Evaluation.Collection;
             var family = System.Linq.Enumerable.FirstOrDefault(collection.GetFamilyEvidence(),
-                candidate => candidate.ObjectFamily == "Groups");
+                candidate => candidate.ObjectFamily == name);
             if (family != null)
             {
                 int end = family.FirstRowIndex + family.ObservedRowCount;
                 for (int index = family.FirstRowIndex; index < end; index++)
                 {
-                    var group = (DomainGroupRow)collection.Rows[index];
-                    if (group.ReaderViewVerified && !collection.AmbiguousSubjects.Contains(group.ObjectGuid.Value))
-                        groups.Add(group.Group);
+                    var row = (DomainInventoryRow)collection.Rows[index];
+                    if (row.ReaderViewVerified && !collection.AmbiguousSubjects.Contains(row.ObjectGuid.Value))
+                        inventory.Add((T)row.Record);
                 }
             }
-            return groups.AsReadOnly();
+            return inventory.AsReadOnly();
         }
     }
 
@@ -842,6 +972,8 @@ namespace ADAnalyzer.Assessment
                     return "Establish the approved reader's visibility before treating the observed scope as covered.";
                 case "NoSubjectsObserved":
                     return "Confirm population coverage for the approved selector before concluding that no subjects match.";
+                case "PolicyIdentityAmbiguous":
+                    return "Establish a single directory object for the policy identity in the selected domain.";
                 case "SubjectIdentityAmbiguous":
                 case "SubjectIdentityUnverified":
                     return "Verify the subject's unique directory identity within the approved scope.";

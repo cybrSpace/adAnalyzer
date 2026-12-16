@@ -31,6 +31,7 @@ public static class DomainAssessmentFixture
     public static bool ReplacementUsed { get; set; }
     public static int ComputedReads { get; set; }
     public static object GroupReceipt { get; set; }
+    public static object GpoReceipt { get; set; }
 
     public static void Reset(string scenario, int pageSize)
     {
@@ -42,6 +43,7 @@ public static class DomainAssessmentFixture
         ReplacementProfile = null;
         ReplacementUsed = false;
         GroupReceipt = null;
+        GpoReceipt = null;
         WorkerReady.Reset();
         ReleaseWorker.Set();
     }
@@ -225,6 +227,7 @@ $script:DomainFixtureWorker = [Management.Automation.Runspaces.Runspace]::Defaul
 $script:DomainFixtureNormalIdentity = (Get-Command Read-ADAnalyzerDirectoryIdentity -CommandType Function).ScriptBlock
 $script:DomainFixtureNormalPage = (Get-Command Read-ADAnalyzerUserPage -CommandType Function).ScriptBlock
 $script:DomainFixtureNormalGroupPage = (Get-Command Read-ADAnalyzerGroupPage -CommandType Function).ScriptBlock
+$script:DomainFixtureNormalGpoPage = (Get-Command Read-ADAnalyzerGpoPage -CommandType Function).ScriptBlock
 if ($script:DomainFixtureWorker) {
     [DomainAssessmentFixture]::WorkerReady.Set()
     if (-not [DomainAssessmentFixture]::ReleaseWorker.Wait([timespan]::FromSeconds(20))) {
@@ -489,6 +492,79 @@ function Read-ADAnalyzerGroupPage {
     $records[0] = $null
     if ($scenario -ceq 'FamiliesGroupsStale') {
         [DomainAssessmentFixture]::GroupReceipt = $page
+    }
+    $page
+}
+
+
+function Read-ADAnalyzerGpoPage {
+    param($Request, [pscredential]$Credential)
+
+    Assert-DomainProviderEnvelope $Request $Credential
+    if ($Request.Operation -cne 'ReadDomainGpoPage' -or
+        $Request.ScopeId -cne 'domain-fixture-scope' -or $Request.SearchScope -cne 'OneLevel' -or
+        $Request.SearchBase -cne 'CN=Policies,CN=System,DC=domain,DC=fixture,DC=invalid' -or $Request.PageSize -ne 2 -or
+        $Request.PopulationFilter -cne '(objectClass=groupPolicyContainer)' -or
+        ($Request.Properties -join '|') -cne 'objectGUID|name|objectClass|distinguishedName') {
+        throw 'The synthetic provider received an unapproved GPO metadata request.'
+    }
+    $token = $Request.ContinuationToken
+    if ($null -ne $token -and $token -cne 'gpos-next') {
+        throw 'GPO inventory sent an unexpected continuation.'
+    }
+    $next = $null -ne $token
+    [DomainAssessmentFixture]::Attempts.Enqueue($(if ($next) { 'GPOs:next' } else { 'GPOs:initial' }))
+    $scenario = [DomainAssessmentFixture]::Scenario
+    if ($scenario -ceq 'FamiliesGposHeld') {
+        return & $script:DomainFixtureNormalGpoPage -Request $Request -Credential $Credential
+    }
+    if ($scenario -ceq 'FamiliesGposStale' -and $null -ne [DomainAssessmentFixture]::GpoReceipt) {
+        return [DomainAssessmentFixture]::GpoReceipt
+    }
+    if ($scenario -ceq 'FamiliesGposDenied' -and $next) {
+        return $Request.RefuseGpoPage($true)
+    }
+
+    $when = [datetimeoffset]'2030-01-02T10:00:06Z'
+    if ($scenario -ceq 'FamiliesGposEmpty') {
+        return $Request.CaptureGpoPage(@(), $true, $true, $when, $null)
+    }
+
+    $directoryGuid = [guid]'246988a7-e3cb-481e-972f-63a191a06eb3'
+    $policyName = '{2d21f96b-6616-47b0-bbb2-d77643cf5e6c}'
+    if ($next) {
+        if ($scenario -cne 'FamiliesGposDirectoryDuplicate') {
+            $directoryGuid = [guid]'da5b8847-27cf-4b1c-a8a4-e51dca249e9b'
+        }
+        if ($scenario -cne 'FamiliesGposPolicyDuplicate') {
+            $policyName = '{45d9bdcd-e7dd-4519-9fe4-5ff97eeec21a}'
+        }
+    }
+    elseif ($scenario -ceq 'FamiliesGposCrossIdentity') {
+        $directoryGuid = [guid]'25cad928-04c9-4382-bfd0-e146516a9574'
+    }
+    $dn = "CN=$($policyName.ToUpperInvariant()),CN=Policies,CN=System,DC=domain,DC=fixture,DC=invalid"
+    if ($scenario -ceq 'FamiliesGposWrongContainer') {
+        $dn = "CN=$policyName,CN=Policies,CN=System,DC=outside,DC=fixture,DC=invalid"
+    }
+    if ($scenario -ceq 'FamiliesGposWrongPolicy') {
+        $policyName = '{45d9bdcd-e7dd-4519-9fe4-5ff97eeec21a}'
+    }
+    $classes = [string[]]@('top', 'container', 'groupPolicyContainer')
+    if ($scenario -ceq 'FamiliesGposWrongClass') {
+        $classes[2] = 'group'
+    }
+    $rows = [ADAnalyzer.Assessment.GpoRecord[]]@(
+        [ADAnalyzer.Assessment.GpoRecord]::new($directoryGuid, $policyName, $dn, $classes)
+    )
+    $classes[2] = 'mutated'
+    $terminal = $next -and $scenario -cne 'FamiliesGposRepeated'
+    $visible = -not ($next -and $scenario -ceq 'FamiliesGposUnverified')
+    $continuation = if ($terminal) { $null } else { 'gpos-next' }
+    $page = $Request.CaptureGpoPage($rows, $terminal, $visible, $when, $continuation)
+    $rows[0] = $null
+    if ($scenario -ceq 'FamiliesGposStale') {
+        [DomainAssessmentFixture]::GpoReceipt = $page
     }
     $page
 }
@@ -838,7 +914,7 @@ function Read-ADAnalyzerGroupPage {
     foreach ($invalidFamily in @(
             @{ Families = @(); Checks = 'Both' }
             @{ Families = @('Users', 'Users'); Checks = 'Both' }
-            @{ Families = @('Users', 'GPOs'); Checks = 'Both' }
+            @{ Families = @('Users', 'Policies'); Checks = 'Both' }
             @{ Families = 'Computers'; Checks = 'Both' }
             @{ Families = @('Users'); Checks = 'Both' }
             @{ Families = @('Users', 'Computers'); Checks = 'Users' }
@@ -978,6 +1054,119 @@ function Read-ADAnalyzerGroupPage {
         'Group inventory did not share the admitted-row budget with account checks.'
     )
     'PASS packaged Domain Group inventory qualification, coverage and shared limits via ' + $Loader
+
+    [DomainAssessmentFixture]::Reset('FamiliesGposComplete', 2)
+    $gpoProfile = New-SelectedFamilyProfile @('GPOs')
+    $gpoAssessment = (New-ADAnalyzer -DirectoryProfile $gpoProfile).Assessment
+    $gpoPlan = $gpoAssessment.Plan()
+    Assert-DomainAttempts ''
+    $gpoRequest = $gpoPlan.GetDomainRequests()[0]
+    Assert-DomainFixture ($gpoPlan.GetDomainSettings().Checks.Count -eq 0 -and
+        $gpoRequest.Operation -ceq 'ReadDomainGpoPage' -and $null -eq $gpoRequest.ContinuationToken) (
+        'GPO metadata discovery did not retain its inert inventory-only Plan.'
+    )
+
+    $gpoTrace = 'Identity|GPOs:initial|GPOs:next'
+    $firstGpoDirectoryGuid = [guid]'246988a7-e3cb-481e-972f-63a191a06eb3'
+    $firstGpoPolicyGuid = [guid]'2d21f96b-6616-47b0-bbb2-d77643cf5e6c'
+    $secondGpoPolicyGuid = [guid]'45d9bdcd-e7dd-4519-9fe4-5ff97eeec21a'
+    $gpoCases = @(
+        @{ Name = 'Complete'; Trace = $gpoTrace; Reason = $null; Terminal = $true; Verified = $true; Observed = 2; Issued = 2 }
+        @{ Name = 'Empty'; Trace = 'Identity|GPOs:initial'; Reason = $null; Terminal = $true; Verified = $true; Observed = 0; Issued = 0 }
+        @{ Name = 'Denied'; Trace = $gpoTrace; Reason = 'DirectoryReadDenied'; Terminal = $false; Verified = $true; Observed = 1; Issued = 1 }
+        @{ Name = 'Unverified'; Trace = $gpoTrace; Reason = 'ReaderViewUnverified'; Terminal = $true; Verified = $false; Observed = 2; Issued = 1 }
+        @{ Name = 'Repeated'; Trace = $gpoTrace; Reason = 'PageContinuationRepeated'; Terminal = $false; Verified = $true; Observed = 1; Issued = 1 }
+        @{ Name = 'Stale'; Trace = $gpoTrace; Reason = 'DirectoryPageBindingMismatch'; Terminal = $false; Verified = $true; Observed = 1; Issued = 1 }
+        @{ Name = 'DirectoryDuplicate'; Trace = $gpoTrace; Reason = 'SubjectIdentityAmbiguous'; Terminal = $true; Verified = $true; Observed = 2; Issued = 0 }
+        @{ Name = 'PolicyDuplicate'; Trace = $gpoTrace; Reason = 'PolicyIdentityAmbiguous'; Terminal = $true; Verified = $true; Observed = 2; Issued = 0 }
+        @{ Name = 'WrongClass'; Trace = 'Identity|GPOs:initial'; Reason = 'DomainFamilyEvidenceUnverified'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
+        @{ Name = 'WrongContainer'; Trace = 'Identity|GPOs:initial'; Reason = 'DomainFamilyEvidenceUnverified'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
+        @{ Name = 'WrongPolicy'; Trace = 'Identity|GPOs:initial'; Reason = 'DomainFamilyEvidenceUnverified'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
+        @{ Name = 'Held'; Trace = 'Identity|GPOs:initial'; Reason = 'DirectoryReadUnavailable'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
+    )
+    $priorGpoRun = [guid]::Empty
+    foreach ($case in $gpoCases) {
+        [DomainAssessmentFixture]::Reset(('FamiliesGpos' + $case.Name), 2)
+        $gpoResult = $gpoAssessment.Scan($gpoPlan, $credential)
+        $gpoReport = [ADAnalyzer.Assessment.Reports]::ForDomainScan($gpoResult)
+        $gpoCollection = $gpoReport.Evaluation.Collection
+        $family = $gpoCollection.GetFamilyEvidence()[0]
+        $inventory = $gpoReport.GetGpos()
+        $status = if ($null -eq $case.Reason) { 'Complete' } else { 'Limited' }
+        Assert-DomainAttempts $case.Trace
+        Assert-DomainFixture ($gpoReport.Evaluation.Checks.Count -eq 0 -and $gpoReport.GetGroups().Count -eq 0 -and
+            $gpoResult.Status -ceq $status -and $gpoCollection.RunId -ne $priorGpoRun -and
+            $family.ObjectFamily -ceq 'GPOs' -and $family.Reason -ceq $case.Reason -and
+            $family.TerminalPage -eq $case.Terminal -and $family.ReaderViewVerified -eq $case.Verified -and
+            $gpoCollection.ObservedRowCount -eq $case.Observed -and $inventory.Count -eq $case.Issued -and
+            $inventory.GetType().GetGenericArguments()[0].FullName -ceq 'ADAnalyzer.Assessment.GpoRecord') (
+            "GPO metadata did not preserve qualification and issued shape for $($case.Name)."
+        )
+        if ($inventory.Count -ge 1) {
+            $publicNames = $inventory[0].GetType().GetProperties().Name | Sort-Object
+            Assert-DomainFixture ($inventory[0].ObjectGuid -eq $firstGpoDirectoryGuid -and
+                $inventory[0].PolicyGuid -eq $firstGpoPolicyGuid -and $inventory[0].DistinguishedName -ceq
+                'CN={2D21F96B-6616-47B0-BBB2-D77643CF5E6C},CN=Policies,CN=System,DC=domain,DC=fixture,DC=invalid' -and
+                ($publicNames -join '|') -ceq 'DistinguishedName|ObjectGuid|PolicyGuid') (
+                'GPO metadata lost its distinct authoritative identities or published additional record fields.'
+            )
+        }
+        if ($inventory.Count -eq 2) {
+            Assert-DomainFixture ($inventory[1].PolicyGuid -eq $secondGpoPolicyGuid) 'GPO inventory changed page order.'
+        }
+        $priorGpoRun = $gpoCollection.RunId
+    }
+
+    [DomainAssessmentFixture]::Reset('WrongDirectory', 2)
+    $wrongGpoSource = $gpoAssessment.Scan($gpoPlan, $credential).GetDomainEvaluation()
+    Assert-DomainAttempts 'Identity'
+    Assert-DomainFixture ($wrongGpoSource.Collection.Reason -ceq 'DirectoryIdentityMismatch') (
+        'GPO metadata acquired a policy page for a mismatched directory source.'
+    )
+
+    $gpoComputerProfile = New-SelectedFamilyProfile @('Computers', 'GPOs')
+    $gpoComputerProfile.MaximumPages = 3
+    $gpoComputerAssessment = (New-ADAnalyzer -DirectoryProfile $gpoComputerProfile).Assessment
+    $gpoComputerPlan = $gpoComputerAssessment.Plan()
+    [DomainAssessmentFixture]::Reset('FamiliesGposCrossIdentity', 2)
+    $crossGpo = [ADAnalyzer.Assessment.Reports]::ForDomainScan($gpoComputerAssessment.Scan($gpoComputerPlan, $credential))
+    Assert-DomainAttempts 'Identity|Computers|GPOs:initial|GPOs:next'
+    $crossGpoEvidence = $crossGpo.Evaluation.Collection.GetFamilyEvidence()
+    Assert-DomainFixture ($crossGpo.Evaluation.Status -ceq 'Limited' -and
+        ($crossGpoEvidence.ObjectFamily -join '|') -ceq 'Computers|GPOs' -and
+        ($crossGpoEvidence.Reason -join '|') -ceq 'SubjectIdentityAmbiguous|SubjectIdentityAmbiguous' -and
+        $crossGpo.Evaluation.Checks.Count -eq 1 -and $crossGpo.Evaluation.Checks[0].Results[0].Outcome -ceq 'Unknown' -and
+        $crossGpo.GetGpos().Count -eq 1 -and $crossGpo.GetGpos()[0].PolicyGuid -eq $secondGpoPolicyGuid) (
+        'A duplicated directory identity qualified both a computer and a policy.'
+    )
+
+    $gpoComputerProfile.MaximumRows = 3
+    $cappedGpoComputer = (New-ADAnalyzer -DirectoryProfile $gpoComputerProfile).Assessment
+    [DomainAssessmentFixture]::Reset('FamiliesGposComplete', 2)
+    $cappedGpo = [ADAnalyzer.Assessment.Reports]::ForDomainScan(
+        $cappedGpoComputer.Scan($cappedGpoComputer.Plan(), $credential)
+    )
+    Assert-DomainAttempts 'Identity|Computers|GPOs:initial|GPOs:next'
+    $cappedGpoEvidence = $cappedGpo.Evaluation.Collection.GetFamilyEvidence()
+    Assert-DomainFixture ($cappedGpoEvidence[0].Coverage -ceq 'Complete' -and
+        $cappedGpoEvidence[1].Reason -ceq 'RowBudgetExhausted' -and $cappedGpo.GetGpos().Count -eq 1 -and
+        $cappedGpo.Evaluation.Collection.ObservedRowCount -eq 3) (
+        'GPO metadata did not share the admitted-row bound with the computer rule.'
+    )
+
+    $inventoryProfile = New-SelectedFamilyProfile @('GPOs', 'Groups')
+    $inventoryProfile.MaximumPages = 4
+    $inventoryAssessment = (New-ADAnalyzer -DirectoryProfile $inventoryProfile).Assessment
+    [DomainAssessmentFixture]::Reset('FamiliesGposComplete', 2)
+    $jointInventory = [ADAnalyzer.Assessment.Reports]::ForDomainScan(
+        $inventoryAssessment.Scan($inventoryAssessment.Plan(), $credential)
+    )
+    Assert-DomainAttempts ($gpoTrace + '|Groups:initial|Groups:next')
+    Assert-DomainFixture ($jointInventory.Evaluation.Checks.Count -eq 0 -and
+        $jointInventory.GetGroups().Count -eq 2 -and $jointInventory.GetGpos().Count -eq 2) (
+        'The jointly selected inventories required artificial checks or used the wrong projections.'
+    )
+    'PASS packaged Domain GPO metadata acquisition, identity and coverage via ' + $Loader
 
     if ($Loader -ceq 'Command') {
         [DomainAssessmentFixture]::Reset('SplitPage', 1)
@@ -1264,7 +1453,13 @@ function Read-ADAnalyzerGroupPage {
         'PASS packaged Domain Group inventory worker retained admitted intent'
 
         [DomainAssessmentFixture]::Reset('FamiliesGroupsComplete', 2)
-        foreach ($selection in @(@{ Families = @('Groups') }, @{ Families = @('Users', 'Groups') })) {
+        $heldSelections = @(
+            @{ Families = @('Groups'); Inventory = 'Group' }
+            @{ Families = @('Users', 'Groups'); Inventory = 'Group' }
+            @{ Families = @('GPOs'); Inventory = 'GPO metadata' }
+            @{ Families = @('Computers', 'GPOs'); Inventory = 'GPO metadata' }
+        )
+        foreach ($selection in $heldSelections) {
             $heldProfile = New-SelectedFamilyProfile $selection.Families
             $heldAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $heldProfile).Assessment
             $heldPlan = $heldAssessment.Plan()
@@ -1279,8 +1474,8 @@ function Read-ADAnalyzerGroupPage {
                     $refusal = $_.Exception.GetBaseException()
                 }
                 Assert-DomainFixture ($refusal -is [InvalidOperationException] -and
-                    $refusal.Message.Contains('Group inventory is not qualified for coordinator registration')) (
-                    'Group inventory reached the coordinator registration boundary.'
+                    $refusal.Message.Contains($selection.Inventory + ' inventory is not qualified for coordinator registration')) (
+                    "$($selection.Inventory) inventory reached the coordinator registration boundary."
                 )
                 Assert-DomainAttempts ''
             }
@@ -1289,6 +1484,34 @@ function Read-ADAnalyzerGroupPage {
             }
         }
         'PASS packaged Domain Group inventory holds coordinated dispatch'
+        'PASS packaged Domain GPO metadata inventory holds coordinated dispatch'
+
+        [DomainAssessmentFixture]::Reset('FamiliesGposComplete', 2)
+        $workerGpoProfile = New-SelectedFamilyProfile @('GPOs', 'Computers')
+        $workerGpoProfile.MaximumPages = 3
+        $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $workerGpoProfile).Assessment
+        $workerGpoPlan = $workerAssessment.Plan()
+        Assert-DomainAttempts ''
+        [DomainAssessmentFixture]::ReleaseWorker.Reset()
+        $workerOperation = $workerAssessment.Start($workerGpoPlan, $credential)
+        Assert-DomainFixture ([DomainAssessmentFixture]::WorkerReady.Wait([timespan]::FromSeconds(20))) (
+            'The GPO metadata worker did not reach the fixture preparation barrier.'
+        )
+        $workerGpoProfile.ObjectFamilies[0] = 'Computers'
+        Assert-DomainAttempts ''
+        [DomainAssessmentFixture]::ReleaseWorker.Set()
+        $workerGpo = $workerAssessment.GetResult($workerOperation)
+        $workerGpoReport = [ADAnalyzer.Assessment.Reports]::ForDomainScan($workerGpo)
+        Assert-DomainAttempts ($gpoTrace + '|Computers')
+        Assert-DomainFixture ([object]::ReferenceEquals($workerGpo.Plan, $workerGpoPlan) -and
+            $workerGpoReport.GetGpos().Count -eq 2 -and $workerGpoReport.Evaluation.Checks.Count -eq 1 -and
+            [DomainAssessmentFixture]::ProviderRunspace -ne [DomainAssessmentFixture]::CallerRunspace -and
+            $workerAssessment.Status($workerOperation).DirectoryReadAttempts -eq 4) (
+            'The GPO metadata worker lost the frozen family order or performed unapproved reads.'
+        )
+        $workerOperation.Dispose()
+        $workerOperation = $null
+        'PASS packaged Domain GPO metadata worker retained admitted intent'
     }
 }
 finally {

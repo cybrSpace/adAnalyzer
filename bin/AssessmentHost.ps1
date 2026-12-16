@@ -264,6 +264,11 @@ function New-ADAnalyzerAssessmentInstance {
 
         Read-ADAnalyzerGroupPage -Request $Request -Credential $Credential
     }
+    $gpos = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.GpoPage]] {
+        param($Request, [pscredential]$Credential)
+
+        Read-ADAnalyzerGpoPage -Request $Request -Credential $Credential
+    }
     if ($UseScanWorker) {
         $manifest = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../ADEnvironment.psd1'))
         $observeCaller = [Action] { $null = $ExecutionContext.SessionState }
@@ -282,10 +287,12 @@ function New-ADAnalyzerAssessmentInstance {
             Write-ADAnalyzerWorkerInformation $Record
         }
         return [ADAnalyzer.Assessment.Analyzer]::CreatePackagedWorker(
-            $Configuration, $reader, $identity, $users, $groups, $manifest, $observeCaller, $emit, $emitInformation
+            $Configuration, $reader, $identity, $users, $groups, $gpos, $manifest, $observeCaller, $emit, $emitInformation
         )
     }
-    [ADAnalyzer.Assessment.Analyzer]::CreateWithGroupReader($Configuration, $reader, $identity, $users, $groups)
+    [ADAnalyzer.Assessment.Analyzer]::CreateWithInventoryReaders(
+        $Configuration, $reader, $identity, $users, $groups, $gpos
+    )
 }
 
 function Get-ADAnalyzerDirectoryCommand {
@@ -505,4 +512,11 @@ function Read-ADAnalyzerGroupPage {
 
     # A native Group inventory needs a provider that binds continuation and reader visibility.
     return $Request.RefuseGroupPage($false)
+}
+
+function Read-ADAnalyzerGpoPage {
+    param($Request, [pscredential]$Credential)
+
+    # The legacy catalogue has different link and source scope and cannot attest these pages.
+    return $Request.RefuseGpoPage($false)
 }

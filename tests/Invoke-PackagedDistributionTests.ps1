@@ -545,6 +545,7 @@ try {
                 "PASS packaged Domain selected object family evaluation via $case"
                 "PASS packaged Domain distinguishes terminal and ambiguous family evidence via $case"
                 "PASS packaged Domain Group inventory qualification, coverage and shared limits via $case"
+                "PASS packaged Domain GPO metadata acquisition, identity and coverage via $case"
             )
             if ($case -ceq 'Command') {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
@@ -553,6 +554,8 @@ try {
                 $domainMarkers += 'PASS packaged Domain worker rejected explicit family request drift before provider I/O'
                 $domainMarkers += 'PASS packaged Domain Group inventory worker retained admitted intent'
                 $domainMarkers += 'PASS packaged Domain Group inventory holds coordinated dispatch'
+                $domainMarkers += 'PASS packaged Domain GPO metadata worker retained admitted intent'
+                $domainMarkers += 'PASS packaged Domain GPO metadata inventory holds coordinated dispatch'
             }
             if ($domainExit -ne 0) {
                 throw ('The packaged Domain assessment failed via ' + $case)

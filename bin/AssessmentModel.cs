@@ -364,7 +364,17 @@ namespace ADAnalyzer.Assessment
             Server = profile.Server;
             ReaderViewId = profile.ReaderViewId;
             ReaderIdentity = profile.ReaderIdentity;
-            if (domainFamily == "Groups")
+            if (domainFamily == "GPOs")
+            {
+                Operation = "ReadDomainGpoPage";
+                ScopeId = profile.ScopeId;
+                SearchBase = "CN=Policies,CN=System," + profile.SearchBase;
+                SearchScope = "OneLevel";
+                PopulationFilter = "(objectClass=groupPolicyContainer)";
+                Properties = Array.AsReadOnly(new[] { "objectGUID", "name", "objectClass", "distinguishedName" });
+                PageSize = pageSize;
+            }
+            else if (domainFamily == "Groups")
             {
                 Operation = "ReadDomainGroupPage";
                 ScopeId = profile.ScopeId;
@@ -429,6 +439,25 @@ namespace ADAnalyzer.Assessment
         {
             RequireGroupPageRequest();
             return GroupPage.Refuse(this, denied);
+        }
+
+        public GpoPage CaptureGpoPage(GpoRecord[] rows, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, string nextToken)
+        {
+            RequireGpoPageRequest();
+            return GpoPage.Capture(this, rows, terminal, readerViewVerified, observedAt, nextToken);
+        }
+
+        public GpoPage RefuseGpoPage(bool denied)
+        {
+            RequireGpoPageRequest();
+            return GpoPage.Refuse(this, denied);
+        }
+
+        private void RequireGpoPageRequest()
+        {
+            if (Operation != "ReadDomainGpoPage")
+                throw new InvalidOperationException("Select a Domain GPO page request.");
         }
 
         private void RequireGroupPageRequest()
@@ -891,6 +920,15 @@ namespace ADAnalyzer.Assessment
             var parent = Split(scope);
             return child != null && parent != null && child.Count == parent.Count + 1 &&
                 child[0].StartsWith("CN=", StringComparison.OrdinalIgnoreCase) &&
+                EndsWith(child, parent);
+        }
+
+        internal static bool IsPolicyObject(string dn, string container, Guid policyGuid)
+        {
+            var child = Split(dn);
+            var parent = Split(container);
+            return child != null && parent != null && child.Count == parent.Count + 1 &&
+                StringComparer.OrdinalIgnoreCase.Equals(child[0], "CN=" + policyGuid.ToString("B")) &&
                 EndsWith(child, parent);
         }
 
