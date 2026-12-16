@@ -115,6 +115,7 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
     )
     $dir = [IO.Path]::Combine($Root, 'approved')
     New-CoordinatorDirectory $Root @() $null
+    Add-CoordinatorFixturePhase $Root 'signed-root'
     New-CoordinatorDirectory $dir @() $null
     $env:ADPS_LoadDefaultDrive = '0'
     $env:PSModulePath = Join-Path $PSHOME 'Modules'
@@ -156,6 +157,7 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
         $archive.Dispose()
     }
 
+    Add-CoordinatorFixturePhase $Root 'signed-published'
     $installedPath = [IO.Path]::Combine($dir, $generation.ToString('N'))
     $readme = Join-Path $installedPath 'README.md'
     Assert-CoordinatorPackageReadLock $readme $false
@@ -174,6 +176,7 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
             $metadata.ModuleVersionId -eq $provider.ManifestModule.ModuleVersionId) (
             'No exact inspected implementing assembly was retained by the signed package.'
         )
+        Add-CoordinatorFixturePhase $Root 'signed-metadata'
         [ScanCoordinatorFixtureState]::Foreground = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
         [ScanCoordinatorFixtureState]::ExpectedModulePath = $expectedModulePath
         [ScanCoordinatorFixtureState]::ExpectedAssembly = [Management.Automation.PowerShell].Assembly
@@ -183,11 +186,13 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
         $installedCoordinator = [ADAnalyzer.Assessment.ScanCoordinator]::new()
         $installedCoordinator.RegisterScan($route.Id, $inputs.Operator, $route.Assessment, $route.Plan, $route.Credential)
         $installedCoordinator.StartListening()
+        Add-CoordinatorFixturePhase $Root 'signed-listening'
         $store = [ADAnalyzer.Assessment.ScanCoordinator]::StoragePath
         [IO.File]::WriteAllText((Join-Path $Root 'listening'), 'negative')
 
         $negativeReceipt = Join-Path $store ('complete-' + ([guid]$inputs.Negative).ToString('N') + '.receipt')
         Wait-SignedCoordinatorSignal $negativeReceipt 'The signed broker did not publish its refusal receipt.'
+        Add-CoordinatorFixturePhase $Root 'signed-negative-receipt'
         Assert-SyntheticTrace 'Installed.AttestationRefused'
         Assert-CoordinatorFixture ($null -eq $installedCoordinator.GetScanResult([guid]$inputs.Negative)) (
             'Wrong provider identity returned a result before directory I/O.'

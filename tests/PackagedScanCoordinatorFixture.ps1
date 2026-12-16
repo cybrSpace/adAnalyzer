@@ -624,18 +624,41 @@ function Remove-CoordinatorFixtureStorage([guid[]]$ReceiptIds, [switch]$Observed
     [IO.Directory]::Delete($storagePath)
 }
 
-function Wait-CoordinatorWitness($Child, [string]$Path, [int]$TimeoutMilliseconds = 30000) {
+function Add-CoordinatorFixturePhase([string]$Root, [string]$Phase) {
+    $marker = [IO.Path]::Combine($Root, 'broker-phase-' + $Phase)
+    $stream = [IO.File]::Open($marker, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    $stream.Dispose()
+}
+
+function Wait-CoordinatorWitness($Child, [string]$Path, [string]$Barrier, [int]$TimeoutMilliseconds = 30000,
+    $RequiredClient = $null) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while (-not [IO.File]::Exists($Path) -and -not $Child.Process.HasExited -and
         $watch.ElapsedMilliseconds -lt $TimeoutMilliseconds) {
+        if ($null -ne $RequiredClient -and $RequiredClient.Process.HasExited -and $RequiredClient.Process.ExitCode -ne 0) {
+            Assert-CoordinatorClientExit $RequiredClient
+        }
         Start-Sleep -Milliseconds 25
     }
-    if ($Child.Process.HasExited -and $Child.Error.Wait(2000)) {
-        throw ('The owned broker process exited before producing its witness. ' + $Child.Error.Result)
+    $observed = [IO.File]::Exists($Path)
+    $exited = $Child.Process.HasExited
+    $root = [IO.Path]::GetDirectoryName($Path)
+    $phase = 'before-owned-root'
+    foreach ($name in @(
+            'ordinary-root', 'ordinary-manifest', 'ordinary-listening',
+            'scheduled-root', 'scheduled-manifest', 'scheduled-listening', 'scheduled-admitted', 'scheduled-page',
+            'signed-root', 'signed-published', 'signed-metadata', 'signed-listening', 'signed-negative-receipt'
+        )) {
+        if ([IO.File]::Exists([IO.Path]::Combine($root, 'broker-phase-' + $name))) {
+            $phase = $name
+        }
     }
-    Assert-CoordinatorFixture ([IO.File]::Exists($Path) -and -not $Child.Process.HasExited) (
-        'The owned broker process did not reach its controlled barrier.'
-    )
+    $summary = '{0}, phase={1}, elapsedMs={2}' -f $Barrier, $phase, $watch.ElapsedMilliseconds
+    if ($exited) {
+        throw ('The owned broker exited before observing {0}, exitCode={1}.' -f $summary, $Child.Process.ExitCode)
+    }
+    Assert-CoordinatorFixture $observed ('The owned broker did not reach {0}, deadlineMs={1}.' -f $summary, $TimeoutMilliseconds)
+    Write-Host ('COORDINATOR_FIXTURE_WITNESS ' + $summary)
 }
 
 function Wait-CoordinatorScheduledSettlement($Coordinator, $Approval) {
@@ -679,11 +702,14 @@ try {
         Assert-OrdinaryDirectory $PackageRoot
         New-CoordinatorDirectory $FixtureRoot @() $null
         $rootOwned = $true
+        $kind = if ($CrashOccurrence -eq [guid]::Empty) { 'ordinary' } else { 'scheduled' }
+        Add-CoordinatorFixturePhase $FixtureRoot ($kind + '-root')
         $env:ADPS_LoadDefaultDrive = '0'
         $env:PSModulePath = Join-Path $PSHOME 'Modules'
         $env:PSModuleAnalysisCachePath = Join-Path $FixtureRoot 'broker analysis'
         $module = Import-Module -Name (Join-Path $PackageRoot 'ADEnvironment.psd1') -PassThru -DisableNameChecking
         [ScanCoordinatorFixtureState]::Foreground = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
+        Add-CoordinatorFixturePhase $FixtureRoot ($kind + '-manifest')
         if ($CrashOccurrence -ne [guid]::Empty) {
             # The manifest loads these types when the inert assessment is constructed.
             $selected = New-CoordinatorDomainRoute $CrashRoute 2
@@ -706,15 +732,18 @@ try {
             $coordinator = $clockConstructor.Invoke([object[]]@([ScanCoordinatorFixtureState]::ScheduleClock))
             $coordinator.RegisterScan($CrashRoute, $CrashOperator, $selected.Assessment, $selected.Plan, $selected.Credential)
             $coordinator.StartListening()
+            Add-CoordinatorFixturePhase $FixtureRoot 'scheduled-listening'
             $occurrence = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($CrashRoute, $CrashOccurrence, $dueUtc)
             $queued = $coordinator.QueueScheduledScan($occurrence)
             Assert-CoordinatorFixture ($queued.Phase -ceq 'Pending' -and $queued.DeadlineUtc -eq $dueUtc.AddHours(4)) (
                 'The broker termination fixture did not queue the approved occurrence.'
             )
             $promotion = $coordinator.AdvanceScheduledScan($occurrence)
+            Add-CoordinatorFixturePhase $FixtureRoot 'scheduled-admitted'
             Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForHeldDomainPage()) (
                 'The scheduled broker did not reach the held first page.'
             )
+            Add-CoordinatorFixturePhase $FixtureRoot 'scheduled-page'
             $held = $coordinator.GetScheduledScanStatus($occurrence)
             Assert-CoordinatorFixture ($promotion.AdmittedUtc -eq $admittedUtc -and $held.AdmittedUtc -eq $admittedUtc -and
                 $held.DeadlineUtc -eq $queued.DeadlineUtc -and $held.Phase -ceq 'Collecting' -and
@@ -747,6 +776,7 @@ try {
         $coordinator.RegisterCheckpoint($CrashRoute, $CrashOperator, $selected.Assessment, $selected.Plan, $CrashCheckpoint,
             [ADAnalyzer.Assessment.CheckpointProfile]::new($CrashStore), $false, $selected.Credential)
         $coordinator.StartListening()
+        Add-CoordinatorFixturePhase $FixtureRoot 'ordinary-listening'
         [IO.File]::WriteAllText((Join-Path $FixtureRoot 'listening'), [string]$PID)
         Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForFirstProvider()) (
             'The broker process never made the approved synthetic provider attempt.'
@@ -1615,11 +1645,11 @@ function Invoke-CoordinatorUserReply {
         $PSCommandPath, $PackageRoot, $signedBrokerRoot, $signedInputs
     $settlementObserved = $false
     $signedChild = Start-CoordinatorCrashChild $signedArguments
-    Wait-CoordinatorWitness $signedChild (Join-Path $signedBrokerRoot 'listening') -TimeoutMilliseconds 60000
+    Wait-CoordinatorWitness $signedChild (Join-Path $signedBrokerRoot 'listening') 'signed-listening' -TimeoutMilliseconds 60000
     Assert-CoordinatorClientExit (
         Start-CoordinatorClient $b DomainAttestationRejected $pathB $pathA $signedRoute $requestSignedNegative $requestSigned
     )
-    Wait-CoordinatorWitness $signedChild (Join-Path $signedBrokerRoot 'positive-ready')
+    Wait-CoordinatorWitness $signedChild (Join-Path $signedBrokerRoot 'positive-ready') 'signed-positive-ready'
     try {
         Assert-CoordinatorClientExit (
             Start-CoordinatorClient $b DomainComplete $pathB $pathA $signedRoute $requestSigned $requestSignedNegative
@@ -1656,10 +1686,10 @@ function Invoke-CoordinatorUserReply {
     $brokerChild = Start-CoordinatorCrashChild $arguments
     $brokerProcess = $brokerChild.Process
     $crashAttempted = $true
-    Wait-CoordinatorWitness $brokerChild (Join-Path $crashRoot 'listening')
+    Wait-CoordinatorWitness $brokerChild (Join-Path $crashRoot 'listening') 'checkpoint-listening'
     $interrupted = Start-CoordinatorClient $a Hold $pathA $pathB $crashRouteId $crashRequestId $afterCrashRequestId
     $admittedPath = Join-Path $pathA 'admitted'
-    Wait-CoordinatorWitness $brokerChild (Join-Path $crashRoot 'outstanding')
+    Wait-CoordinatorWitness $brokerChild (Join-Path $crashRoot 'outstanding') 'checkpoint-provider-held' -RequiredClient $interrupted
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $expectedAdmission = '{0}|{1}|{2}' -f $interrupted.Process.Id, $a.Sid.Value, $crashRequestId.ToString('D')
     while ($watch.ElapsedMilliseconds -lt 6000 -and
@@ -1736,7 +1766,7 @@ function Invoke-CoordinatorUserReply {
     $crashAttempted = $true
     $scheduledBroker = Start-CoordinatorCrashChild $scheduledCrashArguments
     $scheduledWitness = Join-Path $scheduledCrashRoot 'scheduled-outstanding'
-    Wait-CoordinatorWitness $scheduledBroker $scheduledWitness
+    Wait-CoordinatorWitness $scheduledBroker $scheduledWitness 'scheduled-provider-held'
     $expectedWitness = '{0}|{1:D}|{2:D}|{3}|{4}|{5}|{6:D}|{7}|{8}|Domain.Identity|Domain.Page1' -f
         $scheduledBroker.Process.Id, $scheduledCrashRoute, $scheduledCrashId, $crashDueUtc.ToString('o', $culture),
         $crashDeadlineUtc.ToString('o', $culture), $crashAdmittedUtc.ToString('o', $culture),
@@ -1883,7 +1913,7 @@ finally {
         catch { $cleanup.Add('owned account cleanup') }
         finally { $account.Password.Dispose() }
     }
-    if ($storageOwned -and ($settlementObserved -or $null -eq $coordinator) -and
+    if ($storageOwned -and $clientsExited -and ($settlementObserved -or $null -eq $coordinator) -and
         (-not $crashAttempted -or $orphanObserved)) {
         try {
             $receiptIds = if ($scheduledCrashStorage) {
