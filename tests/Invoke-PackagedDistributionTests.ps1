@@ -534,6 +534,30 @@ try {
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
             }
 
+            $pagingArguments = @(
+                '-NoLogo'
+                '-NoProfile'
+                '-NonInteractive'
+                '-File'
+                (Join-Path $PSScriptRoot 'PackagedDomainPagingFixture.ps1')
+                '-PackageRoot'
+                $package
+                '-FixtureRoot'
+                (Join-Path $temporaryRoot ('protocol-' + $case))
+                '-Loader'
+                $case
+            )
+            $pagingOutput = @(& $engine @pagingArguments)
+            $pagingExit = $LASTEXITCODE
+            $pagingOutput | Write-Host
+            $pagingMarker = 'PASS packaged internal Domain paging adapter via ' + $case
+            $protocolReceipt = '^PAGING_PROTOCOL=System[.]DirectoryServices[.]Protocols, .+ MVID=[a-f0-9-]{36} SHA256=[A-F0-9]{64}$'
+            if ($pagingExit -ne 0 -or
+                @($pagingOutput | Where-Object { $_ -ceq $pagingMarker }).Count -ne 1 -or
+                @($pagingOutput | Where-Object { $_ -cmatch $protocolReceipt }).Count -ne 1) {
+                throw ('The internal Domain paging adapter did not qualify via ' + $case)
+            }
+
             $domainArguments = @(
                 '-NoLogo'
                 '-NoProfile'
