@@ -670,6 +670,8 @@ try {
         $module = Import-Module -Name (Join-Path $PackageRoot 'ADEnvironment.psd1') -PassThru -DisableNameChecking
         [ScanCoordinatorFixtureState]::Foreground = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
         if ($CrashOccurrence -ne [guid]::Empty) {
+            # The manifest loads these types when the inert assessment is constructed.
+            $selected = New-CoordinatorDomainRoute $CrashRoute 2
             $selectedStore = [ADAnalyzer.Assessment.ScanCoordinator]::StoragePath
             Assert-OrdinaryDirectory $selectedStore
             $selectedSeal = Join-Path $selectedStore 'coordinator.ready'
@@ -687,7 +689,6 @@ try {
                 [Reflection.BindingFlags]'NonPublic,Instance', $null, [type[]]@([Func[DateTimeOffset]]), $null
             )
             $coordinator = $clockConstructor.Invoke([object[]]@([ScanCoordinatorFixtureState]::ScheduleClock))
-            $selected = New-CoordinatorDomainRoute $CrashRoute 2
             $coordinator.RegisterScan($CrashRoute, $CrashOperator, $selected.Assessment, $selected.Plan, $selected.Credential)
             $coordinator.StartListening()
             $occurrence = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($CrashRoute, $CrashOccurrence, $dueUtc)
