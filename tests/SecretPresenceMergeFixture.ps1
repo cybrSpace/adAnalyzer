@@ -236,17 +236,42 @@ function Write-ADAnalyzerOperationFile {
     return $Path
 }
 
-function Assert-MergeExportContent($Write, [bool]$Expected) {
+function Assert-MergeLabelMap($Source, $Expected) {
+    $before = Get-MergeJson $Source
+    $projector = [ADAnalyzerEvidenceProjector]::new()
+    foreach ($route in 'Native', 'Direct') {
+        if ($route -eq 'Native') {
+            $result = ConvertTo-ADAnalyzerSafeData -InputObject $Source
+        }
+        else {
+            $result = $projector.Project($Source)
+        }
+        if ($null -eq $Expected) {
+            Assert-Merge (
+                $result.Value -ceq 'ordinary data' -and $null -eq $result.PSObject.Properties['SecretPresent']
+            ) 'An ordinary label lost data or gained a presence flag.'
+        }
+        else {
+            Assert-MergeResult $result Secret $Expected $null
+            Assert-Merge ($null -eq $result.PSObject.Properties['Value']) 'The first projection retained a tagged field.'
+        }
+        Assert-Merge ($before -ceq (Get-MergeJson $Source)) 'Projection changed the case-sensitive source.'
+        Assert-Merge ((Get-MergeJson $result) -ceq (Get-MergeJson ($projector.Project($result)))) 'A second projection changed the result.'
+    }
+    $script:MergeExecuted++
+}
+
+function Assert-MergeExportContent($Write, [bool]$Expected, [string]$Field = 'Password') {
     Assert-Merge (-not $Write.Content.Contains($script:MergeMarker)) 'An exported format retained the payload.'
     if ($Write.Path -like '*.json') {
         $document = $Write.Content | ConvertFrom-Json
-        Assert-MergeResult $document.Findings[0].Evidence Password $Expected $null
+        Assert-MergeResult $document.Findings[0].Evidence $Field $Expected $null
     }
     elseif ($Write.Path -like '*.csv') {
         $rows = @($Write.Content | ConvertFrom-Csv)
         Assert-Merge ($rows.Count -eq 1) 'CSV finding cardinality changed.'
         $evidence = $rows[0].Evidence | ConvertFrom-Json
-        Assert-MergeResult $evidence Password $Expected $null
+        Assert-MergeResult $evidence $Field $Expected $null
     }
     else {
         $blocks = @([regex]::Matches($Write.Content, '(?s)<pre>(.*?)</pre>'))
@@ -259,7 +284,7 @@ function Assert-MergeExportContent($Write, [bool]$Expected) {
             else {
                 $decoded
             }
-            Assert-MergeResult $evidence Password $Expected $null
+            Assert-MergeResult $evidence $Field $Expected $null
         }
     }
 }
@@ -411,6 +436,32 @@ try {
             }
         }
         Tagged {
+            foreach ($kind in 'GenericOrdinal', 'OrderedOrdinal') {
+                foreach ($label in 'name', 'ATTRIBUTE', 'attributeName', 'property', 'propertyNAME', 'settingName', 'valueName') {
+                    foreach ($payloadFirst in $true, $false) {
+                        $fields = [ordered]@{ SecretPresent = $false }
+                        if ($payloadFirst) {
+                            $fields.Value = $script:MergeMarker
+                        }
+                        $fields[$label] = 'Password'
+                        if (-not $payloadFirst) {
+                            $fields.Value = $script:MergeMarker
+                        }
+                        Assert-MergeLabelMap (New-MergeMap $kind $fields) $true
+                    }
+                }
+                $collision = New-MergeMap $kind ([ordered]@{ Name = 'ordinary'; Value = $script:MergeMarker })
+                $collision.Add('name', 'Password')
+                $lookup = [ADAnalyzerEvidenceProjector]::new()
+                Assert-Merge (
+                    $lookup.GetValue($collision, @('Name')) -ceq 'ordinary' -and
+                    $lookup.GetValue($collision, @('name')) -ceq 'Password'
+                ) 'Ordinary lookups must honor the dictionary comparer.'
+                Assert-MergeLabelMap $collision $true
+                Assert-MergeLabelMap (New-MergeMap $kind ([ordered]@{ name = 'Password'; Value = '' })) $false
+                Assert-MergeLabelMap (New-MergeMap $kind ([ordered]@{ name = 'Password'; Value = ''; SecretPresent = $true })) $true
+                Assert-MergeLabelMap (New-MergeMap $kind ([ordered]@{ name = 'ordinary'; Value = 'ordinary data' })) $null
+            }
             foreach ($sample in @(
                     @{
                         Raw = $script:MergeMarker
@@ -821,6 +872,29 @@ namespace ADAnalyzer.MergeFixture
             }
         }
         Exports {
+            foreach ($kind in 'GenericOrdinal', 'OrderedOrdinal') {
+                $evidence = New-MergeMap $kind ([ordered]@{ Value = $script:MergeMarker; name = 'Password' })
+                $assessment = [pscustomobject]@{
+                    SchemaVersion = 1
+                    Target = 'merge.example.invalid'
+                    Findings = @([pscustomobject]@{
+                            RuleId = 'MERGE.FIXTURE'
+                            Target = 'merge.example.invalid'
+                            Status = 'Fail'
+                            Severity = 'High'
+                            Evidence = $evidence
+                        })
+                }
+                $before = Get-MergeJson $assessment
+                $script:MergeSink.Clear()
+                $rows = @(Export-ADAnalyzerAssessment -Assessment $assessment -Path 'memory-only-merge' -Format All -Confirm:$false)
+                Assert-Merge ($rows.Count -eq 3 -and $script:MergeSink.Count -eq 3) 'The fixture did not capture all report formats.'
+                foreach ($write in $script:MergeSink) {
+                    Assert-MergeExportContent $write $true Secret
+                }
+                Assert-Merge ($before -ceq (Get-MergeJson $assessment)) 'Export changed its case-sensitive source.'
+                $script:MergeExecuted++
+            }
             foreach ($rawPresent in @($false, $true)) {
                 foreach ($flagFirst in @($false, $true)) {
                     $value = if ($rawPresent) {
@@ -882,11 +956,11 @@ namespace ADAnalyzer.MergeFixture
         Order = 32
         Aliases = 82
         Types = 44
-        Tagged = 22
+        Tagged = 58
         Nested = 6
         Getters = 10
         Controls = 12
-        Exports = 32
+        Exports = 34
     }
     Assert-Merge ($script:MergeExecuted -eq $expectedCounts[$Case]) 'Not every required merge scenario executed.'
     Write-Host ('PASS secret presence merge ' + $Case + ' ' + $script:MergeExecuted)

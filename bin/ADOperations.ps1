@@ -412,6 +412,20 @@ class ADAnalyzerEvidenceProjector {
                     $labels = @('Name', 'Attribute', 'AttributeName', 'Property',
                         'PropertyName', 'SettingName', 'ValueName')
                     if ($State.LabelIndex -ge $labels.Count) {
+                        # A case-sensitive map can hold both Name and name. Check each
+                        # alternate spelling before projecting a payload in any position.
+                        if (-not $State.TaggedSecret -and $InputObject -is [Collections.IDictionary]) {
+                            foreach ($field in $State.Properties) {
+                                $key = $field.Name
+                                if ($key -is [string] -and $key -in $labels -and $key -cnotin $labels) {
+                                    $field.LabelValue = $InputObject[$key]
+                                    if ($secretService.IsSecretName([string]$field.LabelValue)) {
+                                        $State.TaggedSecret = $true
+                                        break
+                                    }
+                                }
+                            }
+                        }
                         $State.Stage = 'Properties'
                         continue
                     }
@@ -430,9 +444,13 @@ class ADAnalyzerEvidenceProjector {
                         $this.FinishRecord($State)
                         continue
                     }
-                    $State.Name = $State.Properties[$State.Index].Name
+                    $field = $State.Properties[$State.Index]
+                    $State.Name = $field.Name
                     $State.Index++
-                    if ($InputObject -is [Collections.IDictionary]) {
+                    if ($field.ContainsKey('LabelValue')) {
+                        $State.Value = $field.LabelValue
+                    }
+                    elseif ($InputObject -is [Collections.IDictionary]) {
                         $State.Value = $InputObject[$State.Name]
                     }
                     else {
