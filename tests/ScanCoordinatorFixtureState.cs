@@ -31,7 +31,8 @@ public static class ScanCoordinatorFixtureState
             if (!release.Wait(TimeSpan.FromSeconds(65)))
                 throw new TimeoutException("The synthetic provider barrier expired.");
         }
-        if (label == "Domain.Page1" && Interlocked.Exchange(ref holdDomainPage, 0) != 0)
+        if ((label == "Domain.Page1" || label == "Inventory.Groups") &&
+            Interlocked.Exchange(ref holdDomainPage, 0) != 0)
         {
             domainPageEntered.Set();
             if (!domainPageRelease.Wait(TimeSpan.FromSeconds(65)))

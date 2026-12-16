@@ -554,9 +554,8 @@ try {
                 $domainMarkers += 'PASS packaged Domain worker rejected same-profile request drift before provider I/O'
                 $domainMarkers += 'PASS packaged Domain worker rejected explicit family request drift before provider I/O'
                 $domainMarkers += 'PASS packaged Domain Group inventory worker retained admitted intent'
-                $domainMarkers += 'PASS packaged Domain Group inventory holds coordinated dispatch'
+                $domainMarkers += 'PASS packaged Domain inventory refused changed coordinator requests'
                 $domainMarkers += 'PASS packaged Domain GPO metadata worker retained admitted intent'
-                $domainMarkers += 'PASS packaged Domain GPO metadata inventory holds coordinated dispatch'
             }
             if ($domainExit -ne 0) {
                 throw ('The packaged Domain assessment failed via ' + $case)
@@ -664,6 +663,7 @@ try {
                         'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
                         'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'
                         'PASS packaged Windows coordinator replayed exact family scans and refused reordered intent'
+                        'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'
                     )
                 }
                 foreach ($fixtureName in $workerWitnesses.Keys) {

@@ -115,6 +115,8 @@ $requestExpiredWaiter = [guid]::Empty
 $requestAfterScheduledCancellation = [guid]::Empty
 $requestFamilies = [guid]::Empty
 $requestScheduledFamilies = [guid]::Empty
+$requestInteractiveInventory = [guid]::Empty
+$requestScheduledInventory = [guid]::Empty
 $originalModulePath = $env:PSModulePath
 $originalCachePath = $env:PSModuleAnalysisCachePath
 $originalDrive = $env:ADPS_LoadDefaultDrive
@@ -471,6 +473,40 @@ function New-CoordinatorDomainRoute([guid]$Route, [int]$MaximumPages, [string[]]
     }
 }
 
+function New-CoordinatorInventoryRoute([guid]$Route, [string]$Mode) {
+    $profile = @{
+        ProfileId = 'coordinator-' + $Mode + '-inventory'
+        Scope = 'Domain'
+        DirectoryAuthority = 'coordinator.fixture.invalid'
+        NamingContext = 'DC=coordinator,DC=fixture,DC=invalid'
+        SourceId = 'coordinator-source-domain'
+        Server = 'dc-domain.coordinator.fixture.invalid'
+        ReaderViewId = 'coordinator-view-domain'
+        ReaderIdentity = 'domain@coordinator.fixture.invalid'
+        ScopeId = 'coordinator-' + $Mode + '-scope'
+        SearchBase = 'DC=coordinator,DC=fixture,DC=invalid'
+        PageSize = 1
+        MaximumPages = 2
+    }
+    switch -CaseSensitive ($Mode) {
+        'interactive' {
+            $profile.ObjectFamilies = @('Users', 'Groups')
+            $profile.Checks = @(@{ CheckId = 'expiry'; RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES' })
+        }
+        'scheduled' {
+            $profile.ObjectFamilies = @('Computers', 'GPOs')
+            $profile.Checks = @(@{ CheckId = 'computer-disabled'; RuleId = 'COMPUTER.DISABLED_STATE' })
+        }
+        default { throw 'Select one of the two approved synthetic inventory profiles.' }
+    }
+    $assessment = (New-ADAnalyzer -WorkerProfile $profile -UseScanWorker).Assessment
+    @{
+        Assessment = $assessment
+        Plan = $assessment.Plan()
+        Id = $Route
+    }
+}
+
 function Assert-CoordinatorFamilyResult($Result) {
     $evaluation = $Result.GetDomainEvaluation()
     $collection = $evaluation.Collection
@@ -493,6 +529,47 @@ function Assert-CoordinatorFamilyResult($Result) {
         $computer.Results[0].Reason -ceq 'ComputerDisabledSet'
     ) 'The coordinated family scan lost approved batch coverage or individual assessment results.'
     $collection.CollectionId
+}
+
+function Assert-CoordinatorInventoryResult($Scan, [string]$Mode) {
+    $report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($Scan)
+    $evaluation = $report.Evaluation
+    $families = $evaluation.Collection.GetFamilyEvidence()
+    $groups = $report.GetGroups()
+    $gpos = $report.GetGpos()
+    Assert-CoordinatorFixture (
+        $report.ScopeId -ceq ('coordinator-' + $Mode + '-scope') -and
+        $report.NamingContext -ceq 'DC=coordinator,DC=fixture,DC=invalid' -and
+        $evaluation.Status -ceq 'Complete' -and $evaluation.Collection.ProviderPageCalls -eq 2 -and
+        $evaluation.Collection.AcceptedBatchCount -eq 2 -and ($families.ObservedRowCount -join '|') -ceq '1|1' -and
+        @($families | Where-Object {
+            $_.Coverage -cne 'Complete' -or -not $_.ReaderViewVerified -or -not $_.TerminalPage
+        }).Count -eq 0 -and
+        $evaluation.Checks.Count -eq 1 -and $evaluation.Checks[0].Results.Count -eq 1 -and
+        $evaluation.Checks[0].Results[0].Outcome -ceq 'Finding'
+    ) 'The managed inventory result lost its selected scope, assessment, or independently covered batches.'
+    if ($Mode -ceq 'interactive') {
+        Assert-CoordinatorFixture (
+            ($families.ObjectFamily -join '|') -ceq 'Users|Groups' -and
+            $evaluation.Checks[0].CheckId -ceq 'expiry' -and
+            $evaluation.Checks[0].Results[0].ObjectGuid -eq [guid]'e5c6ac47-b82b-4da3-8609-ad76ce1b9597' -and
+            $groups.Count -eq 1 -and $groups[0].ObjectGuid -eq [guid]'66893fac-994a-42d4-80be-f515f1499480' -and
+            $groups[0].DistinguishedName -ceq 'CN=Managed Group,DC=coordinator,DC=fixture,DC=invalid' -and
+            $gpos.Count -eq 0
+        ) 'Interactive inventory combined eligible data with another scope or lost the exact group identity.'
+    }
+    else {
+        Assert-CoordinatorFixture (
+            ($families.ObjectFamily -join '|') -ceq 'Computers|GPOs' -and
+            $evaluation.Checks[0].CheckId -ceq 'computer-disabled' -and
+            $evaluation.Checks[0].Results[0].ObjectGuid -eq [guid]'c88926fd-6b91-44d3-a74d-adecb519b496' -and
+            $groups.Count -eq 0 -and $gpos.Count -eq 1 -and
+            $gpos[0].ObjectGuid -eq [guid]'f1e5ed6c-8945-4117-a4d7-3f40b6b5d53d' -and
+            $gpos[0].PolicyGuid -eq [guid]'12b54d82-4f21-474f-b12a-4fff94aca021' -and
+            $gpos[0].DistinguishedName -ceq 'CN={12B54D82-4F21-474F-B12A-4FFF94ACA021},CN=Policies,CN=System,DC=coordinator,DC=fixture,DC=invalid'
+        ) 'Scheduled inventory mixed scopes or conflated the directory object and policy identities.'
+    }
+    $evaluation.Collection
 }
 
 function Wait-CoordinatorWitness($Child, [string]$Path) {
@@ -621,6 +698,27 @@ function Get-ADAnalyzerDirectoryCommand([string]$Name, [switch]$AuthorizedReader
     throw 'The synthetic coordinator refused an unrelated raw selector.'
 }
 
+function Refuse-CoordinatorLegacyPolicy([string]$Route) {
+    [ScanCoordinatorFixtureState]::Trace.Enqueue('ForbiddenPolicy:' + $Route)
+    throw 'The synthetic coordinator refused a legacy policy or SYSVOL route.'
+}
+
+function Get-ADAnalyzerGpo {
+    Refuse-CoordinatorLegacyPolicy 'Catalogue'
+}
+
+function Read-ADAnalyzerGpo {
+    Refuse-CoordinatorLegacyPolicy 'Read'
+}
+
+function Get-ADAnalyzerPolicyApplicability {
+    Refuse-CoordinatorLegacyPolicy 'Links'
+}
+
+function Read-AnalyzerPolicyXml {
+    Refuse-CoordinatorLegacyPolicy 'SysvolXml'
+}
+
 function Assert-CoordinatorDomainEnvelope($Request, [pscredential]$Credential) {
     if ($Request.DirectoryAuthority -cne 'coordinator.fixture.invalid' -or
         $Request.Server -cne 'dc-domain.coordinator.fixture.invalid' -or
@@ -655,6 +753,14 @@ function Read-ADAnalyzerUserPage {
 
     Assert-CoordinatorDomainEnvelope $Request $Credential
     if ($Request.ScopeId -ceq 'coordinator-family-scope') {
+        return Read-CoordinatorFamilyPage $Request
+    }
+    if ($Request.ScopeId -cin @('coordinator-interactive-scope', 'coordinator-scheduled-scope')) {
+        if (($Request.ScopeId -ceq 'coordinator-interactive-scope' -and $Request.Operation -cne 'ReadDomainUserPage') -or
+            ($Request.ScopeId -ceq 'coordinator-scheduled-scope' -and $Request.Operation -cne 'ReadDomainComputerPage')) {
+            [ScanCoordinatorFixtureState]::Trace.Enqueue('UnexpectedInventoryAccount')
+            throw 'The selected inventory scope received a request for another account family.'
+        }
         return Read-CoordinatorFamilyPage $Request
     }
     if ($Request.Operation -cne 'ReadDomainUserPage' -or $Request.PageSize -ne 1 -or
@@ -723,6 +829,49 @@ function Read-CoordinatorFamilyPage($Request) {
     $Request.CaptureDomainPage(@($row), $true, $true, $observedAt, $null)
 }
 
+function Read-ADAnalyzerGroupPage {
+    param($Request, [pscredential]$Credential)
+
+    Assert-CoordinatorDomainEnvelope $Request $Credential
+    if ($Request.Operation -cne 'ReadDomainGroupPage' -or $Request.ScopeId -cne 'coordinator-interactive-scope' -or
+        $Request.SearchBase -cne 'DC=coordinator,DC=fixture,DC=invalid' -or $Request.SearchScope -cne 'Subtree' -or
+        $Request.PopulationFilter -cne '(&(objectClass=group)(objectCategory=group))' -or
+        $Request.PageSize -ne 1 -or $null -ne $Request.ContinuationToken -or
+        ($Request.Properties -join '|') -cne 'objectGUID|objectClass|objectCategory|distinguishedName') {
+        [ScanCoordinatorFixtureState]::Trace.Enqueue('UnexpectedInventoryGroup')
+        throw 'The synthetic Group reader received a request outside its exact approved scope.'
+    }
+    [ScanCoordinatorFixtureState]::Observe('Inventory.Groups',
+        [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId)
+    $row = [ADAnalyzer.Assessment.GroupRecord]::new(
+        [guid]'66893fac-994a-42d4-80be-f515f1499480', 'CN=Managed Group,DC=coordinator,DC=fixture,DC=invalid',
+        [string[]]@('top', 'group'), 'Group'
+    )
+    $Request.CaptureGroupPage(@($row), $true, $true, [datetimeoffset]'2030-01-02T10:00:01Z', $null)
+}
+
+function Read-ADAnalyzerGpoPage {
+    param($Request, [pscredential]$Credential)
+
+    Assert-CoordinatorDomainEnvelope $Request $Credential
+    if ($Request.Operation -cne 'ReadDomainGpoPage' -or $Request.ScopeId -cne 'coordinator-scheduled-scope' -or
+        $Request.SearchBase -cne 'CN=Policies,CN=System,DC=coordinator,DC=fixture,DC=invalid' -or
+        $Request.SearchScope -cne 'OneLevel' -or $Request.PopulationFilter -cne '(objectClass=groupPolicyContainer)' -or
+        $Request.PageSize -ne 1 -or $null -ne $Request.ContinuationToken -or
+        ($Request.Properties -join '|') -cne 'objectGUID|name|objectClass|distinguishedName') {
+        [ScanCoordinatorFixtureState]::Trace.Enqueue('UnexpectedInventoryGpo')
+        throw 'The synthetic GPO reader received an unapproved metadata request.'
+    }
+    [ScanCoordinatorFixtureState]::Observe('Inventory.GPOs',
+        [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId)
+    $row = [ADAnalyzer.Assessment.GpoRecord]::new(
+        [guid]'f1e5ed6c-8945-4117-a4d7-3f40b6b5d53d', '{12b54d82-4f21-474f-b12a-4fff94aca021}',
+        'CN={12B54D82-4F21-474F-B12A-4FFF94ACA021},CN=Policies,CN=System,DC=coordinator,DC=fixture,DC=invalid',
+        [string[]]@('top', 'container', 'groupPolicyContainer')
+    )
+    $Request.CaptureGpoPage(@($row), $true, $true, [datetimeoffset]'2030-01-02T10:00:02Z', $null)
+}
+
 function Get-CoordinatorReplyLabel([string]$Server, [pscredential]$Credential) {
     if ($Server -ceq 'dc-a.coordinator.fixture.invalid' -and $Credential.UserName -ceq 'a@coordinator.fixture.invalid') { return 'A' }
     if ($Server -ceq 'dc-b.coordinator.fixture.invalid' -and $Credential.UserName -ceq 'b@coordinator.fixture.invalid') { return 'B' }
@@ -772,6 +921,17 @@ function Invoke-CoordinatorUserReply {
 '@
     [IO.File]::AppendAllText($hostSource, $overlay, [Text.UTF8Encoding]::new($false))
     $module = Import-Module -Name (Join-Path $serverRoot 'ADEnvironment.psd1') -PassThru -DisableNameChecking
+    foreach ($legacyPolicy in 'Get-ADAnalyzerGpo', 'Read-ADAnalyzerGpo', 'Get-ADAnalyzerPolicyApplicability', 'Read-AnalyzerPolicyXml') {
+        $blocked = $false
+        try { & $module { param($CommandName) & $CommandName } $legacyPolicy }
+        catch { $blocked = $_.Exception.Message -ceq 'The synthetic coordinator refused a legacy policy or SYSVOL route.' }
+        Assert-CoordinatorFixture $blocked 'The packaged fixture did not block a forbidden policy boundary.'
+    }
+    Assert-SyntheticTrace 'ForbiddenPolicy:Catalogue|ForbiddenPolicy:Read|ForbiddenPolicy:Links|ForbiddenPolicy:SysvolXml'
+    [string]$controlAttempt = ''
+    while ([ScanCoordinatorFixtureState]::Trace.TryDequeue([ref]$controlAttempt)) {
+        # Drain the calibrated controls before measuring any acquisition.
+    }
     $routes = @{}
     $approvalNow = [DateTimeOffset]::UtcNow
     foreach ($label in 'A', 'B') {
@@ -1191,6 +1351,112 @@ function Invoke-CoordinatorUserReply {
     $coordinator.Dispose()
     $coordinator = $null
 
+    $interactiveInventory = New-CoordinatorInventoryRoute ([guid]::NewGuid()) interactive
+    $scheduledInventory = New-CoordinatorInventoryRoute ([guid]::NewGuid()) scheduled
+    $requestInteractiveInventory = [guid]::NewGuid()
+    $requestScheduledInventory = [guid]::NewGuid()
+    $inventorySchedule = [ADAnalyzer.Assessment.ScheduledScanApproval]::new(
+        $scheduledInventory.Id, $requestScheduledInventory, [DateTimeOffset]::UtcNow.AddMinutes(-1)
+    )
+    $coordinator = $coordinatorConstructor.Invoke([object[]]@())
+    foreach ($inventory in $interactiveInventory, $scheduledInventory) {
+        $coordinator.RegisterScan($inventory.Id, $b.Sid.Value, $inventory.Assessment, $inventory.Plan, $domain.Credential)
+    }
+    $coordinator.StartListening()
+    Assert-SyntheticTrace $domainTrace
+
+    $settlementObserved = $false
+    [ScanCoordinatorFixtureState]::HoldNextDomainPage()
+    try {
+        $interactiveClient = Start-CoordinatorClient $b DomainComplete $pathB $pathA $interactiveInventory.Id `
+            $requestInteractiveInventory $requestScheduledInventory
+        Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForHeldDomainPage()) (
+            'The actual named-pipe client did not hold the interactive Group observation.'
+        )
+        $domainTrace += '|Domain.Identity|Family.Users|Inventory.Groups'
+        Assert-SyntheticTrace $domainTrace
+
+        $queuedInventory = $coordinator.QueueScheduledScan($inventorySchedule)
+        $waitingInventory = $coordinator.AdvanceScheduledScan($inventorySchedule)
+        Assert-CoordinatorFixture ($queuedInventory.Phase -ceq 'Pending' -and $waitingInventory.Phase -ceq 'Pending' -and
+            $queuedInventory.DeadlineUtc -eq $inventorySchedule.DueUtc.AddHours(4) -and
+            $waitingInventory.DeadlineUtc -eq $queuedInventory.DeadlineUtc -and
+            $null -eq $waitingInventory.Operation -and $null -eq $waitingInventory.AdmittedUtc) (
+            'Scheduled inventory took a second slot or lost its deadline while interactive I/O was outstanding.'
+        )
+        Assert-SyntheticTrace $domainTrace
+    }
+    finally {
+        [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage()
+    }
+    Assert-CoordinatorClientExit $interactiveClient
+    $interactiveResult = Assert-CoordinatorInventoryResult ($coordinator.GetScanResult($requestInteractiveInventory)) interactive
+    Assert-SyntheticTrace $domainTrace
+    $settlementObserved = $true
+
+    $settlementObserved = $false
+    $promotion = $coordinator.AdvanceScheduledScan($inventorySchedule)
+    Assert-CoordinatorFixture ($promotion.Phase -cnotin @('Unknown', 'Busy', 'Conflict', 'Unavailable', 'Skipped')) (
+        'The due inventory occurrence failed to promote after the shared slot settled.'
+    )
+    $scheduledTerminal = Wait-CoordinatorScheduledSettlement $coordinator $inventorySchedule
+    $scheduledResult = Assert-CoordinatorInventoryResult ($coordinator.GetScanResult($requestScheduledInventory)) scheduled
+    Assert-CoordinatorFixture ($scheduledTerminal.Phase -ceq 'Completed' -and
+        $scheduledTerminal.Operation.DirectoryReadAttempts -eq 3 -and $scheduledTerminal.Operation.ResultAvailable -and
+        $scheduledTerminal.AdmittedUtc -ge $inventorySchedule.DueUtc -and
+        $scheduledTerminal.AdmittedUtc -lt $inventorySchedule.DeadlineUtc -and
+        $scheduledTerminal.DeadlineUtc -eq $queuedInventory.DeadlineUtc -and
+        $interactiveResult.RunId -ne $scheduledResult.RunId -and
+        $interactiveResult.CollectionId -ne $scheduledResult.CollectionId) (
+        'One separately approved scheduled collection did not settle with its own admitted evidence.'
+    )
+    $domainTrace += '|Domain.Identity|Family.Computers|Inventory.GPOs'
+    Assert-SyntheticTrace $domainTrace
+    $settlementObserved = $true
+
+    $inventoryReceiptBytes = [ordered]@{}
+    foreach ($inventoryRequest in $requestInteractiveInventory, $requestScheduledInventory) {
+        $receipt = Join-Path $storagePath ('complete-' + $inventoryRequest.ToString('N') + '.receipt')
+        $inventoryReceiptBytes[$receipt] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($receipt))
+    }
+    $coordinator.Dispose()
+    $coordinator = $null
+    $interactiveInventory = New-CoordinatorInventoryRoute $interactiveInventory.Id interactive
+    $scheduledInventory = New-CoordinatorInventoryRoute $scheduledInventory.Id scheduled
+    $coordinator = $coordinatorConstructor.Invoke([object[]]@())
+    foreach ($inventory in $interactiveInventory, $scheduledInventory) {
+        $coordinator.RegisterScan($inventory.Id, $b.Sid.Value, $inventory.Assessment, $inventory.Plan, $domain.Credential)
+    }
+    $coordinator.StartListening()
+    Assert-CoordinatorClientExit (
+        Start-CoordinatorClient $b DomainReopened $pathB $pathA $interactiveInventory.Id `
+            $requestInteractiveInventory $requestScheduledInventory
+    )
+    Assert-CoordinatorClientExit (
+        Start-CoordinatorClient $b DomainChanged $pathB $pathA $scheduledInventory.Id `
+            $requestInteractiveInventory $requestScheduledInventory
+    )
+    $replayedInventory = $coordinator.AdvanceScheduledScan($inventorySchedule)
+    $wrongInventorySchedule = [ADAnalyzer.Assessment.ScheduledScanApproval]::new(
+        $interactiveInventory.Id, $requestScheduledInventory, $inventorySchedule.DueUtc
+    )
+    $refusedInventory = $coordinator.AdvanceScheduledScan($wrongInventorySchedule)
+    Assert-CoordinatorFixture ($replayedInventory.Phase -ceq 'Completed' -and $replayedInventory.Operation.Settled -and
+        $replayedInventory.Operation.DirectoryReadAttempts -eq 3 -and -not $replayedInventory.Operation.ResultAvailable -and
+        $replayedInventory.AdmittedUtc -eq $scheduledTerminal.AdmittedUtc -and
+        $replayedInventory.DeadlineUtc -eq $scheduledTerminal.DeadlineUtc -and
+        $refusedInventory.Phase -ceq 'Conflict' -and $null -eq $refusedInventory.Operation) (
+        'Replaying a managed occurrence altered its receipt or admitted another approved route under that ID.'
+    )
+    Assert-SyntheticTrace $domainTrace
+    foreach ($receipt in $inventoryReceiptBytes.Keys) {
+        Assert-CoordinatorFixture (
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($receipt)) -ceq $inventoryReceiptBytes[$receipt]
+        ) 'Exact inventory replay or cross-profile refusal changed an existing durable receipt.'
+    }
+    $coordinator.Dispose()
+    $coordinator = $null
+
     New-CoordinatorDirectory $crashStorePath @() $null
     $crashRoot = Join-Path $FixtureRoot 'owned broker process'
     $crashRouteId = [guid]::NewGuid()
@@ -1324,7 +1590,9 @@ finally {
                 ('complete-' + $requestExpiredWaiter.ToString('N') + '.receipt'),
                 ('complete-' + $requestAfterScheduledCancellation.ToString('N') + '.receipt'),
                 ('complete-' + $requestFamilies.ToString('N') + '.receipt'),
-                ('complete-' + $requestScheduledFamilies.ToString('N') + '.receipt'))
+                ('complete-' + $requestScheduledFamilies.ToString('N') + '.receipt'),
+                ('complete-' + $requestInteractiveInventory.ToString('N') + '.receipt'),
+                ('complete-' + $requestScheduledInventory.ToString('N') + '.receipt'))
             if ($orphanObserved) {
                 $ownedNames += 'coordinator.active'
             }
@@ -1381,3 +1649,4 @@ finally {
 'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
 'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'
 'PASS packaged Windows coordinator replayed exact family scans and refused reordered intent'
+'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'

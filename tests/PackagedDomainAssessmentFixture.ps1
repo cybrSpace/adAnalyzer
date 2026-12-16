@@ -1486,38 +1486,40 @@ function Read-ADAnalyzerGpoPage {
         'PASS packaged Domain Group inventory worker retained admitted intent'
 
         [DomainAssessmentFixture]::Reset('FamiliesGroupsComplete', 2)
-        $heldSelections = @(
-            @{ Families = @('Groups'); Inventory = 'Group' }
-            @{ Families = @('Users', 'Groups'); Inventory = 'Group' }
-            @{ Families = @('GPOs'); Inventory = 'GPO metadata' }
-            @{ Families = @('Computers', 'GPOs'); Inventory = 'GPO metadata' }
+        $inventorySelections = @(
+            @{ Families = @('Groups') }
+            @{ Families = @('Users', 'Groups') }
+            @{ Families = @('GPOs') }
+            @{ Families = @('Computers', 'GPOs') }
         )
-        foreach ($selection in $heldSelections) {
-            $heldProfile = New-SelectedFamilyProfile $selection.Families
-            $heldAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $heldProfile).Assessment
-            $heldPlan = $heldAssessment.Plan()
-            $held = [ADAnalyzer.Assessment.ScanCoordinator]::new()
+        foreach ($selection in $inventorySelections) {
+            $inventoryProfile = New-SelectedFamilyProfile $selection.Families
+            $inventoryAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $inventoryProfile).Assessment
+            $changedPlan = $inventoryAssessment.Plan()
+            $changedRequest = $changedPlan.GetDomainRequests()[-1]
+            $setFilter = $changedRequest.GetType().GetProperty('PopulationFilter').GetSetMethod($true)
+            $null = $setFilter.Invoke($changedRequest, [object[]]@('unapproved-coordinator-inventory-selector'))
+            $candidateCoordinator = [ADAnalyzer.Assessment.ScanCoordinator]::new()
             try {
                 $refusal = $null
                 try {
-                    $held.RegisterScan([guid]::NewGuid(), 'S-1-5-21-1-2-3-1001', $heldAssessment,
-                        $heldPlan, $credential)
+                    $candidateCoordinator.RegisterScan([guid]::NewGuid(), 'S-1-5-21-1-2-3-1001',
+                        $inventoryAssessment, $changedPlan, $credential)
                 }
                 catch {
                     $refusal = $_.Exception.GetBaseException()
                 }
                 Assert-DomainFixture ($refusal -is [InvalidOperationException] -and
-                    $refusal.Message.Contains($selection.Inventory + ' inventory is not qualified for coordinator registration')) (
-                    "$($selection.Inventory) inventory reached the coordinator registration boundary."
+                    $refusal.Message.Contains('do not match the approved intent')) (
+                    'An altered inventory selector reached coordinator registration.'
                 )
                 Assert-DomainAttempts ''
             }
             finally {
-                $held.Dispose()
+                $candidateCoordinator.Dispose()
             }
         }
-        'PASS packaged Domain Group inventory holds coordinated dispatch'
-        'PASS packaged Domain GPO metadata inventory holds coordinated dispatch'
+        'PASS packaged Domain inventory refused changed coordinator requests'
 
         [DomainAssessmentFixture]::Reset('FamiliesGposComplete', 2)
         $workerGpoProfile = New-SelectedFamilyProfile @('GPOs', 'Computers')
