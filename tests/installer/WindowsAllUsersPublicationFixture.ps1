@@ -88,9 +88,18 @@ try {
         if ($other.Witness.DirectoryIdentity -ceq $witness.DirectoryIdentity) {
             throw 'Distinct same-release stages unexpectedly share a Windows directory identity.'
         }
+        $collisionStage = @([IO.Directory]::EnumerateFileSystemEntries($path) | Where-Object {
+            [IO.Path]::GetFileName($_) -cmatch '^stage-[a-f0-9]{32}$'
+        })
+        if ($collisionStage.Count -ne 1 -or -not [IO.Directory]::Exists($collisionStage[0])) {
+            throw 'The remapped collision fixture did not find its unique staging path.'
+        }
         Assert-NativeRefusal {
             $null = $other.Publish()
         } ([IO.IOException]) 'A same-generation collision replaced an authenticated installation.'
+        if (-not [IO.File]::Exists([IO.Path]::Combine($collisionStage[0], 'README.md'))) {
+            throw 'The disposal of a submitted stage removed its separate collision evidence.'
+        }
 
         Assert-NativeRefusal {
             $null = $verifyMethod.Invoke($null, [object[]]@($path, $VerifiedInventory, $other.Witness, $providerPin))

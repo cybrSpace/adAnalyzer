@@ -47,7 +47,7 @@ $selection = @{
 & ./installer/Install-ADAnalyzer.ps1 @selection -PackageArchive $approvedPackagePath
 ```
 
-Retain the emitted staged witness outside the installation if you may need to verify an interrupted publication. Use the same independently approved inputs and pass that witness's `RootIdentity` and `DirectoryIdentity` to `-VerifyPublished`. Verification checks the exact generation without changing it.
+Retain the emitted staged witness outside the installation if you may need to verify an interrupted publication. Use the same independently approved inputs and pass that witness's `RootIdentity` and `DirectoryIdentity` to `-VerifyPublished`. Verification checks the exact generation without changing it. When using the installer class directly, retain the stage witness and inspect `CleanupFailure` after disposal if the stage remains. Disposal records cleanup failures separately so a caller’s original error remains available. An unresolved stage still requires ownership verification before cleanup.
 
 To verify provider first use, start a fresh Windows PowerShell process with `ADPS_LoadDefaultDrive=0`. Pass the independently approved provider SHA-256 explicitly. The verifier checks the staged bytes, loads the exact manifest, and reports the implementing assembly for the bundled commands without invoking those commands.
 

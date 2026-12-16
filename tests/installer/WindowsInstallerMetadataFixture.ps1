@@ -65,6 +65,22 @@ $generation = [guid]::NewGuid()
 $expectedPin = $inventory.ProviderSha256
 $installRoot = if ($Scope -ceq 'AllUsers') { [IO.Path]::Combine($root, 'ADAnalyzer') } else { $root }
 
+function Get-NewOwnedStagePath([string[]]$Existing) {
+    $added = @([IO.Directory]::EnumerateFileSystemEntries($installRoot) | Where-Object { $_ -cnotin $Existing })
+    if ($added.Count -ne 1 -or [IO.Path]::GetFileName($added[0]) -cnotmatch '^stage-[a-f0-9]{32}$' -or
+        -not [IO.Directory]::Exists($added[0])) {
+        throw 'The test did not find its one newly created staging directory.'
+    }
+    $added[0]
+}
+
+function Assert-InstallRootEntries([string[]]$Expected) {
+    $actual = @([IO.Directory]::EnumerateFileSystemEntries($installRoot))
+    if ($actual.Count -ne $Expected.Count -or @($actual | Where-Object { $_ -cnotin $Expected }).Count) {
+        throw 'Unsubmitted stage cleanup changed unexpected entries.'
+    }
+}
+
 $archive = [IO.File]::Open($FixtureArchive, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
 try {
     $stage = $stageMethod.Invoke($null, [object[]]@($installRoot, $inventory, $archive, $generation, $expectedPin))
@@ -143,6 +159,129 @@ if ($TestPreloadedProvider) {
     Write-Output "PASS remapped $Scope refused an inert preloaded provider before package load"
     return
 }
+
+$installedRoot = [IO.Path]::Combine($installRoot, $generation.ToString('N'))
+$lookalike = [IO.Path]::Combine($installRoot, 'stage-' + [guid]::NewGuid().ToString('N'))
+$null = [IO.Directory]::CreateDirectory($lookalike)
+$sentinel = [IO.Path]::Combine($lookalike, 'foreign.txt')
+[IO.File]::WriteAllText($sentinel, 'unrelated fixture data')
+$existing = @([IO.Directory]::EnumerateFileSystemEntries($installRoot))
+$archive = [IO.File]::Open($FixtureArchive, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+try {
+    $discardedGeneration = [guid]::NewGuid()
+    $discarded = $stageMethod.Invoke($null, [object[]]@($installRoot, $inventory, $archive, $discardedGeneration, $expectedPin))
+    try {
+        $discardedPath = Get-NewOwnedStagePath $existing
+        $originalReadme = [IO.Path]::Combine($discardedPath, 'README.md')
+        $movedReadme = [IO.Path]::Combine($discardedPath, 'moved_README.md')
+        $stillOwned = $false
+        try {
+            [IO.File]::Move($originalReadme, $movedReadme)
+        }
+        catch {
+            $stillOwned = $_.Exception.GetBaseException() -is [IO.IOException]
+        }
+        if (-not $stillOwned -or -not [IO.File]::Exists($originalReadme) -or [IO.File]::Exists($movedReadme)) {
+            throw 'An owned staged file could leave its exact name before disposal.'
+        }
+        if ([IO.Directory]::Exists([IO.Path]::Combine($installRoot, $discardedGeneration.ToString('N')))) {
+            throw 'Disposal evidence included a published generation.'
+        }
+    }
+    finally {
+        $discarded.Dispose()
+    }
+    $discarded.Dispose()
+    if ($null -ne $discarded.CleanupFailure -or [IO.Directory]::Exists($discardedPath) -or
+        -not [IO.Directory]::Exists($installedRoot) -or
+        [IO.File]::ReadAllText($sentinel) -cne 'unrelated fixture data') {
+        throw 'Disposal lost the accepted package or the foreign sibling, or retained its own unsubmitted directory.'
+    }
+    Assert-InstallRootEntries $existing
+
+    $archive.Position = 0
+    $changed = $stageMethod.Invoke($null, [object[]]@($installRoot, $inventory, $archive, [guid]::NewGuid(), $expectedPin))
+    $retained = $null
+    $expectedPrimary = [IO.InvalidDataException]::new('Fixture caller operation failed.')
+    $primary = $null
+    try {
+        try {
+            $retained = Get-NewOwnedStagePath $existing
+            $extra = [IO.Path]::Combine($retained, 'foreign.txt')
+            [IO.File]::WriteAllText($extra, 'foreign content in unsubmitted stage')
+            throw $expectedPrimary
+        }
+        finally {
+            $changed.Dispose()
+        }
+    }
+    catch {
+        $primary = $_.Exception.GetBaseException()
+    }
+    $refusal = $changed.CleanupFailure
+    $changed.Dispose()
+    if (-not [object]::ReferenceEquals($primary, $expectedPrimary) -or
+        -not [object]::ReferenceEquals($refusal, $changed.CleanupFailure) -or
+        $refusal -isnot [UnauthorizedAccessException] -or
+        $refusal.Message -cne 'The unsubmitted package stage contains an unowned object.' -or
+        [IO.File]::ReadAllText($extra) -cne 'foreign content in unsubmitted stage') {
+        throw 'Stage cleanup did not preserve the separate unowned object.'
+    }
+    foreach ($path in $inventory.Paths()) {
+        if (-not [IO.File]::Exists([IO.Path]::Combine($retained, $path))) {
+            throw 'The unowned-object refusal deleted an original staged file.'
+        }
+    }
+    Assert-InstallRootEntries ($existing + $retained)
+
+    $archive.Position = 0
+    $tampered = [IO.MemoryStream]::new()
+    try {
+        $archive.CopyTo($tampered)
+        $tampered.Position = 0
+        $zip = [IO.Compression.ZipArchive]::new($tampered, [IO.Compression.ZipArchiveMode]::Update, $true)
+        try {
+            $entry = $zip.GetEntry('README.md').Open()
+            try {
+                $first = $entry.ReadByte()
+                if ($first -lt 0) {
+                    throw 'The package README fixture cannot be empty.'
+                }
+                $entry.Position = 0
+                $entry.WriteByte($first -bxor 1)
+            }
+            finally {
+                $entry.Dispose()
+            }
+        }
+        finally {
+            $zip.Dispose()
+        }
+
+        $tampered.Position = 0
+        $failure = $null
+        try {
+            $unexpected = $stageMethod.Invoke($null, [object[]]@($installRoot, $inventory, $tampered, [guid]::NewGuid(), $expectedPin))
+            $unexpected.Dispose()
+        }
+        catch {
+            $failure = $_.Exception.GetBaseException()
+        }
+        if ($failure -isnot [IO.InvalidDataException] -or
+            $failure.Message -cne 'A package file differs from the signed inventory.') {
+            throw 'An archive-content failure lost its original staging diagnostic.'
+        }
+        Assert-InstallRootEntries ($existing + $retained)
+    }
+    finally {
+        $tampered.Dispose()
+    }
+}
+finally {
+    $archive.Dispose()
+}
+Assert-NoProvider
+Write-Output "PASS remapped $Scope discarded only the owned unsubmitted stage and kept the primary staging failure"
 
 $replacement = if ($expectedPin[0] -ceq '0') { '1' } else { '0' }
 $wrongPin = $replacement + $expectedPin.Substring(1)
