@@ -106,6 +106,7 @@ $primaryFailure = $null
 $requestA = [guid]::Empty
 $requestB = [guid]::Empty
 $requestBResume = [guid]::Empty
+$requestDomain = [guid]::Empty
 $originalModulePath = $env:PSModulePath
 $originalCachePath = $env:PSModuleAnalysisCachePath
 $originalDrive = $env:ADPS_LoadDefaultDrive
@@ -306,6 +307,36 @@ function New-CoordinatorFixtureRoute([string]$Label, [DateTimeOffset]$ApprovedAt
     }
 }
 
+function New-CoordinatorDomainRoute([guid]$Route, [int]$MaximumPages) {
+    $profile = @{
+        ProfileId = 'coordinator-domain-fixture'
+        Scope = 'Domain'
+        DirectoryAuthority = 'coordinator.fixture.invalid'
+        NamingContext = 'DC=coordinator,DC=fixture,DC=invalid'
+        SourceId = 'coordinator-source-domain'
+        Server = 'dc-domain.coordinator.fixture.invalid'
+        ReaderViewId = 'coordinator-view-domain'
+        ReaderIdentity = 'domain@coordinator.fixture.invalid'
+        ScopeId = 'coordinator-domain-scope'
+        SearchBase = 'DC=coordinator,DC=fixture,DC=invalid'
+        PageSize = 1
+        MaximumPages = $MaximumPages
+        Checks = @(
+            @{ CheckId = 'expiry'; RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES' }
+            @{ CheckId = 'required'; RuleId = 'ACCOUNT.PASSWORD_NOT_REQUIRED' }
+        )
+    }
+    $assessment = (New-ADAnalyzer -WorkerProfile $profile -UseScanWorker).Assessment
+    $credential = [pscredential]::new($profile.ReaderIdentity, [Security.SecureString]::new())
+    $credentials.Add($credential)
+    @{
+        Assessment = $assessment
+        Plan = $assessment.Plan()
+        Credential = $credential
+        Id = $Route
+    }
+}
+
 function Wait-CoordinatorWitness($Child, [string]$Path) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while (-not [IO.File]::Exists($Path) -and -not $Child.Process.HasExited -and $watch.ElapsedMilliseconds -lt 30000) {
@@ -420,6 +451,70 @@ function Get-ADAnalyzerDirectoryCommand([string]$Name, [switch]$AuthorizedReader
     throw 'The synthetic coordinator refused an unrelated raw selector.'
 }
 
+function Assert-CoordinatorDomainEnvelope($Request, [pscredential]$Credential) {
+    if ($Request.DirectoryAuthority -cne 'coordinator.fixture.invalid' -or
+        $Request.Server -cne 'dc-domain.coordinator.fixture.invalid' -or
+        $Request.SourceId -cne 'coordinator-source-domain' -or
+        $Request.ReaderViewId -cne 'coordinator-view-domain' -or
+        $Request.ReaderIdentity -cne 'domain@coordinator.fixture.invalid' -or
+        $Credential.UserName -cne 'domain@coordinator.fixture.invalid') {
+        [ScanCoordinatorFixtureState]::Trace.Enqueue('UnexpectedDomainAuthority')
+        throw 'The synthetic Domain provider received an unapproved endpoint or reader.'
+    }
+}
+
+function Read-ADAnalyzerDirectoryIdentity {
+    param($Request, [pscredential]$Credential)
+
+    Assert-CoordinatorDomainEnvelope $Request $Credential
+    if ($Request.Operation -cne 'ReadDomainDirectoryIdentity' -or
+        $null -ne $Request.ContinuationToken -or
+        ($Request.Properties -join '|') -cne 'dnsHostName|defaultNamingContext') {
+        [ScanCoordinatorFixtureState]::Trace.Enqueue('UnexpectedDomainIdentity')
+        throw 'The synthetic Domain identity request changed.'
+    }
+    [ScanCoordinatorFixtureState]::Observe('Domain.Identity',
+        [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId)
+    [ADAnalyzer.Assessment.DirectoryIdentity]::new(
+        'dc-domain.coordinator.fixture.invalid', 'DC=coordinator,DC=fixture,DC=invalid', $true
+    )
+}
+
+function Read-ADAnalyzerUserPage {
+    param($Request, [pscredential]$Credential)
+
+    Assert-CoordinatorDomainEnvelope $Request $Credential
+    if ($Request.Operation -cne 'ReadDomainUserPage' -or $Request.PageSize -ne 1 -or
+        $Request.ScopeId -cne 'coordinator-domain-scope' -or $Request.SearchScope -cne 'Subtree' -or
+        $Request.SearchBase -cne 'DC=coordinator,DC=fixture,DC=invalid' -or
+        $Request.PopulationFilter -cne '(&(objectClass=user)(objectCategory=person))' -or
+        ($Request.Properties -join '|') -cne 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName') {
+        [ScanCoordinatorFixtureState]::Trace.Enqueue('UnexpectedDomainPage')
+        throw 'The synthetic Domain page request changed.'
+    }
+    $classes = [string[]]@('top', 'person', 'organizationalPerson', 'user')
+    $observedAt = [datetimeoffset]'2030-01-02T10:00:00+00:00'
+    $workerRunspace = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
+    if ($null -eq $Request.ContinuationToken) {
+        [ScanCoordinatorFixtureState]::Observe('Domain.Page1', $workerRunspace)
+        $first = [ADAnalyzer.Assessment.UserRecord]::new(
+            [guid]'01234567-89ab-4def-8080-28292a5cff00', 'CN=First,DC=coordinator,DC=fixture,DC=invalid',
+            $classes, 'person', 0x10000
+        )
+        return $Request.CaptureDomainPage(@($first), $false, $true, $observedAt, 'fixture-domain-page-two')
+    }
+    if ($Request.ContinuationToken -ceq 'fixture-domain-page-two') {
+        [ScanCoordinatorFixtureState]::Observe('Domain.Page2', $workerRunspace)
+        $second = [ADAnalyzer.Assessment.UserRecord]::new(
+            [guid]'fedcba98-7654-4321-9090-001122334455', 'CN=Second,DC=coordinator,DC=fixture,DC=invalid',
+            $classes, 'person', 0x20
+        )
+        return $Request.CaptureDomainPage(@($second), $true, $true, $observedAt, $null)
+    }
+    [ScanCoordinatorFixtureState]::Trace.Enqueue('UnexpectedDomainContinuation')
+    throw 'The synthetic Domain continuation did not identify an approved page.'
+}
+
 function Get-CoordinatorReplyLabel([string]$Server, [pscredential]$Credential) {
     if ($Server -ceq 'dc-a.coordinator.fixture.invalid' -and $Credential.UserName -ceq 'a@coordinator.fixture.invalid') { return 'A' }
     if ($Server -ceq 'dc-b.coordinator.fixture.invalid' -and $Credential.UserName -ceq 'b@coordinator.fixture.invalid') { return 'B' }
@@ -474,6 +569,7 @@ function Invoke-CoordinatorUserReply {
     foreach ($label in 'A', 'B') {
         $routes[$label] = New-CoordinatorFixtureRoute $label $approvalNow
     }
+    $domain = New-CoordinatorDomainRoute ([guid]::NewGuid()) 2
     Assert-SyntheticTrace ''
 
     $programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData,
@@ -502,6 +598,7 @@ function Invoke-CoordinatorUserReply {
         $routes.B.CheckpointRequest, $storeB, $false, $routes.B.Credential)
     $coordinator.RegisterCheckpoint($resumeRoute, $b.Sid.Value, $routes.B.Assessment, $routes.B.Plan,
         $routes.B.CheckpointRequest, $storeB, $true, $routes.B.Credential)
+    $coordinator.RegisterScan($domain.Id, $b.Sid.Value, $domain.Assessment, $domain.Plan, $domain.Credential)
     $coordinator.StartListening()
     Assert-CoordinatorClientExit (Start-CoordinatorClient $a Expired $pathA $pathB $expired.Id ([guid]::NewGuid()) ([guid]::NewGuid()))
     Assert-SyntheticTrace ''
@@ -510,6 +607,7 @@ function Invoke-CoordinatorUserReply {
 
     $requestA = [guid]::NewGuid()
     $requestB = [guid]::NewGuid()
+    $requestDomain = [guid]::NewGuid()
     $held = Start-CoordinatorClient $a Hold $pathA $pathB $routes.A.Id $requestA $requestB
     $ready = Join-Path $pathA 'admitted'
     Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForFirstProvider()) 'The exact accepted provider was never held.'
@@ -523,6 +621,7 @@ function Invoke-CoordinatorUserReply {
     Assert-SyntheticTrace 'A.Identity'
 
     Assert-CoordinatorClientExit (Start-CoordinatorClient $b Blocked $pathB $pathA $routes.B.Id $requestB $requestA)
+    Assert-CoordinatorClientExit (Start-CoordinatorClient $b Blocked $pathB $pathA $domain.Id $requestDomain $requestA)
     Assert-SyntheticTrace 'A.Identity'
     Assert-EmptyCheckpointStore $checkpointB
     $held.Process.Kill()
@@ -561,6 +660,27 @@ function Invoke-CoordinatorUserReply {
         $resumed.Completed.Count -eq 2 -and $resumed.Completed[0].EvaluationId -eq $result.Completed[0].EvaluationId -and
         $resumed.Completed[1].SubjectGuid -eq $secondSubject -and $resumed.Completed[1].Coverage -ceq 'Limited') (
         'Explicit coordinator Resume did not retain the exact already accepted work and settle only its pending subject.'
+    )
+    Assert-CoordinatorClientExit (Start-CoordinatorClient $b DomainComplete $pathB $pathA $domain.Id $requestDomain $requestA)
+    $domainTrace = 'A.Identity|B.Identity|B.User|B.Identity|B.User|Domain.Identity|Domain.Page1|Domain.Page2'
+    Assert-SyntheticTrace $domainTrace
+    $scan = $coordinator.GetScanResult($requestDomain)
+    $evaluation = $scan.GetDomainEvaluation()
+    $collection = $evaluation.Collection
+    Assert-CoordinatorFixture ([object]::ReferenceEquals($scan.Plan, $domain.Plan) -and
+        $scan.Status -ceq 'Complete' -and $collection.Coverage -ceq 'Complete' -and
+        $collection.ProviderPageCalls -eq 2 -and $collection.AcceptedBatchCount -eq 2 -and
+        $collection.ObservedRowCount -eq 2 -and
+        ($collection.Batches.Ordinal -join '|') -ceq '1|2' -and
+        ($collection.Batches.FirstRowIndex -join '|') -ceq '0|1' -and
+        ($collection.Batches.RowCount -join '|') -ceq '1|1' -and
+        ($collection.Batches.ReaderViewVerified -join '|') -ceq 'True|True' -and
+        ($evaluation.Checks.CheckId -join '|') -ceq 'expiry|required' -and
+        ($evaluation.Checks[0].Results.ObjectGuid -join '|') -ceq "$firstSubject|$secondSubject" -and
+        ($evaluation.Checks[1].Results.ObjectGuid -join '|') -ceq "$firstSubject|$secondSubject" -and
+        ($evaluation.Checks[0].Results.Outcome -join '|') -ceq 'Finding|ScopedNonfinding' -and
+        ($evaluation.Checks[1].Results.Outcome -join '|') -ceq 'ScopedNonfinding|Finding') (
+        'The coordinated Domain scan lost approved paging, subject order or shared check outcomes.'
     )
     $settlementObserved = $true
 
@@ -619,10 +739,14 @@ function Invoke-CoordinatorUserReply {
         $crashCheckpointId, $recoveryStorage, $false, $routes.A.Credential)
     $coordinator.RegisterCheckpoint($routes.B.Id, $b.Sid.Value, $routes.B.Assessment, $routes.B.Plan,
         $routes.B.CheckpointRequest, $storeB, $true, $routes.B.Credential)
+    $changedDomain = New-CoordinatorDomainRoute $domain.Id 3
+    $coordinator.RegisterScan($changedDomain.Id, $b.Sid.Value, $changedDomain.Assessment, $changedDomain.Plan,
+        $changedDomain.Credential)
     $coordinator.StartListening()
     Assert-CoordinatorClientExit (Start-CoordinatorClient $a OrphanedOwner $pathA $pathB $crashRouteId $crashRequestId $afterCrashRequestId)
     Assert-CoordinatorClientExit (Start-CoordinatorClient $b Blocked $pathB $pathA $routes.B.Id $afterCrashRequestId $crashRequestId)
-    Assert-SyntheticTrace 'A.Identity|B.Identity|B.User|B.Identity|B.User'
+    Assert-CoordinatorClientExit (Start-CoordinatorClient $b DomainChanged $pathB $pathA $domain.Id $requestDomain $requestA)
+    Assert-SyntheticTrace $domainTrace
     $afterRestart = $routes.A.Assessment.ReadCheckpoint($routes.A.Plan, $crashCheckpointId, $recoveryStorage)
     Assert-CoordinatorFixture ($afterRestart.UnresolvedDispatch -and $afterRestart.RunId -eq $inflight.RunId -and
         $afterRestart.Completed.Count -eq 0) 'Coordinator startup redispatched work or cleared an unresolved claim.'
@@ -688,7 +812,8 @@ finally {
             Assert-OrdinaryDirectory $storagePath
             $storageFiles = @(Get-ChildItem -LiteralPath $storagePath -Force)
             $ownedNames = @('coordinator.ready', 'scan.lease', ('complete-' + $requestA.ToString('N') + '.receipt'),
-                ('complete-' + $requestB.ToString('N') + '.receipt'), ('complete-' + $requestBResume.ToString('N') + '.receipt'))
+                ('complete-' + $requestB.ToString('N') + '.receipt'), ('complete-' + $requestBResume.ToString('N') + '.receipt'),
+                ('complete-' + $requestDomain.ToString('N') + '.receipt'))
             if ($orphanObserved) {
                 $ownedNames += 'coordinator.active'
             }
@@ -723,3 +848,4 @@ finally {
 
 'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
 'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
+'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'

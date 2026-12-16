@@ -7,6 +7,7 @@ using System.Management.Automation;
 using System.Security;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -556,6 +557,9 @@ namespace ADAnalyzer.Assessment
 
             private byte[] Fingerprint()
             {
+                if (plan != null && plan.Domain != null)
+                    return FingerprintDomainPlan(plan);
+
                 using (var input = new MemoryStream())
                 using (var writer = new BinaryWriter(input))
                 {
@@ -582,6 +586,85 @@ namespace ADAnalyzer.Assessment
                     using (var hash = SHA256.Create())
                         return hash.ComputeHash(input.GetBuffer(), 0, (int)input.Length);
                 }
+            }
+
+            private static byte[] FingerprintDomainPlan(Plan domainPlan)
+            {
+                var profile = domainPlan.Profile;
+                var domain = domainPlan.Domain;
+                using (var input = new MemoryStream())
+                {
+                    using (var writer = new BinaryWriter(input, new UTF8Encoding(false, true), true))
+                    {
+                        // Domain intent has its own format so existing route receipts still match.
+                        writer.Write("ADAnalyzer.CoordinatorRoute.Domain.v1");
+                        writer.Write(profile.ProfileId);
+                        WriteOptionalText(writer, profile.CheckId);
+                        WriteOptionalText(writer, profile.RuleId);
+                        writer.Write(profile.DirectoryAuthority);
+                        writer.Write(profile.NamingContext);
+                        writer.Write(profile.SourceId);
+                        writer.Write(profile.Server);
+                        writer.Write(profile.ReaderViewId);
+                        writer.Write(profile.ReaderIdentity);
+                        writer.Write(profile.ScopeId);
+                        writer.Write(profile.SearchBase);
+                        writer.Write(profile.AllowPasswordNeverExpires);
+                        writer.Write(domain.PageSize);
+                        writer.Write(domain.MaximumPages);
+                        writer.Write(domain.MaximumRows);
+                        writer.Write(domain.Checks.Count);
+                        foreach (var check in domain.Checks)
+                        {
+                            writer.Write(check.CheckId);
+                            writer.Write(check.RuleId);
+                            writer.Write(check.AllowPasswordNeverExpires);
+                        }
+
+                        WriteOptionalGuid(writer, domainPlan.SubjectGuid);
+                        WriteOptionalGuid(writer, domainPlan.OriginalSubjectGuid);
+                        writer.Write(domainPlan.AuthorizedRead);
+                        writer.Write(domainPlan.EvidenceBoundary);
+                        WriteDomainRequest(writer, domainPlan.IdentityRequest);
+                        WriteDomainRequest(writer, domainPlan.UserRequest);
+                    }
+
+                    using (var hash = SHA256.Create())
+                        return hash.ComputeHash(input.GetBuffer(), 0, (int)input.Length);
+                }
+            }
+
+            private static void WriteDomainRequest(BinaryWriter writer, DirectoryRequest request)
+            {
+                writer.Write(request.Operation);
+                writer.Write(request.DirectoryAuthority);
+                writer.Write(request.SourceId);
+                writer.Write(request.Server);
+                writer.Write(request.ReaderViewId);
+                writer.Write(request.ReaderIdentity);
+                WriteOptionalText(writer, request.ScopeId);
+                WriteOptionalText(writer, request.SearchBase);
+                WriteOptionalText(writer, request.SearchScope);
+                WriteOptionalText(writer, request.PopulationFilter);
+                writer.Write(request.PageSize);
+                WriteOptionalText(writer, request.ContinuationToken);
+                writer.Write(request.Properties.Count);
+                foreach (var property in request.Properties)
+                    writer.Write(property);
+            }
+
+            private static void WriteOptionalText(BinaryWriter writer, string value)
+            {
+                writer.Write(value != null);
+                if (value != null)
+                    writer.Write(value);
+            }
+
+            private static void WriteOptionalGuid(BinaryWriter writer, Guid? value)
+            {
+                writer.Write(value.HasValue);
+                if (value.HasValue)
+                    writer.Write(value.Value.ToByteArray());
             }
 
             internal Work Begin(CheckpointDirectory heldStore, Action beforeDispatch)
