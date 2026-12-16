@@ -120,6 +120,18 @@ function Assert-DomainBatches($Scan, [int[]]$RowCounts) {
     }
 }
 
+function Assert-DomainCaptureMetadata($Capture, [bool]$ReaderViewVerified, [bool]$TerminalPage, [string]$Coverage,
+    $Reason) {
+    $collection = $Capture.GetDomainCollection()
+    Assert-DomainFixture ($Capture.ReaderViewVerified -eq $ReaderViewVerified -and
+        $Capture.TerminalPage -eq $TerminalPage -and $collection.Coverage -ceq $Coverage -and
+        $collection.Reason -ceq $Reason) (
+        'Accepted Domain reader and terminal facts do not match the expected values. ' +
+        "Expected: $ReaderViewVerified, $TerminalPage, $Coverage, $Reason. " +
+        "Observed: $($Capture.ReaderViewVerified), $($Capture.TerminalPage), $($collection.Coverage), $($collection.Reason)."
+    )
+}
+
 function Assert-DomainDecision($Scan, [string]$CheckId, [guid]$Subject, [string]$Outcome, [string]$Reason) {
     $decisions = @(
         $Scan.GetDomainEvaluation().Checks | Where-Object CheckId -CEQ $CheckId |
@@ -298,6 +310,9 @@ function Read-ADAnalyzerUserPage {
     if ($scenario -ceq 'UnboundPage') {
         return [ADAnalyzer.Assessment.UserPage]::new(@($first), $true, $true, $true, $observedAt)
     }
+    if ($scenario -ceq 'EmptyTerminal') {
+        return $Request.CaptureDomainPage($null, $true, $true, $observedAt, $null)
+    }
     if ($scenario -ceq 'WrongKind') {
         $wrongKind = [ADAnalyzer.Assessment.UserRecord]::new(
             [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77', 'CN=Second,CN=Users,DC=domain,DC=fixture,DC=invalid',
@@ -306,7 +321,8 @@ function Read-ADAnalyzerUserPage {
         return $Request.CaptureDomainPage(@($wrongKind), $true, $true, $observedAt, $null)
     }
     if ($null -eq $token) {
-        return $Request.CaptureDomainPage(@($first), $false, $true, $observedAt, 'fixture-page-two')
+        $readerViewVerified = $scenario -cne 'FirstReaderUnverified'
+        return $Request.CaptureDomainPage(@($first), $false, $readerViewVerified, $observedAt, 'fixture-page-two')
     }
     if ($scenario -ceq 'DeniedPage') {
         return $Request.RefuseDomainPage($true)
@@ -321,7 +337,8 @@ function Read-ADAnalyzerUserPage {
         }
         return $reply
     }
-    $Request.CaptureDomainPage(@($second), $true, $true, $observedAt, $null)
+    $readerViewVerified = $scenario -cne 'LastReaderUnverified'
+    $Request.CaptureDomainPage(@($second), $true, $readerViewVerified, $observedAt, $null)
 }
 '@
     [IO.File]::AppendAllText($hostSource, $overlay, [Text.UTF8Encoding]::new($false))
@@ -379,6 +396,7 @@ function Read-ADAnalyzerUserPage {
     [DomainAssessmentFixture]::Reset('SplitPage', 1)
     $capture = $assessment.Collect($plan, $credential)
     Assert-DomainAttempts $splitTrace
+    Assert-DomainCaptureMetadata $capture $true $true 'Complete' $null
     Assert-DomainFixture ($capture.GetType().FullName -ceq 'ADAnalyzer.Assessment.DirectoryEvidence' -and
         $capture.GetDomainCollection().CollectionId -ne $scan.GetDomainEvaluation().Collection.CollectionId -and
         $capture.GetDomainCollection().RunId -ne $scan.GetDomainEvaluation().Collection.RunId -and
@@ -393,6 +411,28 @@ function Read-ADAnalyzerUserPage {
         'Standalone Evaluate did not consume the admitted Collection with an independent Evaluation identity.'
     )
     Assert-DomainReport $evaluation $splitTrace
+    $metadataCases = @(
+        @{ Scenario = 'DeniedPage'; Reader = $true; Terminal = $false; Reason = 'DirectoryReadDenied'; Trace = $splitTrace }
+        @{ Scenario = 'MalformedContinuation'; Reader = $true; Terminal = $false; Reason = 'PageContinuationInvalid'; Trace = $splitTrace }
+        @{ Scenario = 'FirstReaderUnverified'; Reader = $false; Terminal = $true; Reason = 'ReaderViewUnverified'; Trace = $splitTrace }
+        @{ Scenario = 'LastReaderUnverified'; Reader = $false; Terminal = $true; Reason = 'ReaderViewUnverified'; Trace = $splitTrace }
+        @{ Scenario = 'EmptyTerminal'; Reader = $true; Terminal = $true; Reason = 'NoSubjectsObserved'; Trace = 'Identity|Page:initial' }
+        @{ Scenario = 'UnboundPage'; Reader = $false; Terminal = $false; Reason = 'DirectoryPageBindingMismatch'; Trace = 'Identity|Page:initial' }
+        @{ Scenario = 'Oversized'; Reader = $false; Terminal = $false; Reason = 'PageLimitExceeded'; Trace = 'Identity|Page:initial' }
+        @{ Scenario = 'WrongDirectory'; Reader = $false; Terminal = $false; Reason = 'DirectoryIdentityMismatch'; Trace = 'Identity' }
+        @{ Scenario = 'UnqualifiedLegacyTransport'; Reader = $false; Terminal = $false; Reason = 'DirectoryIdentityUnavailable'; Trace = 'Identity' }
+    )
+    foreach ($metadataCase in $metadataCases) {
+        [DomainAssessmentFixture]::Reset($metadataCase.Scenario, 1)
+        $metadata = $assessment.Collect($plan, $credential)
+        Assert-DomainCaptureMetadata $metadata $metadataCase.Reader $metadataCase.Terminal 'Limited' $metadataCase.Reason
+        Assert-DomainAttempts $metadataCase.Trace
+    }
+    [DomainAssessmentFixture]::Reset('SplitPage', 1)
+    $singlePageBudget = (New-ADAnalyzer -DirectoryProfile (New-DomainFixtureProfile 1 1)).Assessment
+    $exhausted = $singlePageBudget.Collect($singlePageBudget.Plan(), $credential)
+    Assert-DomainCaptureMetadata $exhausted $true $false 'Limited' 'PageBudgetExhausted'
+    Assert-DomainAttempts 'Identity|Page:initial'
     'PASS packaged Domain standalone Collect and Evaluate via ' + $Loader
 
     [DomainAssessmentFixture]::Reset('MissingAttribute', 1)
@@ -519,6 +559,18 @@ function Read-ADAnalyzerUserPage {
         'RowBudgetExhausted||||Review whether an independently approved row budget can cover the same scope.'
         "PageIncomplete|password-required-fixture|1|$first|Establish terminal coverage for the same approved scope before drawing an absence conclusion."
     )
+
+    [DomainAssessmentFixture]::Reset('LastReaderUnverified', 1)
+    $boundedEvidence = $bounded.Collect($boundedPlan, $credential)
+    Assert-DomainCaptureMetadata $boundedEvidence $true $false 'Limited' 'RowBudgetExhausted'
+    $boundedCollection = $boundedEvidence.GetDomainCollection()
+    Assert-DomainFixture ($boundedCollection.ProviderPageCalls -eq 2 -and
+        $boundedCollection.AcceptedBatchCount -eq 1 -and $boundedCollection.ObservedRowCount -eq 1 -and
+        $boundedCollection.Batches[0].ReaderViewVerified) (
+        'A rejected terminal page affected the accepted Domain batch evidence.'
+    )
+    Assert-DomainAttempts $splitTrace
+    'PASS packaged Domain retained accepted reader and terminal metadata via ' + $Loader
 
     'PASS packaged Domain bounded partial and refused acquisition via ' + $Loader
     'PASS packaged Domain issued scope and row guidance via ' + $Loader

@@ -625,12 +625,23 @@ namespace ADAnalyzer.Assessment
 
         public bool ReaderViewVerified
         {
-            get { return Page != null && Page.Available && !PageLimitExceeded && Page.ReaderViewVerified; }
+            get
+            {
+                // This qualifies admitted batches even if a later page was refused.
+                if (Domain != null)
+                    return Domain.ReaderViewVerified;
+                return Page != null && Page.Available && !PageLimitExceeded && Page.ReaderViewVerified;
+            }
         }
 
         public bool TerminalPage
         {
-            get { return Page != null && Page.Available && !PageLimitExceeded && Page.Terminal; }
+            get
+            {
+                if (Domain != null)
+                    return Domain.TerminalPage;
+                return Page != null && Page.Available && !PageLimitExceeded && Page.Terminal;
+            }
         }
 
         internal DirectoryEvidence(Plan plan, DirectoryIdentity identity, bool sourceMatches, UserPage page,

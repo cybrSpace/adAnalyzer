@@ -537,6 +537,7 @@ try {
             $domainMarkers = @(
                 "PASS packaged Domain shared decisions and structured report via $case"
                 "PASS packaged Domain standalone Collect and Evaluate via $case"
+                "PASS packaged Domain retained accepted reader and terminal metadata via $case"
                 "PASS packaged Domain bounded partial and refused acquisition via $case"
                 "PASS packaged Domain request-bound admission and selector coverage via $case"
                 "PASS packaged Domain issued scope and row guidance via $case"

@@ -204,6 +204,8 @@ Profiles that omit `MaximumRows` retain the 32-page limit. A qualified typed pro
 
 A qualified typed page provider admits each reply through the active request, which checks the row limit before copying it. Both checks evaluate the same acquired users and account-control values. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and page coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
 
+With a qualified typed page provider, `$domainAssessment.Collect($domainPlan, $approvedReaderCredential)` returns `DirectoryEvidence`. Its `ReaderViewVerified` property describes the admitted batches, and `TerminalPage` indicates that a terminal reply was admitted. If a later page request fails, previously verified batches keep their reader-view evidence and the collection coverage is `Limited`.
+
 To see why a Domain result is limited and what evidence would help, inspect the report's guidance.
 
 ```powershell

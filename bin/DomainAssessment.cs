@@ -168,8 +168,11 @@ namespace ADAnalyzer.Assessment
         public string Reason { get; private set; }
 
         internal ReadOnlyCollection<DomainRow> Rows { get; private set; }
+        internal bool ReaderViewVerified { get; private set; }
+        internal bool TerminalPage { get; private set; }
 
-        private DomainCollection(Guid runId, List<DomainRow> rows, int calls, List<DomainBatch> batches, string reason)
+        private DomainCollection(Guid runId, List<DomainRow> rows, int calls, List<DomainBatch> batches, string reason,
+            bool readerViewVerified = false, bool terminalPage = false)
         {
             RunId = runId;
             CollectionId = Guid.NewGuid();
@@ -179,6 +182,8 @@ namespace ADAnalyzer.Assessment
                 ObservedAt = batches[batches.Count - 1].ObservedAt;
             Rows = rows.AsReadOnly();
             Reason = reason;
+            ReaderViewVerified = readerViewVerified;
+            TerminalPage = terminalPage;
         }
 
         internal static DomainCollection Capture(Plan plan, object credential,
@@ -199,7 +204,7 @@ namespace ADAnalyzer.Assessment
             var seenTokens = new HashSet<string>(StringComparer.Ordinal);
             int calls = 0;
             DateTimeOffset? observedAt = null;
-            string limitation = null;
+            bool readerViewVerified = false;
             string token = null;
             while (calls < requested.MaximumPages)
             {
@@ -211,28 +216,31 @@ namespace ADAnalyzer.Assessment
                 calls++;
                 string refusal = ValidatePage(page, request, observedAt, seenTokens);
                 if (refusal != null)
-                    return new DomainCollection(runId, rows, calls, batches, refusal);
+                    return new DomainCollection(runId, rows, calls, batches, refusal, readerViewVerified);
 
                 // Accept a whole bound page or retain only the previously admitted batches.
                 if (page.Rows.Count > requested.MaximumRows - rows.Count)
-                    return new DomainCollection(runId, rows, calls, batches, "RowBudgetExhausted");
+                    return new DomainCollection(runId, rows, calls, batches, "RowBudgetExhausted", readerViewVerified);
 
+                readerViewVerified = page.ReaderViewVerified && (batches.Count == 0 || readerViewVerified);
                 batches.Add(new DomainBatch(batches.Count + 1, rows.Count, page));
                 foreach (var row in page.Rows)
                     rows.Add(new DomainRow(row, page.ReaderViewVerified));
                 observedAt = page.ObservedAt;
 
-                if (!page.ReaderViewVerified)
-                    limitation = "ReaderViewUnverified";
                 if (page.Terminal)
                 {
-                    if (rows.Count == 0 && limitation == null)
+                    string limitation = null;
+                    if (!readerViewVerified)
+                        limitation = "ReaderViewUnverified";
+                    else if (rows.Count == 0)
                         limitation = "NoSubjectsObserved";
-                    return new DomainCollection(runId, rows, calls, batches, limitation);
+                    return new DomainCollection(runId, rows, calls, batches, limitation,
+                        readerViewVerified, terminalPage: true);
                 }
                 token = page.NextToken;
             }
-            return new DomainCollection(runId, rows, calls, batches, "PageBudgetExhausted");
+            return new DomainCollection(runId, rows, calls, batches, "PageBudgetExhausted", readerViewVerified);
         }
 
         private static string ValidatePage(UserPage page, DirectoryRequest request, DateTimeOffset? prior,
