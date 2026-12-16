@@ -259,6 +259,11 @@ function New-ADAnalyzerAssessmentInstance {
 
         Read-ADAnalyzerUserPage -Request $Request -Credential $Credential
     }
+    $groups = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.GroupPage]] {
+        param($Request, [pscredential]$Credential)
+
+        Read-ADAnalyzerGroupPage -Request $Request -Credential $Credential
+    }
     if ($UseScanWorker) {
         $manifest = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../ADEnvironment.psd1'))
         $observeCaller = [Action] { $null = $ExecutionContext.SessionState }
@@ -277,10 +282,10 @@ function New-ADAnalyzerAssessmentInstance {
             Write-ADAnalyzerWorkerInformation $Record
         }
         return [ADAnalyzer.Assessment.Analyzer]::CreatePackagedWorker(
-            $Configuration, $reader, $identity, $users, $manifest, $observeCaller, $emit, $emitInformation
+            $Configuration, $reader, $identity, $users, $groups, $manifest, $observeCaller, $emit, $emitInformation
         )
     }
-    [ADAnalyzer.Assessment.Analyzer]::new($Configuration, $reader, $identity, $users)
+    [ADAnalyzer.Assessment.Analyzer]::CreateWithGroupReader($Configuration, $reader, $identity, $users, $groups)
 }
 
 function Get-ADAnalyzerDirectoryCommand {
@@ -492,4 +497,12 @@ function Read-ADAnalyzerUserPage {
         }
         [ADAnalyzer.Assessment.UserPage]::new($null, $false, $false, $false, [datetimeoffset]::UtcNow, $reason)
     }
+}
+
+
+function Read-ADAnalyzerGroupPage {
+    param($Request, [pscredential]$Credential)
+
+    # A native Group inventory needs a provider that binds continuation and reader visibility.
+    return $Request.RefuseGroupPage($false)
 }

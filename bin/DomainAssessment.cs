@@ -58,6 +58,7 @@ namespace ADAnalyzer.Assessment
         public int MaximumPages { get; private set; }
         internal int MaximumRows { get; private set; }
         internal ReadOnlyCollection<string> ExplicitFamilies { get; private set; }
+        internal bool IncludesGroups { get { return ExplicitFamilies != null && ExplicitFamilies.Contains("Groups"); } }
 
         public ReadOnlyCollection<string> GetObjectFamilies()
         {
@@ -87,7 +88,9 @@ namespace ADAnalyzer.Assessment
             var definitions = (object[])input;
             if (ExplicitFamilies == null && definitions.Length != 2)
                 throw new ArgumentException("Select two distinct supported Domain checks.", "Checks");
-            if (ExplicitFamilies != null && (definitions.Length < 1 || definitions.Length > 3))
+            bool groupsOnly = ExplicitFamilies != null && ExplicitFamilies.Count == 1 &&
+                ExplicitFamilies[0] == "Groups";
+            if (ExplicitFamilies != null && ((!groupsOnly && definitions.Length < 1) || definitions.Length > 3))
                 throw new ArgumentException("Select one to three checks for the requested object families.", "Checks");
 
             var checks = new List<DomainCheck>(definitions.Length);
@@ -102,7 +105,8 @@ namespace ADAnalyzer.Assessment
                 checkedFamilies.Add(check.ObjectFamily);
                 checks.Add(check);
             }
-            if (ExplicitFamilies != null && !checkedFamilies.SetEquals(ExplicitFamilies))
+            if (ExplicitFamilies != null && !checkedFamilies.SetEquals(
+                System.Linq.Enumerable.Where(ExplicitFamilies, family => family != "Groups")))
                 throw new ArgumentException("The Domain checks must match the selected object families.", "Checks");
 
             Checks = checks.AsReadOnly();
@@ -191,14 +195,14 @@ namespace ADAnalyzer.Assessment
             if (input == null || (input.GetType() != typeof(object[]) && input.GetType() != typeof(string[])))
                 throw new ArgumentException("ObjectFamilies requires a native array.", "ObjectFamilies");
             var selected = (object[])input;
-            if (selected.Length < 1 || selected.Length > 2)
-                throw new ArgumentException("Select Users, Computers, or both.", "ObjectFamilies");
+            if (selected.Length < 1 || selected.Length > 3)
+                throw new ArgumentException("Select up to three supported object families.", "ObjectFamilies");
 
             var families = new List<string>(selected.Length);
             foreach (object selection in selected)
             {
                 var family = selection as string;
-                if ((family != "Users" && family != "Computers") || families.Contains(family))
+                if ((family != "Users" && family != "Computers" && family != "Groups") || families.Contains(family))
                     throw new ArgumentException("ObjectFamilies must contain distinct supported family names.", "ObjectFamilies");
                 families.Add(family);
             }
@@ -216,6 +220,130 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    public sealed class GroupRecord
+    {
+        private readonly bool groupClass;
+        private readonly string category;
+
+        public Guid? ObjectGuid { get; private set; }
+        public string DistinguishedName { get; private set; }
+
+        public GroupRecord(Guid? objectGuid, string distinguishedName, string[] objectClasses, string objectCategory)
+        {
+            ObjectGuid = objectGuid;
+            DistinguishedName = distinguishedName;
+            category = objectCategory;
+            if (objectClasses != null && objectClasses.Length <= 16)
+            {
+                foreach (string value in objectClasses)
+                {
+                    if (StringComparer.OrdinalIgnoreCase.Equals(value, "user") ||
+                        StringComparer.OrdinalIgnoreCase.Equals(value, "computer") ||
+                        StringComparer.OrdinalIgnoreCase.Equals(value, "contact"))
+                    {
+                        groupClass = false;
+                        break;
+                    }
+                    if (StringComparer.OrdinalIgnoreCase.Equals(value, "group"))
+                        groupClass = true;
+                }
+            }
+        }
+
+        internal bool IsInDomain(string namingContext)
+        {
+            return ObjectGuid.HasValue && ObjectGuid.Value != Guid.Empty && groupClass &&
+                DistinguishedName != null && DistinguishedName.Length <= 4096 &&
+                category != null && category.Length <= 4096 && DirectoryName.IsGroupCategory(category) &&
+                DirectoryName.IsDomainObject(DistinguishedName, namingContext);
+        }
+    }
+
+    public sealed class GroupPage
+    {
+        internal DomainPage Evidence { get; private set; }
+
+        private GroupPage(DomainPage evidence)
+        {
+            Evidence = evidence;
+        }
+
+        internal static GroupPage Capture(DirectoryRequest request, GroupRecord[] rows, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, string nextToken)
+        {
+            string refusal = DomainPage.ObserveCapture(request, rows == null ? 0 : rows.Length, terminal, ref nextToken);
+            if (refusal != null)
+                return new GroupPage(DomainPage.Unavailable(request, false, refusal));
+            var captured = Array.AsReadOnly(rows == null ? new GroupRecord[0] : (GroupRecord[])rows.Clone());
+            return new GroupPage(new DomainPage(request, true, false, terminal, readerViewVerified, observedAt,
+                nextToken, null, null, captured));
+        }
+
+        internal static GroupPage Refuse(DirectoryRequest request, bool denied)
+        {
+            return new GroupPage(DomainPage.Unavailable(request, denied, null));
+        }
+    }
+
+    internal sealed class DomainPage
+    {
+        internal DirectoryRequest DomainRequest { get; private set; }
+        internal bool Available { get; private set; }
+        internal bool Denied { get; private set; }
+        internal bool Terminal { get; private set; }
+        internal bool ReaderViewVerified { get; private set; }
+        internal DateTimeOffset ObservedAt { get; private set; }
+        internal string NextToken { get; private set; }
+        internal string DomainPageRefusal { get; private set; }
+        internal ReadOnlyCollection<UserRecord> Accounts { get; private set; }
+        internal ReadOnlyCollection<GroupRecord> Groups { get; private set; }
+        internal int RowCount { get { return Groups == null ? Accounts.Count : Groups.Count; } }
+
+        internal DomainPage(DirectoryRequest request, bool available, bool denied, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, string nextToken, string refusal, ReadOnlyCollection<UserRecord> accounts,
+            ReadOnlyCollection<GroupRecord> groups)
+        {
+            DomainRequest = request;
+            Available = available;
+            Denied = denied;
+            Terminal = terminal;
+            ReaderViewVerified = readerViewVerified;
+            ObservedAt = observedAt;
+            NextToken = nextToken;
+            DomainPageRefusal = refusal;
+            Accounts = accounts;
+            Groups = groups;
+        }
+
+        internal static DomainPage FromAccounts(UserPage page)
+        {
+            if (page == null)
+                return null;
+            return new DomainPage(page.DomainRequest, page.Available, page.Denied, page.Terminal, page.ReaderViewVerified,
+                page.ObservedAt, page.NextToken, page.DomainPageRefusal, page.Rows, null);
+        }
+
+        internal static DomainPage Unavailable(DirectoryRequest request, bool denied, string refusal)
+        {
+            return new DomainPage(request, false, denied, false, false, DateTimeOffset.MinValue, null, refusal,
+                null, null);
+        }
+
+        internal static string ObserveCapture(DirectoryRequest request, int rowCount, bool terminal, ref string nextToken)
+        {
+            if (string.IsNullOrEmpty(nextToken))
+                nextToken = null;
+
+            if (rowCount > request.PageSize)
+                return "PageLimitExceeded";
+            if (nextToken != null && (nextToken.Length > 4096 || terminal))
+                return "PageContinuationInvalid";
+            if (!terminal && nextToken == null)
+                return "PageContinuationUnavailable";
+            return null;
+        }
+    }
+
     public sealed class DomainBatch
     {
         public int Ordinal { get; private set; }
@@ -224,11 +352,11 @@ namespace ADAnalyzer.Assessment
         public DateTimeOffset ObservedAt { get; private set; }
         public bool ReaderViewVerified { get; private set; }
 
-        internal DomainBatch(int ordinal, int firstRowIndex, UserPage page)
+        internal DomainBatch(int ordinal, int firstRowIndex, DomainPage page)
         {
             Ordinal = ordinal;
             FirstRowIndex = firstRowIndex;
-            RowCount = page.Rows.Count;
+            RowCount = page.RowCount;
             ObservedAt = page.ObservedAt;
             ReaderViewVerified = page.ReaderViewVerified;
         }
@@ -318,7 +446,8 @@ namespace ADAnalyzer.Assessment
         }
 
         internal static DomainCollection Capture(Plan plan, object credential,
-            Func<DirectoryRequest, object, UserPage> readPage, DirectoryIdentity identity,
+            Func<DirectoryRequest, object, UserPage> readAccounts, Func<DirectoryRequest, object, GroupPage> readGroups,
+            DirectoryIdentity identity,
             bool sourceMatches, ScanOperation execution)
         {
             var rows = new List<DomainRow>();
@@ -342,8 +471,17 @@ namespace ADAnalyzer.Assessment
             {
                 // A populated first family cannot consume the remaining families' first request.
                 int pageLimit = pagesRemaining - (requests.Count - index - 1);
-                var family = CaptureFamily(selectedFamilies[index], requests[index], requested, pageLimit, credential,
-                    readPage, rows, batches, execution);
+                string name = selectedFamilies[index];
+                Func<DirectoryRequest, DomainPage> readPage = request => DomainPage.FromAccounts(readAccounts(request, credential));
+                if (name == "Groups")
+                {
+                    readPage = request =>
+                    {
+                        var page = readGroups(request, credential);
+                        return page == null ? null : page.Evidence;
+                    };
+                }
+                var family = CaptureFamily(name, requests[index], requested, pageLimit, readPage, rows, batches, execution);
                 families.Add(family);
                 pagesRemaining -= family.ProviderPageCalls;
             }
@@ -353,7 +491,7 @@ namespace ADAnalyzer.Assessment
         }
 
         private static DomainFamilyEvidence CaptureFamily(string family, DirectoryRequest issuedRequest,
-            DomainSettings requested, int pageLimit, object credential, Func<DirectoryRequest, object, UserPage> readPage,
+            DomainSettings requested, int pageLimit, Func<DirectoryRequest, DomainPage> readPage,
             List<DomainRow> rows, List<DomainBatch> batches, ScanOperation execution)
         {
             int firstRow = rows.Count;
@@ -371,14 +509,14 @@ namespace ADAnalyzer.Assessment
                     execution.BeforeDirectoryRead();
 
                 var request = issuedRequest.ForContinuation(token);
-                var page = readPage(request, credential);
+                var page = readPage(request);
                 calls++;
                 reason = ValidatePage(page, request, observedAt, seenTokens);
                 if (reason != null)
                     break;
 
                 // Accept a whole bound page or retain only the previously admitted batches.
-                if (page.Rows.Count > requested.MaximumRows - rows.Count)
+                if (page.RowCount > requested.MaximumRows - rows.Count)
                 {
                     reason = "RowBudgetExhausted";
                     break;
@@ -391,8 +529,16 @@ namespace ADAnalyzer.Assessment
 
                 readerViewVerified = page.ReaderViewVerified && (batches.Count == firstBatch || readerViewVerified);
                 batches.Add(new DomainBatch(batches.Count + 1, rows.Count, page));
-                foreach (var row in page.Rows)
-                    rows.Add(new DomainRow(row, page.ReaderViewVerified));
+                if (page.Groups != null)
+                {
+                    foreach (var group in page.Groups)
+                        rows.Add(new DomainGroupRow(group, page.ReaderViewVerified));
+                }
+                else
+                {
+                    foreach (var account in page.Accounts)
+                        rows.Add(new DomainAccountRow(account, page.ReaderViewVerified));
+                }
                 observedAt = page.ObservedAt;
 
                 if (page.Terminal)
@@ -400,7 +546,7 @@ namespace ADAnalyzer.Assessment
                     terminalPage = true;
                     if (!readerViewVerified)
                         reason = "ReaderViewUnverified";
-                    else if (rows.Count == firstRow)
+                    else if (rows.Count == firstRow && family != "Groups")
                         reason = "NoSubjectsObserved";
                     break;
                 }
@@ -411,12 +557,23 @@ namespace ADAnalyzer.Assessment
                 batches.Count - firstBatch, observedAt, reason, readerViewVerified, terminalPage);
         }
 
-        private static bool MatchesFamily(UserPage page, string family, string namingContext)
+        private static bool MatchesFamily(DomainPage page, string family, string namingContext)
         {
-            foreach (var row in page.Rows)
+            if (family == "Groups")
+            {
+                if (page.Groups == null)
+                    return false;
+                foreach (var group in page.Groups)
+                {
+                    if (group == null || !group.IsInDomain(namingContext))
+                        return false;
+                }
+                return true;
+            }
+            foreach (var row in page.Accounts)
             {
                 if (row == null || !row.ObjectGuid.HasValue ||
-                    !DirectoryName.IsDomainAccount(row.DistinguishedName, namingContext) ||
+                    !DirectoryName.IsDomainObject(row.DistinguishedName, namingContext) ||
                     AccountSettingEvaluator.ContainsClass(row, "contact"))
                     return false;
                 bool computer = AccountSettingEvaluator.ContainsClass(row, "computer");
@@ -443,7 +600,7 @@ namespace ADAnalyzer.Assessment
                 int end = family.FirstRowIndex + family.ObservedRowCount;
                 for (int row = family.FirstRowIndex; row < end; row++)
                 {
-                    Guid subject = rows[row].Record.ObjectGuid.Value;
+                    Guid subject = rows[row].ObjectGuid.Value;
                     int previousFamily;
                     if (seen.TryGetValue(subject, out previousFamily))
                     {
@@ -463,7 +620,7 @@ namespace ADAnalyzer.Assessment
             return ambiguousSubjects;
         }
 
-        private static string ValidatePage(UserPage page, DirectoryRequest request, DateTimeOffset? prior,
+        private static string ValidatePage(DomainPage page, DirectoryRequest request, DateTimeOffset? prior,
             HashSet<string> seenTokens)
         {
             if (page == null)
@@ -484,16 +641,37 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    internal sealed class DomainRow
+    internal abstract class DomainRow
     {
-        internal DomainRow(UserRecord row, bool readerViewVerified)
+        protected DomainRow(bool readerViewVerified)
         {
-            Record = row;
             ReaderViewVerified = readerViewVerified;
         }
 
-        internal UserRecord Record { get; private set; }
+        internal abstract Guid? ObjectGuid { get; }
         internal bool ReaderViewVerified { get; private set; }
+    }
+
+    internal sealed class DomainAccountRow : DomainRow
+    {
+        internal DomainAccountRow(UserRecord account, bool readerViewVerified) : base(readerViewVerified)
+        {
+            Account = account;
+        }
+
+        internal UserRecord Account { get; private set; }
+        internal override Guid? ObjectGuid { get { return Account == null ? null : Account.ObjectGuid; } }
+    }
+
+    internal sealed class DomainGroupRow : DomainRow
+    {
+        internal DomainGroupRow(GroupRecord group, bool readerViewVerified) : base(readerViewVerified)
+        {
+            Group = group;
+        }
+
+        internal GroupRecord Group { get; private set; }
+        internal override Guid? ObjectGuid { get { return Group.ObjectGuid; } }
     }
 
     public sealed class DomainCheckResult
@@ -537,7 +715,7 @@ namespace ADAnalyzer.Assessment
                 duplicates = new HashSet<Guid>();
                 foreach (var item in collection.Rows)
                 {
-                    Guid? subject = item.Record == null ? null : item.Record.ObjectGuid;
+                    Guid? subject = item.ObjectGuid;
                     if (subject.HasValue && !seen.Add(subject.Value))
                         duplicates.Add(subject.Value);
                 }
@@ -556,11 +734,11 @@ namespace ADAnalyzer.Assessment
                 var decisions = new List<AccountResult>(family.ObservedRowCount);
                 for (int index = family.FirstRowIndex; index < family.FirstRowIndex + family.ObservedRowCount; index++)
                 {
-                    var item = collection.Rows[index];
-                    Guid? subject = item.Record == null ? null : item.Record.ObjectGuid;
+                    var item = (DomainAccountRow)collection.Rows[index];
+                    Guid? subject = item.ObjectGuid;
                     var decision = subject.HasValue && duplicates.Contains(subject.Value)
                         ? new AccountResult("Unknown", "SubjectIdentityAmbiguous", subject)
-                        : evaluator.EvaluateDomainAccount(plan.Profile, check, item.Record,
+                        : evaluator.EvaluateDomainAccount(plan.Profile, check, item.Account,
                             item.ReaderViewVerified, family.Coverage == "Complete");
                     decisions.Add(decision);
                     if (decision.Outcome == "Unknown")
@@ -591,6 +769,25 @@ namespace ADAnalyzer.Assessment
         public ReadOnlyCollection<DomainGuidance> GetGuidance()
         {
             return Evaluation.Guidance;
+        }
+
+        public ReadOnlyCollection<GroupRecord> GetGroups()
+        {
+            var groups = new List<GroupRecord>();
+            var collection = Evaluation.Collection;
+            var family = System.Linq.Enumerable.FirstOrDefault(collection.GetFamilyEvidence(),
+                candidate => candidate.ObjectFamily == "Groups");
+            if (family != null)
+            {
+                int end = family.FirstRowIndex + family.ObservedRowCount;
+                for (int index = family.FirstRowIndex; index < end; index++)
+                {
+                    var group = (DomainGroupRow)collection.Rows[index];
+                    if (group.ReaderViewVerified && !collection.AmbiguousSubjects.Contains(group.ObjectGuid.Value))
+                        groups.Add(group.Group);
+                }
+            }
+            return groups.AsReadOnly();
         }
     }
 

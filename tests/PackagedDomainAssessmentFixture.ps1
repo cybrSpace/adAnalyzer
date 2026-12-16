@@ -30,6 +30,7 @@ public static class DomainAssessmentFixture
     public static object ReplacementProfile { get; set; }
     public static bool ReplacementUsed { get; set; }
     public static int ComputedReads { get; set; }
+    public static object GroupReceipt { get; set; }
 
     public static void Reset(string scenario, int pageSize)
     {
@@ -40,6 +41,7 @@ public static class DomainAssessmentFixture
         ProviderRunspace = Guid.Empty;
         ReplacementProfile = null;
         ReplacementUsed = false;
+        GroupReceipt = null;
         WorkerReady.Reset();
         ReleaseWorker.Set();
     }
@@ -222,6 +224,7 @@ try {
 $script:DomainFixtureWorker = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId -ne [DomainAssessmentFixture]::CallerRunspace
 $script:DomainFixtureNormalIdentity = (Get-Command Read-ADAnalyzerDirectoryIdentity -CommandType Function).ScriptBlock
 $script:DomainFixtureNormalPage = (Get-Command Read-ADAnalyzerUserPage -CommandType Function).ScriptBlock
+$script:DomainFixtureNormalGroupPage = (Get-Command Read-ADAnalyzerGroupPage -CommandType Function).ScriptBlock
 if ($script:DomainFixtureWorker) {
     [DomainAssessmentFixture]::WorkerReady.Set()
     if (-not [DomainAssessmentFixture]::ReleaseWorker.Wait([timespan]::FromSeconds(20))) {
@@ -427,6 +430,69 @@ function Read-DomainFamilyFixture {
     )
     $Request.CaptureDomainPage(@($disabled, $enabled), $true, $true, $observedAt, $null)
 }
+
+function Read-ADAnalyzerGroupPage {
+    param($Request, [pscredential]$Credential)
+
+    Assert-DomainProviderEnvelope $Request $Credential
+    if ($Request.Operation -cne 'ReadDomainGroupPage' -or
+        $Request.ScopeId -cne 'domain-fixture-scope' -or $Request.SearchScope -cne 'Subtree' -or
+        $Request.SearchBase -cne 'DC=domain,DC=fixture,DC=invalid' -or $Request.PageSize -ne 2 -or
+        $Request.PopulationFilter -cne '(&(objectClass=group)(objectCategory=group))' -or
+        ($Request.Properties -join '|') -cne 'objectGUID|objectClass|objectCategory|distinguishedName') {
+        throw 'The synthetic provider received an unapproved Group inventory request.'
+    }
+    $token = $Request.ContinuationToken
+    if ($null -ne $token -and $token -cne 'groups-next') {
+        throw 'Group inventory sent an unexpected continuation.'
+    }
+    $next = $null -ne $token
+    [DomainAssessmentFixture]::Attempts.Enqueue($(if ($next) { 'Groups:next' } else { 'Groups:initial' }))
+    $scenario = [DomainAssessmentFixture]::Scenario
+    if ($scenario -ceq 'FamiliesGroupsHeld') {
+        return & $script:DomainFixtureNormalGroupPage -Request $Request -Credential $Credential
+    }
+    if ($scenario -ceq 'FamiliesGroupsStale' -and $null -ne [DomainAssessmentFixture]::GroupReceipt) {
+        return [DomainAssessmentFixture]::GroupReceipt
+    }
+    if ($scenario -ceq 'FamiliesGroupsDenied' -and $next) {
+        return $Request.RefuseGroupPage($true)
+    }
+    $when = [datetimeoffset]'2030-01-02T10:00:05Z'
+    if ($scenario -ceq 'FamiliesGroupsEmpty') {
+        return $Request.CaptureGroupPage(@(), $true, $true, $when, $null)
+    }
+
+    $guid = [guid]'c129172e-e81b-4897-91ae-f7ca4df44b36'
+    $dn = 'CN=First,OU=Groups,DC=domain,DC=fixture,DC=invalid'
+    if ($next -and $scenario -cne 'FamiliesGroupsDuplicates') {
+        $guid = [guid]'5a0d2ecd-ea26-4827-bb6f-0e19cef64500'
+        $dn = 'CN=Second,CN=Users,DC=domain,DC=fixture,DC=invalid'
+    }
+    if ($scenario -ceq 'FamiliesGroupsCrossIdentity' -and -not $next) {
+        $guid = [guid]'7625a91e-510d-4083-813b-210dfa6eda0c'
+    }
+    if ($scenario -ceq 'FamiliesGroupsWrongDomain') {
+        $dn = 'CN=Outside,DC=child,DC=domain,DC=fixture,DC=invalid'
+    }
+    $classes = [string[]]@('top', 'group')
+    if ($scenario -ceq 'FamiliesGroupsWrongClass') {
+        $classes = [string[]]@('top', 'group', 'user')
+    }
+    $record = [ADAnalyzer.Assessment.GroupRecord]::new($guid, $dn, $classes, 'Group')
+    $classes[1] = 'mutated-after-construction'
+    $records = [ADAnalyzer.Assessment.GroupRecord[]]@($record)
+    $terminal = $next -and $scenario -cne 'FamiliesGroupsRepeated'
+    $visible = -not ($next -and $scenario -ceq 'FamiliesGroupsUnverified')
+    $continuation = if ($terminal) { $null } else { 'groups-next' }
+    $page = $Request.CaptureGroupPage($records, $terminal, $visible, $when, $continuation)
+    $records[0] = $null
+    if ($scenario -ceq 'FamiliesGroupsStale') {
+        [DomainAssessmentFixture]::GroupReceipt = $page
+    }
+    $page
+}
+
 '@
     [IO.File]::AppendAllText($hostSource, $overlay, [Text.UTF8Encoding]::new($false))
     $env:ADPS_LoadDefaultDrive = '0'
@@ -772,7 +838,7 @@ function Read-DomainFamilyFixture {
     foreach ($invalidFamily in @(
             @{ Families = @(); Checks = 'Both' }
             @{ Families = @('Users', 'Users'); Checks = 'Both' }
-            @{ Families = @('Users', 'Groups'); Checks = 'Both' }
+            @{ Families = @('Users', 'GPOs'); Checks = 'Both' }
             @{ Families = 'Computers'; Checks = 'Both' }
             @{ Families = @('Users'); Checks = 'Both' }
             @{ Families = @('Users', 'Computers'); Checks = 'Users' }
@@ -824,6 +890,94 @@ function Read-DomainFamilyFixture {
         'A selected Domain family bypassed the held default transport.'
     )
     'PASS packaged Domain selected object family evaluation via ' + $Loader
+
+    [DomainAssessmentFixture]::Reset('FamiliesGroupsComplete', 2)
+    $groupProfile = New-SelectedFamilyProfile @('Groups')
+    $groupAssessment = (New-ADAnalyzer -DirectoryProfile $groupProfile).Assessment
+    $groupPlan = $groupAssessment.Plan()
+    Assert-DomainAttempts ''
+    $groupProfile.ObjectFamilies[0] = 'Users'
+    $groupRequest = $groupPlan.GetDomainRequests()[0]
+    Assert-DomainFixture ($groupPlan.GetDomainSettings().Checks.Count -eq 0 -and
+        $groupRequest.Operation -ceq 'ReadDomainGroupPage' -and $null -eq $groupRequest.ContinuationToken) (
+        'Group inventory did not retain its inert inventory-only Plan.'
+    )
+
+    $fullTrace = 'Identity|Groups:initial|Groups:next'
+    $firstGroup = [guid]'c129172e-e81b-4897-91ae-f7ca4df44b36'
+    $secondGroup = [guid]'5a0d2ecd-ea26-4827-bb6f-0e19cef64500'
+    $groupCases = @(
+        @{ Name = 'Complete'; Trace = $fullTrace; Reason = $null; Terminal = $true; Verified = $true; Observed = 2; Issued = 2 }
+        @{ Name = 'Empty'; Trace = 'Identity|Groups:initial'; Reason = $null; Terminal = $true; Verified = $true; Observed = 0; Issued = 0 }
+        @{ Name = 'Denied'; Trace = $fullTrace; Reason = 'DirectoryReadDenied'; Terminal = $false; Verified = $true; Observed = 1; Issued = 1 }
+        @{ Name = 'Unverified'; Trace = $fullTrace; Reason = 'ReaderViewUnverified'; Terminal = $true; Verified = $false; Observed = 2; Issued = 1 }
+        @{ Name = 'Repeated'; Trace = $fullTrace; Reason = 'PageContinuationRepeated'; Terminal = $false; Verified = $true; Observed = 1; Issued = 1 }
+        @{ Name = 'Stale'; Trace = $fullTrace; Reason = 'DirectoryPageBindingMismatch'; Terminal = $false; Verified = $true; Observed = 1; Issued = 1 }
+        @{ Name = 'Duplicates'; Trace = $fullTrace; Reason = 'SubjectIdentityAmbiguous'; Terminal = $true; Verified = $true; Observed = 2; Issued = 0 }
+        @{ Name = 'WrongClass'; Trace = 'Identity|Groups:initial'; Reason = 'DomainFamilyEvidenceUnverified'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
+        @{ Name = 'WrongDomain'; Trace = 'Identity|Groups:initial'; Reason = 'DomainFamilyEvidenceUnverified'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
+        @{ Name = 'Held'; Trace = 'Identity|Groups:initial'; Reason = 'DirectoryReadUnavailable'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
+    )
+    $previousRun = [guid]::Empty
+    foreach ($case in $groupCases) {
+        [DomainAssessmentFixture]::Reset(('FamiliesGroups' + $case.Name), 2)
+        $groupResult = $groupAssessment.Scan($groupPlan, $credential)
+        $groupReport = [ADAnalyzer.Assessment.Reports]::ForDomainScan($groupResult)
+        $groupCollection = $groupReport.Evaluation.Collection
+        $family = $groupCollection.GetFamilyEvidence()[0]
+        $inventory = $groupReport.GetGroups()
+        $status = if ($null -eq $case.Reason) { 'Complete' } else { 'Limited' }
+        Assert-DomainAttempts $case.Trace
+        Assert-DomainFixture ($groupReport.Evaluation.Checks.Count -eq 0 -and
+            $groupResult.Status -ceq $status -and $groupCollection.RunId -ne $previousRun -and
+            $family.ObjectFamily -ceq 'Groups' -and $family.Reason -ceq $case.Reason -and
+            $family.TerminalPage -eq $case.Terminal -and $family.ReaderViewVerified -eq $case.Verified -and
+            $groupCollection.ObservedRowCount -eq $case.Observed -and $inventory.Count -eq $case.Issued -and
+            $inventory.GetType().GetGenericArguments()[0].FullName -ceq 'ADAnalyzer.Assessment.GroupRecord') (
+            "Group inventory did not preserve qualification and issued shape for $($case.Name)."
+        )
+        if ($inventory.Count -ge 1) {
+            Assert-DomainFixture ($inventory[0].ObjectGuid -eq $firstGroup -and
+                $inventory[0].DistinguishedName -ceq 'CN=First,OU=Groups,DC=domain,DC=fixture,DC=invalid') (
+                'Group inventory did not retain the first qualified identity after the source array changed.'
+            )
+        }
+        if ($inventory.Count -eq 2) {
+            Assert-DomainFixture ($inventory[1].ObjectGuid -eq $secondGroup) 'Group inventory changed page order.'
+        }
+        $previousRun = $groupCollection.RunId
+    }
+
+    $groupUserProfile = New-SelectedFamilyProfile @('Groups', 'Users')
+    $groupUserProfile.MaximumPages = 3
+    $groupUserAssessment = (New-ADAnalyzer -DirectoryProfile $groupUserProfile).Assessment
+    $groupUserPlan = $groupUserAssessment.Plan()
+    [DomainAssessmentFixture]::Reset('FamiliesGroupsCrossIdentity', 2)
+    $cross = [ADAnalyzer.Assessment.Reports]::ForDomainScan($groupUserAssessment.Scan($groupUserPlan, $credential))
+    Assert-DomainAttempts ($fullTrace + '|Users')
+    $crossEvidence = $cross.Evaluation.Collection.GetFamilyEvidence()
+    Assert-DomainFixture ($cross.Evaluation.Status -ceq 'Limited' -and
+        ($crossEvidence.ObjectFamily -join '|') -ceq 'Groups|Users' -and
+        ($crossEvidence.Reason -join '|') -ceq 'SubjectIdentityAmbiguous|SubjectIdentityAmbiguous' -and
+        $cross.Evaluation.Checks.Count -eq 2 -and $cross.Evaluation.Checks[0].Results[0].Outcome -ceq 'Unknown' -and
+        $cross.GetGroups().Count -eq 1 -and $cross.GetGroups()[0].ObjectGuid -eq $secondGroup) (
+        'Contradictory stable identity counted as independently qualified Group and User evidence.'
+    )
+
+    $groupUserProfile.MaximumRows = 2
+    $boundedGroupUser = (New-ADAnalyzer -DirectoryProfile $groupUserProfile).Assessment
+    [DomainAssessmentFixture]::Reset('FamiliesGroupsComplete', 2)
+    $capped = [ADAnalyzer.Assessment.Reports]::ForDomainScan(
+        $boundedGroupUser.Scan($boundedGroupUser.Plan(), $credential)
+    )
+    Assert-DomainAttempts ($fullTrace + '|Users')
+    $cappedFamily = $capped.Evaluation.Collection.GetFamilyEvidence()
+    Assert-DomainFixture ($cappedFamily[0].Coverage -ceq 'Complete' -and
+        $cappedFamily[1].Reason -ceq 'RowBudgetExhausted' -and $capped.GetGroups().Count -eq 2 -and
+        $capped.Evaluation.Collection.ObservedRowCount -eq 2) (
+        'Group inventory did not share the admitted-row budget with account checks.'
+    )
+    'PASS packaged Domain Group inventory qualification, coverage and shared limits via ' + $Loader
 
     if ($Loader -ceq 'Command') {
         [DomainAssessmentFixture]::Reset('SplitPage', 1)
@@ -1082,6 +1236,59 @@ function Read-DomainFamilyFixture {
         }
         'PASS packaged Domain worker rejected same-profile request drift before provider I/O'
         'PASS packaged Domain worker rejected explicit family request drift before provider I/O'
+
+        [DomainAssessmentFixture]::Reset('FamiliesGroupsComplete', 2)
+        $workerGroupProfile = New-SelectedFamilyProfile @('Groups')
+        $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $workerGroupProfile).Assessment
+        $workerGroupPlan = $workerAssessment.Plan()
+        Assert-DomainAttempts ''
+        [DomainAssessmentFixture]::ReleaseWorker.Reset()
+        $workerOperation = $workerAssessment.Start($workerGroupPlan, $credential)
+        Assert-DomainFixture ([DomainAssessmentFixture]::WorkerReady.Wait([timespan]::FromSeconds(20))) (
+            'The Group worker did not reach the fixture preparation barrier.'
+        )
+        $workerGroupProfile.ObjectFamilies[0] = 'Users'
+        Assert-DomainAttempts ''
+        [DomainAssessmentFixture]::ReleaseWorker.Set()
+        $workerGroup = $workerAssessment.GetResult($workerOperation)
+        $workerGroupReport = [ADAnalyzer.Assessment.Reports]::ForDomainScan($workerGroup)
+        Assert-DomainAttempts $fullTrace
+        Assert-DomainFixture ([object]::ReferenceEquals($workerGroup.Plan, $workerGroupPlan) -and
+            $workerGroupReport.GetGroups().Count -eq 2 -and
+            [DomainAssessmentFixture]::ProviderRunspace -ne [DomainAssessmentFixture]::CallerRunspace -and
+            $workerAssessment.Status($workerOperation).DirectoryReadAttempts -eq 3) (
+            'The Group worker did not retain the original inventory intent or used an unexpected provider.'
+        )
+        $workerOperation.Dispose()
+        $workerOperation = $null
+        'PASS packaged Domain Group inventory worker retained admitted intent'
+
+        [DomainAssessmentFixture]::Reset('FamiliesGroupsComplete', 2)
+        foreach ($selection in @(@{ Families = @('Groups') }, @{ Families = @('Users', 'Groups') })) {
+            $heldProfile = New-SelectedFamilyProfile $selection.Families
+            $heldAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $heldProfile).Assessment
+            $heldPlan = $heldAssessment.Plan()
+            $held = [ADAnalyzer.Assessment.ScanCoordinator]::new()
+            try {
+                $refusal = $null
+                try {
+                    $held.RegisterScan([guid]::NewGuid(), 'S-1-5-21-1-2-3-1001', $heldAssessment,
+                        $heldPlan, $credential)
+                }
+                catch {
+                    $refusal = $_.Exception.GetBaseException()
+                }
+                Assert-DomainFixture ($refusal -is [InvalidOperationException] -and
+                    $refusal.Message.Contains('Group inventory is not qualified for coordinator registration')) (
+                    'Group inventory reached the coordinator registration boundary.'
+                )
+                Assert-DomainAttempts ''
+            }
+            finally {
+                $held.Dispose()
+            }
+        }
+        'PASS packaged Domain Group inventory holds coordinated dispatch'
     }
 }
 finally {

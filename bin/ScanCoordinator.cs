@@ -196,6 +196,8 @@ namespace ADAnalyzer.Assessment
             if (assessment == null)
                 throw new ArgumentNullException("assessment");
             assessment.RequireWorkerCredential(plan, credential, "RegisterScan");
+            if (plan.Domain != null && plan.Domain.IncludesGroups)
+                throw new InvalidOperationException("Group inventory is not qualified for coordinator registration.");
             if (plan.Domain != null && plan.Domain.ExplicitFamilies != null)
             {
                 var approved = new Plan(plan.Profile, plan.Owner, plan.SubjectGuid, plan.OriginalSubjectGuid,

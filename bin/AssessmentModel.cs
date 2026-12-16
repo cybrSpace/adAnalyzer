@@ -273,7 +273,7 @@ namespace ADAnalyzer.Assessment
                     foreach (string family in Domain.ExplicitFamilies)
                     {
                         requests.Add(family == "Users" ? UserRequest :
-                            new DirectoryRequest(profile, true, null, Domain.PageSize, domainComputer: true));
+                            new DirectoryRequest(profile, true, null, Domain.PageSize, domainFamily: family));
                     }
                     DomainRequests = requests.AsReadOnly();
                     UserRequest = DomainRequests[0];
@@ -357,16 +357,26 @@ namespace ADAnalyzer.Assessment
         public string ContinuationToken { get { return continuationToken; } }
 
         internal DirectoryRequest(Profile profile, bool users, Guid? subjectGuid, int pageSize = 4,
-            bool domainComputer = false)
+            string domainFamily = null)
         {
             DirectoryAuthority = profile.DirectoryAuthority;
             SourceId = profile.SourceId;
             Server = profile.Server;
             ReaderViewId = profile.ReaderViewId;
             ReaderIdentity = profile.ReaderIdentity;
-            if (users)
+            if (domainFamily == "Groups")
             {
-                bool computer = domainComputer || profile.AccountRule.TargetsComputer;
+                Operation = "ReadDomainGroupPage";
+                ScopeId = profile.ScopeId;
+                SearchBase = profile.SearchBase;
+                SearchScope = "Subtree";
+                PopulationFilter = "(&(objectClass=group)(objectCategory=group))";
+                Properties = Array.AsReadOnly(new[] { "objectGUID", "objectClass", "objectCategory", "distinguishedName" });
+                PageSize = pageSize;
+            }
+            else if (users)
+            {
+                bool computer = domainFamily == "Computers" || profile.AccountRule.TargetsComputer;
                 Operation = profile.Domain != null ? (computer ? "ReadDomainComputerPage" : "ReadDomainUserPage") :
                     computer ? "ReadScopedComputerPage" : "ReadScopedUserPage";
                 ScopeId = profile.ScopeId;
@@ -406,6 +416,25 @@ namespace ADAnalyzer.Assessment
         {
             RequireDomainPageRequest();
             return UserPage.Refuse(this, denied);
+        }
+
+        public GroupPage CaptureGroupPage(GroupRecord[] rows, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, string nextToken)
+        {
+            RequireGroupPageRequest();
+            return GroupPage.Capture(this, rows, terminal, readerViewVerified, observedAt, nextToken);
+        }
+
+        public GroupPage RefuseGroupPage(bool denied)
+        {
+            RequireGroupPageRequest();
+            return GroupPage.Refuse(this, denied);
+        }
+
+        private void RequireGroupPageRequest()
+        {
+            if (Operation != "ReadDomainGroupPage")
+                throw new InvalidOperationException("Select a Domain group page request.");
         }
 
         private void RequireDomainPageRequest()
@@ -554,17 +583,8 @@ namespace ADAnalyzer.Assessment
         internal static UserPage Capture(DirectoryRequest request, UserRecord[] rows, bool terminal,
             bool readerViewVerified, DateTimeOffset observedAt, string nextToken)
         {
-            if (string.IsNullOrEmpty(nextToken))
-                nextToken = null;
-
-            string refusal = null;
-            if (rows != null && rows.Length > request.PageSize)
-                refusal = "PageLimitExceeded";
-            else if (nextToken != null && (nextToken.Length > 4096 || terminal))
-                refusal = "PageContinuationInvalid";
-            else if (!terminal && nextToken == null)
-                refusal = "PageContinuationUnavailable";
-
+            string refusal = DomainPage.ObserveCapture(request, rows == null ? 0 : rows.Length,
+                terminal, ref nextToken);
             if (refusal != null)
             {
                 return new UserPage(null, false, false, false, observedAt) {
@@ -846,7 +866,7 @@ namespace ADAnalyzer.Assessment
             return true;
         }
 
-        internal static bool IsDomainAccount(string dn, string context)
+        internal static bool IsDomainObject(string dn, string context)
         {
             var child = Split(dn);
             var domain = Split(context);
@@ -882,6 +902,11 @@ namespace ADAnalyzer.Assessment
         internal static bool IsComputerCategory(string category)
         {
             return IsSchemaCategory(category, "Computer", "CN=Computer");
+        }
+
+        internal static bool IsGroupCategory(string category)
+        {
+            return IsSchemaCategory(category, "Group", "CN=Group");
         }
 
         private static bool IsSchemaCategory(string category, string schemaClass, string schemaRdn)
