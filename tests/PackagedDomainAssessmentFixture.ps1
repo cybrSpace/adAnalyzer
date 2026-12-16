@@ -1168,6 +1168,39 @@ function Read-ADAnalyzerGpoPage {
     )
     'PASS packaged Domain GPO metadata acquisition, identity and coverage via ' + $Loader
 
+    [DomainAssessmentFixture]::Reset('FamiliesGroupsComplete', 2)
+    $largeFamilyProfile = New-SelectedFamilyProfile @('Users', 'Groups')
+    $largeFamilyProfile.PageSize = 128
+    $largeFamilyProfile.MaximumPages = 1024
+    $largeFamilyProfile.MaximumRows = 131072
+    $largeFamilyPlan = (New-ADAnalyzer -DirectoryProfile $largeFamilyProfile).Assessment.Plan()
+    Assert-DomainFixture ($largeFamilyPlan.GetDomainSettings().GetMaximumRows() -eq 131072 -and
+        ($largeFamilyPlan.GetDomainSettings().GetObjectFamilies() -join '|') -ceq 'Users|Groups' -and
+        ($largeFamilyPlan.GetDomainRequests().PageSize -join '|') -ceq '128|128') (
+        'The explicit multi-family row limit did not bind to the frozen Plan.'
+    )
+    foreach ($invalidCapacity in @(
+            @{ Families = @('Users', 'Groups'); Pages = 1024; Rows = 131073 }
+            @{ Families = @('Users', 'Groups'); Pages = 800; Rows = 110000 }
+            @{ Families = @('Users'); Pages = 1024; Rows = 100001 }
+        )) {
+        $largeFamilyProfile.ObjectFamilies = $invalidCapacity.Families
+        $largeFamilyProfile.MaximumPages = $invalidCapacity.Pages
+        $largeFamilyProfile.MaximumRows = $invalidCapacity.Rows
+        $refusal = $null
+        try {
+            $null = New-ADAnalyzer -DirectoryProfile $largeFamilyProfile
+        }
+        catch {
+            $refusal = $_.Exception.GetBaseException()
+        }
+        Assert-DomainFixture ($refusal -is [ArgumentException] -and $refusal.ParamName -ceq 'MaximumRows') (
+            'The expanded budget exceeded the approved page envelope or a single-family limit.'
+        )
+    }
+    Assert-DomainAttempts ''
+    'PASS packaged Domain explicit shared capacity admission via ' + $Loader
+
     if ($Loader -ceq 'Command') {
         [DomainAssessmentFixture]::Reset('SplitPage', 1)
         $computed = [pscustomobject]@{

@@ -546,6 +546,7 @@ try {
                 "PASS packaged Domain distinguishes terminal and ambiguous family evidence via $case"
                 "PASS packaged Domain Group inventory qualification, coverage and shared limits via $case"
                 "PASS packaged Domain GPO metadata acquisition, identity and coverage via $case"
+                "PASS packaged Domain explicit shared capacity admission via $case"
             )
             if ($case -ceq 'Command') {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'

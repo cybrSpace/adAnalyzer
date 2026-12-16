@@ -76,14 +76,22 @@ namespace ADAnalyzer.Assessment
             PageSize = TakeLimit(fields, "PageSize", MaximumPageSize);
             bool usesExpandedBudget = fields.Contains("MaximumRows");
             MaximumPages = TakeLimit(fields, "MaximumPages", usesExpandedBudget ? ExpandedPageLimit : StandardPageLimit);
-            MaximumRows = usesExpandedBudget
-                ? TakeLimit(fields, "MaximumRows", ExpandedRowLimit) : PageSize * MaximumPages;
-            if (fields.Contains("ObjectFamilies"))
+            int pageRowCapacity = PageSize * MaximumPages;
+            int rowLimit = ExpandedRowLimit;
+            object requestedRows = fields["MaximumRows"];
+            if (requestedRows is int && (int)requestedRows > ExpandedRowLimit && fields.Contains("ObjectFamilies"))
             {
+                // Increase only explicit multi-family budgets, within the Plan's existing page envelope.
                 ExplicitFamilies = TakeFamilies(fields);
-                if (MaximumPages < ExplicitFamilies.Count)
-                    throw new ArgumentException("MaximumPages must allow an initial request for every selected object family.");
+                if (ExplicitFamilies.Count > 1)
+                    rowLimit = Math.Max(ExpandedRowLimit, pageRowCapacity);
             }
+
+            MaximumRows = usesExpandedBudget ? TakeLimit(fields, "MaximumRows", rowLimit) : pageRowCapacity;
+            if (fields.Contains("ObjectFamilies"))
+                ExplicitFamilies = TakeFamilies(fields);
+            if (ExplicitFamilies != null && MaximumPages < ExplicitFamilies.Count)
+                throw new ArgumentException("MaximumPages must allow an initial request for every selected object family.");
 
             object input = fields["Checks"];
             if (input == null || (input.GetType() != typeof(object[]) &&
