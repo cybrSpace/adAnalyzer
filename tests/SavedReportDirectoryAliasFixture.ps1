@@ -166,6 +166,8 @@ $failed = [Collections.Generic.List[string]]::new()
 $links = [Collections.Generic.List[string]]::new()
 $protectionCount = 0
 $controlCount = 0
+$mixedProtectionCount = 0
+$mixedDistinctCount = 0
 $expectedCollection = 0
 
 try {
@@ -249,6 +251,69 @@ try {
                     $label, $outcome.Writes.Count, $outcome.Rows.Count, $outcome.Error))
             }
             $protectionCount++
+
+            # Combine two path differences. The aliased parent is unrelated in spelling,
+            # and the selected leaf differs in case from the publisher's generated leaf.
+            $source = Join-Path $physical ('MIXED' + $suffix)
+            $prefix = Join-Path $alias 'mixed'
+            $destination = $prefix + $suffix
+            $path = if ($format -eq 'All') { $prefix } else { $destination }
+            [IO.File]::WriteAllBytes($source, $sourceBytes)
+            $before = @{}
+            $before[$source] = Get-FixtureBytes $source
+            $before[$destination] = Get-FixtureBytes $destination
+            if ($format -eq 'All') {
+                $sibling = $prefix + '.json'
+                [IO.File]::WriteAllBytes($sibling, $olderBytes)
+                $before[$sibling] = Get-FixtureBytes $sibling
+                $before[$prefix + '.csv'] = $null
+            }
+            if ($windows -or $null -ne $before[$destination]) {
+                if ($null -ne $before[$destination]) {
+                    Assert-Fixture ($before[$source] -ceq $before[$destination]) (
+                        $label + ' mixed-case alias did not select the source bytes.')
+                }
+                $script:WriteMode = 'Blocked'
+                $mixed = Get-FixtureReportOutcome $route $source $path $format $false
+                Assert-Fixture (
+                    $mixed.Error -ceq $expectedError -and $mixed.Writes.Count -eq 0 -and
+                    $mixed.Rows.Count -eq 0 -and (Test-FixturePreservation $before)
+                ) ($label + ' mixed-case directory alias reached publication. ' + $mixed.Error)
+                $mixedProtectionCount++
+            }
+            else {
+                # On a case-sensitive Mac, the different leaf is a separate directory entry.
+                # Exercise both independent files and a separate hard link to the saved file.
+                if ($format -eq 'Json') {
+                    $null = New-Item -ItemType HardLink -Path $destination -Target $source
+                }
+                else {
+                    [IO.File]::WriteAllBytes($destination, $olderBytes)
+                }
+                $original = Get-FixtureBytes $destination
+                $script:WriteMode = 'Overwrite'
+                $script:AllowedPaths = if ($format -eq 'All') {
+                    @(
+                        $prefix + '.json'
+                        $prefix + '.html'
+                        $prefix + '.csv'
+                    )
+                }
+                else {
+                    @($destination)
+                }
+                $mixed = Get-FixtureReportOutcome $route $source $path $format $false
+                Assert-Fixture (
+                    $null -eq $mixed.Error -and $mixed.Rows.Count -eq 1 -and
+                    $mixed.Writes.Count -eq $script:AllowedPaths.Count -and
+                    (Get-FixtureBytes $source) -ceq $before[$source] -and
+                    (Get-FixtureBytes $destination) -cne $original
+                ) ($label + ' blocked a distinct mixed-case directory entry. ' + $mixed.Error)
+                $mixedDistinctCount++
+            }
+            if ($route -eq 'CLI') {
+                $expectedCollection++
+            }
         }
     }
 
@@ -320,10 +385,15 @@ try {
         @(Get-ChildItem -LiteralPath $root -Recurse -Filter '.ad-analyzer-*.tmp' -Force).Count -eq 0
     ) 'The fixture reached an unexpected collection route or left staging files.'
     Assert-Fixture ($protectionCount -eq 5 -and $controlCount -eq 12) 'The fixture did not execute every protection and control case.'
+    Assert-Fixture (
+        $mixedProtectionCount -eq 5 -or ($mixedDistinctCount -eq 5 -and -not $windows)
+    ) 'The fixture did not establish one consistent mixed-case policy across all five routes.'
     Write-Output ('PASS saved report directory alias controls ' + $controlCount)
     if ($failed.Count -gt 0) {
         throw ('Saved directory alias refusals missing: ' + ($failed -join '; '))
     }
+    Write-Output ('PASS saved report mixed-case parent aliases protected {0} distinct {1}' -f
+        $mixedProtectionCount, $mixedDistinctCount)
     Write-Output ('PASS saved report directory alias protection ' + $protectionCount)
 }
 finally {
