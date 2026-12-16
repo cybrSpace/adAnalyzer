@@ -268,6 +268,23 @@ Only one coordinated scan or checkpoint step can run at a time across Windows op
 
 The supported managed configuration directs operators through the coordinator and keeps provider credentials with the broker. Existing direct, standalone and legacy routes have their own supported behavior. Native AD and physical SYSVOL settlement, service installation and production credentials require separate qualification.
 
+An already running coordinator also offers a broker-owned entry for one scheduled scan occurrence. The trusted broker supplies an independently approved ordinary scan route, stable occurrence GUID, and nominal UTC due time. Reissue the same selection after a lost response or broker restart. Each occurrence has one fixed deadline four hours after its due time.
+
+Enable scheduling once on the approved journal before using that entry. Settle and stop the current coordinator before calling `[ADAnalyzer.Assessment.ScanCoordinator]::EnableScheduledStorage()` under its originating Windows identity. The same call resumes an interrupted transition after exclusive ownership and existing work are checked again. Ordinary storage does not enable scheduling. A transitioned journal requires the scheduling-aware broker generation, which continues to read earlier ordinary receipts. Preserve the protected journal during a package rollback.
+
+```powershell
+$occurrence = [ADAnalyzer.Assessment.ScheduledScanApproval]::new(
+    $approvedRouteId, $approvedOccurrenceId, $approvedDueUtc
+)
+$queued = $coordinator.QueueScheduledScan($occurrence)
+$status = $coordinator.GetScheduledScanStatus($occurrence)
+$progress = $coordinator.AdvanceScheduledScan($occurrence)
+```
+
+Queue records the occurrence without starting provider work. Advance checks the same approved route and the time when it acquires the shared slot. It records that UTC admission before the worker starts. The four-hour limit applies to waiting for the slot. A scan that acquired it in time can continue through durable admission and settlement after the deadline. Advance or a later eligible ordinary Start records `Skipped` if the waiter expires before acquisition. An unresolved admitted occurrence stays charged through broker restart. Status reads the stored disposition without starting a scan or expiring a pending occurrence. The broker must keep a trusted UTC clock across restart. This API requires an explicit broker invocation and does not register a Windows task or service. Use one qualified broker generation for the protected journal.
+
+The trusted broker can call `$coordinator.CancelScheduledScan($occurrence)` for an exact occurrence it is running. The cancellation request leaves the slot charged through worker cleanup and durable settlement. A pending occurrence keeps its original deadline, and a settled occurrence returns its recorded disposition.
+
 ### Check two settings for one approved account
 
 Use the explicit account-pair route when one approved account read should check disabled state and next-logon password change together. Supply two exact named-user profiles for the same GUID, source, OU, reader and reader view. Set their RuleId values to ACCOUNT.DISABLED_STATE and ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING. An independent read approval supplies both exact profiles, its validity window and the maximum read duration.

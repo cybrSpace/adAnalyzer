@@ -87,6 +87,7 @@ Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ScanCoordinatorFixtureState.cs')
 
 $accounts = [Collections.Generic.List[object]]::new()
 $children = [Collections.Generic.List[object]]::new()
+$cutoverStores = [Collections.Generic.List[object]]::new()
 $engine = (Get-Process -Id $PID).Path
 $desktopClient = $null
 $compilerRoot = $null
@@ -107,6 +108,11 @@ $requestA = [guid]::Empty
 $requestB = [guid]::Empty
 $requestBResume = [guid]::Empty
 $requestDomain = [guid]::Empty
+$requestScheduled = [guid]::Empty
+$requestExpiredSchedule = [guid]::Empty
+$requestCancelledSchedule = [guid]::Empty
+$requestExpiredWaiter = [guid]::Empty
+$requestAfterScheduledCancellation = [guid]::Empty
 $originalModulePath = $env:PSModulePath
 $originalCachePath = $env:PSModuleAnalysisCachePath
 $originalDrive = $env:ADPS_LoadDefaultDrive
@@ -130,6 +136,124 @@ function New-CoordinatorDirectory([string]$Path, [Security.Principal.SecurityIde
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($Writer, $full, $inherit, $propagate, $allow))
     }
     [ScanCoordinatorFixtureState]::CreateOwnedDirectory($Path, $acl.GetSecurityDescriptorBinaryForm())
+}
+
+function Assert-ScheduledStorageCutover([string]$ProgramData, [bool]$RetireLegacySeal) {
+    $root = Join-Path $ProgramData ('ADAnalyzer.ScanCoordinator.Fixture-' + [guid]::NewGuid().ToString('N'))
+    $requestId = [guid]::NewGuid()
+    $receiptName = 'complete-' + $requestId.ToString('N') + '.receipt'
+    New-CoordinatorDirectory $root @() $null
+    $cutoverStores.Add(@{ Root = $root; Receipt = $receiptName })
+
+    $static = [Reflection.BindingFlags]'NonPublic,Static'
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $assembly = [ADAnalyzer.Assessment.ScanCoordinator].Assembly
+    $journalType = $assembly.GetType('ADAnalyzer.Assessment.CoordinatorJournal', $true)
+    $storeType = $assembly.GetType('ADAnalyzer.Assessment.CheckpointStore', $true)
+    $requestType = $assembly.GetType('ADAnalyzer.Assessment.CoordinatorRequest', $true)
+    $phaseType = $assembly.GetType('ADAnalyzer.Assessment.CoordinatorPhase', $true)
+    $profile = [ADAnalyzer.Assessment.CheckpointProfile]::new($root)
+    $constructor = $journalType.GetConstructor($instance, $null, [type[]]@($profile.GetType()), $null)
+    $initialize = $journalType.GetMethod('Initialize', $static)
+    $initialize.Invoke($null, [object[]]@($profile))
+
+    $request = $requestType.GetConstructor(
+        $instance, $null, [type[]]@([guid], [guid], [string], [byte[]]), $null
+    ).Invoke(
+        [object[]]@($requestId, [guid]::NewGuid(), $ownerSid.Value, [byte[]]::new(32))
+    )
+    $completed = [ADAnalyzer.Assessment.CoordinatorProgress].GetConstructors($instance)[0].Invoke(
+        [object[]]@([Enum]::Parse($phaseType, 'Completed'), 3, $false, $false)
+    )
+    $journal = $constructor.Invoke([object[]]@($profile))
+    try {
+        $journalType.GetMethod('Reserve', $instance).Invoke($journal, [object[]]@($request, $null))
+        $journalType.GetMethod('Complete', $instance).Invoke($journal, [object[]]@($completed))
+    }
+    finally {
+        $journal.Dispose()
+    }
+
+    $receiptPath = Join-Path $root $receiptName
+    $legacyReceipt = [Convert]::ToBase64String([IO.File]::ReadAllBytes($receiptPath))
+    $directory = $profile.GetType().GetMethod('OpenCoordinatorRoot', $instance).Invoke($profile, $null)
+    try {
+        $directoryType = $directory.GetType()
+        $lease = $directoryType.GetMethod('TryAcquireScanLease', $instance).Invoke($directory, [object[]]@($true))
+        Assert-CoordinatorFixture ($null -ne $lease) 'The cutover fixture could not own the exact storage lease.'
+        try {
+            # Leave the same authenticated files that a process interruption would leave at this cut.
+            $storeId = $directoryType.GetProperty('StoreId', $instance).GetValue($directory, $null)
+            $witness = [Text.Encoding]::UTF8.GetBytes("ADAnalyzer.ScanCoordinator.v1-to-v2|$($ownerSid.Value)|$storeId")
+            $storeType.GetMethod('EnsureProtected', $static).Invoke(
+                $null, [object[]]@($directory, 'coordinator.schedule-v2', $witness, 512)
+            )
+            if ($RetireLegacySeal) {
+                $readProtected = $storeType.GetMethod(
+                    'ReadProtected', $static, $null, [type[]]@([IO.FileStream], [int], [bool]), $null
+                )
+                $expectedSeal = "ADAnalyzer.ScanCoordinator.v1|$($ownerSid.Value)|$storeId"
+                $checkSeal = {
+                    param([IO.FileStream]$Stream)
+                    $clear = $readProtected.Invoke($null, [object[]]@($Stream, 512, $true))
+                    if ([Text.Encoding]::UTF8.GetString($clear) -cne $expectedSeal) {
+                        throw 'The fixture cannot retire a different coordinator storage seal.'
+                    }
+                }.GetNewClosure()
+                $retired = $directoryType.GetMethod('DiscardAuthenticatedChild', $instance).Invoke(
+                    $directory, [object[]]@('coordinator.ready', [Action[IO.FileStream]]$checkSeal)
+                )
+                Assert-CoordinatorFixture $retired 'The fixture did not retire the exact legacy seal.'
+            }
+        }
+        finally {
+            $lease.Dispose()
+        }
+    }
+    finally {
+        $directory.Dispose()
+    }
+
+    Assert-CoordinatorFixture ([IO.File]::Exists((Join-Path $root 'coordinator.ready')) -ne $RetireLegacySeal -and
+        [IO.File]::Exists((Join-Path $root 'coordinator.schedule-v2'))) (
+        'The fixture did not reach the intended interrupted storage state.'
+    )
+    $startupRefused = $false
+    try {
+        $unexpected = $constructor.Invoke([object[]]@($profile))
+        $unexpected.Dispose()
+    }
+    catch {
+        $startupRefused = $_.Exception.GetBaseException().Message -ceq
+            'The approved coordinator storage seal is incomplete.'
+    }
+    $initializationRefused = $false
+    try { $initialize.Invoke($null, [object[]]@($profile)) }
+    catch {
+        $initializationRefused = $_.Exception.GetBaseException().Message -ceq
+            'Finish the approved coordinator storage transition.'
+    }
+    Assert-CoordinatorFixture ($startupRefused -and $initializationRefused) (
+        'An interrupted storage generation allowed ordinary startup or fresh initialization.'
+    )
+
+    $journalType.GetMethod('EnableScheduling', $static).Invoke($null, [object[]]@($profile))
+    $journal = $constructor.Invoke([object[]]@($profile))
+    try {
+        $receipt = $journalType.GetMethod('FindCompleted', $instance).Invoke($journal, [object[]]@($requestId))
+        Assert-CoordinatorFixture ($null -ne $receipt) 'Explicit cutover recovery lost the legacy receipt.'
+        $progress = $receipt.GetType().GetField('Progress', $instance).GetValue($receipt)
+        Assert-CoordinatorFixture ($journalType.GetProperty('SchedulingEnabled', $instance).GetValue($journal, $null) -and
+            $null -eq $journalType.GetProperty('Outstanding', $instance).GetValue($journal, $null) -and
+            $null -eq $journalType.GetProperty('ScheduledPending', $instance).GetValue($journal, $null) -and
+            $progress.Phase -ceq 'Completed' -and $progress.DirectoryReadAttempts -eq 3 -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($receiptPath)) -ceq $legacyReceipt) (
+            'Explicit cutover recovery lost the legacy receipt, created work, or failed to enable scheduling.'
+        )
+    }
+    finally {
+        $journal.Dispose()
+    }
 }
 
 function New-CoordinatorClientIdentity {
@@ -348,6 +472,18 @@ function Wait-CoordinatorWitness($Child, [string]$Path) {
     Assert-CoordinatorFixture ([IO.File]::Exists($Path) -and -not $Child.Process.HasExited) (
         'The owned broker process did not reach its controlled barrier.'
     )
+}
+
+function Wait-CoordinatorScheduledSettlement($Coordinator, $Approval) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $status = $Coordinator.GetScheduledScanStatus($Approval)
+        if ($null -ne $status.Operation -and $status.Operation.Settled) {
+            return $status
+        }
+        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 12000) 'The fixture scheduled scan did not settle.'
+        Start-Sleep -Milliseconds 25
+    } while ($true)
 }
 
 $firstSubject = [guid]'01234567-89ab-4def-8080-28292a5cff00'
@@ -682,6 +818,208 @@ function Invoke-CoordinatorUserReply {
         ($evaluation.Checks[1].Results.Outcome -join '|') -ceq 'ScopedNonfinding|Finding') (
         'The coordinated Domain scan lost approved paging, subject order or shared check outcomes.'
     )
+
+    $requestScheduled = [guid]::NewGuid()
+    $requestExpiredSchedule = [guid]::NewGuid()
+    $time = [DateTimeOffset]::UtcNow
+    $scheduled = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($domain.Id, $requestScheduled, $time.AddMinutes(-1))
+    $blockedSchedule = $false
+    try { $null = $coordinator.QueueScheduledScan($scheduled) }
+    catch {
+        $blockedSchedule = $_.Exception.GetBaseException().Message -ceq
+            'Enable scheduling on the approved coordinator storage first.'
+    }
+    $liveCutoverRejected = $false
+    try { [ADAnalyzer.Assessment.ScanCoordinator]::EnableScheduledStorage() }
+    catch {
+        $liveCutoverRejected = $_.Exception.GetBaseException().Message -ceq
+            'This machine already has a coordinator storage owner.'
+    }
+    Assert-CoordinatorFixture ($blockedSchedule -and $liveCutoverRejected) (
+        'Ordinary storage accepted scheduling or allowed its live owner to be bypassed.'
+    )
+    Assert-SyntheticTrace $domainTrace
+    $coordinator.Dispose()
+    $coordinator = $null
+    Assert-ScheduledStorageCutover $programData $false
+    Assert-ScheduledStorageCutover $programData $true
+    Assert-SyntheticTrace $domainTrace
+    [ADAnalyzer.Assessment.ScanCoordinator]::EnableScheduledStorage()
+    [ADAnalyzer.Assessment.ScanCoordinator]::EnableScheduledStorage()
+    $coordinator = $coordinatorConstructor.Invoke([object[]]@())
+    $coordinator.RegisterScan($domain.Id, $b.Sid.Value, $domain.Assessment, $domain.Plan, $domain.Credential)
+    $coordinator.StartListening()
+    $expiredSchedule = [ADAnalyzer.Assessment.ScheduledScanApproval]::new(
+        $domain.Id, $requestExpiredSchedule, $time.AddHours(-5)
+    )
+    $future = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($domain.Id, [guid]::NewGuid(), $time.AddHours(1))
+    Assert-CoordinatorFixture ($coordinator.QueueScheduledScan($expiredSchedule).Phase -ceq 'Skipped' -and
+        $coordinator.QueueScheduledScan($future).Phase -ceq 'NotDue' -and
+        $coordinator.GetScheduledScanStatus($future).Phase -ceq 'Unknown' -and
+        $coordinator.AdvanceScheduledScan($scheduled).Phase -ceq 'Unknown') (
+        'The scheduled route accepted work outside its approved or persisted admission boundary.'
+    )
+    $queued = $coordinator.QueueScheduledScan($scheduled)
+    $duplicate = $coordinator.QueueScheduledScan($scheduled)
+    $secondOccurrence = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($domain.Id, [guid]::NewGuid(), $scheduled.DueUtc)
+    $changedDue = [ADAnalyzer.Assessment.ScheduledScanApproval]::new(
+        $domain.Id, $requestScheduled, $scheduled.DueUtc.AddSeconds(1)
+    )
+    Assert-CoordinatorFixture ($queued.Phase -ceq 'Pending' -and $duplicate.Phase -ceq 'Pending' -and
+        $queued.DeadlineUtc -eq $scheduled.DueUtc.AddHours(4) -and $duplicate.DeadlineUtc -eq $queued.DeadlineUtc -and
+        $coordinator.QueueScheduledScan($changedDue).Phase -ceq 'Conflict' -and
+        $coordinator.QueueScheduledScan($secondOccurrence).Phase -ceq 'Busy') (
+        'A second occurrence replaced the fixed admission or redelivery changed the original deadline.'
+    )
+    Assert-CoordinatorClientExit (
+        Start-CoordinatorClient $b ScheduledCollision $pathB $pathA $domain.Id $requestScheduled $requestA
+    )
+    Assert-SyntheticTrace $domainTrace
+
+    $coordinator.Dispose()
+    $coordinator = $coordinatorConstructor.Invoke([object[]]@())
+    $coordinator.RegisterScan($domain.Id, $b.Sid.Value, $domain.Assessment, $domain.Plan, $domain.Credential)
+    $coordinator.StartListening()
+    $recoveredPending = $coordinator.GetScheduledScanStatus($scheduled)
+    Assert-CoordinatorFixture ($recoveredPending.Phase -ceq 'Pending' -and
+        $recoveredPending.DeadlineUtc -eq $queued.DeadlineUtc -and
+        $coordinator.QueueScheduledScan($expiredSchedule).Phase -ceq 'Skipped') (
+        'Reopening the protected journal lost the pending deadline or the expired occurrence receipt.'
+    )
+    Assert-SyntheticTrace $domainTrace
+    $promotion = $coordinator.AdvanceScheduledScan($scheduled)
+    Assert-CoordinatorFixture ($promotion.Phase -cnotin @('Unknown', 'Busy', 'Conflict', 'Unavailable', 'Skipped')) (
+        'Eligible scheduled promotion did not enter the real coordinator worker.'
+    )
+    $completedSchedule = Wait-CoordinatorScheduledSettlement $coordinator $scheduled
+    $scheduledScan = $coordinator.GetScanResult($requestScheduled)
+    $scheduledEvaluation = $scheduledScan.GetDomainEvaluation()
+    $replayedSchedule = $coordinator.AdvanceScheduledScan($scheduled)
+    Assert-CoordinatorFixture ($completedSchedule.Phase -ceq 'Completed' -and
+        $completedSchedule.Operation.DirectoryReadAttempts -eq 3 -and
+        $completedSchedule.DeadlineUtc -eq $queued.DeadlineUtc -and $replayedSchedule.Phase -ceq 'Completed' -and
+        $null -ne $completedSchedule.AdmittedUtc -and $completedSchedule.AdmittedUtc -ge $scheduled.DueUtc -and
+        $completedSchedule.AdmittedUtc -lt $scheduled.DeadlineUtc -and
+        $completedSchedule.AdmittedUtc -eq $replayedSchedule.AdmittedUtc -and
+        $scheduledEvaluation.Collection.RunId -ne $collection.RunId -and
+        $scheduledEvaluation.Collection.CollectionId -ne $collection.CollectionId -and
+        $scheduledEvaluation.EvaluationId -ne $evaluation.EvaluationId -and
+        $scheduledEvaluation.Collection.ProviderPageCalls -eq 2) (
+        'Scheduled settlement reused the earlier assessment or changed the admitted occurrence on replay.'
+    )
+    $domainTrace += '|Domain.Identity|Domain.Page1|Domain.Page2'
+    Assert-SyntheticTrace $domainTrace
+    $settlementObserved = $true
+
+    $completedCancellation = $coordinator.CancelScheduledScan($scheduled)
+    Assert-CoordinatorFixture ($completedCancellation.Phase -ceq 'Completed' -and
+        $completedCancellation.Operation.Settled -and -not $completedCancellation.Operation.CancellationRequested) (
+        'Cancellation changed an already settled scheduled receipt.'
+    )
+    $coordinator.Dispose()
+    $coordinator = $null
+
+    $controlledTime = $time.AddMinutes(2)
+    [ScanCoordinatorFixtureState]::SetScheduleClock($controlledTime)
+    $clockConstructor = [ADAnalyzer.Assessment.ScanCoordinator].GetConstructor(
+        [Reflection.BindingFlags]'NonPublic,Instance', $null, [type[]]@([Func[DateTimeOffset]]), $null
+    )
+    $coordinator = $clockConstructor.Invoke([object[]]@([ScanCoordinatorFixtureState]::ScheduleClock))
+    $coordinator.RegisterScan($domain.Id, $b.Sid.Value, $domain.Assessment, $domain.Plan, $domain.Credential)
+    $coordinator.StartListening()
+    $requestCancelledSchedule = [guid]::NewGuid()
+    $requestExpiredWaiter = [guid]::NewGuid()
+    $cancellationTarget = [ADAnalyzer.Assessment.ScheduledScanApproval]::new(
+        $domain.Id, $requestCancelledSchedule, $controlledTime.AddMinutes(-1)
+    )
+    $wrongDue = [ADAnalyzer.Assessment.ScheduledScanApproval]::new(
+        $domain.Id, $requestCancelledSchedule, $cancellationTarget.DueUtc.AddTicks(1)
+    )
+    $waiter = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($domain.Id, $requestExpiredWaiter, $controlledTime)
+    $pendingCancellation = $coordinator.QueueScheduledScan($cancellationTarget)
+    $unadmitted = $coordinator.CancelScheduledScan($cancellationTarget)
+    Assert-CoordinatorFixture ($pendingCancellation.Phase -ceq 'Pending' -and $unadmitted.Phase -ceq 'Pending' -and
+        $unadmitted.DeadlineUtc -eq $pendingCancellation.DeadlineUtc -and $null -eq $unadmitted.Operation -and
+        $null -eq $unadmitted.AdmittedUtc) 'Cancellation changed an unadmitted scheduled occurrence.'
+    Assert-SyntheticTrace $domainTrace
+
+    $settlementObserved = $false
+    [ScanCoordinatorFixtureState]::HoldNextDomainPage()
+    try {
+        $admitted = $coordinator.AdvanceScheduledScan($cancellationTarget)
+        Assert-CoordinatorFixture ($admitted.AdmittedUtc -eq $controlledTime -and
+            [ScanCoordinatorFixtureState]::WaitForHeldDomainPage()) 'The scheduled scan did not acquire and hold its first page.'
+        $domainTrace += '|Domain.Identity|Domain.Page1'
+        Assert-SyntheticTrace $domainTrace
+
+        $queuedWaiter = $coordinator.QueueScheduledScan($waiter)
+        Assert-CoordinatorFixture ($queuedWaiter.Phase -ceq 'Pending' -and
+            $queuedWaiter.DeadlineUtc -eq $controlledTime.AddHours(4)) 'The held slot did not retain one bounded waiter.'
+        [ScanCoordinatorFixtureState]::SetScheduleClock($waiter.DeadlineUtc.AddTicks(-1))
+        Assert-CoordinatorFixture ($coordinator.AdvanceScheduledScan($waiter).Phase -ceq 'Pending') (
+            'The waiter expired before the exact cutoff or displaced the held scan.'
+        )
+        [ScanCoordinatorFixtureState]::SetScheduleClock($waiter.DeadlineUtc)
+        $observedWaiter = $coordinator.GetScheduledScanStatus($waiter)
+        $expiredWaiter = $coordinator.AdvanceScheduledScan($waiter)
+        Assert-CoordinatorFixture ($observedWaiter.Phase -ceq 'Pending' -and $expiredWaiter.Phase -ceq 'Skipped' -and
+            $expiredWaiter.DeadlineUtc -eq $queuedWaiter.DeadlineUtc -and $null -eq $expiredWaiter.AdmittedUtc -and
+            $null -eq $expiredWaiter.Operation) 'The waiter did not expire without admission at the exact held-slot cutoff.'
+
+        $conflict = $coordinator.CancelScheduledScan($wrongDue)
+        $stillHeld = $coordinator.GetScheduledScanStatus($cancellationTarget)
+        Assert-CoordinatorFixture ($conflict.Phase -ceq 'Conflict' -and -not $stillHeld.Operation.CancellationRequested -and
+            -not $stillHeld.Operation.Settled -and $stillHeld.Operation.DirectoryReadAttempts -eq 2) (
+            'Waiter expiry or cancellation with a different due time changed the held request.'
+        )
+        $requested = $coordinator.CancelScheduledScan($cancellationTarget)
+        $duplicateCancellation = $coordinator.CancelScheduledScan($cancellationTarget)
+        foreach ($snapshot in $requested, $duplicateCancellation) {
+            Assert-CoordinatorFixture ($snapshot.Phase -ceq 'Cancelling' -and $snapshot.Operation.CancellationRequested -and
+                -not $snapshot.Operation.Settled -and $snapshot.Operation.DirectoryReadAttempts -eq 2 -and
+                $snapshot.AdmittedUtc -eq $controlledTime) 'Cancellation returned a settled or different held operation.'
+        }
+        Assert-CoordinatorClientExit (
+            Start-CoordinatorClient $b BlockedAfterCancel $pathB $pathA $domain.Id ([guid]::NewGuid()) $requestCancelledSchedule
+        )
+        Assert-SyntheticTrace $domainTrace
+    }
+    finally {
+        [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage()
+    }
+    $cancelledSchedule = Wait-CoordinatorScheduledSettlement $coordinator $cancellationTarget
+    Assert-CoordinatorFixture ($cancelledSchedule.Phase -ceq 'Cancelled' -and
+        $cancelledSchedule.Operation.CancellationRequested -and $cancelledSchedule.Operation.DirectoryReadAttempts -eq 2 -and
+        -not $cancelledSchedule.Operation.ResultAvailable -and $cancelledSchedule.AdmittedUtc -eq $controlledTime) (
+        'The held scan did not settle once without sending another page.'
+    )
+    Assert-SyntheticTrace $domainTrace
+    $settlementObserved = $true
+
+    $coordinator.Dispose()
+    $coordinator = $null
+    $coordinator = $coordinatorConstructor.Invoke([object[]]@())
+    $coordinator.RegisterScan($domain.Id, $b.Sid.Value, $domain.Assessment, $domain.Plan, $domain.Credential)
+    $coordinator.StartListening()
+    $replayedCancellation = $coordinator.CancelScheduledScan($cancellationTarget)
+    $replayedCancelledStart = $coordinator.AdvanceScheduledScan($cancellationTarget)
+    $replayedExpiry = $coordinator.AdvanceScheduledScan($waiter)
+    Assert-CoordinatorFixture ($replayedCancellation.Phase -ceq 'Cancelled' -and
+        $replayedCancellation.Operation.Settled -and $replayedCancellation.Operation.CancellationRequested -and
+        $replayedCancellation.Operation.DirectoryReadAttempts -eq 2 -and
+        $replayedCancellation.AdmittedUtc -eq $cancelledSchedule.AdmittedUtc -and
+        $replayedCancelledStart.Phase -ceq 'Cancelled' -and $replayedExpiry.Phase -ceq 'Skipped' -and
+        $null -eq $replayedExpiry.AdmittedUtc -and $replayedExpiry.DeadlineUtc -eq $queuedWaiter.DeadlineUtc) (
+        'Broker restart lost cancellation, expiry, or the exclusion of replay.'
+    )
+    Assert-SyntheticTrace $domainTrace
+    $requestAfterScheduledCancellation = [guid]::NewGuid()
+    $settlementObserved = $false
+    Assert-CoordinatorClientExit (
+        Start-CoordinatorClient $b DomainComplete $pathB $pathA $domain.Id $requestAfterScheduledCancellation $requestA
+    )
+    $domainTrace += '|Domain.Identity|Domain.Page1|Domain.Page2'
+    Assert-SyntheticTrace $domainTrace
     $settlementObserved = $true
 
     $coordinator.Dispose()
@@ -811,9 +1149,13 @@ finally {
         try {
             Assert-OrdinaryDirectory $storagePath
             $storageFiles = @(Get-ChildItem -LiteralPath $storagePath -Force)
-            $ownedNames = @('coordinator.ready', 'scan.lease', ('complete-' + $requestA.ToString('N') + '.receipt'),
+            $ownedNames = @('coordinator.ready', 'coordinator.schedule-v2', 'scan.lease', ('complete-' + $requestA.ToString('N') + '.receipt'),
                 ('complete-' + $requestB.ToString('N') + '.receipt'), ('complete-' + $requestBResume.ToString('N') + '.receipt'),
-                ('complete-' + $requestDomain.ToString('N') + '.receipt'))
+                ('complete-' + $requestDomain.ToString('N') + '.receipt'), ('complete-' + $requestScheduled.ToString('N') + '.receipt'),
+                ('complete-' + $requestExpiredSchedule.ToString('N') + '.receipt'),
+                ('complete-' + $requestCancelledSchedule.ToString('N') + '.receipt'),
+                ('complete-' + $requestExpiredWaiter.ToString('N') + '.receipt'),
+                ('complete-' + $requestAfterScheduledCancellation.ToString('N') + '.receipt'))
             if ($orphanObserved) {
                 $ownedNames += 'coordinator.active'
             }
@@ -827,6 +1169,22 @@ finally {
             [IO.Directory]::Delete($storagePath)
         }
         catch { $cleanup.Add('fixed storage cleanup') }
+    }
+    foreach ($store in $cutoverStores) {
+        try {
+            Assert-OrdinaryDirectory $store.Root
+            $files = @(Get-ChildItem -LiteralPath $store.Root -Force)
+            $ownedNames = @('coordinator.ready', 'coordinator.schedule-v2', 'scan.lease', $store.Receipt)
+            Assert-CoordinatorFixture (@($files | Where-Object {
+                        $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            $_.Name -cnotin $ownedNames
+                    }).Count -eq 0) 'The owned cutover store contains an unexpected child.'
+            foreach ($file in $files) {
+                [IO.File]::Delete($file.FullName)
+            }
+            [IO.Directory]::Delete($store.Root)
+        }
+        catch { $cleanup.Add('interrupted cutover storage cleanup') }
     }
     if ($rootOwned -and $clientsExited) {
         # The parent suite owns the temporary tree and removes it after this engine
@@ -849,3 +1207,7 @@ finally {
 'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
 'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
 'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
+'PASS packaged Windows coordinator preserved a bounded scheduled occurrence through journal reopen and settled it once'
+'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
+'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
+'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'

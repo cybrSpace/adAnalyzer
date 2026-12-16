@@ -9,7 +9,12 @@ public static class ScanCoordinatorFixtureState
     public static readonly ConcurrentQueue<string> Trace = new ConcurrentQueue<string>();
     private static readonly ManualResetEventSlim entered = new ManualResetEventSlim();
     private static readonly ManualResetEventSlim release = new ManualResetEventSlim();
+    private static readonly ManualResetEventSlim domainPageEntered = new ManualResetEventSlim();
+    private static readonly ManualResetEventSlim domainPageRelease = new ManualResetEventSlim();
+    private static int holdDomainPage;
+    private static long scheduleClockTicks;
     public static Guid Foreground { get; set; }
+    public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 
     public static void Observe(string label, Guid runspace)
     {
@@ -26,6 +31,12 @@ public static class ScanCoordinatorFixtureState
             if (!release.Wait(TimeSpan.FromSeconds(65)))
                 throw new TimeoutException("The synthetic provider barrier expired.");
         }
+        if (label == "Domain.Page1" && Interlocked.Exchange(ref holdDomainPage, 0) != 0)
+        {
+            domainPageEntered.Set();
+            if (!domainPageRelease.Wait(TimeSpan.FromSeconds(65)))
+                throw new TimeoutException("The synthetic Domain page barrier expired.");
+        }
     }
 
     public static bool WaitForFirstProvider()
@@ -36,6 +47,33 @@ public static class ScanCoordinatorFixtureState
     public static void ReleaseFirstProvider()
     {
         release.Set();
+    }
+
+    public static void HoldNextDomainPage()
+    {
+        domainPageEntered.Reset();
+        domainPageRelease.Reset();
+        Interlocked.Exchange(ref holdDomainPage, 1);
+    }
+
+    public static bool WaitForHeldDomainPage()
+    {
+        return domainPageEntered.Wait(TimeSpan.FromSeconds(20));
+    }
+
+    public static void ReleaseHeldDomainPage()
+    {
+        domainPageRelease.Set();
+    }
+
+    public static void SetScheduleClock(DateTimeOffset value)
+    {
+        Interlocked.Exchange(ref scheduleClockTicks, value.UtcTicks);
+    }
+
+    private static DateTimeOffset ReadScheduleClock()
+    {
+        return new DateTimeOffset(Interlocked.Read(ref scheduleClockTicks), TimeSpan.Zero);
     }
 
     public static void CreateOwnedDirectory(string path, byte[] descriptor)

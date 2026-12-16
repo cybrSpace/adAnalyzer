@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('Hold', 'Blocked', 'CancelOwner', 'BlockedAfterCancel', 'SettledOwner', 'Complete',
-        'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainChanged')]
+        'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainChanged', 'ScheduledCollision')]
     [string]$Role,
     [Parameter(Mandatory)][string]$PrivateRoot,
     [Parameter(Mandatory)][string]$OtherRoot,
@@ -162,6 +162,14 @@ try {
             }
             Assert-ClientFixture ($refused.Phase -ceq 'Conflict' -and $refused.DirectoryReadAttempts -eq 0 -and
                 -not $refused.ResultAvailable) 'The changed paging intent reused an already settled Domain request.'
+        }
+        'ScheduledCollision' {
+            $refused = $client.Start($Route, $Request)
+            $status = $client.Status($Request)
+            Assert-ClientFixture ($refused.Phase -ceq 'Conflict' -and $refused.DirectoryReadAttempts -eq 0 -and
+                $status.Phase -ceq 'Unknown' -and -not $status.ResultAvailable) (
+                'The ordinary pipe bypassed pending scheduled ownership or exposed its state.'
+            )
         }
     }
     $engineMvid = [Management.Automation.PowerShell].Assembly.ManifestModule.ModuleVersionId
