@@ -838,6 +838,108 @@ try {
         Assert-Equal 0 $acquisition.Count
         Assert-True ($failures.Count -eq 0) ($failures -join [Environment]::NewLine)
     }
+    Test-Assessment 'blank legacy account control cannot clear delegation or account flags' {
+        $target = 'CN=Legacy Computer,DC=example,DC=invalid'
+        $flagIds = @(
+            'ACCOUNT.PASSWORD_NOT_REQUIRED',
+            'KERBEROS.PREAUTH_NOT_REQUIRED',
+            'KERBEROS.DES_ONLY',
+            'ACCOUNT.REVERSIBLE_ENCRYPTION'
+        )
+        $clearFlags = 'Pass,Pass,Pass,Pass'
+        $cases = [ordered]@{
+            Empty = @{
+                Value = ''
+                Delegation = 'Unknown'
+                Flags = ''
+            }
+            Blank = @{
+                Value = [string][char]9 + ' '
+                Delegation = 'Unknown'
+                Flags = ''
+            }
+            IndependentPositive = @{
+                Value = ' '
+                Trust = $true
+                Delegation = 'Fail'
+                Flags = ''
+            }
+            Missing = @{
+                Value = $null
+                Delegation = 'Unknown'
+                Flags = ''
+            }
+            NumericZero = @{
+                Value = 0L
+                Delegation = 'Pass'
+                Flags = $clearFlags
+            }
+            NumericText = @{
+                Value = '0x20'
+                Delegation = 'Pass'
+                Flags = 'Fail,Pass,Pass,Pass'
+            }
+            Unconstrained = @{
+                Value = 524288L
+                Delegation = 'Fail'
+                Flags = $clearFlags
+            }
+            ProtocolTransition = @{
+                Value = 16777216L
+                Delegation = 'Fail'
+                Flags = $clearFlags
+            }
+        }
+
+        $engine = [ADAnalyzerAssessmentEngine]::new()
+        $report = [ADAnalyzerAssessmentReport]::new()
+        foreach ($route in @('Class', 'Command')) {
+            foreach ($name in $cases.Keys) {
+                $case = $cases[$name]
+                $directory = New-AssessmentFixture
+                $row = [pscustomobject]@{
+                    ObjectClass = 'Computer'
+                    DistinguishedName = $target
+                    UserAccountControl = $case.Value
+                    TrustedForDelegation = [bool]$case.Trust
+                    DelegationSchemaStatus = 'Collected'
+                }
+                $directory.Computers = @($row)
+                $directory.Objects = @($row)
+                $result = if ($route -eq 'Class') {
+                    $engine.Evaluate($directory)
+                }
+                else {
+                    Invoke-ADAnalyzerAssessment -DirectoryData $directory -ErrorAction Stop
+                }
+                $checks = @($result.Checks | Where-Object Target -CEQ $target)
+                $delegation = @($checks | Where-Object RuleId -CEQ 'DELEGATION.EXPOSURE')
+                $flags = @($checks | Where-Object { $_.RuleId -cin $flagIds })
+                $label = $route + '/' + $name
+                Assert-True (
+                    $delegation.Count -eq 1 -and $delegation[0].Status -ceq $case.Delegation
+                ) ($label + ': unexpected delegation status.')
+                Assert-True (
+                    ($flags.Status -join ',') -ceq $case.Flags
+                ) ($label + ': unexpected account flag statuses.')
+                if ($flags.Count) {
+                    Assert-Equal ($flagIds -join ',') ($flags.RuleId -join ',')
+                    Assert-True (
+                        $flags[0].Evidence.UserAccountControl.GetType() -eq $case.Value.GetType()
+                    ) ($label + ': account flag evidence type changed.')
+                }
+                if ($name -eq 'IndependentPositive') {
+                    Assert-True ($delegation[0].Observed.Unconstrained -eq $true) ($label + ': positive trust was lost.')
+                }
+                if ($name -eq 'Blank') {
+                    $path = Join-Path $temp ('legacy-blank-account-control-' + $route + '.json')
+                    [IO.File]::WriteAllText($path, $report.Render($result, 'Json'))
+                    $original = [ADAnalyzerOperationDocumentReader]::new().Read($path)
+                    Assert-Equal $case.Value $original.Data.Directory.Objects[0].UserAccountControl
+                }
+            }
+        }
+    }
     Test-Assessment 'scoped password expiration uses one typed account-control observation' {
         $ruleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
         $scope = 'OU=Selected,DC=example,DC=invalid'

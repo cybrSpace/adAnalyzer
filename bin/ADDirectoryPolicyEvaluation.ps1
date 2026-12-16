@@ -690,6 +690,10 @@ class ADAnalyzerDirectoryPolicyEvaluator {
             else {
                 Get-ADAnalyzerDirectoryField $object 'UserAccountControl'
             }
+            # PowerShell casts a blank string to zero, which is a valid observed bitfield.
+            if (-not $scopedUser -and $uac -is [string] -and [string]::IsNullOrWhiteSpace($uac)) {
+                $uac = $null
+            }
             $unconstrained = Get-ADAnalyzerDirectoryField $object 'TrustedForDelegation'
             if ($null -ne $uac) {
                 $unconstrained = ([long]$uac -band 524288) -ne 0
