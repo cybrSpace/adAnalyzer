@@ -221,6 +221,13 @@ function Test-ManagedInstallerPackage {
         }
     }
     Write-Host 'PASS remapped signed Windows installer publication and loaded provider identity'
+    [pscustomobject]@{
+        Bootstrap = $library
+        BootstrapSha256 = $built.Sha256
+        BaseInventory = $signedInput
+        Archive = $PackageArchive
+        ProviderSha256 = $ProviderSha256
+    }
 }
 
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4E2D + ' ' + [Guid]::NewGuid().ToString('N'))
@@ -300,8 +307,10 @@ try {
                 throw 'The manifest and direct binary selected different directory implementations.'
             }
             Write-Host 'PASS unpacked Windows bundled assembly identity via Manifest and Binary'
-            Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
+            $installerInputs = Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
                 -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
+            $installerInputsPath = Join-Path $temporaryRoot 'installer inputs.json'
+            [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
         }
 
         if ($case -in $cases) {
@@ -668,6 +677,7 @@ try {
                         'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'
                         'PASS packaged Windows coordinator retained scheduled admission across abrupt broker loss without redispatch'
                         'PASS packaged Windows coordinator expired the recovered waiter while retaining the orphaned scan charge'
+                        'PASS signed remapped coordinator held the approved package through actual worker settlement'
                     )
                 }
                 foreach ($fixtureName in $workerWitnesses.Keys) {
@@ -686,7 +696,7 @@ try {
                         $fixtureRoot
                     )
                     if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1') {
-                        $workerArguments += '-HostedIdentityFixture'
+                        $workerArguments += @('-HostedIdentityFixture', '-InstallerInputs', $installerInputsPath)
                     }
                     $workerOutput = @(& $engine @workerArguments)
                     $workerExit = $LASTEXITCODE

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -14,6 +15,8 @@ public static class ScanCoordinatorFixtureState
     private static int holdDomainPage;
     private static long scheduleClockTicks;
     public static Guid Foreground { get; set; }
+    public static Assembly ExpectedAssembly { get; set; }
+    public static string ExpectedModulePath { get; set; }
     public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 
     public static void Observe(string label, Guid runspace)

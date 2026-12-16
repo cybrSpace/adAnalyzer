@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('Hold', 'Blocked', 'CancelOwner', 'BlockedAfterCancel', 'SettledOwner', 'Complete',
-        'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainReopened', 'DomainChanged', 'ScheduledCollision')]
+        'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainReopened', 'DomainChanged', 'ScheduledCollision',
+        'DomainAttestationRejected')]
     [string]$Role,
     [Parameter(Mandatory)][string]$PrivateRoot,
     [Parameter(Mandatory)][string]$OtherRoot,
@@ -134,6 +135,14 @@ try {
             Assert-ClientFixture ($terminal.Phase -ceq 'Completed' -and $terminal.DirectoryReadAttempts -eq 2 -and
                 $terminal.ResultAvailable -and -not $terminal.CancellationRequested) (
                 'The next approved scan did not produce its two bounded provider reads and usable result.'
+            )
+        }
+        'DomainAttestationRejected' {
+            $null = $client.Start($Route, $Request)
+            $terminal = Wait-ClientSettlement
+            Assert-ClientFixture ($terminal.Phase -ceq 'Failed' -and $terminal.DirectoryReadAttempts -eq 0 -and
+                -not $terminal.ResultAvailable -and -not $terminal.CancellationRequested) (
+                'The worker attestation fault did not settle without a provider attempt.'
             )
         }
         'DomainComplete' {
