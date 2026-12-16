@@ -8,7 +8,11 @@ param(
     [string]$CrashStore,
     [guid]$CrashRoute = [guid]::Empty,
     [guid]$CrashCheckpoint = [guid]::Empty,
-    [string]$CrashApprovalTime
+    [string]$CrashApprovalTime,
+    [guid]$CrashOccurrence = [guid]::Empty,
+    [guid]$CrashWaiter = [guid]::Empty,
+    [string]$CrashDueTime,
+    [string]$CrashStorageSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -103,6 +107,7 @@ $rootOwned = $false
 $settlementObserved = $false
 $crashAttempted = $false
 $orphanObserved = $false
+$scheduledCrashStorage = $false
 $primaryFailure = $null
 $requestA = [guid]::Empty
 $requestB = [guid]::Empty
@@ -572,6 +577,49 @@ function Assert-CoordinatorInventoryResult($Scan, [string]$Mode) {
     $evaluation.Collection
 }
 
+function Start-CoordinatorCrashChild([string]$Arguments) {
+    $startup = [Diagnostics.ProcessStartInfo]::new($engine, $Arguments)
+    $startup.UseShellExecute = $false
+    $startup.CreateNoWindow = $true
+    $startup.RedirectStandardOutput = $true
+    $startup.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($startup)
+    $child = [pscustomobject]@{
+        Process = $process
+        Out = $process.StandardOutput.ReadToEndAsync()
+        Error = $process.StandardError.ReadToEndAsync()
+    }
+    $children.Add($child)
+    $child
+}
+
+function Get-CoordinatorFixtureReceiptIds {
+    $requestA, $requestB, $requestBResume, $requestDomain,
+    $requestScheduled, $requestExpiredSchedule, $requestCancelledSchedule, $requestExpiredWaiter,
+    $requestAfterScheduledCancellation, $requestFamilies, $requestScheduledFamilies, $requestInteractiveInventory,
+    $requestScheduledInventory
+}
+
+function Remove-CoordinatorFixtureStorage([guid[]]$ReceiptIds, [switch]$ObservedOrphan) {
+    Assert-OrdinaryDirectory $storagePath
+    $storageFiles = @(Get-ChildItem -LiteralPath $storagePath -Force)
+    $ownedNames = @('coordinator.ready', 'coordinator.schedule-v2', 'scan.lease')
+    foreach ($receiptId in $ReceiptIds) {
+        $ownedNames += 'complete-' + $receiptId.ToString('N') + '.receipt'
+    }
+    if ($ObservedOrphan) {
+        $ownedNames += 'coordinator.active'
+    }
+    Assert-CoordinatorFixture (@($storageFiles | Where-Object {
+                $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    $_.Name -cnotin $ownedNames
+            }).Count -eq 0) 'The owned fixture store contains an unexpected child.'
+    foreach ($file in $storageFiles) {
+        [IO.File]::Delete($file.FullName)
+    }
+    [IO.Directory]::Delete($storagePath)
+}
+
 function Wait-CoordinatorWitness($Child, [string]$Path) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while (-not [IO.File]::Exists($Path) -and -not $Child.Process.HasExited -and $watch.ElapsedMilliseconds -lt 30000) {
@@ -602,12 +650,17 @@ $secondSubject = [guid]'fedcba98-7654-4321-9090-001122334455'
 
 try {
     if ($CrashBroker) {
-        Assert-CoordinatorFixture ($CrashRoute -ne [guid]::Empty -and $CrashCheckpoint -ne [guid]::Empty -and
-            $CrashStore.StartsWith($temporary, [StringComparison]::OrdinalIgnoreCase) -and
+        Assert-CoordinatorFixture ($CrashRoute -ne [guid]::Empty -and
             $PackageRoot.StartsWith($temporary, [StringComparison]::OrdinalIgnoreCase)) (
-            'The broker termination branch requires the owned fixture package and checkpoint store.'
+            'The broker termination branch requires the owned fixture package and approved route.'
         )
-        Assert-OrdinaryDirectory $CrashStore
+        if ($CrashOccurrence -eq [guid]::Empty) {
+            Assert-CoordinatorFixture ($CrashCheckpoint -ne [guid]::Empty -and
+                $CrashStore.StartsWith($temporary, [StringComparison]::OrdinalIgnoreCase)) (
+                'The checkpoint termination branch requires the owned fixture checkpoint store.'
+            )
+            Assert-OrdinaryDirectory $CrashStore
+        }
         Assert-OrdinaryDirectory $PackageRoot
         New-CoordinatorDirectory $FixtureRoot @() $null
         $rootOwned = $true
@@ -616,6 +669,62 @@ try {
         $env:PSModuleAnalysisCachePath = Join-Path $FixtureRoot 'broker analysis'
         $module = Import-Module -Name (Join-Path $PackageRoot 'ADEnvironment.psd1') -PassThru -DisableNameChecking
         [ScanCoordinatorFixtureState]::Foreground = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
+        if ($CrashOccurrence -ne [guid]::Empty) {
+            $selectedStore = [ADAnalyzer.Assessment.ScanCoordinator]::StoragePath
+            Assert-OrdinaryDirectory $selectedStore
+            $selectedSeal = Join-Path $selectedStore 'coordinator.ready'
+            Assert-CoordinatorFixture ($CrashWaiter -ne [guid]::Empty -and $CrashWaiter -ne $CrashOccurrence -and
+                $CrashStorageSha256 -cmatch '^[0-9A-F]{64}$' -and
+                (Get-FileHash -LiteralPath $selectedSeal -Algorithm SHA256).Hash -ceq $CrashStorageSha256) (
+                'The scheduled child requires the exact disposable journal initialized by its fixture parent.'
+            )
+            $culture = [Globalization.CultureInfo]::InvariantCulture
+            $dueUtc = [DateTimeOffset]::ParseExact($CrashDueTime, 'o', $culture)
+            $admittedUtc = $dueUtc.AddMinutes(30)
+            [ScanCoordinatorFixtureState]::SetScheduleClock($admittedUtc)
+            [ScanCoordinatorFixtureState]::HoldNextDomainPage()
+            $clockConstructor = [ADAnalyzer.Assessment.ScanCoordinator].GetConstructor(
+                [Reflection.BindingFlags]'NonPublic,Instance', $null, [type[]]@([Func[DateTimeOffset]]), $null
+            )
+            $coordinator = $clockConstructor.Invoke([object[]]@([ScanCoordinatorFixtureState]::ScheduleClock))
+            $selected = New-CoordinatorDomainRoute $CrashRoute 2
+            $coordinator.RegisterScan($CrashRoute, $CrashOperator, $selected.Assessment, $selected.Plan, $selected.Credential)
+            $coordinator.StartListening()
+            $occurrence = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($CrashRoute, $CrashOccurrence, $dueUtc)
+            $queued = $coordinator.QueueScheduledScan($occurrence)
+            Assert-CoordinatorFixture ($queued.Phase -ceq 'Pending' -and $queued.DeadlineUtc -eq $dueUtc.AddHours(4)) (
+                'The broker termination fixture did not queue the approved occurrence.'
+            )
+            $promotion = $coordinator.AdvanceScheduledScan($occurrence)
+            Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForHeldDomainPage()) (
+                'The scheduled broker did not reach the held first page.'
+            )
+            $held = $coordinator.GetScheduledScanStatus($occurrence)
+            Assert-CoordinatorFixture ($promotion.AdmittedUtc -eq $admittedUtc -and $held.AdmittedUtc -eq $admittedUtc -and
+                $held.DeadlineUtc -eq $queued.DeadlineUtc -and $held.Phase -ceq 'Collecting' -and
+                -not $held.Operation.Settled -and -not $held.Operation.ResultAvailable -and
+                $held.Operation.DirectoryReadAttempts -eq 2) (
+                'The held provider attempt was not charged to the approved scheduled occurrence.'
+            )
+            $waiterDueUtc = $dueUtc.AddMinutes(15)
+            $waiter = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($CrashRoute, $CrashWaiter, $waiterDueUtc)
+            $queuedWaiter = $coordinator.QueueScheduledScan($waiter)
+            Assert-CoordinatorFixture ($queuedWaiter.Phase -ceq 'Pending' -and $queuedWaiter.OccurrenceId -eq $CrashWaiter -and
+                $queuedWaiter.DueUtc -eq $waiterDueUtc -and $queuedWaiter.DeadlineUtc -eq $waiterDueUtc.AddHours(4) -and
+                $null -eq $queuedWaiter.AdmittedUtc -and $null -eq $queuedWaiter.Operation) (
+                'The held broker did not persist the distinct waiter with its original deadline.'
+            )
+            Assert-SyntheticTrace 'Domain.Identity|Domain.Page1'
+            $witness = '{0}|{1:D}|{2:D}|{3}|{4}|{5}|{6:D}|{7}|{8}|Domain.Identity|Domain.Page1' -f
+                $PID, $CrashRoute, $CrashOccurrence, $dueUtc.ToString('o', $culture),
+                $held.DeadlineUtc.ToString('o', $culture), $held.AdmittedUtc.ToString('o', $culture),
+                $CrashWaiter, $queuedWaiter.DueUtc.ToString('o', $culture), $queuedWaiter.DeadlineUtc.ToString('o', $culture)
+            $temporaryWitness = Join-Path $FixtureRoot 'scheduled.writing'
+            [IO.File]::WriteAllText($temporaryWitness, $witness)
+            [IO.File]::Move($temporaryWitness, (Join-Path $FixtureRoot 'scheduled-outstanding'))
+            Start-Sleep -Seconds 65
+            throw 'The fixture did not terminate the scheduled broker process.'
+        }
         $approvedAt = [DateTimeOffset]::ParseExact($CrashApprovalTime, 'o', [Globalization.CultureInfo]::InvariantCulture)
         $selected = New-CoordinatorFixtureRoute A $approvedAt
         $coordinator = [ADAnalyzer.Assessment.ScanCoordinator]::new()
@@ -1469,18 +1578,8 @@ function Invoke-CoordinatorUserReply {
         '-CrashRoute "{5:D}" -CrashCheckpoint "{6:D}" -CrashApprovalTime "{7}"') -f
         $PSCommandPath, $serverRoot, $crashRoot, $a.Sid.Value, $crashStorePath, $crashRouteId,
         $crashCheckpointId, $approvedInstant
-    $startup = [Diagnostics.ProcessStartInfo]::new($engine, $arguments)
-    $startup.UseShellExecute = $false
-    $startup.CreateNoWindow = $true
-    $startup.RedirectStandardOutput = $true
-    $startup.RedirectStandardError = $true
-    $brokerProcess = [Diagnostics.Process]::Start($startup)
-    $brokerChild = [pscustomobject]@{
-        Process = $brokerProcess
-        Out = $brokerProcess.StandardOutput.ReadToEndAsync()
-        Error = $brokerProcess.StandardError.ReadToEndAsync()
-    }
-    $children.Add($brokerChild)
+    $brokerChild = Start-CoordinatorCrashChild $arguments
+    $brokerProcess = $brokerChild.Process
     $crashAttempted = $true
     Wait-CoordinatorWitness $brokerChild (Join-Path $crashRoot 'listening')
     $interrupted = Start-CoordinatorClient $a Hold $pathA $pathB $crashRouteId $crashRequestId $afterCrashRequestId
@@ -1522,6 +1621,138 @@ function Invoke-CoordinatorUserReply {
     Assert-CoordinatorFixture ($afterRestart.UnresolvedDispatch -and $afterRestart.RunId -eq $inflight.RunId -and
         $afterRestart.Completed.Count -eq 0) 'Coordinator startup redispatched work or cleared an unresolved claim.'
     $orphanObserved = $true
+
+    $coordinator.Dispose()
+    $coordinator = $null
+    # Retire only the completed fixture boundary. An unresolved occurrence from
+    # the preceding case must not be reused as the scheduled test's starting state.
+    Remove-CoordinatorFixtureStorage -ReceiptIds @(Get-CoordinatorFixtureReceiptIds) -ObservedOrphan
+    $storageOwned = $false
+    $scheduledCrashStorage = $true
+    $crashAttempted = $false
+    $orphanObserved = $false
+    $settlementObserved = $false
+    New-CoordinatorDirectory $storagePath @() $null
+    $storageOwned = $true
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeStorage()
+    [ADAnalyzer.Assessment.ScanCoordinator]::EnableScheduledStorage()
+
+    $scheduledCrashRoot = Join-Path $FixtureRoot 'owned scheduled broker process'
+    $scheduledCrashRoute = [guid]::NewGuid()
+    $scheduledCrashId = [guid]::NewGuid()
+    $scheduledCrashWaiterId = [guid]::NewGuid()
+    $crashDueUtc = [DateTimeOffset]'2030-01-02T10:00:00+00:00'
+    $crashAdmittedUtc = $crashDueUtc.AddMinutes(30)
+    $crashDeadlineUtc = $crashDueUtc.AddHours(4)
+    $waiterDueUtc = [DateTimeOffset]'2030-01-02T10:15:00+00:00'
+    $waiterDeadlineUtc = [DateTimeOffset]'2030-01-02T14:15:00+00:00'
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $selectedSchedule = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($scheduledCrashRoute, $scheduledCrashId, $crashDueUtc)
+    $selectedWaiter = [ADAnalyzer.Assessment.ScheduledScanApproval]::new(
+        $scheduledCrashRoute, $scheduledCrashWaiterId, $waiterDueUtc
+    )
+    $scheduledSeal = Join-Path $storagePath 'coordinator.ready'
+    $scheduledStorageDigest = (Get-FileHash -LiteralPath $scheduledSeal -Algorithm SHA256).Hash
+    $scheduledCrashArguments = ('-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -CrashBroker ' +
+        '-PackageRoot "{1}" -FixtureRoot "{2}" -CrashOperator "{3}" ' +
+        '-CrashRoute "{4:D}" -CrashOccurrence "{5:D}" -CrashDueTime "{6}" -CrashStorageSha256 "{7}" -CrashWaiter "{8:D}"') -f
+        $PSCommandPath, $serverRoot, $scheduledCrashRoot, $b.Sid.Value, $scheduledCrashRoute, $scheduledCrashId,
+        $crashDueUtc.ToString('o', $culture), $scheduledStorageDigest, $scheduledCrashWaiterId
+    $crashAttempted = $true
+    $scheduledBroker = Start-CoordinatorCrashChild $scheduledCrashArguments
+    $scheduledWitness = Join-Path $scheduledCrashRoot 'scheduled-outstanding'
+    Wait-CoordinatorWitness $scheduledBroker $scheduledWitness
+    $expectedWitness = '{0}|{1:D}|{2:D}|{3}|{4}|{5}|{6:D}|{7}|{8}|Domain.Identity|Domain.Page1' -f
+        $scheduledBroker.Process.Id, $scheduledCrashRoute, $scheduledCrashId, $crashDueUtc.ToString('o', $culture),
+        $crashDeadlineUtc.ToString('o', $culture), $crashAdmittedUtc.ToString('o', $culture),
+        $scheduledCrashWaiterId, $waiterDueUtc.ToString('o', $culture), $waiterDeadlineUtc.ToString('o', $culture)
+    Assert-CoordinatorFixture ([IO.File]::ReadAllText($scheduledWitness) -ceq $expectedWitness) (
+        'The child did not bind its process, held first page and waiter to the original approved occurrences.'
+    )
+    $activePath = Join-Path $storagePath 'coordinator.active'
+    $pendingPath = Join-Path $storagePath 'coordinator.pending'
+    $receiptPath = Join-Path $storagePath ('complete-' + $scheduledCrashId.ToString('N') + '.receipt')
+    $waiterReceiptPath = Join-Path $storagePath ('complete-' + $scheduledCrashWaiterId.ToString('N') + '.receipt')
+    Assert-CoordinatorFixture ([IO.File]::Exists($activePath) -and [IO.File]::Exists($pendingPath) -and
+        -not [IO.File]::Exists($receiptPath) -and -not [IO.File]::Exists($waiterReceiptPath)) (
+        'The scheduled child did not leave an active reservation and a pending waiter before termination.'
+    )
+    $activeBeforeTermination = [Convert]::ToBase64String([IO.File]::ReadAllBytes($activePath))
+    $waiterBeforeTermination = [Convert]::ToBase64String([IO.File]::ReadAllBytes($pendingPath))
+    $scheduledBroker.Process.Kill()
+    Assert-CoordinatorFixture ($scheduledBroker.Process.WaitForExit(8000)) 'The exact scheduled broker did not stop.'
+
+    [ScanCoordinatorFixtureState]::SetScheduleClock($crashDeadlineUtc.AddTicks(1))
+    $coordinator = $clockConstructor.Invoke([object[]]@([ScanCoordinatorFixtureState]::ScheduleClock))
+    $reopenedRoute = New-CoordinatorDomainRoute $scheduledCrashRoute 2
+    $otherRoute = New-CoordinatorDomainRoute ([guid]::NewGuid()) 2
+    $coordinator.RegisterScan($reopenedRoute.Id, $b.Sid.Value, $reopenedRoute.Assessment, $reopenedRoute.Plan, $reopenedRoute.Credential)
+    $coordinator.RegisterScan($otherRoute.Id, $a.Sid.Value, $otherRoute.Assessment, $otherRoute.Plan, $otherRoute.Credential)
+    $coordinator.StartListening()
+    $reopened = $coordinator.GetScheduledScanStatus($selectedSchedule)
+    $requeued = $coordinator.QueueScheduledScan($selectedSchedule)
+    $redelivered = $coordinator.AdvanceScheduledScan($selectedSchedule)
+    $cancelledAfterLoss = $coordinator.CancelScheduledScan($selectedSchedule)
+    foreach ($status in $reopened, $requeued, $redelivered, $cancelledAfterLoss) {
+        Assert-CoordinatorFixture ($status.Phase -ceq 'Unresolved' -and $status.OccurrenceId -eq $scheduledCrashId -and
+            $status.DueUtc -eq $crashDueUtc -and $status.DeadlineUtc -eq $crashDeadlineUtc -and
+            $status.AdmittedUtc -eq $crashAdmittedUtc -and -not $status.Operation.Settled -and
+            -not $status.Operation.ResultAvailable -and $null -eq $status.Operation.DirectoryReadAttempts) (
+            'Broker restart, replay or cancellation changed the unresolved occurrence or its original deadline.'
+        )
+    }
+    $differentDue = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($scheduledCrashRoute, $scheduledCrashId,
+        $crashDueUtc.AddTicks(1))
+    Assert-CoordinatorFixture ($coordinator.AdvanceScheduledScan($differentDue).Phase -ceq 'Conflict') (
+        'The scheduled broker accepted an altered nominal due time for the same occurrence.'
+    )
+
+    $recoveredWaiter = $coordinator.GetScheduledScanStatus($selectedWaiter)
+    $differentWaiterDue = [ADAnalyzer.Assessment.ScheduledScanApproval]::new(
+        $scheduledCrashRoute, $scheduledCrashWaiterId, $waiterDueUtc.AddTicks(1)
+    )
+    Assert-CoordinatorFixture ($recoveredWaiter.Phase -ceq 'Pending' -and
+        $recoveredWaiter.OccurrenceId -eq $scheduledCrashWaiterId -and $recoveredWaiter.DueUtc -eq $waiterDueUtc -and
+        $recoveredWaiter.DeadlineUtc -eq $waiterDeadlineUtc -and $null -eq $recoveredWaiter.AdmittedUtc -and
+        $null -eq $recoveredWaiter.Operation -and
+        $coordinator.AdvanceScheduledScan($differentWaiterDue).Phase -ceq 'Conflict' -and
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($pendingPath)) -ceq $waiterBeforeTermination -and
+        -not [IO.File]::Exists($waiterReceiptPath)) (
+        'Restart or changed selection altered the original pending waiter.'
+    )
+    [ScanCoordinatorFixtureState]::SetScheduleClock($waiterDeadlineUtc.AddTicks(-1))
+    Assert-CoordinatorFixture ($coordinator.AdvanceScheduledScan($selectedWaiter).Phase -ceq 'Pending') (
+        'The recovered waiter expired before its original deadline.'
+    )
+    [ScanCoordinatorFixtureState]::SetScheduleClock($waiterDeadlineUtc)
+    $expiredWaiter = $coordinator.AdvanceScheduledScan($selectedWaiter)
+    Assert-CoordinatorFixture ($expiredWaiter.Phase -ceq 'Skipped' -and [IO.File]::Exists($waiterReceiptPath)) (
+        'The recovered waiter did not record expiry at its original deadline.'
+    )
+    $expiryReceipt = [Convert]::ToBase64String([IO.File]::ReadAllBytes($waiterReceiptPath))
+    foreach ($status in $expiredWaiter, $coordinator.GetScheduledScanStatus($selectedWaiter),
+        $coordinator.QueueScheduledScan($selectedWaiter)) {
+        Assert-CoordinatorFixture ($status.Phase -ceq 'Skipped' -and $status.OccurrenceId -eq $scheduledCrashWaiterId -and
+            $status.DueUtc -eq $waiterDueUtc -and $status.DeadlineUtc -eq $waiterDeadlineUtc -and
+            $null -eq $status.AdmittedUtc -and $null -eq $status.Operation) (
+            'The recovered waiter did not retain the same terminal unadmitted expiry.'
+        )
+    }
+    Assert-CoordinatorClientExit (
+        Start-CoordinatorClient $a Blocked $pathA $pathB $otherRoute.Id ([guid]::NewGuid()) $scheduledCrashId
+    )
+    Assert-SyntheticTrace $domainTrace
+    Assert-CoordinatorFixture ($null -eq $coordinator.GetScanResult($scheduledCrashId) -and
+        $null -eq $coordinator.GetScanResult($scheduledCrashWaiterId) -and
+        $coordinator.GetScheduledScanStatus($selectedSchedule).Phase -ceq 'Unresolved' -and
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($activePath)) -ceq $activeBeforeTermination -and
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($waiterReceiptPath)) -ceq $expiryReceipt -and
+        -not [IO.File]::Exists($pendingPath) -and -not [IO.File]::Exists($receiptPath)) (
+        'Restart, waiter expiry or replay altered the orphan claim or the confirmed expiry receipt.'
+    )
+    $orphanObserved = $true
+    $coordinator.Dispose()
+    $coordinator = $null
 }
 catch {
     $primaryFailure = $_.Exception
@@ -1580,30 +1811,13 @@ finally {
     if ($storageOwned -and ($settlementObserved -or $null -eq $coordinator) -and
         (-not $crashAttempted -or $orphanObserved)) {
         try {
-            Assert-OrdinaryDirectory $storagePath
-            $storageFiles = @(Get-ChildItem -LiteralPath $storagePath -Force)
-            $ownedNames = @('coordinator.ready', 'coordinator.schedule-v2', 'scan.lease', ('complete-' + $requestA.ToString('N') + '.receipt'),
-                ('complete-' + $requestB.ToString('N') + '.receipt'), ('complete-' + $requestBResume.ToString('N') + '.receipt'),
-                ('complete-' + $requestDomain.ToString('N') + '.receipt'), ('complete-' + $requestScheduled.ToString('N') + '.receipt'),
-                ('complete-' + $requestExpiredSchedule.ToString('N') + '.receipt'),
-                ('complete-' + $requestCancelledSchedule.ToString('N') + '.receipt'),
-                ('complete-' + $requestExpiredWaiter.ToString('N') + '.receipt'),
-                ('complete-' + $requestAfterScheduledCancellation.ToString('N') + '.receipt'),
-                ('complete-' + $requestFamilies.ToString('N') + '.receipt'),
-                ('complete-' + $requestScheduledFamilies.ToString('N') + '.receipt'),
-                ('complete-' + $requestInteractiveInventory.ToString('N') + '.receipt'),
-                ('complete-' + $requestScheduledInventory.ToString('N') + '.receipt'))
-            if ($orphanObserved) {
-                $ownedNames += 'coordinator.active'
+            $receiptIds = if ($scheduledCrashStorage) {
+                if ($orphanObserved) { $scheduledCrashWaiterId }
             }
-            Assert-CoordinatorFixture (@($storageFiles | Where-Object {
-                        $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-                            $_.Name -cnotin $ownedNames
-                    }).Count -eq 0) 'The owned fixture store contains an unexpected child.'
-            foreach ($file in $storageFiles) {
-                [IO.File]::Delete($file.FullName)
+            else {
+                Get-CoordinatorFixtureReceiptIds
             }
-            [IO.Directory]::Delete($storagePath)
+            Remove-CoordinatorFixtureStorage -ReceiptIds $receiptIds -ObservedOrphan:$orphanObserved
         }
         catch { $cleanup.Add('fixed storage cleanup') }
     }
@@ -1650,3 +1864,5 @@ finally {
 'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'
 'PASS packaged Windows coordinator replayed exact family scans and refused reordered intent'
 'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'
+'PASS packaged Windows coordinator retained scheduled admission across abrupt broker loss without redispatch'
+'PASS packaged Windows coordinator expired the recovered waiter while retaining the orphaned scan charge'

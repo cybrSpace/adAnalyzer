@@ -666,6 +666,8 @@ try {
                         'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'
                         'PASS packaged Windows coordinator replayed exact family scans and refused reordered intent'
                         'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'
+                        'PASS packaged Windows coordinator retained scheduled admission across abrupt broker loss without redispatch'
+                        'PASS packaged Windows coordinator expired the recovered waiter while retaining the orphaned scan charge'
                     )
                 }
                 foreach ($fixtureName in $workerWitnesses.Keys) {
