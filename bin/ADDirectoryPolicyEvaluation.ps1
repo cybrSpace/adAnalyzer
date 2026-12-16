@@ -340,7 +340,7 @@ class ADAnalyzerDirectoryPolicyEvaluator {
             $quotaCount = [long]$quota
             $maximumCount = [long]$expectedQuota
 
-            # A native cast can turn a Boolean or round a fractional observation into a count.
+            # Keep the native casts while requiring a nonblank, whole count.
             $quotaForComparison = $quota
             if ($quota -is [string]) {
                 $quotaForComparison = $quota -as [decimal]
@@ -351,7 +351,9 @@ class ADAnalyzerDirectoryPolicyEvaluator {
             }
             $canHaveFraction = $quotaForComparison -is [decimal] -or
                 $quotaForComparison -is [double] -or $quotaForComparison -is [single]
-            if ($quota -is [bool] -or ($canHaveFraction -and $quotaForComparison -ne $quotaCount)) {
+            $blankQuota = $quota -is [string] -and [string]::IsNullOrWhiteSpace($quota)
+            if ($quota -is [bool] -or $blankQuota -or
+                ($canHaveFraction -and $quotaForComparison -ne $quotaCount)) {
                 $quotaCount = $null
             }
         }

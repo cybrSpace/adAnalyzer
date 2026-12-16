@@ -457,6 +457,8 @@ switch ($Case) {
                 @{ Observed = '0.25'; Expected = 0L; Status = 'Unknown' },
                 @{ Observed = '-0.25'; Expected = 0L; Status = 'Unknown' },
                 @{ Observed = '25e-2'; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = ''; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = " `t "; Expected = 0L; Status = 'Unknown' },
                 @{ Observed = '0'; Expected = 0L; Status = 'Pass' },
                 @{ Observed = '1e-29'; Expected = 0L; Status = 'Unknown' },
                 @{ Observed = '1,234.5'; Expected = 2000L; Status = 'Unknown' },
