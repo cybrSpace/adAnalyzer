@@ -197,7 +197,13 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentNullException("assessment");
             assessment.RequireWorkerCredential(plan, credential, "RegisterScan");
             if (plan.Domain != null && plan.Domain.ExplicitFamilies != null)
-                throw new InvalidOperationException("Explicit Domain object families are not qualified for coordinator registration.");
+            {
+                var approved = new Plan(plan.Profile, plan.Owner, plan.SubjectGuid, plan.OriginalSubjectGuid,
+                    plan.AuthorizedRead);
+                if (!plan.MatchesDomainIntent(approved))
+                    throw new InvalidOperationException("The registered Domain requests do not match the approved intent.");
+                plan = approved;
+            }
             Register(new Route(route, operatorSid, assessment, plan, null, Guid.Empty, null, false, credential));
         }
 
@@ -850,8 +856,11 @@ namespace ADAnalyzer.Assessment
                 {
                     using (var writer = new BinaryWriter(input, new UTF8Encoding(false, true), true))
                     {
-                        // Domain intent has its own format so existing route receipts still match.
-                        writer.Write("ADAnalyzer.CoordinatorRoute.Domain.v1");
+                        // Preserve the exact bytes of previously admitted implicit Domain requests.
+                        var families = domain.ExplicitFamilies;
+                        writer.Write(families == null
+                            ? "ADAnalyzer.CoordinatorRoute.Domain.v1"
+                            : "ADAnalyzer.CoordinatorRoute.Domain.Families.v1");
                         writer.Write(profile.ProfileId);
                         WriteOptionalText(writer, profile.CheckId);
                         WriteOptionalText(writer, profile.RuleId);
@@ -873,6 +882,8 @@ namespace ADAnalyzer.Assessment
                             writer.Write(check.CheckId);
                             writer.Write(check.RuleId);
                             writer.Write(check.AllowPasswordNeverExpires);
+                            if (families != null)
+                                writer.Write(check.ObjectFamily);
                         }
 
                         WriteOptionalGuid(writer, domainPlan.SubjectGuid);
@@ -880,7 +891,17 @@ namespace ADAnalyzer.Assessment
                         writer.Write(domainPlan.AuthorizedRead);
                         writer.Write(domainPlan.EvidenceBoundary);
                         WriteDomainRequest(writer, domainPlan.IdentityRequest);
-                        WriteDomainRequest(writer, domainPlan.UserRequest);
+                        if (families == null)
+                            WriteDomainRequest(writer, domainPlan.UserRequest);
+                        else
+                        {
+                            writer.Write(families.Count);
+                            for (int index = 0; index < families.Count; index++)
+                            {
+                                writer.Write(families[index]);
+                                WriteDomainRequest(writer, domainPlan.DomainRequests[index]);
+                            }
+                        }
                     }
 
                     using (var hash = SHA256.Create())

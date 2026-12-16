@@ -635,6 +635,11 @@ try {
                         'PASS packaged worker usable result while cleanup owns capacity'
                         'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
                     )
+                    'CoordinatorFamilyIntentFixture.ps1' = @(
+                        'PASS five fixed legacy coordinator route intent digests'
+                        'PASS explicit-family canonical digest, same-intent replay key and 22 independent mismatch controls'
+                        'PASS zero provider attempts'
+                    )
                     'PackagedScanWorkerStopFixture.ps1' = @(
                         'PASS packaged worker foreground values, diagnostics and downstream cutoff'
                         'PASS packaged worker ordered typed information and Ignore'
@@ -651,6 +656,7 @@ try {
                         'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
                         'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
                         'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'
+                        'PASS packaged Windows coordinator replayed exact family scans and refused reordered intent'
                     )
                 }
                 foreach ($fixtureName in $workerWitnesses.Keys) {

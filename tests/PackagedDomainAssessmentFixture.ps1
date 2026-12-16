@@ -923,19 +923,25 @@ function Read-DomainFamilyFixture {
         $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $managedProfile).Assessment
         $mixedWorkPlan = $workerAssessment.Plan()
         Assert-DomainAttempts ''
+        $changedCoordinatorPlan = $workerAssessment.Plan()
+        $secondRequest = $changedCoordinatorPlan.GetDomainRequests()[1]
+        $setFilter = $secondRequest.GetType().GetProperty('PopulationFilter').GetSetMethod($true)
+        $null = $setFilter.Invoke($secondRequest, [object[]]@('unapproved-coordinator-family-selector'))
+        Assert-DomainFixture ($mixedWorkPlan.GetDomainRequests()[1].PopulationFilter -cne
+            $secondRequest.PopulationFilter) 'The fixture did not isolate the changed family selector.'
         $coordinator = [ADAnalyzer.Assessment.ScanCoordinator]::new()
         try {
             $refusal = $null
             try {
                 $coordinator.RegisterScan([guid]::NewGuid(), 'S-1-5-21-1-2-3-1001', $workerAssessment,
-                    $mixedWorkPlan, $credential)
+                    $changedCoordinatorPlan, $credential)
             }
             catch {
                 $refusal = $_.Exception.GetBaseException()
             }
             Assert-DomainFixture ($refusal -is [InvalidOperationException] -and
-                $refusal.Message.Contains('not qualified for coordinator registration')) (
-                'Mixed family work reached the coordinator reservation boundary.'
+                $refusal.Message.Contains('do not match the approved intent')) (
+                'A changed family selector reached the coordinator registration boundary.'
             )
         }
         finally {

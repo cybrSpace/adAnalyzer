@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('Hold', 'Blocked', 'CancelOwner', 'BlockedAfterCancel', 'SettledOwner', 'Complete',
-        'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainChanged', 'ScheduledCollision')]
+        'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainReopened', 'DomainChanged', 'ScheduledCollision')]
     [string]$Role,
     [Parameter(Mandatory)][string]$PrivateRoot,
     [Parameter(Mandatory)][string]$OtherRoot,
@@ -150,9 +150,9 @@ try {
                 )
             }
         }
-        'DomainChanged' {
+        { $_ -cin @('DomainReopened', 'DomainChanged') } {
             $recorded = $client.Status($Request)
-            $refused = $client.Start($Route, $Request)
+            $repeat = $client.Start($Route, $Request)
             $preserved = $client.Status($Request)
             foreach ($snapshot in $recorded, $preserved) {
                 Assert-ClientFixture ($snapshot.Phase -ceq 'Completed' -and $snapshot.DirectoryReadAttempts -eq 3 -and
@@ -160,8 +160,14 @@ try {
                     'The restarted broker lost the durable Domain receipt or claimed a retained result.'
                 )
             }
-            Assert-ClientFixture ($refused.Phase -ceq 'Conflict' -and $refused.DirectoryReadAttempts -eq 0 -and
-                -not $refused.ResultAvailable) 'The changed paging intent reused an already settled Domain request.'
+            if ($Role -ceq 'DomainReopened') {
+                Assert-ClientFixture ($repeat.Phase -ceq 'Completed' -and $repeat.DirectoryReadAttempts -eq 3 -and
+                    -not $repeat.ResultAvailable) 'The exact intent did not return its durable Domain receipt.'
+            }
+            else {
+                Assert-ClientFixture ($repeat.Phase -ceq 'Conflict' -and $repeat.DirectoryReadAttempts -eq 0 -and
+                    -not $repeat.ResultAvailable) 'Changed intent reused an already settled Domain request.'
+            }
         }
         'ScheduledCollision' {
             $refused = $client.Start($Route, $Request)

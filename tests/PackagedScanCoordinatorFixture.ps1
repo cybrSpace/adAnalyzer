@@ -113,6 +113,8 @@ $requestExpiredSchedule = [guid]::Empty
 $requestCancelledSchedule = [guid]::Empty
 $requestExpiredWaiter = [guid]::Empty
 $requestAfterScheduledCancellation = [guid]::Empty
+$requestFamilies = [guid]::Empty
+$requestScheduledFamilies = [guid]::Empty
 $originalModulePath = $env:PSModulePath
 $originalCachePath = $env:PSModuleAnalysisCachePath
 $originalDrive = $env:ADPS_LoadDefaultDrive
@@ -431,7 +433,7 @@ function New-CoordinatorFixtureRoute([string]$Label, [DateTimeOffset]$ApprovedAt
     }
 }
 
-function New-CoordinatorDomainRoute([guid]$Route, [int]$MaximumPages) {
+function New-CoordinatorDomainRoute([guid]$Route, [int]$MaximumPages, [string[]]$Families) {
     $profile = @{
         ProfileId = 'coordinator-domain-fixture'
         Scope = 'Domain'
@@ -450,6 +452,14 @@ function New-CoordinatorDomainRoute([guid]$Route, [int]$MaximumPages) {
             @{ CheckId = 'required'; RuleId = 'ACCOUNT.PASSWORD_NOT_REQUIRED' }
         )
     }
+    if ($null -ne $Families) {
+        $profile.ScopeId = 'coordinator-family-scope'
+        $profile.ObjectFamilies = $Families
+        $profile.Checks = @(
+            @{ CheckId = 'expiry'; RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES' }
+            @{ CheckId = 'computer-disabled'; RuleId = 'COMPUTER.DISABLED_STATE' }
+        )
+    }
     $assessment = (New-ADAnalyzer -WorkerProfile $profile -UseScanWorker).Assessment
     $credential = [pscredential]::new($profile.ReaderIdentity, [Security.SecureString]::new())
     $credentials.Add($credential)
@@ -459,6 +469,30 @@ function New-CoordinatorDomainRoute([guid]$Route, [int]$MaximumPages) {
         Credential = $credential
         Id = $Route
     }
+}
+
+function Assert-CoordinatorFamilyResult($Result) {
+    $evaluation = $Result.GetDomainEvaluation()
+    $collection = $evaluation.Collection
+    $families = $collection.GetFamilyEvidence()
+    $account = $evaluation.Checks[0]
+    $computer = $evaluation.Checks[1]
+    Assert-CoordinatorFixture (
+        $Result.Status -ceq 'Complete' -and $collection.ProviderPageCalls -eq 2 -and
+        ($families.ObjectFamily -join '|') -ceq 'Users|Computers' -and
+        ($families.ObservedRowCount -join '|') -ceq '1|1' -and
+        @($families | Where-Object {
+            $_.Coverage -cne 'Complete' -or -not $_.ReaderViewVerified -or -not $_.TerminalPage
+        }).Count -eq 0 -and
+        $account.CheckId -ceq 'expiry' -and $account.Results.Count -eq 1 -and
+        $account.Results[0].ObjectGuid -eq [guid]'e5c6ac47-b82b-4da3-8609-ad76ce1b9597' -and
+        $account.Results[0].Outcome -ceq 'Finding' -and
+        $computer.CheckId -ceq 'computer-disabled' -and $computer.Results.Count -eq 1 -and
+        $computer.Results[0].ObjectGuid -eq [guid]'c88926fd-6b91-44d3-a74d-adecb519b496' -and
+        $computer.Results[0].Outcome -ceq 'Finding' -and
+        $computer.Results[0].Reason -ceq 'ComputerDisabledSet'
+    ) 'The coordinated family scan lost approved batch coverage or individual assessment results.'
+    $collection.CollectionId
 }
 
 function Wait-CoordinatorWitness($Child, [string]$Path) {
@@ -620,6 +654,9 @@ function Read-ADAnalyzerUserPage {
     param($Request, [pscredential]$Credential)
 
     Assert-CoordinatorDomainEnvelope $Request $Credential
+    if ($Request.ScopeId -ceq 'coordinator-family-scope') {
+        return Read-CoordinatorFamilyPage $Request
+    }
     if ($Request.Operation -cne 'ReadDomainUserPage' -or $Request.PageSize -ne 1 -or
         $Request.ScopeId -cne 'coordinator-domain-scope' -or $Request.SearchScope -cne 'Subtree' -or
         $Request.SearchBase -cne 'DC=coordinator,DC=fixture,DC=invalid' -or
@@ -649,6 +686,41 @@ function Read-ADAnalyzerUserPage {
     }
     [ScanCoordinatorFixtureState]::Trace.Enqueue('UnexpectedDomainContinuation')
     throw 'The synthetic Domain continuation did not identify an approved page.'
+}
+
+function Read-CoordinatorFamilyPage($Request) {
+    $filter = '(&(objectClass=user)(objectCategory=person))'
+    if ($Request.Operation -ceq 'ReadDomainComputerPage') {
+        $filter = '(&(objectClass=computer)(objectCategory=computer))'
+    }
+
+    if ($Request.Operation -cnotin @('ReadDomainUserPage', 'ReadDomainComputerPage') -or
+        $Request.PageSize -ne 1 -or $Request.SearchScope -cne 'Subtree' -or
+        $Request.SearchBase -cne 'DC=coordinator,DC=fixture,DC=invalid' -or
+        $null -ne $Request.ContinuationToken -or $Request.PopulationFilter -cne $filter -or
+        ($Request.Properties -join '|') -cne 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName') {
+        [ScanCoordinatorFixtureState]::Trace.Enqueue('UnexpectedFamilyRequest')
+        throw 'The synthetic coordinator received an unapproved family request.'
+    }
+
+    $workerRunspace = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
+    if ($Request.Operation -ceq 'ReadDomainComputerPage') {
+        [ScanCoordinatorFixtureState]::Observe('Family.Computers', $workerRunspace)
+        $row = [ADAnalyzer.Assessment.UserRecord]::new(
+            [guid]'c88926fd-6b91-44d3-a74d-adecb519b496', 'CN=Computer,DC=coordinator,DC=fixture,DC=invalid',
+            [string[]]@('top', 'person', 'organizationalPerson', 'user', 'computer'), 'Computer', 0x1002
+        )
+    }
+    else {
+        [ScanCoordinatorFixtureState]::Observe('Family.Users', $workerRunspace)
+        $row = [ADAnalyzer.Assessment.UserRecord]::new(
+            [guid]'e5c6ac47-b82b-4da3-8609-ad76ce1b9597', 'CN=User,DC=coordinator,DC=fixture,DC=invalid',
+            [string[]]@('top', 'person', 'organizationalPerson', 'user'), 'Person', 0x10200
+        )
+    }
+
+    $observedAt = [datetimeoffset]'2030-01-02T10:00:00+00:00'
+    $Request.CaptureDomainPage(@($row), $true, $true, $observedAt, $null)
 }
 
 function Get-CoordinatorReplyLabel([string]$Server, [pscredential]$Credential) {
@@ -1024,6 +1096,101 @@ function Invoke-CoordinatorUserReply {
 
     $coordinator.Dispose()
     $coordinator = $null
+
+    $familyRouteId = [guid]::NewGuid()
+    $families = New-CoordinatorDomainRoute $familyRouteId 2 @('Users', 'Computers')
+    $coordinator = $coordinatorConstructor.Invoke([object[]]@())
+    $coordinator.RegisterScan($familyRouteId, $b.Sid.Value, $families.Assessment, $families.Plan, $families.Credential)
+    $coordinator.StartListening()
+    $requestFamilies = [guid]::NewGuid()
+    $requestScheduledFamilies = [guid]::NewGuid()
+    $familySchedule = [ADAnalyzer.Assessment.ScheduledScanApproval]::new(
+        $familyRouteId, $requestScheduledFamilies, [DateTimeOffset]::UtcNow.AddMinutes(-1)
+    )
+    Assert-SyntheticTrace $domainTrace
+
+    $familyTrace = '|Domain.Identity|Family.Users|Family.Computers'
+    $settlementObserved = $false
+    Assert-CoordinatorClientExit (
+        Start-CoordinatorClient $b DomainComplete $pathB $pathA $familyRouteId $requestFamilies $requestA
+    )
+    $ordinaryFamilyCollection = Assert-CoordinatorFamilyResult ($coordinator.GetScanResult($requestFamilies))
+    $domainTrace += $familyTrace
+    Assert-SyntheticTrace $domainTrace
+    $settlementObserved = $true
+
+    $pendingFamily = $coordinator.QueueScheduledScan($familySchedule)
+    Assert-CoordinatorFixture ($pendingFamily.Phase -ceq 'Pending' -and $null -eq $pendingFamily.AdmittedUtc) (
+        'The approved family occurrence did not remain pending before explicit promotion.'
+    )
+    Assert-SyntheticTrace $domainTrace
+    $settlementObserved = $false
+    $familyPromotion = $coordinator.AdvanceScheduledScan($familySchedule)
+    Assert-CoordinatorFixture ($familyPromotion.Phase -cnotin @('Unknown', 'Busy', 'Conflict', 'Unavailable', 'Skipped')) (
+        'The approved family occurrence did not enter the worker.'
+    )
+    $completedFamily = Wait-CoordinatorScheduledSettlement $coordinator $familySchedule
+    $scheduledFamilyCollection = Assert-CoordinatorFamilyResult ($coordinator.GetScanResult($requestScheduledFamilies))
+    Assert-CoordinatorFixture (
+        $completedFamily.Phase -ceq 'Completed' -and $completedFamily.Operation.DirectoryReadAttempts -eq 3 -and
+        $completedFamily.Operation.ResultAvailable -and $completedFamily.DeadlineUtc -eq $pendingFamily.DeadlineUtc -and
+        $null -ne $completedFamily.AdmittedUtc -and $completedFamily.AdmittedUtc -ge $familySchedule.DueUtc -and
+        $completedFamily.AdmittedUtc -lt $familySchedule.DeadlineUtc -and
+        $ordinaryFamilyCollection -ne $scheduledFamilyCollection
+    ) 'The scheduled family occurrence failed to settle independently with its approved deadline.'
+    $domainTrace += $familyTrace
+    Assert-SyntheticTrace $domainTrace
+    $settlementObserved = $true
+
+    $familyReceipts = [ordered]@{}
+    foreach ($requestId in $requestFamilies, $requestScheduledFamilies) {
+        $path = Join-Path $storagePath ('complete-' + $requestId.ToString('N') + '.receipt')
+        $familyReceipts[$path] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
+    }
+    $coordinator.Dispose()
+    $coordinator = $null
+
+    $sameFamilies = New-CoordinatorDomainRoute $familyRouteId 2 @('Users', 'Computers')
+    $coordinator = $coordinatorConstructor.Invoke([object[]]@())
+    $coordinator.RegisterScan($familyRouteId, $b.Sid.Value, $sameFamilies.Assessment, $sameFamilies.Plan,
+        $sameFamilies.Credential)
+    $coordinator.StartListening()
+    Assert-CoordinatorClientExit (
+        Start-CoordinatorClient $b DomainReopened $pathB $pathA $familyRouteId $requestFamilies $requestA
+    )
+    $replayedFamily = $coordinator.AdvanceScheduledScan($familySchedule)
+    Assert-CoordinatorFixture (
+        $replayedFamily.Phase -ceq 'Completed' -and $replayedFamily.Operation.Settled -and
+        $replayedFamily.Operation.DirectoryReadAttempts -eq 3 -and -not $replayedFamily.Operation.ResultAvailable -and
+        $replayedFamily.AdmittedUtc -eq $completedFamily.AdmittedUtc -and
+        $replayedFamily.DeadlineUtc -eq $completedFamily.DeadlineUtc
+    ) 'Exact scheduled family replay changed the original durable receipt.'
+    Assert-SyntheticTrace $domainTrace
+    $coordinator.Dispose()
+    $coordinator = $null
+
+    $changedFamilies = New-CoordinatorDomainRoute $familyRouteId 2 @('Computers', 'Users')
+    $coordinator = $coordinatorConstructor.Invoke([object[]]@())
+    $coordinator.RegisterScan($familyRouteId, $b.Sid.Value, $changedFamilies.Assessment, $changedFamilies.Plan,
+        $changedFamilies.Credential)
+    $coordinator.StartListening()
+    Assert-CoordinatorClientExit (
+        Start-CoordinatorClient $b DomainChanged $pathB $pathA $familyRouteId $requestFamilies $requestA
+    )
+    $changedFamilySchedule = $coordinator.AdvanceScheduledScan($familySchedule)
+    Assert-CoordinatorFixture ($changedFamilySchedule.Phase -ceq 'Conflict' -and
+        $null -eq $changedFamilySchedule.Operation -and $null -eq $changedFamilySchedule.AdmittedUtc) (
+        'Changed family order reused an already settled scheduled occurrence.'
+    )
+    foreach ($path in $familyReceipts.Keys) {
+        Assert-CoordinatorFixture (
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq $familyReceipts[$path]
+        ) 'Family replay or refusal rewrote an existing durable receipt.'
+    }
+    Assert-SyntheticTrace $domainTrace
+    $coordinator.Dispose()
+    $coordinator = $null
+
     New-CoordinatorDirectory $crashStorePath @() $null
     $crashRoot = Join-Path $FixtureRoot 'owned broker process'
     $crashRouteId = [guid]::NewGuid()
@@ -1155,7 +1322,9 @@ finally {
                 ('complete-' + $requestExpiredSchedule.ToString('N') + '.receipt'),
                 ('complete-' + $requestCancelledSchedule.ToString('N') + '.receipt'),
                 ('complete-' + $requestExpiredWaiter.ToString('N') + '.receipt'),
-                ('complete-' + $requestAfterScheduledCancellation.ToString('N') + '.receipt'))
+                ('complete-' + $requestAfterScheduledCancellation.ToString('N') + '.receipt'),
+                ('complete-' + $requestFamilies.ToString('N') + '.receipt'),
+                ('complete-' + $requestScheduledFamilies.ToString('N') + '.receipt'))
             if ($orphanObserved) {
                 $ownedNames += 'coordinator.active'
             }
@@ -1211,3 +1380,4 @@ finally {
 'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
 'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
 'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'
+'PASS packaged Windows coordinator replayed exact family scans and refused reordered intent'
