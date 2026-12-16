@@ -966,6 +966,19 @@ if ($Case -eq 'MultisetIdentity') {
                 '"Cafz"'
                 '"Cafz"'
             )
+            # Desktop omits a top-level null from the serializer stream.
+            $expectedNullCount = if ($PSVersionTable.PSEdition -ceq 'Desktop') {
+                0
+            }
+            else {
+                1
+            }
+            $nativeNull = @(Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $null -Depth 100 -Compress)
+            Assert-Fixture (
+                $nativeNull.Count -eq $expectedNullCount -and
+                ($expectedNullCount -eq 0 -or [StringComparer]::Ordinal.Equals($nativeNull[0], 'null'))
+            ) 'Native JSON null emission did not match the expected engine behavior.'
+            $expectedMemberCount = $expectedStrings.Count + 1 + $expectedNullCount
             $pair = New-ComparisonPair
             $composed = 'Caf' + [char]0xe9
             $decomposed = 'Cafe' + [char]0x301
@@ -988,8 +1001,10 @@ if ($Case -eq 'MultisetIdentity') {
                     $result = $comparer.Compare($pair.Reference, $pair.Difference)
                 }
                 Assert-Fixture (
-                    $normalized.GetType() -eq [object[]] -and $normalized.Count -eq $members.Count -and
-                    @($normalized | Where-Object { [StringComparer]::Ordinal.Equals($_, 'null') }).Count -eq 1 -and
+                    $normalized.GetType() -eq [object[]] -and $normalized.Count -eq $expectedMemberCount -and
+                    @($normalized | Where-Object {
+                            [StringComparer]::Ordinal.Equals($_, 'null')
+                        }).Count -eq $expectedNullCount -and
                     @($normalized | Where-Object { [StringComparer]::Ordinal.Equals($_, '{"Label":"fixture"}') }).Count -eq 1
                 ) "$route changed the shape or membership of normalized evidence."
                 Assert-Fixture (
