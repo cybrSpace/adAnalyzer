@@ -1902,7 +1902,7 @@ Write-Output ('PASS legacy '+$Script+' '+$Mode)
         Required = 6
         Dictionary = 18
         Getters = 84
-        Export = 60
+        Export = 72
         Presence = 12
     }
     foreach ($case in $optionalMetadataCases.Keys) {

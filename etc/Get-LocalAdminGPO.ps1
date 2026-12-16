@@ -471,12 +471,17 @@ function Get-ADAnalyzerLocalAdminGpo {
             $Domain
         }
         $assessment = $inventory.Assessment($rows, $target)
-        $null = Export-ADAnalyzerAssessment `
-            -Assessment $assessment `
-            -Path $OutputPath `
-            -Format $Format `
-            -WhatIf:$WhatIfPreference `
-            -Confirm:$false
+        $export = @{
+            Assessment = $assessment
+            Path = $OutputPath
+            Format = $Format
+            WhatIf = $WhatIfPreference
+            Confirm = $false
+        }
+        if ($PSBoundParameters.ContainsKey('Confirm')) {
+            $export.Confirm = $PSBoundParameters.Confirm
+        }
+        $null = Export-ADAnalyzerAssessment @export
     }
     return $rows
 }

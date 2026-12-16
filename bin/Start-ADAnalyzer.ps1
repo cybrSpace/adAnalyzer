@@ -185,6 +185,9 @@ function Start-ADAnalyzer {
             WhatIf = $WhatIfPreference
             Confirm = $false
         }
+        if ($PSBoundParameters.ContainsKey('Confirm')) {
+            $export.Confirm = $PSBoundParameters.Confirm
+        }
         if ($null -ne $reference) {
             $export.ComparisonReferencePath = $reference.Path
         }

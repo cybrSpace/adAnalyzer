@@ -890,6 +890,16 @@ foreach($operation in @('apply','undo')){
     Assert-Plan ($blocked -and $script:FixtureMutations -eq ($before+1)) 'Explicit executor confirmation was suppressed'
 }
 Assert-Plan ($ConfirmPreference -eq 'High') 'Caller confirmation preference changed'
+$reportPath=Join-Path $OutputDirectory 'unattended-assessment'
+$null=Start-ADAnalyzer -Operation report -OutputPath $reportPath -Confirm:$false
+Assert-Plan ([IO.File]::Exists($reportPath+'.json') -and [IO.File]::Exists($reportPath+'.html') -and
+    [IO.File]::Exists($reportPath+'.csv')) 'Explicit unattended assessment export did not publish every format'
+$beforeReport=[IO.File]::ReadAllText($reportPath+'.json')
+$blocked=$false
+try{$null=Start-ADAnalyzer -Operation report -OutputPath $reportPath -Confirm}
+catch{$blocked=$_.Exception.GetBaseException().Message -match 'NonInteractive'}
+Assert-Plan ($blocked -and [IO.File]::ReadAllText($reportPath+'.json') -ceq $beforeReport) (
+    'Explicit assessment report confirmation was suppressed or changed the existing report')
 'PASS unattended inert plan export and guarded mutation delegation'
 '@
         $output = @(& (Get-Process `
