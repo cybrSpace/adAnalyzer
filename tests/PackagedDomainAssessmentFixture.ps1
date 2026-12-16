@@ -482,6 +482,44 @@ function Read-ADAnalyzerUserPage {
     $legacyTransport = $assessment.Scan($plan, $credential)
     Assert-DomainCollection $legacyTransport 'Limited' 0 0 0
     Assert-DomainReport $legacyTransport 'Identity'
+    [DomainAssessmentFixture]::Reset('SplitPage', 1)
+    $expandedProfile = New-DomainFixtureProfile 1 783
+    $expandedProfile.MaximumRows = 2
+    $expanded = (New-ADAnalyzer -DirectoryProfile $expandedProfile).Assessment
+    $expandedPlan = $expanded.Plan()
+    Assert-DomainPlan $expandedPlan 1 783
+    Assert-DomainFixture ($expandedPlan.GetDomainSettings().GetMaximumRows() -eq 2) 'Plan did not freeze the row budget.'
+    Assert-DomainAttempts ''
+    $expandedProfile.MaximumRows = 1
+    $expandedEvidence = $expanded.Collect($expandedPlan, $credential)
+    $expandedScan = $expanded.Evaluate($expandedPlan, $expandedEvidence)
+    Assert-DomainCollection $expandedScan 'Complete' 2 2 2
+    Assert-CompleteDomainDecisions $expandedScan
+    Assert-DomainReport $expandedScan $splitTrace
+
+    [DomainAssessmentFixture]::Reset('SplitPage', 1)
+    $bounded = (New-ADAnalyzer -DirectoryProfile $expandedProfile).Assessment
+    $boundedPlan = $bounded.Plan()
+    $refusal = $null
+    try {
+        $null = $bounded.Evaluate($boundedPlan, $expandedEvidence)
+    }
+    catch {
+        $refusal = $_.Exception.GetBaseException()
+    }
+    Assert-DomainFixture ($refusal -is [ArgumentException] -and $refusal.ParamName -ceq 'evidence') (
+        'Evaluation admitted evidence whose row budget differed from the selected Plan.'
+    )
+    Assert-DomainAttempts ''
+    $boundedScan = $bounded.Scan($boundedPlan, $credential)
+    Assert-DomainCollection $boundedScan 'Limited' 2 1 1
+    Assert-DomainDecision $boundedScan 'expiry-fixture' $first 'Finding' 'PasswordNeverExpiresSet'
+    Assert-DomainReport $boundedScan $splitTrace
+    Assert-DomainGuidance $boundedScan $splitTrace @(
+        'RowBudgetExhausted||||Review whether an independently approved row budget can cover the same scope.'
+        "PageIncomplete|password-required-fixture|1|$first|Establish terminal coverage for the same approved scope before drawing an absence conclusion."
+    )
+
     'PASS packaged Domain bounded partial and refused acquisition via ' + $Loader
     'PASS packaged Domain issued scope and row guidance via ' + $Loader
 
@@ -545,30 +583,37 @@ function Read-ADAnalyzerUserPage {
         $workerOperation.Dispose()
         $workerOperation = $null
 
-        [DomainAssessmentFixture]::Reset('SplitPage', 1)
-        $changedProfile = New-DomainFixtureProfile
-        $changedProfile.Checks[0].AllowPasswordNeverExpires = $true
-        [DomainAssessmentFixture]::ReplacementProfile = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($changedProfile)
-        $workerOperation = $workerAssessment.Start($workPlan, $credential)
-        $failure = $null
-        try {
-            $null = $workerAssessment.GetResult($workerOperation)
+        foreach ($change in 'Check', 'RowBudget') {
+            [DomainAssessmentFixture]::Reset('SplitPage', 1)
+            $changedProfile = New-DomainFixtureProfile
+            if ($change -ceq 'Check') {
+                $changedProfile.Checks[0].AllowPasswordNeverExpires = $true
+            }
+            else {
+                $changedProfile.MaximumRows = 1
+            }
+            [DomainAssessmentFixture]::ReplacementProfile = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($changedProfile)
+            $workerOperation = $workerAssessment.Start($workPlan, $credential)
+            $failure = $null
+            try {
+                $null = $workerAssessment.GetResult($workerOperation)
+            }
+            catch {
+                $failure = $_.Exception
+            }
+            $bindingRefusal = $false
+            for ($cause = $failure; $null -ne $cause; $cause = $cause.InnerException) {
+                $bindingRefusal = $bindingRefusal -or $cause.Message -match 'must use the approved profile'
+            }
+            $progress = $workerAssessment.Status($workerOperation)
+            Assert-DomainFixture ($bindingRefusal -and [DomainAssessmentFixture]::ReplacementUsed -and
+                $progress.Settled -and $progress.DirectoryReadAttempts -eq 0 -and -not $progress.ResultAvailable) (
+                'The worker accepted or failed to settle a changed rebind, or dispatched before refusing it.'
+            )
+            Assert-DomainAttempts ''
+            $workerOperation.Dispose()
+            $workerOperation = $null
         }
-        catch {
-            $failure = $_.Exception
-        }
-        $bindingRefusal = $false
-        for ($cause = $failure; $null -ne $cause; $cause = $cause.InnerException) {
-            $bindingRefusal = $bindingRefusal -or $cause.Message -match 'must use the approved profile'
-        }
-        $progress = $workerAssessment.Status($workerOperation)
-        Assert-DomainFixture ($bindingRefusal -and [DomainAssessmentFixture]::ReplacementUsed -and
-            $progress.Settled -and $progress.DirectoryReadAttempts -eq 0 -and -not $progress.ResultAvailable) (
-            'The worker accepted or failed to settle a changed rebind, or dispatched before refusing it.'
-        )
-        Assert-DomainAttempts ''
-        $workerOperation.Dispose()
-        $workerOperation = $null
         'PASS packaged Domain detached worker intent and refused changed rebind'
     }
 }

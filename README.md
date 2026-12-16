@@ -200,6 +200,8 @@ $domainPlan.GetDomainSettings().Checks
 $domainPlan.UserRequest
 ```
 
+Profiles that omit `MaximumRows` retain the 32-page limit. A qualified typed provider can use an explicit `MaximumRows` of up to 100,000 and `MaximumPages` of up to 1,024. Plan freezes both limits before acquisition. A page that exceeds the remaining row budget is refused as a whole, leaving earlier accepted batches available and coverage Limited.
+
 A qualified typed page provider admits each reply through the active request, which checks the row limit before copying it. Both checks evaluate the same acquired users and account-control values. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and page coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
 
 To see why a Domain result is limited and what evidence would help, inspect the report's guidance.

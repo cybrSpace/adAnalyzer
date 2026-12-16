@@ -45,14 +45,23 @@ namespace ADAnalyzer.Assessment
 
     public sealed class DomainSettings
     {
+        private const int MaximumPageSize = 128;
+        private const int StandardPageLimit = 32;
+        private const int ExpandedPageLimit = 1024;
+        private const int ExpandedRowLimit = 100000;
+
         public ReadOnlyCollection<DomainCheck> Checks { get; private set; }
         public int PageSize { get; private set; }
         public int MaximumPages { get; private set; }
+        internal int MaximumRows { get; private set; }
 
         internal DomainSettings(IDictionary fields)
         {
-            PageSize = TakeLimit(fields, "PageSize", 128);
-            MaximumPages = TakeLimit(fields, "MaximumPages", 32);
+            PageSize = TakeLimit(fields, "PageSize", MaximumPageSize);
+            bool usesExpandedBudget = fields.Contains("MaximumRows");
+            MaximumPages = TakeLimit(fields, "MaximumPages", usesExpandedBudget ? ExpandedPageLimit : StandardPageLimit);
+            MaximumRows = usesExpandedBudget
+                ? TakeLimit(fields, "MaximumRows", ExpandedRowLimit) : PageSize * MaximumPages;
 
             object input = fields["Checks"];
             if (input == null || (input.GetType() != typeof(object[]) &&
@@ -71,10 +80,16 @@ namespace ADAnalyzer.Assessment
             fields.Remove("Checks");
         }
 
+        public int GetMaximumRows()
+        {
+            return MaximumRows;
+        }
+
         internal bool Matches(DomainSettings candidate)
         {
             return candidate != null && PageSize == candidate.PageSize && MaximumPages == candidate.MaximumPages &&
-                Checks[0].Matches(candidate.Checks[0]) && Checks[1].Matches(candidate.Checks[1]);
+                MaximumRows == candidate.MaximumRows && Checks[0].Matches(candidate.Checks[0]) &&
+                Checks[1].Matches(candidate.Checks[1]);
         }
 
         internal static bool IsRequested(object definition)
@@ -94,13 +109,16 @@ namespace ADAnalyzer.Assessment
 
         internal static Hashtable Capture(object definition)
         {
-            var fields = AssessmentInput.CaptureNativeMap(definition, 13, "Domain profile");
+            var fields = AssessmentInput.CaptureNativeMap(definition, 14, "Domain profile");
+            if (fields.Count > 13 && !fields.Contains("MaximumRows"))
+                throw new ArgumentException("The Domain profile has too many fields.", "definition");
             foreach (DictionaryEntry field in fields)
             {
                 string name = (string)field.Key;
                 if (StringComparer.OrdinalIgnoreCase.Equals(name, "Checks") ||
                     StringComparer.OrdinalIgnoreCase.Equals(name, "PageSize") ||
-                    StringComparer.OrdinalIgnoreCase.Equals(name, "MaximumPages"))
+                    StringComparer.OrdinalIgnoreCase.Equals(name, "MaximumPages") ||
+                    StringComparer.OrdinalIgnoreCase.Equals(name, "MaximumRows"))
                     continue;
                 var value = field.Value as string;
                 if (value == null || value.Length > 4096)
@@ -194,6 +212,10 @@ namespace ADAnalyzer.Assessment
                 string refusal = ValidatePage(page, request, observedAt, seenTokens);
                 if (refusal != null)
                     return new DomainCollection(runId, rows, calls, batches, refusal);
+
+                // Accept a whole bound page or retain only the previously admitted batches.
+                if (page.Rows.Count > requested.MaximumRows - rows.Count)
+                    return new DomainCollection(runId, rows, calls, batches, "RowBudgetExhausted");
 
                 batches.Add(new DomainBatch(batches.Count + 1, rows.Count, page));
                 foreach (var row in page.Rows)
@@ -374,6 +396,8 @@ namespace ADAnalyzer.Assessment
                     return "Verify the observation times and order of the directory pages.";
                 case "PageBudgetExhausted":
                     return "Review whether an independently approved page budget can cover the same scope.";
+                case "RowBudgetExhausted":
+                    return "Review whether an independently approved row budget can cover the same scope.";
                 case "PageLimitExceeded":
                     return "Qualify provider replies within the approved rows-per-page limit.";
                 case "PageContinuationInvalid":
