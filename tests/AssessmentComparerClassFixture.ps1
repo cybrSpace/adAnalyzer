@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Native', 'Construction', 'Standalone', 'Direct', 'Isolation', 'NativeStrictContinue', 'OrdinalIdentity')]
+    [ValidateSet('Native', 'Construction', 'Standalone', 'Direct', 'Isolation', 'NativeStrictContinue', 'OrdinalIdentity', 'MultisetIdentity')]
     [string]$Case,
     [Parameter(Mandatory)][string]$RepositoryRoot
 )
@@ -927,6 +927,99 @@ function Invoke-DirectComparisonFixtures {
             $comparison.DifferenceRunId.Metadata.Label -ceq 'ordinary run metadata'
         ) 'The result retained shared mutable run metadata.'
     }
+}
+
+if ($Case -eq 'MultisetIdentity') {
+    Test-Fixture 'multiset permutations and multiplicity differ through both routes' {
+        $pair = New-ComparisonPair
+        $pair.Reference.Checks[0].Evidence = @{ Members = @('Alpha', 'alpha', 'Alpha') }
+        foreach ($case in @(
+                @{ Members = @('alpha', 'Alpha', 'Alpha'); Expected = 'Unchanged' }
+                @{ Members = @('Alpha', 'alpha', 'alpha'); Expected = 'Changed' }
+            )) {
+            $pair.Difference.Checks[0].Evidence = @{ Members = $case.Members }
+            foreach ($route in 'Command', 'Class') {
+                $result = if ($route -ceq 'Command') {
+                    Compare-ADAnalyzerAssessment @pair
+                }
+                else {
+                    ([ADAnalyzerAssessmentComparer]::new()).Compare($pair.Reference, $pair.Difference)
+                }
+                Assert-Fixture (
+                    $result.Changes.Count -eq 1 -and $result.Changes[0].Change -ceq $case.Expected
+                ) ("{0} classified the multiset as {1}. Expected {2}." -f
+                    $route, $result.Changes[0].Change, $case.Expected)
+            }
+        }
+    }
+    Test-Fixture 'serialized multiset ordering agrees with invariant evidence equality' {
+        $priorCulture = [Globalization.CultureInfo]::CurrentCulture
+        try {
+            [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('sv-SE')
+            $accented = 'Caf' + [char]0xe5
+            $record = [ordered]@{
+                Label = 'fixture'
+            }
+            $members = @($accented, 'Cafz', $null, $record, 'Cafz')
+            $expectedStrings = @(
+                ('"' + $accented + '"')
+                '"Cafz"'
+                '"Cafz"'
+            )
+            $pair = New-ComparisonPair
+            $composed = 'Caf' + [char]0xe9
+            $decomposed = 'Cafe' + [char]0x301
+            $pair.Reference.Checks[0].Evidence = @{ Members = @($composed, 'Cafz') }
+            $pair.Difference.Checks[0].Evidence = @{ Members = @($decomposed, 'Cafz') }
+            $comparer = [ADAnalyzerAssessmentComparer]::new()
+            [string[]]$serialized = @(
+                $members | ForEach-Object {
+                    ConvertTo-Json -InputObject $_ -Depth 100 -Compress
+                }
+            )
+            $typedOrder = $comparer.OrderSerializedMultiset($serialized)
+            foreach ($route in 'Command', 'Class') {
+                if ($route -ceq 'Command') {
+                    $normalized = ConvertTo-ADAnalyzerComparableValue -Value $members -Field 'Members'
+                    $result = Compare-ADAnalyzerAssessment @pair
+                }
+                else {
+                    $normalized = $comparer.NormalizeValue($members, 'Members')
+                    $result = $comparer.Compare($pair.Reference, $pair.Difference)
+                }
+                Assert-Fixture (
+                    $normalized.GetType() -eq [object[]] -and $normalized.Count -eq $members.Count -and
+                    @($normalized | Where-Object { [StringComparer]::Ordinal.Equals($_, 'null') }).Count -eq 1 -and
+                    @($normalized | Where-Object { [StringComparer]::Ordinal.Equals($_, '{"Label":"fixture"}') }).Count -eq 1
+                ) "$route changed the shape or membership of normalized evidence."
+                Assert-Fixture (
+                    [StringComparer]::Ordinal.Equals(
+                        ($normalized -join [char]10),
+                        ($typedOrder -join [char]10)
+                    )
+                ) "$route changed the order when JSON output was supplied as typed strings."
+                $normalizedStrings = @($normalized | Where-Object { $_.StartsWith('"', [StringComparison]::Ordinal) })
+                Assert-Fixture ($normalizedStrings.Count -eq $expectedStrings.Count) "$route changed scalar membership."
+                for ($index = 0; $index -lt $expectedStrings.Count; $index++) {
+                    Assert-Fixture (
+                        [StringComparer]::Ordinal.Equals($normalizedStrings[$index], $expectedStrings[$index])
+                    ) "$route did not order serialized scalar evidence invariantly at index $index."
+                }
+                Assert-Fixture (
+                    $result.Changes.Count -eq 1 -and $result.Changes[0].Change -ceq 'Unchanged'
+                ) "$route changed evidence equivalent under invariant string equality."
+            }
+            Assert-Fixture (
+                $members[0] -ceq $accented -and $members[1] -ceq 'Cafz' -and $null -eq $members[2] -and
+                [object]::ReferenceEquals($members[3], $record) -and $members[4] -ceq 'Cafz'
+            ) 'Normalization changed the caller-owned members.'
+        }
+        finally {
+            [Globalization.CultureInfo]::CurrentCulture = $priorCulture
+        }
+    }
+    'PASS assessment comparer ' + $Case + ' ' + $script:passed
+    return
 }
 
 if ($Case -eq 'OrdinalIdentity') {

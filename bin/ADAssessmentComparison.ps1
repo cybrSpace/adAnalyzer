@@ -1215,6 +1215,12 @@ class ADAnalyzerAssessmentComparer {
         )
     }
 
+    hidden [object[]] OrderSerializedMultiset([string[]]$Members) {
+        # Bind serializer output as strings and use the final comparison's collation.
+        [array]::Sort($Members, [Collections.IComparer][StringComparer]::InvariantCulture)
+        return @($Members)
+    }
+
     hidden [object] NormalizeValue([object]$Value, [string]$Field) {
         $kind = $this.GetValueKind($Value)
         if ($kind -eq 'Scalar') {
@@ -1227,11 +1233,12 @@ class ADAnalyzerAssessmentComparer {
                 }
             )
             if ($this.IsMultiset($Field)) {
-                return @(
+                $serialized = @(
                     $items | ForEach-Object {
                         ConvertTo-Json -InputObject $_ -Depth 100 -Compress
-                    } | Sort-Object
+                    }
                 )
+                return $this.OrderSerializedMultiset($serialized)
             }
             return $items
         }
@@ -1287,10 +1294,13 @@ function ConvertTo-ADAnalyzerComparableValue {
             }
         )
         if ($comparer.IsMultiset($Field)) {
+            # Preserve native serializer error capture before imposing an ordinal order.
             return , @(
-                foreach ($serialized in @($items | ForEach-Object {
-                            ConvertTo-Json -InputObject $_ -Depth 100 -Compress
-                        } | Sort-Object)) {
+                foreach ($serialized in $comparer.OrderSerializedMultiset(@(
+                            $items | ForEach-Object {
+                                ConvertTo-Json -InputObject $_ -Depth 100 -Compress
+                            } | Sort-Object
+                        ))) {
                     $serialized
                 }
             )
