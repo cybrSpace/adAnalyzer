@@ -493,6 +493,11 @@ try {
                 if ($childExit -ne 0 -or $matched.Count -ne 1) {
                     throw ('The unpacked account assessment {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
                 }
+                if ($windows -and $scopeCase -ceq 'PairedOriginPackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS direct approved Limited original selection and scoped linkage'
+                        }).Count -ne 1) {
+                    throw ('The direct approved original selection via ' + $case + ' did not execute.')
+                }
                 if ($scopeCase -ceq 'PasswordExpiryDirect') {
                     $diagnostics = @($childOutput | Where-Object {
                             $_ -ceq 'PASS unpacked package account provider diagnostic categories 2'

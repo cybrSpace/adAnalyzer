@@ -803,13 +803,27 @@ namespace ADAnalyzer.Assessment
 
         public AccountRecheckPlan PlanRecheck(SavedAccountEvidence original, AccountRecheckSelection selection)
         {
+            return SelectRecheck(original, selection, null);
+        }
+
+        public AccountOriginPlan PlanRecheck(SavedAccountEvidence original, AccountRecheckSelection selection,
+            AccountOriginSelection approvedOrigin)
+        {
+            if (approvedOrigin == null)
+                throw new ArgumentNullException("approvedOrigin");
+            return new AccountOriginPlan(SelectRecheck(original, selection, approvedOrigin), approvedOrigin);
+        }
+
+        private AccountRecheckPlan SelectRecheck(SavedAccountEvidence original, AccountRecheckSelection selection,
+            AccountOriginSelection approvedOrigin)
+        {
             RequireSingleCheck("Recheck");
             RequireExistingCollectionRoute();
             if (original == null)
                 throw new ArgumentNullException("original");
             if (selection == null)
                 throw new ArgumentNullException("selection");
-            if (!original.IsSelectedFinding(profile, selection))
+            if (!original.MatchesRecheckSelection(profile, selection, approvedOrigin))
                 throw new ArgumentException("The admitted record does not establish the approved original finding.", "selection");
 
             return new AccountRecheckPlan(new Plan(profile, owner, selection.SubjectGuid), selection);

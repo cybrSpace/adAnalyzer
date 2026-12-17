@@ -198,7 +198,7 @@ namespace ADAnalyzer.Assessment
             ValidateSelection(input, sourcePath, sha256, artifactId, artifactVersion);
 
             // Borrow one independently authorized local handle. Never resolve a path or reopen it.
-            return ReadEvidence(ReadApprovedBytes(input, sha256), sha256, artifactId, artifactVersion);
+            return ReadEvidence(ReadApprovedBytes(input, sha256), sha256, artifactId, artifactVersion, sourcePath);
         }
 
         private static byte[] ReadApprovedBytes(FileStream input, string sha256)
@@ -223,7 +223,8 @@ namespace ADAnalyzer.Assessment
             return bytes;
         }
 
-        private static SavedAccountEvidence ReadEvidence(byte[] bytes, string sha256, string artifactId, string artifactVersion)
+        private static SavedAccountEvidence ReadEvidence(byte[] bytes, string sha256, string artifactId,
+            string artifactVersion, string sourcePath)
         {
             var fields = SavedFields.Parse(bytes);
             fields.RequireNumber("schemaVersion", "1");
@@ -231,7 +232,8 @@ namespace ADAnalyzer.Assessment
                 !StringComparer.Ordinal.Equals(fields.ReadText("artifactVersion"), artifactVersion))
                 throw new InvalidDataException("The selected account evidence does not match the approved artifact version.");
 
-            var evidence = new SavedAccountEvidence(bytes, sha256.ToLowerInvariant(), artifactId, artifactVersion, fields);
+            var evidence = new SavedAccountEvidence(bytes, sha256.ToLowerInvariant(), artifactId,
+                artifactVersion, fields, SourceDigest(sourcePath));
             fields.RequireConsumed();
             return evidence;
         }
@@ -364,6 +366,14 @@ namespace ADAnalyzer.Assessment
                 return BitConverter.ToString(hash.ComputeHash(bytes, 0, count)).Replace("-", string.Empty).ToLowerInvariant();
         }
 
+        // Preserve ordinal source identity without retaining the caller's local path.
+        internal static string SourceDigest(string path)
+        {
+            var bytes = new byte[checked(path.Length * sizeof(char))];
+            Buffer.BlockCopy(path.ToCharArray(), 0, bytes, 0, bytes.Length);
+            return ComputeSha256(bytes, bytes.Length);
+        }
+
         internal static bool IsExactLocalPathShape(string value)
         {
             if (string.IsNullOrWhiteSpace(value) || value != value.Trim())
@@ -426,6 +436,7 @@ namespace ADAnalyzer.Assessment
         private const string NextLogonRecordedVersion = "next-logon-recorded-v1";
 
         private readonly byte[] original;
+        private readonly string sourceDigest;
         private readonly string recordedFindingId;
         private readonly string collectionObservationId;
         private readonly string originalReaderIdentity;
@@ -440,8 +451,9 @@ namespace ADAnalyzer.Assessment
         private readonly bool terminalCoverageVerified;
 
         internal SavedAccountEvidence(byte[] bytes, string sha256, string artifactId, string artifactVersion,
-            SavedFields fields)
+            SavedFields fields, string sourceDigest)
         {
+            this.sourceDigest = sourceDigest;
             original = bytes;
             Sha256 = sha256;
             ArtifactId = artifactId;
@@ -603,12 +615,25 @@ namespace ADAnalyzer.Assessment
                 changed ? "DecisiveAccountFactsChanged" : "DecisiveAccountFactsUnchanged", enabledChanged, flagChanged);
         }
 
-        internal bool IsSelectedFinding(Profile profile, AccountRecheckSelection selection)
+        internal bool MatchesRecheckSelection(Profile profile, AccountRecheckSelection selection,
+            AccountOriginSelection origin)
         {
+            if (!MatchesOriginalSelection(selection))
+                return false;
+
+            // The paired plan cannot dispatch until the current approval and actual
+            // origin establish this finding's coverage, observation and reader.
+            if (origin != null)
+            {
+                return profile.AccountRule.IsPasswordNeverExpires && selection.Matches(origin.Finding) &&
+                    sourceDigest == Documents.SourceDigest(origin.ArtifactPath);
+            }
+
+            // The legacy direct format has no independent selected-coverage proof.
             return Recorded.Coverage == "Complete" && recordedFindingId == selection.FindingId &&
                 collectionObservationId == selection.ObservationId &&
                 StringComparer.OrdinalIgnoreCase.Equals(originalReaderIdentity, profile.ReaderIdentity) &&
-                MatchesOriginalSelection(selection) && HasOriginalFindingFacts(profile);
+                HasOriginalFindingFacts(profile);
         }
 
         internal bool MatchesOriginalSelection(AccountRecheckSelection selection)
