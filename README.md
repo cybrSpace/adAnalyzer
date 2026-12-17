@@ -173,6 +173,8 @@ $assessment.Results
 
 Evaluate reuses the immutable captured observation and makes no directory reads. Missing decisive facts, denied reads, or unproved coverage can leave a decision Unknown. A Limited assessment may still contain a qualified positive finding. The default native mapper gives Limited coverage when reader visibility or terminal paging is unproved. The opt-in named rule `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING` requests one additional account field. Qualified pending evidence describes the selected account at that observation and gives no reset-completion guarantee. Synthetic coverage against the packaged routes establishes behavior for the exercised inputs.
 
+For a scoped Password never expires scan, a qualified provider may identify a known account missing from a terminal response. The worker keeps the assessment Limited and returns only observed rows. A clear result applies only to the observed account named in that row. Check `$scan.GetPopulationGuidance()` for the missing-account follow-up. No guidance does not establish complete coverage. The native mapper still requires separate visibility qualification.
+
 ### Inspect a bounded multi-check Domain plan
 
 Select the domain, reader, object families and checks. Scan follows each family’s continuation until the provider returns a terminal page. You can reuse the same Plan as the population grows or shrinks. This example uses synthetic identity values and only calls Plan.

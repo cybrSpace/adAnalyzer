@@ -463,6 +463,22 @@ namespace ADAnalyzer.Assessment
             return links != null && ReferenceEquals(membershipDispatch, links.Dispatch) && subject == links.Subject;
         }
 
+        internal object PopulationDispatch { get; private set; }
+
+        // A provider can identify known members omitted from this response. This evidence
+        // narrows population coverage only and never supplies a reader or terminal receipt.
+        public UserPage CaptureScopedPage(UserRecord[] rows, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, Guid[] knownSubjects)
+        {
+            if (PopulationDispatch == null)
+                throw new InvalidOperationException("Select a dispatched scoped Password never expires request.");
+            if (rows == null || rows.Length > PageSize)
+                throw new ArgumentException("Return at most one bounded account page.", "rows");
+            if (knownSubjects == null || knownSubjects.Length == 0 || knownSubjects.Length > PageSize)
+                throw new ArgumentException("Supply a bounded set of known subjects.", "knownSubjects");
+            return UserPage.CaptureScoped(PopulationDispatch, rows, terminal, readerViewVerified, observedAt, knownSubjects);
+        }
+
         public UserPage CaptureDomainPage(UserRecord[] rows, bool terminal, bool readerViewVerified,
             DateTimeOffset observedAt, string nextToken)
         {
@@ -523,6 +539,13 @@ namespace ADAnalyzer.Assessment
         internal DirectoryRequest ForDispatch()
         {
             return (DirectoryRequest)MemberwiseClone();
+        }
+
+        internal DirectoryRequest ForPopulationDispatch()
+        {
+            var request = ForDispatch();
+            request.PopulationDispatch = new object();
+            return request;
         }
 
         internal DirectoryRequest ForContinuation(string token)
@@ -669,6 +692,31 @@ namespace ADAnalyzer.Assessment
         internal string NextToken { get; private set; }
         internal DirectoryRequest DomainRequest { get; private set; }
         internal string DomainPageRefusal { get; private set; }
+
+        internal object PopulationDispatch { get; private set; }
+        internal bool KnownSubjectMissing { get; private set; }
+
+        internal static UserPage CaptureScoped(object dispatch, UserRecord[] rows, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, Guid[] knownSubjects)
+        {
+            var missing = new HashSet<Guid>();
+            foreach (var subject in knownSubjects)
+            {
+                if (subject == Guid.Empty || !missing.Add(subject))
+                    throw new ArgumentException("Known subjects require distinct nonempty GUIDs.", "knownSubjects");
+            }
+
+            var page = new UserPage(rows, true, terminal, readerViewVerified, observedAt);
+            page.Rows = Plan.Freeze(page.Rows);
+            foreach (var row in page.Rows)
+            {
+                if (row != null && row.ObjectGuid.HasValue)
+                    missing.Remove(row.ObjectGuid.Value);
+            }
+            page.KnownSubjectMissing = missing.Count != 0;
+            page.PopulationDispatch = dispatch;
+            return page;
+        }
 
         internal static UserPage Capture(DirectoryRequest request, UserRecord[] rows, bool terminal,
             bool readerViewVerified, DateTimeOffset observedAt, string nextToken)
@@ -880,6 +928,15 @@ namespace ADAnalyzer.Assessment
         internal QualifiedAccountObservation OriginalObservation { get; private set; }
         internal CollectionExecution Collection { get; private set; }
 
+        private bool knownSubjectMissing;
+
+        public string GetPopulationGuidance()
+        {
+            return knownSubjectMissing
+                ? "A known account was not returned. Verify visibility for the same OU and reader before relying on population coverage."
+                : null;
+        }
+
         internal ScanResult WithPlan(Plan callerPlan)
         {
             var result = (ScanResult)MemberwiseClone();
@@ -903,6 +960,7 @@ namespace ADAnalyzer.Assessment
                 CaptureId = evidence.CaptureId;
                 ReaderViewVerified = evidence.ReaderViewVerified;
                 TerminalPage = evidence.TerminalPage;
+                knownSubjectMissing = evidence.Page != null && evidence.Page.KnownSubjectMissing;
                 var observation = evidence.OriginalObservation;
                 if (observation != null)
                 {

@@ -705,6 +705,7 @@ try {
                         'PASS packaged pair refused while the scan worker owns capacity'
                         'PASS packaged worker self-dependent wait and disposal refusal'
                         'PASS packaged worker usable result while cleanup owns capacity'
+                        'PASS packaged worker independent scoped decisions and known population gaps'
                         'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
                     )
                     'CoordinatorFamilyIntentFixture.ps1' = @(

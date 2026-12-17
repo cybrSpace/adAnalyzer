@@ -320,8 +320,10 @@ namespace ADAnalyzer.Assessment
             {
                 bool captureOriginal = plan.OriginalSubjectGuid.HasValue;
                 bool recordUserInterval = captureOriginal || recheckRunId.HasValue;
-                // Only the opt-in path needs an identity that cannot survive a later dispatch.
-                var request = captureOriginal ? plan.UserRequest.ForDispatch() : plan.UserRequest;
+                // Keep ordinary foreground request identity. Scoped worker and original
+                // receipts must never qualify a second dispatch of the same Plan.
+                bool scopedDispatch = captureOriginal || (execution != null && profile.AccountRule.IsPasswordNeverExpires);
+                var request = scopedDispatch ? plan.UserRequest.ForPopulationDispatch() : plan.UserRequest;
                 DateTimeOffset? readTimeBeforeDispatch = recordUserInterval ? (DateTimeOffset?)readTime() : null;
                 if (approvedDispatch != null && !approvedDispatch.Contains(readTimeBeforeDispatch.Value))
                 {
@@ -336,6 +338,12 @@ namespace ADAnalyzer.Assessment
                     page = readUsers(request, credential);
                     if (recordUserInterval)
                         userReadCompletedAt = readTime();
+                    if (page != null && page.PopulationDispatch != null &&
+                        !ReferenceEquals(page.PopulationDispatch, request.PopulationDispatch))
+                    {
+                        readRefusal = "ScopedResponseUnverified";
+                        page = null;
+                    }
                     if (captureOriginal && page != null && page.Available && page.Terminal && page.ReaderViewVerified &&
                         page.Rows.Count <= request.PageSize && page.DecisiveObservation != null)
                     {
@@ -347,7 +355,8 @@ namespace ADAnalyzer.Assessment
             var collection = recheckRunId.HasValue
                 ? new CollectionExecution(recheckRunId.Value, collectionId, userReadStartedAt, userReadCompletedAt, readRefusal)
                 : null;
-            return new DirectoryEvidence(plan, identity, sourceMatches, page, original, collection);
+            return new DirectoryEvidence(plan, identity, sourceMatches, page, original, collection,
+                collection == null ? readRefusal : null);
         }
     }
 
@@ -963,7 +972,7 @@ namespace ADAnalyzer.Assessment
             }
 
             var results = new List<AccountResult>(page.Rows.Count);
-            bool limited = !page.ReaderViewVerified || !page.Terminal;
+            bool limited = !page.ReaderViewVerified || !page.Terminal || page.KnownSubjectMissing;
             foreach (var row in page.Rows)
             {
                 var result = row != null && row.ObjectGuid.HasValue && counts[row.ObjectGuid.Value] > 1
