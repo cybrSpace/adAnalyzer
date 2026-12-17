@@ -705,6 +705,7 @@ try {
                         'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
                         'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
                         'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'
+                        'PASS packaged Windows coordinator settled the held scan despite unrelated receipt sharing violations'
                         'PASS packaged Windows coordinator replayed exact family scans and refused reordered intent'
                         'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'
                         'PASS packaged Windows coordinator retained scheduled admission across abrupt broker loss without redispatch'

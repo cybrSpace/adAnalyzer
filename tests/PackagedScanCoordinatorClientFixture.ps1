@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Hold', 'Blocked', 'CancelOwner', 'BlockedAfterCancel', 'SettledOwner', 'Complete',
         'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainReopened', 'DomainChanged', 'ScheduledCollision',
-        'DomainAttestationRejected')]
+        'DomainAttestationRejected', 'ReceiptUnavailable')]
     [string]$Role,
     [Parameter(Mandatory)][string]$PrivateRoot,
     [Parameter(Mandatory)][string]$OtherRoot,
@@ -176,6 +176,19 @@ try {
             else {
                 Assert-ClientFixture ($repeat.Phase -ceq 'Conflict' -and $repeat.DirectoryReadAttempts -eq 0 -and
                     -not $repeat.ResultAvailable) 'Changed intent reused an already settled Domain request.'
+            }
+        }
+        'ReceiptUnavailable' {
+            $responses = @(
+                $client.Status($Request)
+                $client.Cancel($Request)
+                $client.Start($Route, $Request)
+            )
+            Assert-ClientFixture ($responses.Count -eq 3) 'A contended receipt lookup did not return a response.'
+            foreach ($snapshot in $responses) {
+                Assert-ClientFixture ($snapshot.Phase -ceq 'Unavailable' -and -not $snapshot.Settled -and
+                    $snapshot.DirectoryReadAttempts -eq 0 -and -not $snapshot.CancellationRequested -and
+                    -not $snapshot.ResultAvailable) 'An unreadable receipt was treated as missing or settled.'
             }
         }
         'ScheduledCollision' {

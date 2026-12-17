@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
@@ -315,7 +316,9 @@ namespace ADAnalyzer.Assessment
                             ObserveActive(action == ScheduleAction.Cancel), active.AdmittedUtc) :
                             new ScheduledScanStatus(approval, "Conflict");
 
-                    var terminal = journal.FindCompleted(request.Id);
+                    CoordinatorRecord terminal;
+                    if (!TryFindCompleted(request.Id, out terminal))
+                        return new ScheduledScanStatus(approval, "Unresolved");
                     if (terminal != null)
                     {
                         if (!terminal.Request.Matches(request))
@@ -492,6 +495,30 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        // A sharing violation on another receipt leaves its disposition unknown. Refuse
+        // that lookup without disabling cancellation or settlement of the local worker.
+        private bool TryFindCompleted(Guid requestId, out CoordinatorRecord receipt)
+        {
+            try
+            {
+                receipt = journal.FindCompleted(requestId);
+                return true;
+            }
+            catch (IOException error)
+            {
+                const int ErrorSharingViolation = 32;
+                var native = error.InnerException as Win32Exception;
+                if (native == null || native.NativeErrorCode != ErrorSharingViolation ||
+                    faulted || activeWork == null || journal.Outstanding == null ||
+                    journal.Outstanding.Request.Id == requestId ||
+                    (journal.ScheduledPending != null && journal.ScheduledPending.Request.Id == requestId))
+                    throw;
+
+                receipt = null;
+                return false;
+            }
+        }
+
         private CoordinatorProgress Start(Guid routeId, Guid requestId, string caller)
         {
             Route route;
@@ -506,7 +533,9 @@ namespace ADAnalyzer.Assessment
                 return current.Request.Matches(request) ? ObserveActive() : new CoordinatorProgress(CoordinatorPhase.Conflict);
             }
 
-            var completed = journal.FindCompleted(requestId);
+            CoordinatorRecord completed;
+            if (!TryFindCompleted(requestId, out completed))
+                return new CoordinatorProgress(CoordinatorPhase.Unavailable);
             if (completed != null)
             {
                 if (completed.Request.OperatorSid != caller)
@@ -601,7 +630,9 @@ namespace ADAnalyzer.Assessment
                     return new CoordinatorProgress(CoordinatorPhase.Unknown);
                 return ObserveActive(cancel);
             }
-            var receipt = journal.FindCompleted(requestId);
+            CoordinatorRecord receipt;
+            if (!TryFindCompleted(requestId, out receipt))
+                return new CoordinatorProgress(CoordinatorPhase.Unavailable);
             return receipt == null || receipt.Request.OperatorSid != caller || receipt.Request.DueUtc.HasValue ?
                 new CoordinatorProgress(CoordinatorPhase.Unknown) : CompletedProgress(receipt);
         }

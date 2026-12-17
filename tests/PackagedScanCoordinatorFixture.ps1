@@ -1363,6 +1363,56 @@ function Invoke-CoordinatorUserReply {
         $queuedWaiter = $coordinator.QueueScheduledScan($waiter)
         Assert-CoordinatorFixture ($queuedWaiter.Phase -ceq 'Pending' -and
             $queuedWaiter.DeadlineUtc -eq $controlledTime.AddHours(4)) 'The held slot did not retain one bounded waiter.'
+
+        # Hold only earlier terminal receipts. Neither the active reservation nor its waiter is contended.
+        $ordinaryReceipt = Join-Path $storagePath ('complete-' + $requestDomain.ToString('N') + '.receipt')
+        $scheduledReceipt = Join-Path $storagePath ('complete-' + $requestScheduled.ToString('N') + '.receipt')
+        $protectedRecords = @{}
+        foreach ($path in $ordinaryReceipt, $scheduledReceipt, (Join-Path $storagePath 'coordinator.active'),
+            (Join-Path $storagePath 'coordinator.pending')) {
+            $protectedRecords[$path] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
+        }
+        $heldReceipt = [IO.File]::Open($ordinaryReceipt, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try {
+            Assert-CoordinatorClientExit (
+                Start-CoordinatorClient $b ReceiptUnavailable $pathB $pathA $domain.Id $requestDomain $requestCancelledSchedule
+            )
+        }
+        finally {
+            $heldReceipt.Dispose()
+        }
+        $heldReceipt = [IO.File]::Open($scheduledReceipt, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try {
+            $unreadable = @(
+                $coordinator.QueueScheduledScan($scheduled)
+                $coordinator.AdvanceScheduledScan($scheduled)
+            )
+            Assert-CoordinatorFixture ($unreadable.Count -eq 2) 'The contended scheduled receipt lost a response.'
+            foreach ($snapshot in $unreadable) {
+                Assert-CoordinatorFixture ($snapshot.Phase -ceq 'Unresolved' -and
+                    $snapshot.OccurrenceId -eq $requestScheduled -and $null -eq $snapshot.Operation -and
+                    $null -eq $snapshot.AdmittedUtc) 'An unreadable scheduled receipt was treated as clear for admission.'
+            }
+        }
+        finally {
+            $heldReceipt.Dispose()
+        }
+        foreach ($path in $protectedRecords.Keys) {
+            Assert-CoordinatorFixture ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq $protectedRecords[$path]) (
+                'Receipt contention changed an earlier receipt, the active reservation or the pending waiter.'
+            )
+        }
+        $recoveredReceipt = $coordinator.AdvanceScheduledScan($scheduled)
+        $heldStatus = $coordinator.GetScheduledScanStatus($cancellationTarget)
+        Assert-CoordinatorFixture ($recoveredReceipt.Phase -ceq 'Completed' -and $recoveredReceipt.Operation.Settled -and
+            $recoveredReceipt.AdmittedUtc -eq $completedSchedule.AdmittedUtc -and
+            $heldStatus.Phase -ceq 'Collecting' -and $heldStatus.Operation.DirectoryReadAttempts -eq 2 -and
+            -not $heldStatus.Operation.Settled -and -not $heldStatus.Operation.CancellationRequested -and
+            $coordinator.GetScheduledScanStatus($waiter).Phase -ceq 'Pending') (
+            'An unrelated receipt lookup disrupted the held scan or its pending waiter.'
+        )
+        Assert-SyntheticTrace $domainTrace
+
         [ScanCoordinatorFixtureState]::SetScheduleClock($waiter.DeadlineUtc.AddTicks(-1))
         Assert-CoordinatorFixture ($coordinator.AdvanceScheduledScan($waiter).Phase -ceq 'Pending') (
             'The waiter expired before the exact cutoff or displaced the held scan.'
@@ -1412,6 +1462,9 @@ function Invoke-CoordinatorUserReply {
     $replayedCancellation = $coordinator.CancelScheduledScan($cancellationTarget)
     $replayedCancelledStart = $coordinator.AdvanceScheduledScan($cancellationTarget)
     $replayedExpiry = $coordinator.AdvanceScheduledScan($waiter)
+    Assert-CoordinatorClientExit (
+        Start-CoordinatorClient $b DomainReopened $pathB $pathA $domain.Id $requestDomain $requestA
+    )
     Assert-CoordinatorFixture ($replayedCancellation.Phase -ceq 'Cancelled' -and
         $replayedCancellation.Operation.Settled -and $replayedCancellation.Operation.CancellationRequested -and
         $replayedCancellation.Operation.DirectoryReadAttempts -eq 2 -and
@@ -2001,6 +2054,7 @@ finally {
 'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
 'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
 'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'
+'PASS packaged Windows coordinator settled the held scan despite unrelated receipt sharing violations'
 'PASS packaged Windows coordinator replayed exact family scans and refused reordered intent'
 'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'
 'PASS packaged Windows coordinator retained scheduled admission across abrupt broker loss without redispatch'
