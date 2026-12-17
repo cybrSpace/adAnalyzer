@@ -1621,6 +1621,62 @@ try {
         Assert-True $check.Suppressed 'Owned exception not applied'
         Assert-Equal Ops $check.Exception.Owner
     }
+    Test-Assessment 'host suppression follows the current profile on reuse and saved replay' {
+        $directory = New-AssessmentFixture
+        $target = 'fixture.invalid/Service/Example'
+        $failed = New-ADAnalyzerCheck -RuleId 'HOST.SERVICE' -Status Fail -Target $target -Evidence @{ Sample = 'original' }
+        $other = New-ADAnalyzerCheck -RuleId 'HOST.SERVICE' -Status Fail -Target 'other.invalid/Service/Example'
+        $directory | Add-Member -NotePropertyName HostChecks -NotePropertyValue @($failed, $other)
+        $original = ConvertTo-Json -InputObject $directory -Depth 100 -Compress
+        $exception = @{
+            RuleId = 'HOST.SERVICE'
+            Target = $target
+            Owner = 'First owner'
+            Reason = 'Fixture maintenance'
+            Expires = [datetimeoffset]::UtcNow.AddDays(2).ToString('o')
+        }
+        $profile = @{ Exceptions = @($exception) }
+        $first = Invoke-ADAnalyzerAssessment -DirectoryData $directory -Profile $profile
+        $recorded = $first.Checks | Where-Object CheckId -eq $failed.CheckId
+        Assert-Equal 1 $first.Coverage.Suppressed
+        Assert-True $recorded.Suppressed 'Active host exception was ignored'
+        Assert-Equal 'First owner' $recorded.Exception.Owner
+        Assert-Equal $original (ConvertTo-Json -InputObject $directory -Depth 100 -Compress)
+        $report = [ADAnalyzerAssessmentReport]::new()
+        $history = $report.Render($first, 'Json')
+        Assert-True ($report.Render($first, 'Html').Contains('Fail (suppressed)')) 'Active host exception was omitted from HTML'
+
+        $reused = [ADAnalyzerAssessmentEngine]::new().Evaluate($directory)
+        # Older snapshots stored exception metadata inside Directory.HostChecks.
+        $archive = ConvertFrom-Json -InputObject $history
+        $archive.Data.Directory.HostChecks = @($archive.Checks | Where-Object RuleId -eq 'HOST.SERVICE')
+        $saved = ConvertFrom-Json -InputObject ($report.Render($archive, 'Json'))
+        $before = ConvertTo-Json -InputObject $saved -Depth 100 -Compress
+        $exception.Expires = [datetimeoffset]::UtcNow.AddDays(-2).ToString('o')
+        $expired = Invoke-ADAnalyzerAssessment -DirectoryData $saved.Data.Directory -Profile $profile
+        foreach ($result in @($reused, $expired)) {
+            $current = @($result.Findings | Where-Object CheckId -eq $failed.CheckId)
+            Assert-Equal 1 $current.Count
+            Assert-Equal Fail $current[0].Status
+            Assert-Equal 'original' $current[0].Evidence.Sample
+            Assert-True ($current[0].Suppressed -is [bool] -and -not $current[0].Suppressed -and
+                $null -eq $current[0].Exception) 'Earlier exception survived a fresh assessment'
+            Assert-Equal 0 $result.Coverage.Suppressed
+            Assert-True (-not $report.Render($result, 'Html').Contains('Fail (suppressed)')) 'HTML retained obsolete host suppression'
+        }
+
+        $exception.Owner = 'Second owner'
+        $exception.Expires = [datetimeoffset]::UtcNow.AddDays(2).ToString('o')
+        $replacement = [ADAnalyzerAssessmentEngine]::new($profile).Evaluate($saved.Data.Directory)
+        Assert-Equal 1 $replacement.Coverage.Suppressed
+        $updated = $replacement.Checks | Where-Object CheckId -eq $failed.CheckId
+        Assert-Equal 'Second owner' $updated.Exception.Owner
+        $updated.Evidence.Sample = 'edited output'
+        $updated.Exception.Owner = 'edited output'
+        Assert-Equal $before (ConvertTo-Json -InputObject $saved -Depth 100 -Compress)
+        Assert-Equal $history ($report.Render($first, 'Json'))
+        Assert-Equal $original (ConvertTo-Json -InputObject $directory -Depth 100 -Compress)
+    }
     Test-Assessment 'separate snapshots do not share nested evidence or configuration' {
         $data = New-AssessmentFixture
         $a = Invoke-ADAnalyzerAssessment -DirectoryData $data

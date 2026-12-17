@@ -130,6 +130,14 @@ class ADAnalyzerAssessmentEngine {
                 Record = $DirectoryData
             } 'HostChecks') {
             foreach ($check in @($DirectoryData.HostChecks | Where-Object { $null -ne $_ })) {
+                # Host checks may come from a prior assessment. Apply this profile
+                # to a fresh check without writing into the recorded observation.
+                if ($check.PSObject.Properties['Suppressed'] -is [Management.Automation.PSNoteProperty] -and
+                    $check.PSObject.Properties['Exception'] -is [Management.Automation.PSNoteProperty]) {
+                    $check = $check.PSObject.Copy()
+                    $check.Suppressed = $false
+                    $check.Exception = $null
+                }
                 $null = $checks.Add($check)
             }
         }
