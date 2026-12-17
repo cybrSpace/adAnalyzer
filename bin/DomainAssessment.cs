@@ -10,11 +10,19 @@ namespace ADAnalyzer.Assessment
     public sealed class DomainCheck
     {
         public string CheckId { get; private set; }
-        public string RuleId { get { return Rule.RuleId; } }
+        private const string ProhibitedMembership = "ACCOUNT.PROHIBITED_GROUP_MEMBERSHIP";
+        public string RuleId { get { return groupGuid.HasValue ? ProhibitedMembership : Rule.RuleId; } }
         public bool AllowPasswordNeverExpires { get; private set; }
         internal AccountRule Rule { get; private set; }
 
-        internal string ObjectFamily { get { return Rule.TargetsComputer ? "Computers" : "Users"; } }
+        private readonly Guid? groupGuid;
+
+        public Guid? GetGroupGuid()
+        {
+            return groupGuid;
+        }
+
+        internal string ObjectFamily { get { return Rule != null && Rule.TargetsComputer ? "Computers" : "Users"; } }
 
         internal DomainCheck(object definition, bool explicitFamilies)
         {
@@ -22,7 +30,17 @@ namespace ADAnalyzer.Assessment
             CheckId = Profile.TakeText(fields, "CheckId");
             if (CheckId.Length > 128)
                 throw new ArgumentException("The Domain check ID exceeds its bound.", "Checks");
-            Rule = AccountRule.Select(Profile.TakeText(fields, "RuleId"));
+            var ruleId = Profile.TakeText(fields, "RuleId");
+            if (explicitFamilies && ruleId == ProhibitedMembership)
+            {
+                string text = fields["GroupGuid"] as string;
+                Guid target;
+                if (text == null || text.Length != 36 || !Guid.TryParseExact(text, "D", out target) || target == Guid.Empty)
+                    throw new ArgumentException("The membership check requires a nonempty GroupGuid.", "Checks");
+                groupGuid = target;
+                return;
+            }
+            Rule = AccountRule.Select(ruleId);
 
             if (!Rule.IsPasswordNeverExpires && Rule.RuleId != "ACCOUNT.PASSWORD_NOT_REQUIRED" &&
                 !(explicitFamilies && (Rule.TargetsComputer || Rule.ReadsPasswordLastSet)))
@@ -41,7 +59,7 @@ namespace ADAnalyzer.Assessment
 
         internal bool Matches(DomainCheck other)
         {
-            return CheckId == other.CheckId && Rule == other.Rule &&
+            return CheckId == other.CheckId && Rule == other.Rule && groupGuid == other.groupGuid &&
                 AllowPasswordNeverExpires == other.AllowPasswordNeverExpires;
         }
     }
@@ -87,6 +105,7 @@ namespace ADAnalyzer.Assessment
         public int MaximumPages { get; private set; }
         internal int MaximumRows { get; private set; }
         internal ReadOnlyCollection<string> ExplicitFamilies { get; private set; }
+        internal bool ReadsMembership { get; private set; }
         internal bool IncludesGroups { get { return ExplicitFamilies != null && ExplicitFamilies.Contains("Groups"); } }
         internal bool IncludesGpos { get { return ExplicitFamilies != null && ExplicitFamilies.Contains("GPOs"); } }
 
@@ -140,8 +159,14 @@ namespace ADAnalyzer.Assessment
             foreach (object definition in definitions)
             {
                 var check = new DomainCheck(definition, ExplicitFamilies != null);
+                if (check.GetGroupGuid().HasValue)
+                {
+                    if (!IncludesGroups)
+                        throw new ArgumentException("Membership requires the Users and Groups families.", "ObjectFamilies");
+                    ReadsMembership = true;
+                }
                 if (!ids.Add(check.CheckId) || checks.Exists(existing =>
-                    existing.Rule == check.Rule &&
+                    existing.Rule == check.Rule && existing.GetGroupGuid() == check.GetGroupGuid() &&
                     existing.AllowPasswordNeverExpires == check.AllowPasswordNeverExpires))
                     throw new ArgumentException("The Domain checks require unique IDs and distinct effective configurations.", "Checks");
                 checkedFamilies.Add(check.ObjectFamily);
@@ -306,6 +331,201 @@ namespace ADAnalyzer.Assessment
         bool IsInScope(string searchBase);
     }
 
+    // The typed provider resolves direct links within the approved view. A missing
+    // range can still prove a positive, but can never prove absence.
+    public sealed class MembershipLinks
+    {
+        internal readonly object Dispatch;
+        internal readonly Guid Subject;
+        internal readonly string Sid;
+        internal readonly string Domain;
+        internal readonly Guid[] Parents;
+        internal readonly bool Complete;
+
+        internal MembershipLinks(object dispatch, Guid subject, string sid, Guid[] parents, bool complete)
+        {
+            Dispatch = dispatch;
+            Subject = subject;
+            Domain = DomainPrefix(sid);
+            if (Domain != null)
+                Sid = sid;
+
+            if (parents != null && parents.Length <= 32)
+            {
+                Parents = (Guid[])parents.Clone();
+                Complete = complete;
+            }
+            else
+                Parents = new Guid[0];
+        }
+
+        private static string DomainPrefix(string sid)
+        {
+            if (sid == null || sid.Length > 64 || !sid.StartsWith("S-1-5-21-", StringComparison.Ordinal))
+                return null;
+            var parts = sid.Split('-');
+            if (parts.Length != 8)
+                return null;
+            for (int i = 4; i < parts.Length; i++)
+            {
+                uint value;
+                if (!uint.TryParse(parts[i], System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out value) ||
+                    value.ToString(System.Globalization.CultureInfo.InvariantCulture) != parts[i] ||
+                    (i == 7 && value == 0))
+                    return null;
+            }
+            return sid.Substring(0, sid.LastIndexOf('-') + 1);
+        }
+    }
+
+    internal sealed class MembershipIndex
+    {
+        private sealed class Group
+        {
+            internal readonly MembershipLinks Links;
+            internal readonly List<Group> Children = new List<Group>();
+            internal bool Incomplete;
+            internal bool ReachesTarget;
+
+            internal Group(MembershipLinks links)
+            {
+                Links = links;
+                Incomplete = !links.Complete;
+            }
+        }
+
+        private readonly Dictionary<string, Guid> subjects = new Dictionary<string, Guid>(StringComparer.Ordinal);
+        private readonly Dictionary<Guid, Group> groups = new Dictionary<Guid, Group>();
+        private readonly bool groupsComplete;
+        private Group target;
+
+        internal MembershipIndex(DomainCollection collection)
+        {
+            var family = System.Linq.Enumerable.First(collection.GetFamilyEvidence(), item => item.ObjectFamily == "Groups");
+            groupsComplete = family.Coverage == "Complete";
+            foreach (var row in collection.Rows)
+            {
+                var links = row.Membership;
+                if (links == null || links.Sid == null)
+                    continue;
+                subjects[links.Sid] = subjects.ContainsKey(links.Sid) || collection.AmbiguousSubjects.Contains(links.Subject)
+                    ? Guid.Empty : links.Subject;
+            }
+
+            int end = family.FirstRowIndex + family.ObservedRowCount;
+            for (int i = family.FirstRowIndex; i < end; i++)
+            {
+                var links = collection.Rows[i].Membership;
+                if (Unique(links))
+                    groups.Add(links.Subject, new Group(links));
+            }
+
+            var unknown = new Queue<Group>();
+            foreach (var group in groups.Values)
+            {
+                foreach (var parent in group.Links.Parents)
+                {
+                    Group resolved;
+                    if (groups.TryGetValue(parent, out resolved) && resolved.Links.Domain == group.Links.Domain)
+                        resolved.Children.Add(group);
+                    else
+                        group.Incomplete = true;
+                }
+                if (group.Incomplete)
+                    unknown.Enqueue(group);
+            }
+
+            // Only descendants depend on a missing edge. A cycle visits each group at most once.
+            while (unknown.Count > 0)
+            {
+                foreach (var child in unknown.Dequeue().Children)
+                {
+                    if (child.Incomplete)
+                        continue;
+                    child.Incomplete = true;
+                    unknown.Enqueue(child);
+                }
+            }
+        }
+
+        private bool Unique(MembershipLinks links)
+        {
+            Guid subject;
+            return links != null && links.Sid != null && subjects.TryGetValue(links.Sid, out subject) &&
+                subject != Guid.Empty && subject == links.Subject;
+        }
+
+        internal void Select(Guid targetGuid)
+        {
+            if (!groups.TryGetValue(targetGuid, out target))
+                return;
+
+            foreach (var group in groups.Values)
+                group.ReachesTarget = false;
+            var pending = new Queue<Group>();
+            target.ReachesTarget = true;
+            pending.Enqueue(target);
+            while (pending.Count > 0)
+            {
+                foreach (var child in pending.Dequeue().Children)
+                {
+                    if (child.ReachesTarget)
+                        continue;
+                    child.ReachesTarget = true;
+                    pending.Enqueue(child);
+                }
+            }
+        }
+
+        internal AccountResult Decide(Guid subject, MembershipLinks links, int? primaryGroupId, bool usersComplete)
+        {
+            if (target == null || !Unique(links) || links.Domain != target.Links.Domain)
+                return Unverified(subject);
+
+            bool complete = usersComplete && groupsComplete && links.Complete;
+            bool nested = false;
+            foreach (var parent in links.Parents)
+            {
+                Group group;
+                if (!groups.TryGetValue(parent, out group) || group.Links.Domain != links.Domain)
+                {
+                    complete = false;
+                    continue;
+                }
+                if (group == target)
+                    return new AccountResult("Finding", "DirectGroupMembership", subject);
+                nested |= group.ReachesTarget;
+                complete &= !group.Incomplete;
+            }
+
+            Guid primary;
+            Group resolved;
+            if (primaryGroupId > 0 && subjects.TryGetValue(
+                links.Domain + primaryGroupId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture), out primary) &&
+                groups.TryGetValue(primary, out resolved))
+            {
+                if (resolved == target)
+                    return new AccountResult("Finding", "PrimaryGroupMembership", subject);
+                nested |= resolved.ReachesTarget;
+                complete &= !resolved.Incomplete;
+            }
+            else
+                complete = false;
+
+            if (nested)
+                return new AccountResult("Finding", "NestedGroupMembership", subject);
+            return complete
+                ? new AccountResult("ScopedNonfinding", "GroupMembershipAbsent", subject)
+                : Unverified(subject);
+        }
+
+        private static AccountResult Unverified(Guid subject)
+        {
+            return new AccountResult("Unknown", "GroupMembershipUnverified", subject);
+        }
+    }
+
     public sealed class GroupRecord : IInventoryRecord
     {
         private readonly bool groupClass;
@@ -313,6 +533,15 @@ namespace ADAnalyzer.Assessment
 
         public Guid? ObjectGuid { get; private set; }
         public string DistinguishedName { get; private set; }
+
+        internal MembershipLinks Membership { get; private set; }
+
+        public GroupRecord(Guid? objectGuid, string distinguishedName, string[] objectClasses, string objectCategory,
+            MembershipLinks membership)
+            : this(objectGuid, distinguishedName, objectClasses, objectCategory)
+        {
+            Membership = membership;
+        }
 
         public GroupRecord(Guid? objectGuid, string distinguishedName, string[] objectClasses, string objectCategory)
         {
@@ -816,9 +1045,9 @@ namespace ADAnalyzer.Assessment
             usage = budget == null ? null : budget.Snapshot();
             RunId = runId;
             CollectionId = Guid.NewGuid();
-            Batches = budget == null ? batches.AsReadOnly() : Plan.Freeze(batches);
+            Batches = Plan.Freeze(batches);
             Rows = rows.AsReadOnly();
-            Families = budget == null ? families.AsReadOnly() : Plan.Freeze(families);
+            Families = Plan.Freeze(families);
             AmbiguousSubjects = ambiguousSubjects;
 
             // Reserve projections with the evidence. Materialize once on first report use,
@@ -865,13 +1094,13 @@ namespace ADAnalyzer.Assessment
                 return new DomainCollection(runId, rows, batches, families, budget);
             }
 
-            var buffer = requested.UsesAutomaticPaging() ? new DomainBufferBudget() : null;
+            var buffer = requested.UsesAutomaticPaging() || requested.ReadsMembership ? new DomainBufferBudget() : null;
             int pagesRemaining = requested.MaximumPages;
             var requests = plan.DomainRequests;
             for (int index = 0; index < requests.Count; index++)
             {
                 // A populated first family cannot consume the remaining families' first request.
-                int pageLimit = buffer == null ? pagesRemaining - (requests.Count - index - 1) : 0;
+                int pageLimit = !requested.UsesAutomaticPaging() ? pagesRemaining - (requests.Count - index - 1) : 0;
                 string name = selectedFamilies[index];
                 if (budget != null && !budget.CheckDeadline())
                 {
@@ -898,7 +1127,7 @@ namespace ADAnalyzer.Assessment
                 var family = CaptureFamily(name, requests[index], requested, pageLimit, buffer,
                     readPage, rows, batches, execution, budget);
                 families.Add(family);
-                if (buffer == null)
+                if (!requested.UsesAutomaticPaging())
                     pagesRemaining -= family.ProviderPageCalls;
             }
             var ambiguousSubjects = requested.ExplicitFamilies == null
@@ -924,7 +1153,7 @@ namespace ADAnalyzer.Assessment
             string reason = "PageBudgetExhausted";
             string token = null;
             int emptyPages = 0;
-            while (buffer != null || calls < pageLimit)
+            while (requested.UsesAutomaticPaging() || calls < pageLimit)
             {
                 if (!DomainBudget.TryDispatch(execution, budget, issuedRequest.PageSize))
                 {
@@ -945,7 +1174,7 @@ namespace ADAnalyzer.Assessment
                     break;
 
                 // Accept a whole bound page or retain only the previously admitted batches.
-                if (buffer == null && page.RowCount > requested.MaximumRows - rows.Count)
+                if (!requested.UsesAutomaticPaging() && page.RowCount > requested.MaximumRows - rows.Count)
                 {
                     reason = "RowBudgetExhausted";
                     break;
@@ -961,7 +1190,7 @@ namespace ADAnalyzer.Assessment
                     break;
                 }
 
-                if (buffer != null)
+                if (requested.UsesAutomaticPaging())
                 {
                     // A short page can have a successor. Only the provider can signal the end.
                     emptyPages = page.RowCount == 0 ? emptyPages + 1 : 0;
@@ -976,6 +1205,9 @@ namespace ADAnalyzer.Assessment
                     // Admit the whole batch, including its decisions. Later acquisition
                     // exhaustion must never prevent sealing these already charged rows.
                     long charge = DomainBufferBudget.Estimate(page);
+                    // Include bounded links and the reverse graph even for later offline evaluation.
+                    if (requested.ReadsMembership && (family == "Users" || family == "Groups"))
+                        charge += (family == "Groups" ? 4096L : 1536L) * page.RowCount;
                     if (buffer != null && !buffer.TryReserve(charge))
                     {
                         if (budget != null)
@@ -995,12 +1227,12 @@ namespace ADAnalyzer.Assessment
                 if (page.Inventory != null)
                 {
                     foreach (var item in page.Inventory)
-                        rows.Add(new DomainInventoryRow(item, page.ReaderViewVerified));
+                        rows.Add(new DomainInventoryRow(item, page.ReaderViewVerified, request));
                 }
                 else
                 {
                     foreach (var account in page.Accounts)
-                        rows.Add(new DomainAccountRow(account, page.ReaderViewVerified));
+                        rows.Add(new DomainAccountRow(account, page.ReaderViewVerified, request));
                 }
                 observedAt = page.ObservedAt;
 
@@ -1123,9 +1355,13 @@ namespace ADAnalyzer.Assessment
 
     internal abstract class DomainRow
     {
-        protected DomainRow(bool readerViewVerified)
+        internal MembershipLinks Membership { get; private set; }
+
+        protected DomainRow(bool readerViewVerified, DirectoryRequest request, Guid? guid, MembershipLinks links)
         {
             ReaderViewVerified = readerViewVerified;
+            if (readerViewVerified && request.OwnsLinks(guid, links))
+                Membership = links;
         }
 
         internal abstract Guid? ObjectGuid { get; }
@@ -1134,7 +1370,9 @@ namespace ADAnalyzer.Assessment
 
     internal sealed class DomainAccountRow : DomainRow
     {
-        internal DomainAccountRow(UserRecord account, bool readerViewVerified) : base(readerViewVerified)
+        internal DomainAccountRow(UserRecord account, bool readerViewVerified, DirectoryRequest request)
+            : base(readerViewVerified, request, account == null ? null : account.ObjectGuid,
+                account == null ? null : account.Membership)
         {
             Account = account;
         }
@@ -1145,7 +1383,8 @@ namespace ADAnalyzer.Assessment
 
     internal sealed class DomainInventoryRow : DomainRow
     {
-        internal DomainInventoryRow(IInventoryRecord record, bool readerViewVerified) : base(readerViewVerified)
+        internal DomainInventoryRow(IInventoryRecord record, bool readerViewVerified, DirectoryRequest request)
+            : base(readerViewVerified, request, record.ObjectGuid, record is GroupRecord ? ((GroupRecord)record).Membership : null)
         {
             Record = record;
         }
@@ -1164,7 +1403,7 @@ namespace ADAnalyzer.Assessment
         {
             CheckId = check.CheckId;
             RuleId = check.RuleId;
-            Results = results.AsReadOnly();
+            Results = Plan.Freeze(results);
         }
     }
 
@@ -1181,8 +1420,8 @@ namespace ADAnalyzer.Assessment
         {
             Collection = collection;
             Status = status;
-            Checks = checks.AsReadOnly();
-            Guidance = guidance.AsReadOnly();
+            Checks = Plan.Freeze(checks);
+            Guidance = Plan.Freeze(guidance);
             EvaluationId = Guid.NewGuid();
         }
 
@@ -1207,8 +1446,12 @@ namespace ADAnalyzer.Assessment
             if (collection.Reason != null)
                 guidance.Add(new DomainGuidance(collection.Reason));
 
+            var membership = plan.Domain.ReadsMembership ? new MembershipIndex(collection) : null;
             foreach (var check in plan.Domain.Checks)
             {
+                var target = check.GetGroupGuid();
+                if (target.HasValue)
+                    membership.Select(target.Value);
                 var family = System.Linq.Enumerable.First(collection.GetFamilyEvidence(),
                     candidate => candidate.ObjectFamily == check.ObjectFamily);
                 var decisions = new List<AccountResult>(family.ObservedRowCount);
@@ -1216,9 +1459,14 @@ namespace ADAnalyzer.Assessment
                 {
                     var item = (DomainAccountRow)collection.Rows[index];
                     Guid? subject = item.ObjectGuid;
-                    var decision = subject.HasValue && duplicates.Contains(subject.Value)
-                        ? new AccountResult("Unknown", "SubjectIdentityAmbiguous", subject)
-                        : AccountProjection.Decide(evaluator, plan.Profile.SearchBase, true, null,
+                    AccountResult decision;
+                    if (subject.HasValue && duplicates.Contains(subject.Value))
+                        decision = new AccountResult("Unknown", "SubjectIdentityAmbiguous", subject);
+                    else if (target.HasValue)
+                        decision = membership.Decide(subject.Value, item.Membership, item.Account.PrimaryGroupId,
+                            family.Coverage == "Complete");
+                    else
+                        decision = AccountProjection.Decide(evaluator, plan.Profile.SearchBase, true, null,
                             check.Rule, check.AllowPasswordNeverExpires, item.Account,
                             item.ReaderViewVerified, family.Coverage == "Complete");
                     decisions.Add(decision);
@@ -1326,6 +1574,8 @@ namespace ADAnalyzer.Assessment
                     return "Establish the approved reader's visibility before treating the observed scope as covered.";
                 case "NoSubjectsObserved":
                     return "Confirm population coverage for the approved selector before concluding that no subjects match.";
+                case "GroupMembershipUnverified":
+                    return "Verify selected group identity, primary group and complete membership ranges under the approved reader.";
                 case "PolicyIdentityAmbiguous":
                     return "Establish a single directory object for the policy identity in the selected domain.";
                 case "SubjectIdentityAmbiguous":

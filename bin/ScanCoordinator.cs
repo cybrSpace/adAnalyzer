@@ -915,6 +915,8 @@ namespace ADAnalyzer.Assessment
                             writer.Write(check.CheckId);
                             writer.Write(check.RuleId);
                             writer.Write(check.AllowPasswordNeverExpires);
+                            if (check.GetGroupGuid().HasValue)
+                                WriteOptionalGuid(writer, check.GetGroupGuid());
                             if (families != null)
                                 writer.Write(check.ObjectFamily);
                         }

@@ -75,6 +75,9 @@ namespace ADAnalyzer.Assessment
                 if (plan == null || plan.Owner == null || approved == null || approved.Domain == null)
                     throw new ArgumentException("An approved Domain plan is required.");
 
+                if (approved.Domain.ReadsMembership)
+                    throw new ArgumentException("Membership requires a provider of resolved, scoped group links.");
+
                 var bound = new Plan(approved, plan.Owner);
                 var reader = new DomainPaging(session, approved, cancellation);
                 if (!bound.MatchesDomainIntent(plan) || !reader.IsBound())

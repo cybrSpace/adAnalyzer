@@ -396,7 +396,10 @@ namespace ADAnalyzer.Assessment
                 SearchBase = profile.SearchBase;
                 SearchScope = "Subtree";
                 PopulationFilter = "(&(objectClass=group)(objectCategory=group))";
-                Properties = Plan.Freeze(new[] { "objectGUID", "objectClass", "objectCategory", "distinguishedName" });
+                var properties = new List<string> { "objectGUID", "objectClass", "objectCategory", "distinguishedName" };
+                if (profile.Domain.ReadsMembership)
+                    properties.AddRange(new[] { "objectSid", "memberOf" });
+                Properties = Plan.Freeze(properties);
                 PageSize = pageSize;
             }
             else if (users)
@@ -412,15 +415,21 @@ namespace ADAnalyzer.Assessment
                     : "(objectClass=user)(objectCategory=person)";
                 var guidClause = subjectGuid.HasValue ? FormatGuidClause(subjectGuid.Value) : string.Empty;
                 PopulationFilter = "(&" + classClauses + guidClause + ")";
-                var properties = new[] {
+                var properties = new List<string> {
                     "objectGUID", "userAccountControl", "objectClass", "objectCategory", "distinguishedName"
                 };
                 if (profile.AccountRule.ReadsPasswordLastSet ||
                     (!computer && profile.Domain != null &&
-                     System.Linq.Enumerable.Any(profile.Domain.Checks, check => check.Rule.ReadsPasswordLastSet)))
+                     System.Linq.Enumerable.Any(profile.Domain.Checks, check => check.Rule != null && check.Rule.ReadsPasswordLastSet)))
                 {
-                    Array.Resize(ref properties, properties.Length + 1);
-                    properties[properties.Length - 1] = "pwdLastSet";
+                    properties.Add("pwdLastSet");
+                }
+                if (!computer && profile.Domain != null && profile.Domain.ReadsMembership)
+                {
+                    if (!System.Linq.Enumerable.Any(profile.Domain.Checks,
+                        check => check.ObjectFamily == "Users" && check.Rule != null))
+                        properties.Remove("userAccountControl");
+                    properties.AddRange(new[] { "objectSid", "primaryGroupID", "memberOf" });
                 }
                 Properties = Plan.Freeze(properties);
                 PageSize = pageSize;
@@ -430,6 +439,28 @@ namespace ADAnalyzer.Assessment
                 Operation = profile.Domain == null ? "ReadBoundDirectoryIdentity" : "ReadDomainDirectoryIdentity";
                 Properties = Plan.Freeze(new[] { "dnsHostName", "defaultNamingContext" });
             }
+        }
+
+        private object membershipDispatch;
+        private int issuedMemberships;
+
+        public MembershipLinks CaptureMembershipLinks(Guid subjectGuid, string objectSid,
+            Guid[] parentGroupGuids, bool complete)
+        {
+            if (membershipDispatch == null)
+                throw new InvalidOperationException("Select an active Domain membership page request.");
+            lock (membershipDispatch)
+            {
+                if (issuedMemberships >= PageSize)
+                    throw new InvalidOperationException("The membership receipt count exceeds the approved page size.");
+                issuedMemberships++;
+            }
+            return new MembershipLinks(membershipDispatch, subjectGuid, objectSid, parentGroupGuids, complete);
+        }
+
+        internal bool OwnsLinks(Guid? subject, MembershipLinks links)
+        {
+            return links != null && ReferenceEquals(membershipDispatch, links.Dispatch) && subject == links.Subject;
         }
 
         public UserPage CaptureDomainPage(UserRecord[] rows, bool terminal, bool readerViewVerified,
@@ -498,6 +529,8 @@ namespace ADAnalyzer.Assessment
         {
             var request = ForDispatch();
             request.continuationToken = token;
+            if (Properties.Contains("memberOf"))
+                request.membershipDispatch = new object();
             return request;
         }
 
@@ -557,6 +590,17 @@ namespace ADAnalyzer.Assessment
         internal bool HasAccountControl { get; private set; }
         internal PasswordLastSetState PasswordLastSet { get; private set; }
 
+        internal MembershipLinks Membership { get; private set; }
+        internal int? PrimaryGroupId { get; private set; }
+
+        public UserRecord(object guid, string dn, string[] classes, string category, object uac, object passwordLastSet,
+            MembershipLinks membership, int? primaryGroupId)
+            : this(guid, dn, classes, category, uac, passwordLastSet)
+        {
+            Membership = membership;
+            PrimaryGroupId = primaryGroupId;
+        }
+
         public UserRecord(object guid, string dn, string[] classes, string category, object uac)
             : this(guid, dn, classes, category, uac, null)
         {
@@ -578,7 +622,7 @@ namespace ADAnalyzer.Assessment
             if (identity != Guid.Empty)
                 ObjectGuid = identity;
             DistinguishedName = dn;
-            ObjectClasses = Array.AsReadOnly(classes == null ? new string[0] : (string[])classes.Clone());
+            ObjectClasses = Plan.Freeze(classes ?? new string[0]);
             ObjectCategory = category;
             HasAccountControl = uac != null;
 

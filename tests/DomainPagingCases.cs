@@ -462,6 +462,22 @@ namespace ADAnalyzer.Assessment
                 }), "Optional evidence changed the sibling check or qualified unverified visibility.");
         }
 
+        public static void VerifyUnsupportedMembership(Operations assessment, Profile approved)
+        {
+            var session = new Session();
+            bool refused = false;
+            try
+            {
+                DomainPaging.Collect(assessment.Plan(), approved, session);
+            }
+            catch (ArgumentException error)
+            {
+                refused = error.Message.Contains("resolved, scoped group links");
+            }
+            Require(refused && session.Attempts == 0, "The protocol adapter accepted unresolved membership.");
+            session.Closed();
+        }
+
         public static void Verify(Operations assessment, Profile approved, Profile otherView)
         {
             var plan = assessment.Plan();

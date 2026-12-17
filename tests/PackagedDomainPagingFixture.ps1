@@ -165,6 +165,16 @@ try {
         (New-ADAnalyzer -DirectoryProfile $selected).Assessment,
         [ADAnalyzer.Assessment.Profile]::new($selected)
     )
+    $membership = New-PagingProfile
+    $membership.Checks += @{
+        CheckId = 'membership'
+        RuleId = 'ACCOUNT.PROHIBITED_GROUP_MEMBERSHIP'
+        GroupGuid = '00000000-0000-0000-0000-000000000512'
+    }
+    [ADAnalyzer.Assessment.DomainPagingCases]::VerifyUnsupportedMembership(
+        (New-ADAnalyzer -DirectoryProfile $membership).Assessment,
+        [ADAnalyzer.Assessment.Profile]::new($membership)
+    )
     if ((Get-FileHash -LiteralPath $assembly.Location -Algorithm SHA256).Hash -cne $hash) {
         throw 'The selected protocol assembly changed during verification.'
     }
