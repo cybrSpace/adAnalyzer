@@ -182,6 +182,62 @@ Test-Policy 'XML credential and named secret duplicates retain unique stable ass
     Assert-Policy (($result | ConvertTo-Json -Depth 100) -notmatch 'fixture-[a-e]') 'Assessment retained secret payloads'
     Assert-Policy ($before -ceq (ConvertTo-Json -InputObject $policy -Depth 50 -Compress)) 'Secret evaluation mutated source'
 }
+Test-Policy 'multi-string stored secrets retain distinct checks and preserve unique legacy identities' {
+    foreach ($name in @('ADDirectoryAnalysis', 'ADAssessment')) {
+        . (Join-Path $RepositoryRoot ('bin/' + $name + '.ps1'))
+    }
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('ad-secret-identity-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $source = 'Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf'
+        $path = Join-Path $root $source
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+        $multi = 'MACHINE\Software\Fixture\DefaultPassword'
+        $unique = 'MACHINE\Software\Fixture\Password'
+        $text = @(
+            '[Registry Values]'
+            ($multi + '=7,"SYNTHETIC_INF_A","SYNTHETIC_INF_B"')
+            ($unique + '=1,"SYNTHETIC_INF_C"')
+        ) -join [Environment]::NewLine
+        [IO.File]::WriteAllText($path, $text, [Text.Encoding]::Unicode)
+        $policy = Read-ADAnalyzerGpo $root
+        $before = ConvertTo-Json -InputObject $policy -Depth 50 -Compress
+        $prefix = 'GPO:' + $script:Gpo.Id + '/Computer/' + $source + '//'
+        $legacy = New-ADAnalyzerCheck -RuleId 'GPO.StoredSecret' -Status Fail -Target ($prefix + $unique)
+        $commandChecks = @(Get-PolicyChecks $policy)
+        $classChecks = [ADAnalyzerGpoPolicyEvaluator]::new().Evaluate($script:Gpo, $policy, $script:Profile)
+        $result = Invoke-ADAnalyzerAssessment -DirectoryData ([pscustomobject]@{
+                Users = @()
+                Computers = @()
+                ServiceAccounts = @()
+                Errors = @()
+            }) -GpoData @([pscustomobject]@{
+                Gpo = $script:Gpo
+                Policy = $policy
+            }) -Profile $script:Profile
+        foreach ($checks in @(@{ Rows = $commandChecks }, @{ Rows = $classChecks }, @{ Rows = $result.Checks })) {
+            $rows = @($checks.Rows | Where-Object RuleId -eq 'GPO.StoredSecret')
+            Assert-Policy ($rows.Count -eq 3 -and
+                @($rows | Group-Object CheckId).Count -eq 3) 'Stored secret checks were lost or collided'
+            Assert-Policy (($prefix + $multi) -cin $rows.Target -and
+                ($prefix + $multi + '/duplicate/2') -cin $rows.Target) 'Multi-string occurrences lost their locations'
+            $single = @($rows | Where-Object Target -CEQ ($prefix + $unique))
+            Assert-Policy ($single.Count -eq 1 -and
+                $single[0].CheckId -ceq $legacy.CheckId) 'A unique stored secret changed identity'
+            foreach ($row in $rows) {
+                Assert-Policy ($row.Status -ceq 'Fail' -and $row.Observed -is [bool] -and $row.Observed -and
+                    $row.Evidence.SecretPresent -is [bool] -and $row.Evidence.SecretPresent) 'Secret presence was lost'
+            }
+            Assert-Policy (($rows | ConvertTo-Json -Depth 20) -notmatch 'SYNTHETIC_INF_') 'Stored secret checks retained a value'
+        }
+        Assert-Policy (($result | ConvertTo-Json -Depth 100) -notmatch 'SYNTHETIC_INF_') 'Assessment retained a value'
+        Assert-Policy ($before -ceq (ConvertTo-Json -InputObject $policy -Depth 50 -Compress)) 'Stored secret evaluation mutated input'
+    }
+    finally {
+        if ([IO.Directory]::Exists($root)) {
+            [IO.Directory]::Delete($root, $true)
+        }
+    }
+}
 Test-Policy 'GPP UID identities survive unrelated insertion item reorder and file reorder' {
     $before = New-PolicyFixture
     $before.XmlFiles = @(

@@ -1551,6 +1551,8 @@ class ADAnalyzerGpoPolicyEvaluator {
                 }
             }
         )
+        $identityParser = [ADAnalyzerGpoPolicyRecordParser]::new()
+        $occurrences = $identityParser.NewIdentityIndex()
         foreach ($row in $storedSecrets) {
             $name = [string](Get-ADAnalyzerPolicyValue $row ValueName (Get-ADAnalyzerPolicyValue $row Name 'secret'))
             $present = Get-ADAnalyzerPolicyValue $row SecretPresent $null
@@ -1561,6 +1563,12 @@ class ADAnalyzerGpoPolicyEvaluator {
                 $row.Source,
                 (Get-ADAnalyzerPolicyValue $row Key (Get-ADAnalyzerPolicyValue $row Section '')),
                 $name)
+            # Keep the first target and native streaming order. Later values at the
+            # same stored location need separate check IDs without using their contents.
+            $occurrences[$location] = $identityParser.NextIdentityOrdinal($occurrences[$location])
+            if ($occurrences[$location] -gt 1) {
+                $location = $identityParser.DuplicateIdentity($location, $occurrences[$location])
+            }
             $this.Emit($state, @{
                 RuleId = 'GPO.StoredSecret'
                 Status = $(if ($present) {
