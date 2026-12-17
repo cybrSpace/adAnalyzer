@@ -233,7 +233,7 @@ namespace ADAnalyzer.Assessment
         {
             return Read<UserRecord, UserPage>(request, fields => new UserRecord(
                 fields.Identity(), fields.Text("distinguishedName"), fields.Classes(),
-                fields.Text("objectCategory"), fields.AccountControl()),
+                fields.Text("objectCategory"), fields.AccountControl(), fields.LastSet()),
                 request.CaptureDomainPage, request.RefuseDomainPage);
         }
 
@@ -328,6 +328,26 @@ namespace ADAnalyzer.Assessment
             internal string[] Classes()
             {
                 return Array.ConvertAll(Bytes("objectClass", 16), bytes => Decode(bytes, 256));
+            }
+
+            internal PasswordLastSetState LastSet()
+            {
+                if (!values.ContainsKey("pwdLastSet"))
+                    return PasswordLastSetState.Missing;
+
+                // A malformed optional value limits its check, not the other facts on the page.
+                try
+                {
+                    long ticks;
+                    if (long.TryParse(Decode(Bytes("pwdLastSet")[0], 19), NumberStyles.None,
+                        CultureInfo.InvariantCulture, out ticks))
+                        return UserRecord.ClassifyPasswordLastSet(ticks);
+                }
+                catch (FormatException)
+                {
+                    return PasswordLastSetState.Invalid;
+                }
+                return PasswordLastSetState.Invalid;
             }
 
             internal object AccountControl()

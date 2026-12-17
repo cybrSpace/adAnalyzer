@@ -87,12 +87,13 @@ namespace ADAnalyzer.Assessment
                 });
             }
 
-            internal void Expect(string filter, byte[] cookie, Func<SearchRequest, DomainSearchReply> reply)
+            internal void Expect(string filter, byte[] cookie, Func<SearchRequest, DomainSearchReply> reply,
+                string accountFields = AccountFields)
             {
                 replies.Enqueue(request =>
                 {
                     string properties = filter == Groups ? "objectGUID|objectClass|objectCategory|distinguishedName" :
-                        filter == Gpos ? "objectGUID|name|objectClass|distinguishedName" : AccountFields;
+                        filter == Gpos ? "objectGUID|name|objectClass|distinguishedName" : accountFields;
                     Require((string)request.Filter == filter && Fields(request) == properties &&
                         request.DistinguishedName == (filter == Gpos ? Policies : Context) &&
                         request.Scope == (filter == Gpos ? SearchScope.OneLevel : SearchScope.Subtree) &&
@@ -433,6 +434,32 @@ namespace ADAnalyzer.Assessment
                 result.Collection.GetFamilyEvidence()[0].TerminalPage &&
                 result.Checks[0].Results.All(row => row.Outcome == "Unknown"),
                 "Dynamic discovery stopped at a guessed population or turned terminal paging into visibility.");
+        }
+
+        public static void VerifyLastSet(Operations assessment, Profile approved)
+        {
+            var plan = assessment.Plan();
+            var session = new Session();
+            session.Identity();
+            var entries = new[] {
+                ObjectRow(1).Concat(new[] { Text("pwdLastSet", "0") }).ToArray(),
+                ObjectRow(2),
+                ObjectRow(3).Concat(new[] { Text("pwdLastSet", "malformed") }).ToArray(),
+                ObjectRow(4).Concat(new[] { Text("pwdLastSet", "123") }).ToArray()
+            };
+            session.Expect(Users, Empty, r => Success(r, entries, Empty), AccountFields + "|pwdLastSet");
+            session.Expect(Computers, Empty, r => Success(r, new[] { ObjectRow(5, "computer", "Computer") }, Empty));
+            var report = Run(assessment, plan, approved, session);
+            var facts = report.Evaluation.Collection.Rows.Cast<DomainAccountRow>()
+                .Select(row => row.Account.PasswordLastSet);
+            Require(session.Attempts == 3 && facts.SequenceEqual(new[] {
+                PasswordLastSetState.Zero, PasswordLastSetState.Missing, PasswordLastSetState.Invalid,
+                PasswordLastSetState.Dated, PasswordLastSetState.Missing
+            }), "Optional account facts or projection changed.");
+            Require(report.Evaluation.Checks[0].Results.All(item => item.Reason == "ReaderViewUnverified") &&
+                report.Evaluation.Checks[2].Results.Select(item => item.Reason).SequenceEqual(new[] {
+                    "ReaderViewUnverified", "PasswordLastSetMissing", "PasswordLastSetInvalid", "ReaderViewUnverified"
+                }), "Optional evidence changed the sibling check or qualified unverified visibility.");
         }
 
         public static void Verify(Operations assessment, Profile approved, Profile otherView)

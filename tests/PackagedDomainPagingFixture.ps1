@@ -155,6 +155,16 @@ try {
         $approvedProfile,
         [ADAnalyzer.Assessment.Profile]::new($otherView)
     )
+    $selected = New-PagingProfile
+    $selected.ObjectFamilies = @('Users', 'Computers')
+    $selected.Checks += @{
+        CheckId = 'next-logon'
+        RuleId = 'ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
+    }
+    [ADAnalyzer.Assessment.DomainPagingCases]::VerifyLastSet(
+        (New-ADAnalyzer -DirectoryProfile $selected).Assessment,
+        [ADAnalyzer.Assessment.Profile]::new($selected)
+    )
     if ((Get-FileHash -LiteralPath $assembly.Location -Algorithm SHA256).Hash -cne $hash) {
         throw 'The selected protocol assembly changed during verification.'
     }

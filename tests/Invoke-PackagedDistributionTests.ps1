@@ -576,6 +576,7 @@ try {
             $domainOutput | Write-Host
             $domainMarkers = @(
                 "PASS packaged Domain shared decisions and structured report via $case"
+                "PASS packaged Domain configured settings and dependent facts via $case"
                 "PASS packaged Domain standalone Collect and Evaluate via $case"
                 "PASS packaged Domain retained accepted reader and terminal metadata via $case"
                 "PASS packaged Domain bounded partial and refused acquisition via $case"
@@ -591,6 +592,7 @@ try {
             )
             if ($case -ceq 'Command') {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
+                $domainMarkers += 'PASS packaged Domain configured worker frozen settings and refused rebind'
                 $domainMarkers += 'PASS packaged Domain automatic worker cancellation and readmission'
                 $domainMarkers += 'PASS packaged Domain detached object families and held coordination'
                 $domainMarkers += 'PASS packaged Domain worker rejected same-profile request drift before provider I/O'
@@ -607,6 +609,16 @@ try {
                     throw ('Missing or repeated packaged Domain proof: ' + $marker)
                 }
             }
+
+            $observerArguments = $domainArguments.Clone()
+            $observerArguments[$observerArguments.IndexOf('-FixtureRoot') + 1] = Join-Path $temporaryRoot ('observe-' + $case)
+            $observed = @(& $engine @observerArguments -ObserveInputs)
+            $observerExit = $LASTEXITCODE
+            $marker = 'PASS actual Domain evaluator inputs via ' + $case
+            if ($observerExit -ne 0 -or @($observed | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                throw ('The evaluator input proof did not qualify via ' + $case)
+            }
+            Write-Host $marker
 
             if ($windows) {
                 $copiedFileArguments = @(

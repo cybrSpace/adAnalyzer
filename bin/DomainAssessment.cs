@@ -25,7 +25,7 @@ namespace ADAnalyzer.Assessment
             Rule = AccountRule.Select(Profile.TakeText(fields, "RuleId"));
 
             if (!Rule.IsPasswordNeverExpires && Rule.RuleId != "ACCOUNT.PASSWORD_NOT_REQUIRED" &&
-                !(explicitFamilies && Rule.TargetsComputer))
+                !(explicitFamilies && (Rule.TargetsComputer || Rule.ReadsPasswordLastSet)))
                 throw new ArgumentException("The Domain profile selects an unsupported check.", "Checks");
 
             if (fields.ContainsKey("AllowPasswordNeverExpires"))
@@ -95,13 +95,14 @@ namespace ADAnalyzer.Assessment
 
             var checks = new List<DomainCheck>(definitions.Length);
             var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var rules = new HashSet<AccountRule>();
             var checkedFamilies = new HashSet<string>(StringComparer.Ordinal);
             foreach (object definition in definitions)
             {
                 var check = new DomainCheck(definition, ExplicitFamilies != null);
-                if (!ids.Add(check.CheckId) || !rules.Add(check.Rule))
-                    throw new ArgumentException("The Domain checks must have distinct check and rule identities.", "Checks");
+                if (!ids.Add(check.CheckId) || checks.Exists(existing =>
+                    existing.Rule == check.Rule &&
+                    existing.AllowPasswordNeverExpires == check.AllowPasswordNeverExpires))
+                    throw new ArgumentException("The Domain checks require unique IDs and distinct effective configurations.", "Checks");
                 checkedFamilies.Add(check.ObjectFamily);
                 checks.Add(check);
             }
@@ -109,7 +110,7 @@ namespace ADAnalyzer.Assessment
                 System.Linq.Enumerable.Where(ExplicitFamilies, family => !IsInventoryFamily(family))))
                 throw new ArgumentException("The Domain checks must match the selected object families.", "Checks");
 
-            Checks = checks.AsReadOnly();
+            Checks = Plan.Freeze(checks);
             fields.Remove("Checks");
         }
 
@@ -238,7 +239,7 @@ namespace ADAnalyzer.Assessment
                 families.Add(family);
             }
             fields.Remove("ObjectFamilies");
-            return families.AsReadOnly();
+            return Plan.Freeze(families);
         }
 
         private static int TakeLimit(IDictionary fields, string name, int maximum)
@@ -968,7 +969,8 @@ namespace ADAnalyzer.Assessment
                     Guid? subject = item.ObjectGuid;
                     var decision = subject.HasValue && duplicates.Contains(subject.Value)
                         ? new AccountResult("Unknown", "SubjectIdentityAmbiguous", subject)
-                        : evaluator.EvaluateDomainAccount(plan.Profile, check, item.Account,
+                        : AccountProjection.Decide(evaluator, plan.Profile.SearchBase, true, null,
+                            check.Rule, check.AllowPasswordNeverExpires, item.Account,
                             item.ReaderViewVerified, family.Coverage == "Complete");
                     decisions.Add(decision);
                     if (decision.Outcome == "Unknown")
@@ -1097,6 +1099,10 @@ namespace ADAnalyzer.Assessment
                 case "SubjectOutOfScope":
                 case "SubjectOutOfSelector":
                     return "Verify that the returned object matches the approved user scope and selector.";
+                case "PasswordLastSetMissing":
+                case "PasswordLastSetInvalid":
+                case "PasswordLastSetUnavailable":
+                    return "Verify the password-last-set observation for this account under the approved reader view.";
                 case "UserAccountControlInvalid":
                 case "UserAccountControlMissing":
                     return "Obtain a usable account-control fact for the same subject and approved reader view.";

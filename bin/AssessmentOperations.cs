@@ -119,34 +119,12 @@ namespace ADAnalyzer.Assessment
         Contact
     }
 
-    public sealed class AccountSettingEvaluator
+    // Only project the approved rule's scalar inputs across the decision boundary.
+    internal static class AccountProjection
     {
-        public AccountResult Evaluate(Plan plan, UserRecord row,
-            bool readerViewVerified, bool terminalPage)
-        {
-            if (plan == null)
-                throw new ArgumentNullException("plan");
-            if (plan.Domain != null)
-                throw new ArgumentException("Evaluate the issued Domain collection with its configured checks.", "plan");
-            return EvaluateAccount(plan.Profile, row, readerViewVerified, terminalPage, plan.SubjectGuid);
-        }
-
-        internal AccountResult EvaluateAccount(Profile profile, UserRecord row,
-            bool readerViewVerified, bool terminalPage, Guid? subjectGuid)
-        {
-            return EvaluateAccount(profile, profile.AccountRule, profile.AllowPasswordNeverExpires, row,
-                readerViewVerified, terminalPage, subjectGuid);
-        }
-
-        internal AccountResult EvaluateDomainAccount(Profile profile, DomainCheck check, UserRecord row,
-            bool readerViewVerified, bool terminalPage)
-        {
-            return EvaluateAccount(profile, check.Rule, check.AllowPasswordNeverExpires, row,
-                readerViewVerified, terminalPage, null);
-        }
-
-        private AccountResult EvaluateAccount(Profile profile, AccountRule rule, bool allowPasswordNeverExpires,
-            UserRecord row, bool readerViewVerified, bool terminalPage, Guid? subjectGuid)
+        internal static AccountResult Decide(AccountSettingEvaluator evaluator, string searchBase,
+            bool domain, Guid? subjectGuid, AccountRule rule, bool allowPasswordNeverExpires,
+            UserRecord row, bool readerViewVerified, bool terminalPage)
         {
             if (row == null || !row.ObjectGuid.HasValue)
                 return new AccountResult("Unknown", "SubjectIdentityUnverified");
@@ -154,12 +132,12 @@ namespace ADAnalyzer.Assessment
             var guid = row.ObjectGuid;
             if (subjectGuid.HasValue && guid != subjectGuid)
                 return new AccountResult("Unknown", "SubjectIdentityMismatch");
-            bool inScope = profile.Domain == null
-                ? DirectoryName.IsImmediateChild(row.DistinguishedName, profile.SearchBase)
-                : DirectoryName.IsDomainObject(row.DistinguishedName, profile.SearchBase);
+            bool inScope = !domain
+                ? DirectoryName.IsImmediateChild(row.DistinguishedName, searchBase)
+                : DirectoryName.IsDomainObject(row.DistinguishedName, searchBase);
             if (!inScope)
                 return new AccountResult("Unknown", "SubjectOutOfScope", guid);
-            var kind = ClassifyAccount(row);
+            var kind = AccountSettingEvaluator.ClassifyAccount(row);
             if (rule.TargetsComputer)
             {
                 if (kind == AccountKind.User && readerViewVerified && terminalPage)
@@ -171,7 +149,7 @@ namespace ADAnalyzer.Assessment
             {
                 if (kind == AccountKind.Unverified)
                     return new AccountResult("Unknown", "SubjectKindUnverified", guid);
-                if (profile.Domain != null)
+                if (domain)
                     return new AccountResult("Unknown", "SubjectOutOfSelector", guid);
                 if (!readerViewVerified || !terminalPage)
                     return new AccountResult("Unknown", "SubjectKindUnverified", guid);
@@ -187,20 +165,40 @@ namespace ADAnalyzer.Assessment
             bool enabled = (control & AccountRule.AccountDisabled) == 0;
             bool flagSet = rule.IsSet(control);
             if (rule.ReadsPasswordLastSet)
-                return EvaluateNextLogonPasswordChange(rule, row, enabled, flagSet, readerViewVerified, terminalPage);
-            return EvaluateSetting(rule, allowPasswordNeverExpires, guid.Value, enabled, flagSet,
+                return evaluator.EvaluateNextLogonPasswordChange(rule, guid.Value, row.PasswordLastSet,
+                    enabled, flagSet, readerViewVerified, terminalPage);
+            return evaluator.EvaluateSetting(rule, allowPasswordNeverExpires, guid.Value, enabled, flagSet,
                 readerViewVerified, terminalPage);
         }
+    }
 
-        private static AccountResult EvaluateNextLogonPasswordChange(AccountRule rule, UserRecord row, bool enabled,
-            bool neverExpires, bool readerViewVerified, bool terminalPage)
+    public sealed class AccountSettingEvaluator
+    {
+        public AccountResult Evaluate(Plan plan, UserRecord row,
+            bool readerViewVerified, bool terminalPage)
         {
-            var guid = row.ObjectGuid;
-            if (row.PasswordLastSet == PasswordLastSetState.Missing)
+            if (plan == null)
+                throw new ArgumentNullException("plan");
+            if (plan.Domain != null)
+                throw new ArgumentException("Evaluate the issued Domain collection with its configured checks.", "plan");
+            return EvaluateAccount(plan.Profile, row, readerViewVerified, terminalPage, plan.SubjectGuid);
+        }
+
+        internal AccountResult EvaluateAccount(Profile profile, UserRecord row,
+            bool readerViewVerified, bool terminalPage, Guid? subjectGuid)
+        {
+            return AccountProjection.Decide(this, profile.SearchBase, false, subjectGuid,
+                profile.AccountRule, profile.AllowPasswordNeverExpires, row, readerViewVerified, terminalPage);
+        }
+
+        internal AccountResult EvaluateNextLogonPasswordChange(AccountRule rule, Guid guid,
+            PasswordLastSetState lastSet, bool enabled, bool neverExpires, bool readerViewVerified, bool terminalPage)
+        {
+            if (lastSet == PasswordLastSetState.Missing)
                 return new AccountResult("Unknown", "PasswordLastSetMissing", guid, enabled, eligible: true);
-            if (row.PasswordLastSet == PasswordLastSetState.Invalid)
+            if (lastSet == PasswordLastSetState.Invalid)
                 return new AccountResult("Unknown", "PasswordLastSetInvalid", guid, enabled, eligible: true);
-            if (row.PasswordLastSet == PasswordLastSetState.Unavailable)
+            if (lastSet == PasswordLastSetState.Unavailable)
                 return new AccountResult("Unknown", "PasswordLastSetUnavailable", guid, enabled, eligible: true);
             if (!readerViewVerified)
                 return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, eligible: true);
@@ -208,7 +206,7 @@ namespace ADAnalyzer.Assessment
                 return new AccountResult("Unknown", "PageIncomplete", guid, enabled, eligible: true);
             if (!enabled)
                 return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, eligible: true);
-            if (row.PasswordLastSet == PasswordLastSetState.Dated)
+            if (lastSet == PasswordLastSetState.Dated)
                 return new AccountResult("ScopedNonfinding", rule.ClearReason, guid, enabled, eligible: true);
             if (neverExpires)
                 return new AccountResult("ScopedNonfinding", "PasswordNeverExpiresOverridesNextLogonChange", guid, enabled, eligible: true);
@@ -222,7 +220,7 @@ namespace ADAnalyzer.Assessment
                 readerViewVerified, terminalPage);
         }
 
-        private static AccountResult EvaluateSetting(AccountRule rule, bool allowPasswordNeverExpires, Guid guid,
+        internal AccountResult EvaluateSetting(AccountRule rule, bool allowPasswordNeverExpires, Guid guid,
             bool enabled, bool flagSet, bool readerViewVerified, bool terminalPage)
         {
             bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;

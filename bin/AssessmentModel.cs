@@ -239,6 +239,21 @@ namespace ADAnalyzer.Assessment
         internal DomainSettings Domain { get { return Profile.Domain; } }
         internal ReadOnlyCollection<DirectoryRequest> DomainRequests { get; private set; }
 
+        // ReadOnlyCollection normally exposes the mutable backing list via ICollection.SyncRoot.
+        private sealed class IntentItems<T> : List<T>, ICollection
+        {
+            private readonly object sync = new object();
+
+            internal IntentItems(IEnumerable<T> items) : base(items) { }
+
+            object ICollection.SyncRoot { get { return sync; } }
+        }
+
+        internal static ReadOnlyCollection<T> Freeze<T>(IEnumerable<T> items)
+        {
+            return new IntentItems<T>(items).AsReadOnly();
+        }
+
         public DomainSettings GetDomainSettings()
         {
             return Domain;
@@ -275,13 +290,13 @@ namespace ADAnalyzer.Assessment
                         requests.Add(family == "Users" ? UserRequest :
                             new DirectoryRequest(profile, true, null, Domain.PageSize, domainFamily: family));
                     }
-                    DomainRequests = requests.AsReadOnly();
+                    DomainRequests = Freeze(requests);
                     UserRequest = DomainRequests[0];
                     EvidenceBoundary = "One selected domain and reader, with bounded pages for the selected object families. " +
                         "Population coverage is established separately for each family.";
                     return;
                 }
-                DomainRequests = Array.AsReadOnly(new[] { UserRequest });
+                DomainRequests = Freeze(new[] { UserRequest });
                 EvidenceBoundary = "One selected domain and reader, with bounded user pages. " +
                     "Decisions apply to observed users. Population coverage requires a verified view and a terminal page.";
                 return;
@@ -311,7 +326,7 @@ namespace ADAnalyzer.Assessment
             var requests = new List<DirectoryRequest>(DomainRequests.Count);
             foreach (var request in DomainRequests)
                 requests.Add(request.ForDispatch());
-            intent.DomainRequests = requests.AsReadOnly();
+            intent.DomainRequests = Freeze(requests);
             intent.UserRequest = intent.DomainRequests[0];
             return intent;
         }
@@ -371,7 +386,7 @@ namespace ADAnalyzer.Assessment
                 SearchBase = "CN=Policies,CN=System," + profile.SearchBase;
                 SearchScope = "OneLevel";
                 PopulationFilter = "(objectClass=groupPolicyContainer)";
-                Properties = Array.AsReadOnly(new[] { "objectGUID", "name", "objectClass", "distinguishedName" });
+                Properties = Plan.Freeze(new[] { "objectGUID", "name", "objectClass", "distinguishedName" });
                 PageSize = pageSize;
             }
             else if (domainFamily == "Groups")
@@ -381,7 +396,7 @@ namespace ADAnalyzer.Assessment
                 SearchBase = profile.SearchBase;
                 SearchScope = "Subtree";
                 PopulationFilter = "(&(objectClass=group)(objectCategory=group))";
-                Properties = Array.AsReadOnly(new[] { "objectGUID", "objectClass", "objectCategory", "distinguishedName" });
+                Properties = Plan.Freeze(new[] { "objectGUID", "objectClass", "objectCategory", "distinguishedName" });
                 PageSize = pageSize;
             }
             else if (users)
@@ -400,18 +415,20 @@ namespace ADAnalyzer.Assessment
                 var properties = new[] {
                     "objectGUID", "userAccountControl", "objectClass", "objectCategory", "distinguishedName"
                 };
-                if (profile.AccountRule.ReadsPasswordLastSet)
+                if (profile.AccountRule.ReadsPasswordLastSet ||
+                    (!computer && profile.Domain != null &&
+                     System.Linq.Enumerable.Any(profile.Domain.Checks, check => check.Rule.ReadsPasswordLastSet)))
                 {
                     Array.Resize(ref properties, properties.Length + 1);
                     properties[properties.Length - 1] = "pwdLastSet";
                 }
-                Properties = Array.AsReadOnly(properties);
+                Properties = Plan.Freeze(properties);
                 PageSize = pageSize;
             }
             else
             {
                 Operation = profile.Domain == null ? "ReadBoundDirectoryIdentity" : "ReadDomainDirectoryIdentity";
-                Properties = Array.AsReadOnly(new[] { "dnsHostName", "defaultNamingContext" });
+                Properties = Plan.Freeze(new[] { "dnsHostName", "defaultNamingContext" });
             }
         }
 
