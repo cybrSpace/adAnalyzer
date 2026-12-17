@@ -46,6 +46,35 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    public sealed class DomainLimits
+    {
+        public int? DeadlineMilliseconds { get; private set; }
+        public int? MaximumProviderAttempts { get; private set; }
+        public int? MaximumAllocationBytes { get; private set; }
+
+        internal DomainLimits(object definition)
+        {
+            var fields = AssessmentInput.CaptureNativeMap(definition, 3, "Domain limits");
+            if (fields.Count == 0)
+                throw new ArgumentException("Select at least one Domain limit.", "Limits");
+            if (fields.Contains("DeadlineMilliseconds"))
+                DeadlineMilliseconds = DomainSettings.TakeLimit(fields, "DeadlineMilliseconds", int.MaxValue);
+            if (fields.Contains("MaximumProviderAttempts"))
+                MaximumProviderAttempts = DomainSettings.TakeLimit(fields, "MaximumProviderAttempts", int.MaxValue);
+            if (fields.Contains("MaximumAllocationBytes"))
+                MaximumAllocationBytes = DomainSettings.TakeLimit(fields, "MaximumAllocationBytes", 512 * 1024 * 1024);
+            if (fields.Count != 0)
+                throw new ArgumentException("The Domain limits contain unsupported fields.", "Limits");
+        }
+
+        internal bool Matches(DomainLimits other)
+        {
+            return other != null && DeadlineMilliseconds == other.DeadlineMilliseconds &&
+                MaximumProviderAttempts == other.MaximumProviderAttempts &&
+                MaximumAllocationBytes == other.MaximumAllocationBytes;
+        }
+    }
+
     public sealed class DomainSettings
     {
         private const int MaximumPageSize = 128;
@@ -71,8 +100,20 @@ namespace ADAnalyzer.Assessment
             return ExplicitFamilies ?? Array.AsReadOnly(new[] { "Users" });
         }
 
+        private readonly DomainLimits limits;
+
+        public DomainLimits GetLimits()
+        {
+            return limits;
+        }
+
         internal DomainSettings(IDictionary fields)
         {
+            if (fields.Contains("Limits"))
+            {
+                limits = new DomainLimits(fields["Limits"]);
+                fields.Remove("Limits");
+            }
             ReadPagingPolicy(fields);
             if (fields.Contains("ObjectFamilies"))
                 ExplicitFamilies = TakeFamilies(fields);
@@ -154,6 +195,7 @@ namespace ADAnalyzer.Assessment
         {
             if (candidate == null || PageSize != candidate.PageSize || MaximumPages != candidate.MaximumPages ||
                 MaximumRows != candidate.MaximumRows || Checks.Count != candidate.Checks.Count ||
+                (limits == null ? candidate.limits != null : !limits.Matches(candidate.limits)) ||
                 (ExplicitFamilies == null) != (candidate.ExplicitFamilies == null))
                 return false;
             if (ExplicitFamilies != null && !System.Linq.Enumerable.SequenceEqual(ExplicitFamilies, candidate.ExplicitFamilies))
@@ -190,12 +232,13 @@ namespace ADAnalyzer.Assessment
                 value.GetType() == typeof(OrderedDictionary)))
             {
                 var source = (IDictionary)value;
-                if (source.Count == 15)
+                if (source.Count == 15 || source.Count == 16)
                 {
                     foreach (DictionaryEntry entry in source)
                     {
-                        if (StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "ObjectFamilies"))
-                            maximumFields = 15;
+                        if (StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "ObjectFamilies") ||
+                            StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "Limits"))
+                            maximumFields++;
                     }
                 }
             }
@@ -203,12 +246,15 @@ namespace ADAnalyzer.Assessment
             if (fields.Contains("ObjectFamilies") && fields.Contains("SubjectGuid"))
                 throw new ArgumentException("Explicit Domain profiles select object families without a subject GUID.", "SubjectGuid");
             int extraFields = (fields.Contains("MaximumRows") ? 1 : 0) + (fields.Contains("ObjectFamilies") ? 1 : 0);
+            if (fields.Contains("Limits"))
+                extraFields++;
             if (fields.Count > 13 + extraFields)
                 throw new ArgumentException("The Domain profile has too many fields.", "definition");
             foreach (DictionaryEntry field in fields)
             {
                 string name = (string)field.Key;
                 if (StringComparer.OrdinalIgnoreCase.Equals(name, "Checks") ||
+                    StringComparer.OrdinalIgnoreCase.Equals(name, "Limits") ||
                     StringComparer.OrdinalIgnoreCase.Equals(name, "PageSize") ||
                     StringComparer.OrdinalIgnoreCase.Equals(name, "MaximumPages") ||
                     StringComparer.OrdinalIgnoreCase.Equals(name, "ObjectFamilies") ||
@@ -242,7 +288,7 @@ namespace ADAnalyzer.Assessment
             return Plan.Freeze(families);
         }
 
-        private static int TakeLimit(IDictionary fields, string name, int maximum)
+        internal static int TakeLimit(IDictionary fields, string name, int maximum)
         {
             object supplied = fields[name];
             if (!(supplied is int) || (int)supplied < 1 || (int)supplied > maximum)
@@ -514,6 +560,120 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    public sealed class DomainBudgetUsage
+    {
+        public int ProviderAttempts { get; private set; }
+        public long RetainedBytes { get; private set; }
+        public long PeakScratchBytes { get; private set; }
+        public long PeakReservedBytes { get; private set; }
+
+        internal DomainBudgetUsage(int attempts, long retained, long peakScratch, long peakReserved)
+        {
+            ProviderAttempts = attempts;
+            RetainedBytes = retained;
+            PeakScratchBytes = peakScratch;
+            PeakReservedBytes = peakReserved;
+        }
+    }
+
+    // One owner per operation. The published receipt contains only logical byte reservations.
+    internal sealed class DomainBudget
+    {
+        private readonly DomainLimits limits;
+        private readonly System.Diagnostics.Stopwatch clock;
+        private int attempts;
+        private long retained;
+        private long indexScratch;
+        private long peakScratch;
+        private long peakReserved;
+        private long reservedPage;
+
+        internal string Refusal { get; private set; }
+
+        private DomainBudget(DomainLimits limits)
+        {
+            this.limits = limits;
+            if (limits.DeadlineMilliseconds.HasValue)
+                clock = System.Diagnostics.Stopwatch.StartNew();
+        }
+
+        internal static DomainBudget Start(DomainSettings settings)
+        {
+            return settings == null || settings.GetLimits() == null ? null : new DomainBudget(settings.GetLimits());
+        }
+
+        internal bool CheckDeadline()
+        {
+            if (Refusal == null && clock != null && clock.ElapsedMilliseconds >= limits.DeadlineMilliseconds.Value)
+                Refusal = "DeadlineExceeded";
+            return Refusal == null;
+        }
+
+        internal static bool TryDispatch(ScanOperation execution, DomainBudget budget, int pageSize)
+        {
+            return execution == null ? budget == null || budget.TryBeginRead(pageSize)
+                : execution.TryBeginRead(budget, pageSize);
+        }
+
+        internal bool TryBeginRead(int pageSize)
+        {
+            if (!CheckDeadline())
+                return false;
+            if (limits.MaximumProviderAttempts.HasValue && attempts >= limits.MaximumProviderAttempts.Value)
+            {
+                Refusal = "ProviderAttemptLimitExceeded";
+                return false;
+            }
+
+            // Identity uses the fixed envelope. For pages reserve the full requested size,
+            // even for a short response. Per row: provider 64 KiB, decoded 32 KiB, retained
+            // 32 KiB including up to three decisions, guidance, joins and report projections.
+            long scratch = indexScratch + 128 * 1024 + 96L * 1024 * pageSize;
+            reservedPage = pageSize == 0 ? 0 : 16384 + 32L * 1024 * pageSize;
+            long reservation = retained + scratch + reservedPage;
+            if (limits.MaximumAllocationBytes.HasValue && reservation > limits.MaximumAllocationBytes.Value)
+            {
+                Refusal = "AllocationBudgetExhausted";
+                return false;
+            }
+
+            peakScratch = Math.Max(peakScratch, scratch);
+            peakReserved = Math.Max(peakReserved, reservation);
+            attempts++;
+            return true;
+        }
+
+        internal void ExhaustEvidence()
+        {
+            Refusal = "EvidenceBudgetExhausted";
+        }
+
+        internal bool TryCommit(long evidenceBytes, int rows, int checks)
+        {
+            if (!CheckDeadline())
+                return false;
+
+            // Include each decision and possible guidance even for Collect, since the
+            // sealed evidence can be evaluated and reported later.
+            long kept = evidenceBytes + (256L + 512L * checks) * rows;
+            long scratch = 512L * rows;
+            if (kept + scratch > reservedPage)
+            {
+                Refusal = "AllocationBudgetExhausted";
+                return false;
+            }
+            retained += kept;
+            indexScratch += scratch;
+            reservedPage = 0;
+            return true;
+        }
+
+        internal DomainBudgetUsage Snapshot()
+        {
+            return new DomainBudgetUsage(attempts, retained, peakScratch, peakReserved);
+        }
+    }
+
     // Bound the retained evidence across all families without guessing the population.
     // These estimates reserve space for indexes, decisions and guidance. Actual memory use varies.
     internal sealed class DomainBufferBudget
@@ -522,7 +682,7 @@ namespace ADAnalyzer.Assessment
         private long remaining = 512L * 1024 * 1024;
 
         // Check selector sizes before parsing names or walking the class hierarchy.
-        internal static bool HasBoundedSelectors(DomainPage page)
+        internal static bool HasBoundedSelectors(DomainPage page, bool boundedDecode)
         {
             if (page.Accounts == null)
                 return true;
@@ -535,11 +695,19 @@ namespace ADAnalyzer.Assessment
                     (account.ObjectCategory != null && account.ObjectCategory.Length > 4096) ||
                     account.ObjectClasses.Count > 16)
                     return false;
+                if (boundedDecode)
+                {
+                    foreach (var name in account.ObjectClasses)
+                    {
+                        if (name != null && name.Length > 256)
+                            return false;
+                    }
+                }
             }
             return true;
         }
 
-        internal bool TryReserve(DomainPage page)
+        internal static long Estimate(DomainPage page)
         {
             long charge = 256L + TextBytes(page.NextToken);
             if (page.Inventory != null)
@@ -559,12 +727,15 @@ namespace ADAnalyzer.Assessment
                     foreach (var name in account.ObjectClasses)
                     {
                         charge += 32L + TextBytes(name);
-                        if (charge > remaining)
-                            return false;
                     }
                 }
             }
 
+            return charge;
+        }
+
+        internal bool TryReserve(long charge)
+        {
             if (charge > remaining)
                 return false;
             remaining -= charge;
@@ -595,20 +766,68 @@ namespace ADAnalyzer.Assessment
         internal HashSet<Guid> AmbiguousSubjects { get; private set; }
         private ReadOnlyCollection<DomainFamilyEvidence> Families { get; set; }
 
+        private readonly DomainBudgetUsage usage;
+        private readonly Lazy<ReadOnlyCollection<GroupRecord>> groupView;
+        private readonly Lazy<ReadOnlyCollection<GpoRecord>> gpoView;
+
+        internal ReadOnlyCollection<GroupRecord> GroupInventory()
+        {
+            return groupView == null ? SelectInventory<GroupRecord>("Groups") : groupView.Value;
+        }
+
+        internal ReadOnlyCollection<GpoRecord> GpoInventory()
+        {
+            return gpoView == null ? SelectInventory<GpoRecord>("GPOs") : gpoView.Value;
+        }
+
+        private ReadOnlyCollection<T> SelectInventory<T>(string name) where T : class, IInventoryRecord
+        {
+            var inventory = new List<T>();
+            var family = System.Linq.Enumerable.FirstOrDefault(Families,
+                candidate => candidate.ObjectFamily == name);
+            if (family != null)
+            {
+                int end = family.FirstRowIndex + family.ObservedRowCount;
+                for (int index = family.FirstRowIndex; index < end; index++)
+                {
+                    var row = (DomainInventoryRow)Rows[index];
+                    if (row.ReaderViewVerified && !AmbiguousSubjects.Contains(row.ObjectGuid.Value))
+                        inventory.Add((T)row.Record);
+                }
+            }
+            // Several reports may now share this projection. Keep its backing list private.
+            return usage == null ? inventory.AsReadOnly() : Plan.Freeze(inventory);
+        }
+
+        // Immutable receipt for the originating collection. Offline Evaluate has no provider budget.
+        public DomainBudgetUsage GetBudgetUsage()
+        {
+            return usage;
+        }
+
         public ReadOnlyCollection<DomainFamilyEvidence> GetFamilyEvidence()
         {
             return Families;
         }
 
         private DomainCollection(Guid runId, List<DomainRow> rows, List<DomainBatch> batches,
-            List<DomainFamilyEvidence> families, HashSet<Guid> ambiguousSubjects = null)
+            List<DomainFamilyEvidence> families, DomainBudget budget, HashSet<Guid> ambiguousSubjects = null)
         {
+            usage = budget == null ? null : budget.Snapshot();
             RunId = runId;
             CollectionId = Guid.NewGuid();
-            Batches = batches.AsReadOnly();
+            Batches = budget == null ? batches.AsReadOnly() : Plan.Freeze(batches);
             Rows = rows.AsReadOnly();
-            Families = families.AsReadOnly();
+            Families = budget == null ? families.AsReadOnly() : Plan.Freeze(families);
             AmbiguousSubjects = ambiguousSubjects;
+
+            // Reserve projections with the evidence. Materialize once on first report use,
+            // even when several evaluations share the same sealed collection.
+            if (budget != null)
+            {
+                groupView = new Lazy<ReadOnlyCollection<GroupRecord>>(() => SelectInventory<GroupRecord>("Groups"));
+                gpoView = new Lazy<ReadOnlyCollection<GpoRecord>>(() => SelectInventory<GpoRecord>("GPOs"));
+            }
             ReaderViewVerified = batches.Count != 0;
             TerminalPage = true;
             foreach (var family in families)
@@ -627,7 +846,7 @@ namespace ADAnalyzer.Assessment
         internal static DomainCollection Capture(Plan plan, object credential,
             Func<DirectoryRequest, object, UserPage> readAccounts, Func<DirectoryRequest, object, GroupPage> readGroups,
             Func<DirectoryRequest, object, GpoPage> readGpos, DirectoryIdentity identity,
-            bool sourceMatches, ScanOperation execution)
+            bool sourceMatches, ScanOperation execution, DomainBudget budget)
         {
             var rows = new List<DomainRow>();
             var batches = new List<DomainBatch>();
@@ -639,9 +858,11 @@ namespace ADAnalyzer.Assessment
             {
                 string reason = identity == null || !identity.Available
                     ? "DirectoryIdentityUnavailable" : "DirectoryIdentityMismatch";
+                if (budget != null && budget.Refusal != null)
+                    reason = budget.Refusal;
                 foreach (string family in selectedFamilies)
                     families.Add(new DomainFamilyEvidence(family, 0, 0, 0, 0, null, reason, false, false));
-                return new DomainCollection(runId, rows, batches, families);
+                return new DomainCollection(runId, rows, batches, families, budget);
             }
 
             var buffer = requested.UsesAutomaticPaging() ? new DomainBufferBudget() : null;
@@ -652,6 +873,11 @@ namespace ADAnalyzer.Assessment
                 // A populated first family cannot consume the remaining families' first request.
                 int pageLimit = buffer == null ? pagesRemaining - (requests.Count - index - 1) : 0;
                 string name = selectedFamilies[index];
+                if (budget != null && !budget.CheckDeadline())
+                {
+                    families.Add(new DomainFamilyEvidence(name, rows.Count, 0, 0, 0, null, budget.Refusal, false, false));
+                    continue;
+                }
                 Func<DirectoryRequest, DomainPage> readPage = request => DomainPage.FromAccounts(readAccounts(request, credential));
                 if (name == "Groups")
                 {
@@ -670,7 +896,7 @@ namespace ADAnalyzer.Assessment
                     };
                 }
                 var family = CaptureFamily(name, requests[index], requested, pageLimit, buffer,
-                    readPage, rows, batches, execution);
+                    readPage, rows, batches, execution, budget);
                 families.Add(family);
                 if (buffer == null)
                     pagesRemaining -= family.ProviderPageCalls;
@@ -679,13 +905,15 @@ namespace ADAnalyzer.Assessment
                 ? null : MarkAmbiguousFamilies(rows, families);
             if (requested.IncludesGpos)
                 MarkAmbiguousPolicies(rows, families, ambiguousSubjects);
-            return new DomainCollection(runId, rows, batches, families, ambiguousSubjects);
+            return new DomainCollection(runId, rows, batches, families, budget, ambiguousSubjects);
         }
 
         private static DomainFamilyEvidence CaptureFamily(string family, DirectoryRequest issuedRequest,
             DomainSettings requested, int pageLimit, DomainBufferBudget buffer, Func<DirectoryRequest, DomainPage> readPage,
-            List<DomainRow> rows, List<DomainBatch> batches, ScanOperation execution)
+            List<DomainRow> rows, List<DomainBatch> batches, ScanOperation execution, DomainBudget budget)
         {
+            int checkCount = budget == null ? 0 :
+                System.Linq.Enumerable.Count(requested.Checks, check => check.ObjectFamily == family);
             int firstRow = rows.Count;
             int firstBatch = batches.Count;
             var seenTokens = new HashSet<string>(StringComparer.Ordinal);
@@ -698,12 +926,20 @@ namespace ADAnalyzer.Assessment
             int emptyPages = 0;
             while (buffer != null || calls < pageLimit)
             {
-                if (execution != null)
-                    execution.BeforeDirectoryRead();
+                if (!DomainBudget.TryDispatch(execution, budget, issuedRequest.PageSize))
+                {
+                    reason = budget.Refusal;
+                    break;
+                }
 
                 var request = issuedRequest.ForContinuation(token);
-                var page = readPage(request);
                 calls++;
+                var page = readPage(request);
+                if (budget != null && !budget.CheckDeadline())
+                {
+                    reason = budget.Refusal;
+                    break;
+                }
                 reason = ValidatePage(page, request, observedAt, seenTokens);
                 if (reason != null)
                     break;
@@ -714,7 +950,7 @@ namespace ADAnalyzer.Assessment
                     reason = "RowBudgetExhausted";
                     break;
                 }
-                if (buffer != null && !DomainBufferBudget.HasBoundedSelectors(page))
+                if ((buffer != null || budget != null) && !DomainBufferBudget.HasBoundedSelectors(page, budget != null))
                 {
                     reason = "PageFieldLimitExceeded";
                     break;
@@ -734,9 +970,22 @@ namespace ADAnalyzer.Assessment
                         reason = "PageProgressUnavailable";
                         break;
                     }
-                    if (!buffer.TryReserve(page))
+                }
+                if (buffer != null || budget != null)
+                {
+                    // Admit the whole batch, including its decisions. Later acquisition
+                    // exhaustion must never prevent sealing these already charged rows.
+                    long charge = DomainBufferBudget.Estimate(page);
+                    if (buffer != null && !buffer.TryReserve(charge))
                     {
+                        if (budget != null)
+                            budget.ExhaustEvidence();
                         reason = "EvidenceBudgetExhausted";
+                        break;
+                    }
+                    if (budget != null && !budget.TryCommit(charge, page.RowCount, checkCount))
+                    {
+                        reason = budget.Refusal;
                         break;
                     }
                 }
@@ -1005,31 +1254,12 @@ namespace ADAnalyzer.Assessment
 
         public ReadOnlyCollection<GroupRecord> GetGroups()
         {
-            return GetInventory<GroupRecord>("Groups");
+            return Evaluation.Collection.GroupInventory();
         }
 
         public ReadOnlyCollection<GpoRecord> GetGpos()
         {
-            return GetInventory<GpoRecord>("GPOs");
-        }
-
-        private ReadOnlyCollection<T> GetInventory<T>(string name) where T : class, IInventoryRecord
-        {
-            var inventory = new List<T>();
-            var collection = Evaluation.Collection;
-            var family = System.Linq.Enumerable.FirstOrDefault(collection.GetFamilyEvidence(),
-                candidate => candidate.ObjectFamily == name);
-            if (family != null)
-            {
-                int end = family.FirstRowIndex + family.ObservedRowCount;
-                for (int index = family.FirstRowIndex; index < end; index++)
-                {
-                    var row = (DomainInventoryRow)collection.Rows[index];
-                    if (row.ReaderViewVerified && !collection.AmbiguousSubjects.Contains(row.ObjectGuid.Value))
-                        inventory.Add((T)row.Record);
-                }
-            }
-            return inventory.AsReadOnly();
+            return Evaluation.Collection.GpoInventory();
         }
     }
 
@@ -1074,6 +1304,12 @@ namespace ADAnalyzer.Assessment
                     return "Check the returned account names, categories and class counts against the supported bounds.";
                 case "PageProgressUnavailable":
                     return "Check why the provider returned consecutive empty pages without a terminal reply.";
+                case "ProviderAttemptLimitExceeded":
+                    return "Review the approved attempt limit, including identity and continuation requests.";
+                case "DeadlineExceeded":
+                    return "Review the approved deadline and any unfinished scope before scheduling another observation.";
+                case "AllocationBudgetExhausted":
+                    return "Review the approved allocation limit and page size for this scope.";
                 case "EvidenceBudgetExhausted":
                     return "Review the size of the returned evidence or select fewer object families in one assessment.";
                 case "PageBudgetExhausted":

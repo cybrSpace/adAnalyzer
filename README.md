@@ -214,6 +214,23 @@ An explicit `ObjectFamilies` array can select `Users`, `Computers`, `Groups`, an
 
 **Explicit limits.** To require a fixed ceiling, supply `PageSize` and `MaximumPages` (up to 32). With `MaximumRows` supplied, the page ceiling can be up to 1,024. The row ceiling is 100,000 for a single family. Multiple explicit families can request more within their page envelope. The collector reserves one initial page request per remaining family. A page exceeding the remaining row budget is refused as a whole. These limits stay bound to the approved Plan and scheduled occurrence.
 
+**Optional scan limits.** Add `Limits` to the Domain profile before calling the factory. For example, the following settings allow one identity lookup and up to seven page requests in total. An empty page and each continuation still cost one request.
+
+```powershell
+$domainProfile.Limits = @{
+    MaximumProviderAttempts = 8
+    DeadlineMilliseconds = 30000
+    MaximumAllocationBytes = 67108864
+}
+$limitedAssessment = (New-ADAnalyzer -DirectoryProfile $domainProfile).Assessment
+$limitedPlan = $limitedAssessment.Plan()
+$limitedPlan.GetDomainSettings().GetLimits()
+```
+
+Select one or more positive integer limits. Omit `Limits` for the existing paging behavior. The allocation limit can be at most 512 MiB. It bounds the collector's estimate for full requested pages, decoding, retained evidence, indexes, decisions and report projections. Actual process memory varies. A smaller page size can make a first request fit. For a budgeted scan inspect `$scan.GetDomainEvaluation().Collection.GetBudgetUsage()` for provider attempts, retained bytes and peak scratch and total reservations.
+
+Deadline checks begin with the scan or collection operation and include worker preparation. An outstanding call can return late. The collector refuses that page, keeps ownership through settlement and stops further reads. Work already reserved for accepted batches can finish. On exhaustion inspect family coverage and report guidance before using partial results. Standalone evaluation reuses the sealed evidence without fresh calls.
+
 Use distinct check IDs. To compare two password-expiry settings on the same observations, select `ACCOUNT.PASSWORD_NEVER_EXPIRES` twice, with a different ID for each check. Set `AllowPasswordNeverExpires` to `$false` (the default) on one and `$true` on the other. With complete evidence for an enabled user whose flag is set, the first reports a finding and the second reports `AllowedByProfile`. Repeating the same effective setting is rejected. Domain profiles with explicit families support up to three checks. The separate named-account route still requires a subject GUID for next-logon checks.
 
 A qualified typed page provider admits each reply through the active request, which checks the row limit before copying it. The two user checks evaluate the same acquired users and account-control values. A computer check evaluates only the admitted computers. The Domain report’s `GetGroups()` method returns the directory GUID and distinguished name of each verified, unambiguous Group observation in collection order. Inspect the Group family’s coverage before interpreting that inventory. Group discovery does not read or evaluate membership. `GetGpos()` returns verified directory object GUIDs, policy GUIDs, and distinguished names from the selected domain’s policy container. This inventory does not read policy files, resolve links, or evaluate effective policy. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and page coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.

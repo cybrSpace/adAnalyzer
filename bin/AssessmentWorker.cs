@@ -47,12 +47,14 @@ namespace ADAnalyzer.Assessment
 
         public Guid Id { get; private set; }
         internal object Owner { get; private set; }
+        internal DomainBudget Budget { get; private set; }
         internal Task Completion { get { return completion.Task; } }
 
         internal ScanOperation(object owner, Plan plan)
         {
             Owner = owner;
             callerPlan = plan;
+            Budget = DomainBudget.Start(plan.Domain);
             Id = Guid.NewGuid();
         }
 
@@ -136,12 +138,20 @@ namespace ADAnalyzer.Assessment
 
         internal void BeforeDirectoryRead()
         {
+            TryBeginRead(null, 0);
+        }
+
+        internal bool TryBeginRead(DomainBudget budget, int pageSize)
+        {
             lock (gate)
             {
                 // The committed handoff may finish after cancellation. No later handoff can win.
                 RequireActive();
+                if (budget != null && !budget.TryBeginRead(pageSize))
+                    return false;
                 phase = "Collecting";
                 attempts++;
+                return true;
             }
         }
 

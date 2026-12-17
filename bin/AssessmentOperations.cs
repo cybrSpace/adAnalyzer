@@ -294,19 +294,22 @@ namespace ADAnalyzer.Assessment
         }
 
         internal DirectoryEvidence Collect(Plan plan, object credential, Guid? recheckRunId = null,
-            ObservationWindow approvedDispatch = null, ScanOperation execution = null)
+            ObservationWindow approvedDispatch = null, ScanOperation execution = null, DomainBudget budget = null)
         {
             var profile = plan.Profile;
             var collectionId = recheckRunId.HasValue ? Guid.NewGuid() : Guid.Empty;
-            if (execution != null)
-                execution.BeforeDirectoryRead();
-            var identity = readIdentity(plan.IdentityRequest, credential);
+            if (budget == null)
+                budget = execution == null ? DomainBudget.Start(plan.Domain) : execution.Budget;
+            var identity = DomainBudget.TryDispatch(execution, budget, 0)
+                ? readIdentity(plan.IdentityRequest, credential) : null;
+            if (budget != null && !budget.CheckDeadline())
+                identity = null;
             bool sourceMatches = identity != null && identity.Available &&
                 StringComparer.OrdinalIgnoreCase.Equals(identity.Server, profile.Server) &&
                 StringComparer.OrdinalIgnoreCase.Equals(identity.NamingContext, profile.NamingContext);
             if (plan.Domain != null)
                 return new DirectoryEvidence(plan, DomainCollection.Capture(plan, credential, readUsers, readGroups,
-                    readGpos, identity, sourceMatches, execution));
+                    readGpos, identity, sourceMatches, execution, budget));
 
             UserPage page = null;
             QualifiedAccountObservation original = null;
@@ -760,9 +763,10 @@ namespace ADAnalyzer.Assessment
 
         private DirectoryEvidence CollectEvidence(Plan plan, object credential, string operation)
         {
+            var budget = DomainBudget.Start(profile.Domain);
             ValidatePlan(plan, operation);
             ValidateCredential(credential, operation);
-            return collector.Collect(plan, credential);
+            return collector.Collect(plan, credential, budget: budget);
         }
 
         private void RequireExistingCollectionRoute()

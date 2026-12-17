@@ -919,6 +919,15 @@ namespace ADAnalyzer.Assessment
                                 writer.Write(check.ObjectFamily);
                         }
 
+                        // Leave the exact pre-limits fingerprint unchanged for existing approvals.
+                        var limits = domain.GetLimits();
+                        if (limits != null)
+                        {
+                            writer.Write("ADAnalyzer.DomainLimits.v1");
+                            writer.Write(limits.DeadlineMilliseconds.GetValueOrDefault());
+                            writer.Write(limits.MaximumProviderAttempts.GetValueOrDefault());
+                            writer.Write(limits.MaximumAllocationBytes.GetValueOrDefault());
+                        }
                         WriteOptionalGuid(writer, domainPlan.SubjectGuid);
                         WriteOptionalGuid(writer, domainPlan.OriginalSubjectGuid);
                         writer.Write(domainPlan.AuthorizedRead);

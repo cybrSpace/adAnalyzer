@@ -589,10 +589,13 @@ try {
                 "PASS packaged Domain GPO metadata acquisition, identity and coverage via $case"
                 "PASS packaged Domain explicit shared capacity admission via $case"
                 "PASS packaged Domain automatic paging, partial replies and pressure limits via $case"
+                "PASS packaged Domain independent deadline, attempt and allocation limits via $case"
             )
             if ($case -ceq 'Command') {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
                 $domainMarkers += 'PASS packaged Domain configured worker frozen settings and refused rebind'
+                $domainMarkers += 'PASS packaged Domain worker stopped at its admitted attempt budget'
+                $domainMarkers += 'PASS packaged Domain cancellation retained the last admitted send'
                 $domainMarkers += 'PASS packaged Domain automatic worker cancellation and readmission'
                 $domainMarkers += 'PASS packaged Domain detached object families and held coordination'
                 $domainMarkers += 'PASS packaged Domain worker rejected same-profile request drift before provider I/O'
