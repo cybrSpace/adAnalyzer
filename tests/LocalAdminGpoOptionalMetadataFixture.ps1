@@ -405,6 +405,25 @@ function Invoke-MetadataCase([string]$Strict, [string]$Route) {
                     $script:Checks++
                 }
             }
+            $destination = Join-Path $script:Temporary ([guid]::NewGuid().ToString('N') + '.csv')
+            [IO.File]::WriteAllText($destination, 'previous report')
+            $report = New-Packet False
+            $confirmed = Invoke-Entry @($report) $Route @{
+                OutputPath = $destination
+                Confirm = $true
+            }
+            Assert-True ($null -ne $confirmed.Failure -and
+                $confirmed.Failure.Exception.GetBaseException().Message -match 'NonInteractive') (
+                'Explicit inventory export confirmation was suppressed.'
+            )
+            Assert-Equal 'previous report' ([IO.File]::ReadAllText($destination))
+            $script:Checks++
+            Assert-Healthy (Invoke-Entry @($report) $Route @{
+                OutputPath = $destination
+                Confirm = $false
+            })
+            Assert-Equal 3 @(Import-Csv -LiteralPath $destination).Count
+            $script:Checks++
         }
         'Presence' {
             foreach ($report in $script:PresenceReports) {

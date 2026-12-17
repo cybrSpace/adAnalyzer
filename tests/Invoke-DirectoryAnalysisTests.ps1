@@ -2719,6 +2719,7 @@ foreach ($case in @(
         'Errors',
         'Streaming',
         'Order',
+        'Delegation',
         'OperatingSystem'
     )) {
     Invoke-DirectoryTest ('constructor directory policy: ' + $case) {

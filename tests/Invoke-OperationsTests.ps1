@@ -3535,11 +3535,11 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         Order = 32
         Aliases = 82
         Types = 44
-        Tagged = 22
+        Tagged = 58
         Nested = 6
         Getters = 10
         Controls = 12
-        Exports = 32
+        Exports = 34
     }
     foreach ($case in $presenceMergeCases.Keys) {
         Invoke-Test ('Secret presence merge: ' + $case) {
@@ -3569,7 +3569,10 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
                 throw 'Fresh secret presence merge fixture failed.'
             }
             $marker = 'PASS secret presence merge ' + $case + ' ' + $presenceMergeCases[$case]
-            Assert-True (($output -join ' ') -like ('*' + $marker + '*')) 'Fresh process did not execute every required presence-merge scenario.'
+            Assert-True (@($output | Where-Object { [string]$_ -ceq $marker }).Count -eq 1) (
+                'Fresh process did not execute every required presence-merge scenario.'
+            )
+            Write-Host $marker
         }
     }
 
@@ -3752,6 +3755,8 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         Standalone = 3
         Direct = 8
         Isolation = 2
+        OrdinalIdentity = 1
+        MultisetIdentity = 2
     }
     foreach ($case in $assessmentComparerCases.Keys) {
         Invoke-Test ('Assessment comparer API: ' + $case) {

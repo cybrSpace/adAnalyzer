@@ -4,6 +4,8 @@ using namespace System.Collections.Specialized
 using namespace System.Management.Automation
 
 . (Join-Path $PSScriptRoot 'ADGpo.ps1')
+# The legacy class is parsed before dot-sourced report types are loaded.
+$script:GroupPolicyReportType = [ADAnalyzerGpoReportService]
 . (Join-Path $PSScriptRoot 'ADProfile.ps1')
 . (Join-Path $PSScriptRoot 'ADPolicyAnalysis.ps1')
 . (Join-Path $PSScriptRoot 'ADDirectoryAnalysis.ps1')
@@ -1622,7 +1624,11 @@ class UserObject : OrderedDictionary {
                 { $value.enabled -and $value.acctType -eq 'non-personal' -and -not [String]::IsNullOrEmpty($value.'privilegedGroup') } {
                     $list.AddFinding($value, 'Validate - Non-Personal Privileged Group Membership')
                 }
-                { $value.adminCount -eq 1 -and -not $value.WellKnownSID -and [String]::IsNullOrEmpty($value.'privilegedGroup') } {
+                {
+                    $value.adminCount -eq 1 -and -not $value.WellKnownSID -and
+                    [String]::IsNullOrEmpty($value.'privilegedGroup') -and
+                    $value.privilegeResolution -is [string] -and $value.privilegeResolution -eq 'Complete'
+                } {
                     $list.AddFinding($value, 'Defect - Protected User Not in Privileged Group')
                 }
 
@@ -2288,8 +2294,8 @@ class GroupPolicyData : Data {
                 catch {
 
                     $object['xml'] = $null
-                    $object['ReadError'] = $_.Exception.Message
-                    Write-Warning ('Unable to read GPO {0}: {1}' -f $obj.Id, $_.Exception.Message)
+                    $object['ReadError'] = $script:GroupPolicyReportType::UnreadableReason($_.Exception.Message)
+                    Write-Warning ('Unable to read GPO {0}: {1}' -f $obj.Id, $object['ReadError'])
                 }
 
                 $table[$_.($table.Properties.Key)] = $object

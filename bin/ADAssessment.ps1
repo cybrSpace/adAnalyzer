@@ -91,24 +91,7 @@ class ADAnalyzerAssessmentEngine {
     }
 
     hidden [object] QualifyCredentialAbsence([object]$Check, [string]$Message) {
-        if ($Check.RuleId -cne 'GPO.Preferences.CPassword' -or
-            $Check.Status -cne 'Pass' -or $Check.Observed -isnot [bool] -or $Check.Observed) {
-            return $Check
-        }
-
-        $evidence = $Check.Evidence
-        if ($evidence -isnot [hashtable] -or $evidence['SecretPresent'] -isnot [bool] -or
-            $evidence['SecretPresent']) {
-            return $Check
-        }
-
-        $qualified = $Check.PSObject.Copy()
-        $qualified.Evidence = $evidence.Clone()
-        $qualified.Evidence['SecretPresent'] = $null
-        $qualified.Observed = $null
-        $qualified.Status = 'Unknown'
-        $qualified.Message = $Message
-        return $qualified
+        return (Set-ADAnalyzerUnverifiedCredentialAbsence $Check 'GPO.Preferences.CPassword' $Message)
     }
 
     hidden [object] EvaluateCore(
@@ -147,6 +130,14 @@ class ADAnalyzerAssessmentEngine {
                 Record = $DirectoryData
             } 'HostChecks') {
             foreach ($check in @($DirectoryData.HostChecks | Where-Object { $null -ne $_ })) {
+                # Host checks may come from a prior assessment. Apply this profile
+                # to a fresh check without writing into the recorded observation.
+                if ($check.PSObject.Properties['Suppressed'] -is [Management.Automation.PSNoteProperty] -and
+                    $check.PSObject.Properties['Exception'] -is [Management.Automation.PSNoteProperty]) {
+                    $check = $check.PSObject.Copy()
+                    $check.Suppressed = $false
+                    $check.Exception = $null
+                }
                 $null = $checks.Add($check)
             }
         }
@@ -449,7 +440,7 @@ class ADAnalyzerAssessmentCollector {
                         $null = $policies.Add($collectedPolicy)
                     }
                     catch {
-                        $null = $policies.Add($this.NewPolicyOutcome($gpo, $null, $_.Exception.Message))
+                        $null = $policies.Add($this.NewUnreadablePolicy($gpo, $_.Exception.Message))
                     }
                 }
             }
@@ -543,6 +534,11 @@ class ADAnalyzerAssessmentCollector {
             Policy = $Policy
             Error = $ErrorMessage
         }
+    }
+
+    hidden [pscustomobject] NewUnreadablePolicy([object]$Gpo, [string]$ErrorMessage) {
+        $reason = [ADAnalyzerGpoReportService]::UnreadableReason($ErrorMessage)
+        return $this.NewPolicyOutcome($Gpo, $null, $reason)
     }
 
     hidden [pscustomobject] NewCatalogFailure([string]$RequestedDomain, [string]$ErrorMessage) {
@@ -660,7 +656,7 @@ function Get-ADAnalyzerAssessment {
                     $null = $policies.Add($collectedPolicy)
                 }
                 catch {
-                    $null = $policies.Add($collector.NewPolicyOutcome($gpo, $null, $_.Exception.Message))
+                    $null = $policies.Add($collector.NewUnreadablePolicy($gpo, $_.Exception.Message))
                 }
                 finally {
                     $adAnalyzerGpoVersionReceipt = $null

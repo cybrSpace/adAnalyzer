@@ -187,6 +187,7 @@ function Invoke-FreshAccountRecheckFixture {
             $kind = $State.RecheckCase
             $domainRow = switch -CaseSensitive ($kind) {
                 'Persists' { 66048 }
+                'WrongSubjectSet' { 66048 }
                 'MissingFact' { $null }
                 'MalformedFact' { '512' }
                 'Disabled' { 514 }
@@ -222,7 +223,18 @@ function Invoke-FreshAccountRecheckFixture {
             else {
                 'fresh-' + $kind
             }
-            $receipt = if ($kind -cne 'NoReceipt' -and $kind -cne 'NativeVisibility') {
+            $receipt = if ($kind -in 'SameSubject', 'WrongSubjectClear', 'WrongSubjectSet') {
+                $receiptSubject = if ($kind -ceq 'SameSubject') {
+                    $State.UserId
+                }
+                else {
+                    [guid]'22222222-2222-4222-8222-222222222222'
+                }
+                [ADAnalyzer.Assessment.DecisiveAccountObservation]::new(
+                    $binding, [guid]'33333333-3333-4333-8333-333333333333', $readerView, $window, $receiptSubject
+                )
+            }
+            elseif ($kind -cne 'NoReceipt' -and $kind -cne 'NativeVisibility') {
                 [ADAnalyzer.Assessment.DecisiveAccountObservation]::new($binding, $observationId, $readerView, $window)
             }
             if ($kind -ceq 'Clear') {
@@ -331,6 +343,40 @@ function Invoke-FreshAccountRecheckFixture {
             $directResult.Outcome -ceq 'VerifiedAbsentWithinCheckedScope' -and
             $Fixture.Trace.Count -eq 2 -and $Fixture.AmbientAttempts.Count -eq 0
         ) 'The independent direct C# entry failed to compose the exact-original recheck.'
+
+        foreach ($route in @($operations, $direct)) {
+            $selectedPlan = if ([object]::ReferenceEquals($route, $direct)) { $directPlan } else { $plan }
+            foreach ($kind in 'SameSubject', 'WrongSubjectClear', 'WrongSubjectSet') {
+                Reset-AssessmentFixtureObserver
+                $Fixture.RecheckCase = $kind
+                $result = $route.ScanRecheck($selectedPlan, $Fixture.Credential, $reference, $maximumAge)
+                $report = [ADAnalyzer.Assessment.Reports]::Generate($result)
+                Assert-AccountFixture (
+                    $Fixture.Trace.Count -eq 2 -and $Fixture.ResponseCount -eq 2 -and
+                    $Fixture.AmbientAttempts.Count -eq 0 -and $report.SubjectGuid -eq $subject -and
+                    $result.ObservedAccount.ObjectGuid -eq $subject -and
+                    $result.ObservedAccount.PasswordNeverExpires -eq ($kind -ceq 'WrongSubjectSet')
+                ) "Unexpected acquisition or observation in $kind."
+                if ($kind -ceq 'SameSubject') {
+                    Assert-AccountFixture (
+                        $result.Outcome -ceq 'VerifiedAbsentWithinCheckedScope' -and
+                        $report.Coverage -ceq 'Complete' -and
+                        $report.FreshObservationId -ceq '33333333-3333-4333-8333-333333333333'
+                    ) 'A matching explicit subject did not qualify.'
+                }
+                else {
+                    Assert-AccountFixture (
+                        $result.Outcome -ceq 'Incomplete' -and $result.Reason -ceq 'FreshObservationUnverified' -and
+                        $null -eq $result.FreshObservationId -and $null -eq $result.FreshWindow -and
+                        $report.Coverage -ceq 'Limited' -and $report.ScopeStatus -ceq 'Unconfirmed' -and
+                        $null -eq $report.FreshObservationId -and $null -eq $report.PasswordNeverExpires
+                    ) "A conflicting receipt in $kind produced $($result.Outcome) / $($result.Reason)."
+                }
+            }
+        }
+        $Fixture.RecheckCase = 'Clear'
+        $loaderName = if ($null -eq $CommandScope) { 'Class' } else { 'Command' }
+        Write-Host ('PASS explicit recheck subject binding via ' + $loaderName + ' and direct API')
 
         $clockTimes = [Collections.Generic.Queue[datetimeoffset]]::new()
         $clockCallTrace = [Collections.Generic.List[int]]::new()

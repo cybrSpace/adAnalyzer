@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
@@ -7,11 +8,66 @@ using System.Management.Automation;
 using System.Security;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace ADAnalyzer.Assessment
 {
+    public sealed class ScheduledScanApproval
+    {
+        internal static readonly TimeSpan WaitLimit = TimeSpan.FromHours(4);
+        internal static readonly long LatestDueTicks = DateTimeOffset.MaxValue.UtcTicks - WaitLimit.Ticks;
+
+        public Guid RouteId { get; private set; }
+        public Guid OccurrenceId { get; private set; }
+        public DateTimeOffset DueUtc { get; private set; }
+        public DateTimeOffset DeadlineUtc { get { return DueUtc.Add(WaitLimit); } }
+
+        public ScheduledScanApproval(Guid routeId, Guid occurrenceId, DateTimeOffset dueUtc)
+        {
+            if (routeId == Guid.Empty || occurrenceId == Guid.Empty)
+                throw new ArgumentException("Select an approved route and a stable nonempty occurrence ID.");
+            if (dueUtc.Offset != TimeSpan.Zero || dueUtc.UtcTicks <= 0 || dueUtc.UtcTicks > LatestDueTicks)
+                throw new ArgumentOutOfRangeException("dueUtc", "Select a UTC occurrence with room for its fixed wait.");
+            RouteId = routeId;
+            OccurrenceId = occurrenceId;
+            DueUtc = dueUtc;
+        }
+
+        internal bool IsExpired(DateTimeOffset now)
+        {
+            return now >= DeadlineUtc;
+        }
+
+        internal static bool CanAdmitAt(DateTimeOffset dueUtc, DateTimeOffset queuedUtc, DateTimeOffset admittedUtc)
+        {
+            return admittedUtc.Offset == TimeSpan.Zero && admittedUtc >= queuedUtc &&
+                admittedUtc < dueUtc.Add(WaitLimit);
+        }
+    }
+
+    public sealed class ScheduledScanStatus
+    {
+        public Guid OccurrenceId { get; private set; }
+        public DateTimeOffset DueUtc { get; private set; }
+        public DateTimeOffset DeadlineUtc { get; private set; }
+        public string Phase { get; private set; }
+        public CoordinatorProgress Operation { get; private set; }
+        public DateTimeOffset? AdmittedUtc { get; private set; }
+
+        internal ScheduledScanStatus(ScheduledScanApproval approval, string phase, CoordinatorProgress operation = null,
+            DateTimeOffset? admittedUtc = null)
+        {
+            OccurrenceId = approval.OccurrenceId;
+            DueUtc = approval.DueUtc;
+            DeadlineUtc = approval.DeadlineUtc;
+            Phase = phase;
+            Operation = operation;
+            AdmittedUtc = admittedUtc;
+        }
+    }
+
     internal enum CoordinatorPhase : byte
     {
         Unknown, Denied, Busy, Conflict, Unavailable, Preparing, Collecting,
@@ -82,11 +138,14 @@ namespace ADAnalyzer.Assessment
     {
         internal const int RequestLength = 34;
         internal enum Command : byte { Start = 1, Status, Cancel }
+        private enum ScheduleAction { Queue, Advance, Observe, Cancel }
 
         private const int MaximumRoutes = 64;
         private readonly object gate = new object();
         private readonly Dictionary<Guid, Route> routes = new Dictionary<Guid, Route>();
         private readonly CancellationTokenSource stopping = new CancellationTokenSource();
+        private readonly Func<DateTimeOffset> scheduleClock;
+        private DateTimeOffset? lastScheduleClock;
         private CoordinatorJournal journal;
         private NamedPipeServerStream pipe;
         private Task server;
@@ -97,6 +156,17 @@ namespace ADAnalyzer.Assessment
         private bool faulted;
         private bool closing;
         private bool disposed;
+
+        public ScanCoordinator() : this(() => DateTimeOffset.UtcNow)
+        {
+        }
+
+        internal ScanCoordinator(Func<DateTimeOffset> scheduleClock)
+        {
+            if (scheduleClock == null)
+                throw new ArgumentNullException("scheduleClock");
+            this.scheduleClock = scheduleClock;
+        }
 
         public static string StoragePath
         {
@@ -117,11 +187,24 @@ namespace ADAnalyzer.Assessment
             CoordinatorJournal.Initialize(new CheckpointProfile(StoragePath));
         }
 
+        public static void EnableScheduledStorage()
+        {
+            CoordinatorJournal.EnableScheduling(new CheckpointProfile(StoragePath));
+        }
+
         public void RegisterScan(Guid route, string operatorSid, Operations assessment, Plan plan, PSCredential credential)
         {
             if (assessment == null)
                 throw new ArgumentNullException("assessment");
             assessment.RequireWorkerCredential(plan, credential, "RegisterScan");
+            if (plan.Domain != null && (plan.Domain.ExplicitFamilies != null || plan.Domain.UsesAutomaticPaging()))
+            {
+                var approved = new Plan(plan.Profile, plan.Owner, plan.SubjectGuid, plan.OriginalSubjectGuid,
+                    plan.AuthorizedRead);
+                if (!plan.MatchesDomainIntent(approved))
+                    throw new InvalidOperationException("The registered Domain requests do not match the approved intent.");
+                plan = approved;
+            }
             Register(new Route(route, operatorSid, assessment, plan, null, Guid.Empty, null, false, credential));
         }
 
@@ -182,6 +265,154 @@ namespace ADAnalyzer.Assessment
                     }
                 }
             }
+        }
+
+        // Only the trusted broker supplies approved occurrences. The existing pipe cannot submit a due time.
+        public ScheduledScanStatus QueueScheduledScan(ScheduledScanApproval approval)
+        {
+            return SelectScheduledScan(approval, ScheduleAction.Queue);
+        }
+
+        public ScheduledScanStatus AdvanceScheduledScan(ScheduledScanApproval approval)
+        {
+            return SelectScheduledScan(approval, ScheduleAction.Advance);
+        }
+
+        public ScheduledScanStatus GetScheduledScanStatus(ScheduledScanApproval approval)
+        {
+            return SelectScheduledScan(approval, ScheduleAction.Observe);
+        }
+
+        public ScheduledScanStatus CancelScheduledScan(ScheduledScanApproval approval)
+        {
+            return SelectScheduledScan(approval, ScheduleAction.Cancel);
+        }
+
+        private ScheduledScanStatus SelectScheduledScan(ScheduledScanApproval approval, ScheduleAction action)
+        {
+            if (approval == null)
+                throw new ArgumentNullException("approval");
+
+            lock (gate)
+            {
+                if (closing || journal == null)
+                    throw new InvalidOperationException("Start the approved coordinator before selecting an occurrence.");
+                if (!journal.SchedulingEnabled)
+                    throw new InvalidOperationException("Enable scheduling on the approved coordinator storage first.");
+
+                Route route;
+                if (!routes.TryGetValue(approval.RouteId, out route) || route.IsCheckpoint)
+                    throw new ArgumentException("Select a registered ordinary read-only scan route.", "approval");
+                var request = new CoordinatorRequest(approval.OccurrenceId, route.Id, route.OperatorSid, route.Intent,
+                    approval.DueUtc);
+                bool updatesJournal = action == ScheduleAction.Queue || action == ScheduleAction.Advance;
+                try
+                {
+                    if (updatesJournal)
+                        Refresh();
+                    var active = journal.Outstanding;
+                    if (active != null && active.Request.Id == request.Id)
+                        return active.Request.Matches(request) ? ScheduleProgress(approval,
+                            ObserveActive(action == ScheduleAction.Cancel), active.AdmittedUtc) :
+                            new ScheduledScanStatus(approval, "Conflict");
+
+                    CoordinatorRecord terminal;
+                    if (!TryFindCompleted(request.Id, out terminal))
+                        return new ScheduledScanStatus(approval, "Unresolved");
+                    if (terminal != null)
+                    {
+                        if (!terminal.Request.Matches(request))
+                            return new ScheduledScanStatus(approval, "Conflict");
+                        return terminal.Skipped ? new ScheduledScanStatus(approval, "Skipped") :
+                            ScheduleProgress(approval, CompletedProgress(terminal), terminal.AdmittedUtc);
+                    }
+                    if (faulted)
+                        return new ScheduledScanStatus(approval, "Unavailable");
+
+                    return SelectPendingSchedule(approval, route, request, action);
+                }
+                catch (Exception error)
+                {
+                    if (!IsJournalFailure(error))
+                        throw;
+                    if (updatesJournal)
+                        faulted = true;
+                    return new ScheduledScanStatus(approval, "Unresolved");
+                }
+            }
+        }
+
+        private ScheduledScanStatus SelectPendingSchedule(ScheduledScanApproval approval, Route route,
+            CoordinatorRequest request, ScheduleAction action)
+        {
+            var pending = journal.ScheduledPending;
+            bool readOnly = action == ScheduleAction.Observe || action == ScheduleAction.Cancel;
+            if (pending != null && !pending.Request.Matches(request))
+                return new ScheduledScanStatus(approval, pending.Request.Id == request.Id ? "Conflict" :
+                    readOnly ? "Unknown" : "Busy");
+            if (readOnly)
+                return new ScheduledScanStatus(approval, pending == null ? "Unknown" : "Pending");
+            if (pending == null && action != ScheduleAction.Queue)
+                return new ScheduledScanStatus(approval, "Unknown");
+            DateTimeOffset? now = ObserveScheduleClock(pending);
+            if (!now.HasValue)
+                return new ScheduledScanStatus(approval, "ClockUnverified");
+
+            if (pending == null)
+            {
+                if (now.Value < approval.DueUtc)
+                    return new ScheduledScanStatus(approval, "NotDue");
+                if (!journal.CanQueueScheduled)
+                    return new ScheduledScanStatus(approval, "Unavailable");
+                journal.QueueScheduled(request, now.Value);
+                pending = journal.ScheduledPending;
+            }
+            if (!journal.HasScheduledReceiptCapacity)
+                return new ScheduledScanStatus(approval, "Unavailable");
+            if (approval.IsExpired(now.Value))
+            {
+                journal.SkipExpiredSchedule(now.Value);
+                return new ScheduledScanStatus(approval, "Skipped");
+            }
+            if (action != ScheduleAction.Advance || journal.Outstanding != null)
+                return new ScheduledScanStatus(approval, "Pending");
+
+            bool observedSlot = false;
+            DateTimeOffset? slotAcquiredUtc = null;
+            var progress = BeginRoute(route, request, () =>
+            {
+                observedSlot = true;
+                slotAcquiredUtc = ObserveScheduleClock(pending);
+                if (!slotAcquiredUtc.HasValue || approval.IsExpired(slotAcquiredUtc.Value))
+                    throw new InvalidOperationException("The approved wait was unavailable before worker admission.");
+                return slotAcquiredUtc;
+            });
+            if (observedSlot && !slotAcquiredUtc.HasValue)
+                return new ScheduledScanStatus(approval, "ClockUnverified");
+            if (slotAcquiredUtc.HasValue && approval.IsExpired(slotAcquiredUtc.Value))
+            {
+                journal.SkipExpiredSchedule(slotAcquiredUtc.Value);
+                return new ScheduledScanStatus(approval, "Skipped");
+            }
+            var reservation = journal.Outstanding;
+            return ScheduleProgress(approval, progress, reservation == null ? null : reservation.AdmittedUtc);
+        }
+
+        private DateTimeOffset? ObserveScheduleClock(CoordinatorRecord pending)
+        {
+            var now = scheduleClock();
+            if (now.Offset != TimeSpan.Zero || now.UtcTicks <= 0 ||
+                (lastScheduleClock.HasValue && now < lastScheduleClock.Value) ||
+                (pending != null && now < pending.QueuedUtc.Value))
+                return null;
+            lastScheduleClock = now;
+            return now;
+        }
+
+        private static ScheduledScanStatus ScheduleProgress(ScheduledScanApproval approval, CoordinatorProgress progress,
+            DateTimeOffset? admittedUtc)
+        {
+            return new ScheduledScanStatus(approval, progress.Phase, progress, admittedUtc);
         }
 
         private async Task ServeAsync(NamedPipeServerStream listener)
@@ -264,6 +495,30 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        // A sharing violation on another receipt leaves its disposition unknown. Refuse
+        // that lookup without disabling cancellation or settlement of the local worker.
+        private bool TryFindCompleted(Guid requestId, out CoordinatorRecord receipt)
+        {
+            try
+            {
+                receipt = journal.FindCompleted(requestId);
+                return true;
+            }
+            catch (IOException error)
+            {
+                const int ErrorSharingViolation = 32;
+                var native = error.InnerException as Win32Exception;
+                if (native == null || native.NativeErrorCode != ErrorSharingViolation ||
+                    faulted || activeWork == null || journal.Outstanding == null ||
+                    journal.Outstanding.Request.Id == requestId ||
+                    (journal.ScheduledPending != null && journal.ScheduledPending.Request.Id == requestId))
+                    throw;
+
+                receipt = null;
+                return false;
+            }
+        }
+
         private CoordinatorProgress Start(Guid routeId, Guid requestId, string caller)
         {
             Route route;
@@ -278,7 +533,9 @@ namespace ADAnalyzer.Assessment
                 return current.Request.Matches(request) ? ObserveActive() : new CoordinatorProgress(CoordinatorPhase.Conflict);
             }
 
-            var completed = journal.FindCompleted(requestId);
+            CoordinatorRecord completed;
+            if (!TryFindCompleted(requestId, out completed))
+                return new CoordinatorProgress(CoordinatorPhase.Unavailable);
             if (completed != null)
             {
                 if (completed.Request.OperatorSid != caller)
@@ -288,9 +545,29 @@ namespace ADAnalyzer.Assessment
             }
             if (current != null)
                 return new CoordinatorProgress(CoordinatorPhase.Busy);
-            if (faulted || !journal.HasReceiptCapacity)
+            if (faulted)
+                return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+            if (journal.ScheduledPending != null)
+            {
+                var pending = journal.ScheduledPending;
+                if (pending.Request.Id == requestId)
+                    return new CoordinatorProgress(CoordinatorPhase.Conflict);
+                if (!journal.HasScheduledReceiptCapacity)
+                    return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+                var now = ObserveScheduleClock(pending);
+                if (!now.HasValue || now.Value < pending.Request.DueUtc.Value.Add(ScheduledScanApproval.WaitLimit))
+                    return new CoordinatorProgress(CoordinatorPhase.Busy);
+                journal.SkipExpiredSchedule(now.Value);
+            }
+            if (!journal.HasReceiptCapacity)
                 return new CoordinatorProgress(CoordinatorPhase.Unavailable);
 
+            return BeginRoute(route, request);
+        }
+
+        private CoordinatorProgress BeginRoute(Route route, CoordinatorRequest request,
+            Func<DateTimeOffset?> observeSlotAcquisition = null)
+        {
             CheckpointDirectory heldStore;
             try
             {
@@ -309,11 +586,11 @@ namespace ADAnalyzer.Assessment
             try
             {
                 // Reserve after local admission checks and before the worker can dispatch.
-                activeWork = route.Begin(heldStore, () =>
+                activeWork = route.Begin(heldStore, () => RecordSlotAdmission(observeSlotAcquisition, admittedUtc =>
                 {
                     reservationAttempted = true;
-                    journal.Reserve(request);
-                });
+                    journal.Reserve(request, admittedUtc);
+                }));
                 heldStore = null;
                 activeWork.Operation.Completion.ContinueWith(WorkerEnded, CancellationToken.None,
                     TaskContinuationOptions.None, TaskScheduler.Default);
@@ -335,24 +612,38 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        private static void RecordSlotAdmission(Func<DateTimeOffset?> observeSlotAcquisition,
+            Action<DateTimeOffset?> reserve)
+        {
+            // ScanWorker invokes this after it takes its local slot and before it can launch the task.
+            // Outstanding work can continue after the wait deadline once that slot is acquired.
+            DateTimeOffset? admittedUtc = observeSlotAcquisition == null ? null : observeSlotAcquisition();
+            reserve(admittedUtc);
+        }
+
         private CoordinatorProgress Observe(Guid requestId, string caller, bool cancel)
         {
             var current = journal.Outstanding;
             if (current != null && current.Request.Id == requestId && current.Request.OperatorSid == caller)
             {
-                if (cancel && !faulted && activeWork != null)
-                    activeWork.Operation.RequestCancellation();
-                return ObserveActive();
+                if (current.Request.DueUtc.HasValue)
+                    return new CoordinatorProgress(CoordinatorPhase.Unknown);
+                return ObserveActive(cancel);
             }
-            var receipt = journal.FindCompleted(requestId);
-            return receipt == null || receipt.Request.OperatorSid != caller ?
+            CoordinatorRecord receipt;
+            if (!TryFindCompleted(requestId, out receipt))
+                return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+            return receipt == null || receipt.Request.OperatorSid != caller || receipt.Request.DueUtc.HasValue ?
                 new CoordinatorProgress(CoordinatorPhase.Unknown) : CompletedProgress(receipt);
         }
 
-        private CoordinatorProgress ObserveActive()
+        private CoordinatorProgress ObserveActive(bool cancel = false)
         {
-            return faulted || activeWork == null ? new CoordinatorProgress(CoordinatorPhase.Unresolved, null) :
-                CoordinatorProgress.Observe(activeWork.Operation.Snapshot(), false);
+            if (faulted || activeWork == null)
+                return new CoordinatorProgress(CoordinatorPhase.Unresolved, null);
+            if (cancel)
+                activeWork.Operation.RequestCancellation();
+            return CoordinatorProgress.Observe(activeWork.Operation.Snapshot(), false);
         }
 
         private CoordinatorProgress CompletedProgress(CoordinatorRecord record)
@@ -506,6 +797,7 @@ namespace ADAnalyzer.Assessment
             private readonly bool resume;
             private readonly string storeId;
             private readonly PSCredential credential;
+            internal bool IsCheckpoint { get { return checkpoint != null; } }
 
             internal Route(Guid id, string operatorSid, Operations assessment, Plan plan,
                 CheckpointScanPlan checkpoint, Guid checkpointRequestId, CheckpointProfile storage,
@@ -556,6 +848,9 @@ namespace ADAnalyzer.Assessment
 
             private byte[] Fingerprint()
             {
+                if (plan != null && plan.Domain != null)
+                    return FingerprintDomainPlan(plan);
+
                 using (var input = new MemoryStream())
                 using (var writer = new BinaryWriter(input))
                 {
@@ -582,6 +877,102 @@ namespace ADAnalyzer.Assessment
                     using (var hash = SHA256.Create())
                         return hash.ComputeHash(input.GetBuffer(), 0, (int)input.Length);
                 }
+            }
+
+            private static byte[] FingerprintDomainPlan(Plan domainPlan)
+            {
+                var profile = domainPlan.Profile;
+                var domain = domainPlan.Domain;
+                using (var input = new MemoryStream())
+                {
+                    using (var writer = new BinaryWriter(input, new UTF8Encoding(false, true), true))
+                    {
+                        // Preserve the exact bytes of previously admitted implicit Domain requests.
+                        var families = domain.ExplicitFamilies;
+                        writer.Write(families == null
+                            ? "ADAnalyzer.CoordinatorRoute.Domain.v1"
+                            : "ADAnalyzer.CoordinatorRoute.Domain.Families.v1");
+                        writer.Write(profile.ProfileId);
+                        WriteOptionalText(writer, profile.CheckId);
+                        WriteOptionalText(writer, profile.RuleId);
+                        writer.Write(profile.DirectoryAuthority);
+                        writer.Write(profile.NamingContext);
+                        writer.Write(profile.SourceId);
+                        writer.Write(profile.Server);
+                        writer.Write(profile.ReaderViewId);
+                        writer.Write(profile.ReaderIdentity);
+                        writer.Write(profile.ScopeId);
+                        writer.Write(profile.SearchBase);
+                        writer.Write(profile.AllowPasswordNeverExpires);
+                        writer.Write(domain.PageSize);
+                        writer.Write(domain.MaximumPages);
+                        writer.Write(domain.MaximumRows);
+                        if (domain.UsesAutomaticPaging())
+                            writer.Write("ADAnalyzer.AutomaticPaging.v1");
+                        writer.Write(domain.Checks.Count);
+                        foreach (var check in domain.Checks)
+                        {
+                            writer.Write(check.CheckId);
+                            writer.Write(check.RuleId);
+                            writer.Write(check.AllowPasswordNeverExpires);
+                            if (families != null)
+                                writer.Write(check.ObjectFamily);
+                        }
+
+                        WriteOptionalGuid(writer, domainPlan.SubjectGuid);
+                        WriteOptionalGuid(writer, domainPlan.OriginalSubjectGuid);
+                        writer.Write(domainPlan.AuthorizedRead);
+                        writer.Write(domainPlan.EvidenceBoundary);
+                        WriteDomainRequest(writer, domainPlan.IdentityRequest);
+                        if (families == null)
+                            WriteDomainRequest(writer, domainPlan.UserRequest);
+                        else
+                        {
+                            writer.Write(families.Count);
+                            for (int index = 0; index < families.Count; index++)
+                            {
+                                writer.Write(families[index]);
+                                WriteDomainRequest(writer, domainPlan.DomainRequests[index]);
+                            }
+                        }
+                    }
+
+                    using (var hash = SHA256.Create())
+                        return hash.ComputeHash(input.GetBuffer(), 0, (int)input.Length);
+                }
+            }
+
+            private static void WriteDomainRequest(BinaryWriter writer, DirectoryRequest request)
+            {
+                writer.Write(request.Operation);
+                writer.Write(request.DirectoryAuthority);
+                writer.Write(request.SourceId);
+                writer.Write(request.Server);
+                writer.Write(request.ReaderViewId);
+                writer.Write(request.ReaderIdentity);
+                WriteOptionalText(writer, request.ScopeId);
+                WriteOptionalText(writer, request.SearchBase);
+                WriteOptionalText(writer, request.SearchScope);
+                WriteOptionalText(writer, request.PopulationFilter);
+                writer.Write(request.PageSize);
+                WriteOptionalText(writer, request.ContinuationToken);
+                writer.Write(request.Properties.Count);
+                foreach (var property in request.Properties)
+                    writer.Write(property);
+            }
+
+            private static void WriteOptionalText(BinaryWriter writer, string value)
+            {
+                writer.Write(value != null);
+                if (value != null)
+                    writer.Write(value);
+            }
+
+            private static void WriteOptionalGuid(BinaryWriter writer, Guid? value)
+            {
+                writer.Write(value.HasValue);
+                if (value.HasValue)
+                    writer.Write(value.Value.ToByteArray());
             }
 
             internal Work Begin(CheckpointDirectory heldStore, Action beforeDispatch)

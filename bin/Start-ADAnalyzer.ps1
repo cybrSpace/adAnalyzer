@@ -185,6 +185,9 @@ function Start-ADAnalyzer {
             WhatIf = $WhatIfPreference
             Confirm = $false
         }
+        if ($PSBoundParameters.ContainsKey('Confirm')) {
+            $export.Confirm = $PSBoundParameters.Confirm
+        }
         if ($null -ne $reference) {
             $export.ComparisonReferencePath = $reference.Path
         }
@@ -305,7 +308,49 @@ if ($MyInvocation.InvocationName -ne '.') {
         if ($PSBoundParameters.ContainsKey('Confirm')) {
             $arguments.Confirm = $PSBoundParameters.Confirm
         }
-        $result = Start-ADAnalyzer @arguments
+        if ($CliOperation -in 'plan', 'remediate') {
+            if ($CliFQDN -and $CliFQDN -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+                throw 'Invalid domain name.'
+            }
+            $manifest = Join-Path (Split-Path -Parent $PSScriptRoot) 'ADEnvironment.psd1'
+            $package = Import-Module -Name $manifest -Scope Local -PassThru -ErrorAction Stop
+            $loadProfile = $package.ExportedCommands['Import-ADAnalyzerProfile']
+            $collect = $package.ExportedCommands['Get-ADAnalyzerAssessment']
+            $planner = $package.ExportedCommands['New-ADAnalyzerRemediationPlan']
+
+            # Read once. The report's Configuration is redacted and the source file can change.
+            $profile = if ($CliProfilePath) {
+                & $loadProfile -Path $CliProfilePath -ErrorAction Stop
+            }
+            else {
+                & $loadProfile -ErrorAction Stop
+            }
+            $request = @{ Profile = $profile }
+            foreach ($name in 'Credential', 'IncludeAcl', 'IncludeHostChecks', 'SkipGpo', 'Server', 'SearchBase') {
+                if ($arguments.ContainsKey($name)) {
+                    $request[$name] = $arguments[$name]
+                }
+            }
+            if ($CliFQDN) {
+                $request.Domain = $CliFQDN
+            }
+            $statusSource = & $collect @request
+            $result = & $planner -Assessment $statusSource -Profile $profile
+            if ($CliOutputPath -and $PSCmdlet.ShouldProcess($CliOutputPath, 'Export reviewed remediation plan')) {
+                # Keep the projection and atomic writer private to the owning package.
+                & $package {
+                    param($Plan, $Destination)
+                    $ErrorActionPreference = 'Stop'
+                    $safe = ConvertTo-ADAnalyzerSafeData -InputObject $Plan
+                    $json = ConvertTo-Json -InputObject $safe -Depth 100 -ErrorAction Stop
+                    $null = Write-ADAnalyzerOperationFile -Path $Destination -Content $json
+                } $result $CliOutputPath
+            }
+        }
+        else {
+            $result = Start-ADAnalyzer @arguments
+            $statusSource = $result
+        }
         if ($CliPassThru) {
             $result
         }
@@ -316,16 +361,16 @@ if ($MyInvocation.InvocationName -ne '.') {
         else {
             $result | Select-Object RunId, Target, State, Coverage, Summary | Format-List | Out-Host
         }
-        if ($result.State -eq 'Failed') {
+        if ($statusSource.State -eq 'Failed') {
             exit 1
         }
-        if ($result.State -eq 'Partial') {
+        if ($statusSource.State -eq 'Partial') {
             exit 2
         }
         if ($CliOperation -eq 'prerequisites' -and @($result | Where-Object { $_.Status -in 'Fail', 'Unreadable' }).Count) {
             exit 2
         }
-        if ($CliFailOnFindings -and @($result.Findings | Where-Object { $_.Status -in 'Fail', 'Invalid' -and -not $_.Suppressed }).Count) {
+        if ($CliFailOnFindings -and @($statusSource.Findings | Where-Object { $_.Status -in 'Fail', 'Invalid' -and -not $_.Suppressed }).Count) {
             exit 3
         }
     }

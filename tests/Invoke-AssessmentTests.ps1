@@ -838,6 +838,186 @@ try {
         Assert-Equal 0 $acquisition.Count
         Assert-True ($failures.Count -eq 0) ($failures -join [Environment]::NewLine)
     }
+    Test-Assessment 'blank legacy account control cannot clear delegation or account flags' {
+        $target = 'CN=Legacy Computer,DC=example,DC=invalid'
+        $flagIds = @(
+            'ACCOUNT.PASSWORD_NOT_REQUIRED',
+            'KERBEROS.PREAUTH_NOT_REQUIRED',
+            'KERBEROS.DES_ONLY',
+            'ACCOUNT.REVERSIBLE_ENCRYPTION'
+        )
+        $clearFlags = 'Pass,Pass,Pass,Pass'
+        $cases = [ordered]@{
+            Empty = @{
+                Value = ''
+                Delegation = 'Unknown'
+                Flags = ''
+            }
+            Blank = @{
+                Value = [string][char]9 + ' '
+                Delegation = 'Unknown'
+                Flags = ''
+            }
+            IndependentPositive = @{
+                Value = ' '
+                Trust = $true
+                Delegation = 'Fail'
+                Flags = ''
+            }
+            Missing = @{
+                Value = $null
+                Delegation = 'Unknown'
+                Flags = ''
+            }
+            NumericZero = @{
+                Value = 0L
+                Delegation = 'Pass'
+                Flags = $clearFlags
+            }
+            NumericText = @{
+                Value = '0x20'
+                Delegation = 'Pass'
+                Flags = 'Fail,Pass,Pass,Pass'
+            }
+            Unconstrained = @{
+                Value = 524288L
+                Delegation = 'Fail'
+                Flags = $clearFlags
+            }
+            ProtocolTransition = @{
+                Value = 16777216L
+                Delegation = 'Fail'
+                Flags = $clearFlags
+            }
+        }
+
+        $engine = [ADAnalyzerAssessmentEngine]::new()
+        $report = [ADAnalyzerAssessmentReport]::new()
+        foreach ($route in @('Class', 'Command')) {
+            foreach ($name in $cases.Keys) {
+                $case = $cases[$name]
+                $directory = New-AssessmentFixture
+                $row = [pscustomobject]@{
+                    ObjectClass = 'Computer'
+                    DistinguishedName = $target
+                    UserAccountControl = $case.Value
+                    TrustedForDelegation = [bool]$case.Trust
+                    DelegationSchemaStatus = 'Collected'
+                }
+                $directory.Computers = @($row)
+                $directory.Objects = @($row)
+                $result = if ($route -eq 'Class') {
+                    $engine.Evaluate($directory)
+                }
+                else {
+                    Invoke-ADAnalyzerAssessment -DirectoryData $directory -ErrorAction Stop
+                }
+                $checks = @($result.Checks | Where-Object Target -CEQ $target)
+                $delegation = @($checks | Where-Object RuleId -CEQ 'DELEGATION.EXPOSURE')
+                $flags = @($checks | Where-Object { $_.RuleId -cin $flagIds })
+                $label = $route + '/' + $name
+                Assert-True (
+                    $delegation.Count -eq 1 -and $delegation[0].Status -ceq $case.Delegation
+                ) ($label + ': unexpected delegation status.')
+                Assert-True (
+                    ($flags.Status -join ',') -ceq $case.Flags
+                ) ($label + ': unexpected account flag statuses.')
+                if ($flags.Count) {
+                    Assert-Equal ($flagIds -join ',') ($flags.RuleId -join ',')
+                    Assert-True (
+                        $flags[0].Evidence.UserAccountControl.GetType() -eq $case.Value.GetType()
+                    ) ($label + ': account flag evidence type changed.')
+                }
+                if ($name -eq 'IndependentPositive') {
+                    Assert-True ($delegation[0].Observed.Unconstrained -eq $true) ($label + ': positive trust was lost.')
+                }
+                if ($name -eq 'Blank') {
+                    $path = Join-Path $temp ('legacy-blank-account-control-' + $route + '.json')
+                    [IO.File]::WriteAllText($path, $report.Render($result, 'Json'))
+                    $original = [ADAnalyzerOperationDocumentReader]::new().Read($path)
+                    Assert-Equal $case.Value $original.Data.Directory.Objects[0].UserAccountControl
+                }
+            }
+        }
+    }
+    Test-Assessment 'legacy Boolean and fractional account control cannot establish flags or clear delegation' {
+        $decoded = ConvertFrom-Json -InputObject '{"Off":false,"On":true,"Fraction":0.25,"Whole":32.0}'
+        $cases = [ordered]@{
+            FalseValue = @{ Value = $decoded.Off; Trust = $false; Status = 'Unknown' }
+            TrueValue = @{ Value = $decoded.On; Trust = $true; Status = 'Fail' }
+            Fraction = @{ Value = $decoded.Fraction; Trust = $true; Status = 'Fail' }
+            Single = @{ Value = [single]-0.25; Trust = $false; Status = 'Unknown' }
+            Decimal = @{ Value = [decimal]31.75; Trust = $false; Status = 'Unknown' }
+            FractionText = @{ Value = '0.25'; Trust = $true; Status = 'Fail' }
+            TinyText = @{ Value = '1e-35'; Trust = $false; Status = 'Unknown' }
+            NumberText = @{ Value = '32'; Trust = $false; Status = 'Pass'; Flags = 'Fail,Pass,Pass,Pass' }
+            Whole = @{ Value = $decoded.Whole; Trust = $false; Status = 'Pass'; Flags = 'Fail,Pass,Pass,Pass' }
+            Zero = @{ Value = [double]0; Trust = $true; Status = 'Pass'; Flags = 'Pass,Pass,Pass,Pass' }
+        }
+        $directory = New-AssessmentFixture
+        $directory.Computers = @(
+            foreach ($name in $cases.Keys) {
+                [pscustomobject]@{
+                    ObjectClass = 'Computer'
+                    DistinguishedName = 'CN=' + $name + ',DC=example,DC=invalid'
+                    UserAccountControl = $cases[$name].Value
+                    TrustedForDelegation = $cases[$name].Trust
+                    DelegationSchemaStatus = 'Collected'
+                }
+            }
+        )
+        $directory.Objects = $directory.Computers
+        $flagIds = @(
+            'ACCOUNT.PASSWORD_NOT_REQUIRED'
+            'KERBEROS.PREAUTH_NOT_REQUIRED'
+            'KERBEROS.DES_ONLY'
+            'ACCOUNT.REVERSIBLE_ENCRYPTION'
+        )
+        $engine = [ADAnalyzerAssessmentEngine]::new()
+        $report = [ADAnalyzerAssessmentReport]::new()
+        foreach ($route in 'Class', 'Command') {
+            $evaluate = {
+                param($Data)
+                if ($route -eq 'Class') {
+                    $engine.Evaluate($Data)
+                }
+                else {
+                    Invoke-ADAnalyzerAssessment -DirectoryData $Data -ErrorAction Stop
+                }
+            }
+            $result = & $evaluate $directory
+            $path = Join-Path $temp ('legacy-numeric-account-control-' + $route + '.json')
+            [IO.File]::WriteAllText($path, $report.Render($result, 'Json'))
+            $saved = [ADAnalyzerOperationDocumentReader]::new().Read($path)
+            $replay = & $evaluate $saved.Data.Directory
+            foreach ($snapshot in $result, $saved, $replay) {
+                foreach ($name in $cases.Keys) {
+                    $case = $cases[$name]
+                    $target = 'CN=' + $name + ',DC=example,DC=invalid'
+                    $label = $route + '/' + $name
+                    $rows = @($snapshot.Data.Directory.Objects | Where-Object DistinguishedName -ceq $target)
+                    Assert-True ($rows.Count -eq 1 -and $null -ne $rows[0].UserAccountControl -and
+                        ($rows[0].UserAccountControl -is [bool]) -eq ($case.Value -is [bool]) -and
+                        $rows[0].UserAccountControl -eq $case.Value) ($label + ' lost the original observation.')
+                    $checks = @($snapshot.Checks | Where-Object Target -ceq $target)
+                    $delegation = @($checks | Where-Object RuleId -ceq 'DELEGATION.EXPOSURE')
+                    $flags = @($checks | Where-Object { $_.RuleId -cin $flagIds })
+                    Assert-True ($delegation.Count -eq 1 -and $delegation[0].Status -ceq $case.Status) (
+                        $label + ' produced the wrong delegation decision.')
+                    if ($case.ContainsKey('Flags')) {
+                        Assert-Equal ($flagIds -join ',') ($flags.RuleId -join ',')
+                        Assert-Equal $case.Flags ($flags.Status -join ',')
+                    }
+                    else {
+                        Assert-True ($flags.Count -eq 0 -and
+                            $null -eq $delegation[0].Observed.ProtocolTransition -and
+                            $delegation[0].Observed.Unconstrained -eq $case.Trust) (
+                            $label + ' invented flags or discarded independent delegation evidence.')
+                    }
+                }
+            }
+        }
+    }
     Test-Assessment 'scoped password expiration uses one typed account-control observation' {
         $ruleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
         $scope = 'OU=Selected,DC=example,DC=invalid'
@@ -1440,6 +1620,89 @@ try {
         Assert-Equal Fail $check.Status
         Assert-True $check.Suppressed 'Owned exception not applied'
         Assert-Equal Ops $check.Exception.Owner
+    }
+    Test-Assessment 'host suppression follows the current profile on reuse and saved replay' {
+        $directory = New-AssessmentFixture
+        $target = 'fixture.invalid/Service/Example'
+        $failed = New-ADAnalyzerCheck -RuleId 'HOST.SERVICE' -Status Fail -Target $target -Evidence @{ Sample = 'original' }
+        $other = New-ADAnalyzerCheck -RuleId 'HOST.SERVICE' -Status Fail -Target 'other.invalid/Service/Example'
+        $directory | Add-Member -NotePropertyName HostChecks -NotePropertyValue @($failed, $other)
+        $original = ConvertTo-Json -InputObject $directory -Depth 100 -Compress
+        $exception = @{
+            RuleId = 'HOST.SERVICE'
+            Target = $target
+            Owner = 'First owner'
+            Reason = 'Fixture maintenance'
+            Expires = [datetimeoffset]::UtcNow.AddDays(2).ToString('o')
+        }
+        $profile = @{ Exceptions = @($exception) }
+        $first = Invoke-ADAnalyzerAssessment -DirectoryData $directory -Profile $profile
+        $recorded = $first.Checks | Where-Object CheckId -eq $failed.CheckId
+        Assert-Equal 1 $first.Coverage.Suppressed
+        Assert-True $recorded.Suppressed 'Active host exception was ignored'
+        Assert-Equal 'First owner' $recorded.Exception.Owner
+        Assert-Equal $original (ConvertTo-Json -InputObject $directory -Depth 100 -Compress)
+        $report = [ADAnalyzerAssessmentReport]::new()
+        $history = $report.Render($first, 'Json')
+        Assert-True ($report.Render($first, 'Html').Contains('Fail (suppressed)')) 'Active host exception was omitted from HTML'
+
+        $reused = [ADAnalyzerAssessmentEngine]::new().Evaluate($directory)
+        # Older snapshots stored exception metadata inside Directory.HostChecks.
+        $archive = ConvertFrom-Json -InputObject $history
+        $archive.Data.Directory.HostChecks = @($archive.Checks | Where-Object RuleId -eq 'HOST.SERVICE')
+        $saved = ConvertFrom-Json -InputObject ($report.Render($archive, 'Json'))
+        $before = ConvertTo-Json -InputObject $saved -Depth 100 -Compress
+        $exception.Expires = [datetimeoffset]::UtcNow.AddDays(-2).ToString('o')
+        $expired = Invoke-ADAnalyzerAssessment -DirectoryData $saved.Data.Directory -Profile $profile
+        foreach ($result in @($reused, $expired)) {
+            $current = @($result.Findings | Where-Object CheckId -eq $failed.CheckId)
+            Assert-Equal 1 $current.Count
+            Assert-Equal Fail $current[0].Status
+            Assert-Equal 'original' $current[0].Evidence.Sample
+            Assert-True ($current[0].Suppressed -is [bool] -and -not $current[0].Suppressed -and
+                $null -eq $current[0].Exception) 'Earlier exception survived a fresh assessment'
+            Assert-Equal 0 $result.Coverage.Suppressed
+            Assert-True (-not $report.Render($result, 'Html').Contains('Fail (suppressed)')) 'HTML retained obsolete host suppression'
+        }
+
+        $exception.Owner = 'Second owner'
+        $exception.Expires = [datetimeoffset]::UtcNow.AddDays(2).ToString('o')
+        $replacement = [ADAnalyzerAssessmentEngine]::new($profile).Evaluate($saved.Data.Directory)
+        Assert-Equal 1 $replacement.Coverage.Suppressed
+        $updated = $replacement.Checks | Where-Object CheckId -eq $failed.CheckId
+        Assert-Equal 'Second owner' $updated.Exception.Owner
+        $updated.Evidence.Sample = 'edited output'
+        $updated.Exception.Owner = 'edited output'
+        Assert-Equal $before (ConvertTo-Json -InputObject $saved -Depth 100 -Compress)
+        Assert-Equal $history ($report.Render($first, 'Json'))
+        Assert-Equal $original (ConvertTo-Json -InputObject $directory -Depth 100 -Compress)
+    }
+    Test-Assessment 'changing only a machine account quota threshold cannot establish directory drift' {
+        $directory = New-AssessmentFixture
+        $directory.Domain.MachineAccountQuota = 10
+        $strict = Invoke-ADAnalyzerAssessment -DirectoryData $directory
+        $relaxed = Invoke-ADAnalyzerAssessment -DirectoryData $directory -Profile @{ Policy = @{ MachineAccountQuota = 10 } }
+        $directory.Domain.MachineAccountQuota = 0
+        $corrected = Invoke-ADAnalyzerAssessment -DirectoryData $directory
+        $comparer = [ADAnalyzerAssessmentComparer]::new()
+        $report = [ADAnalyzerAssessmentReport]::new()
+        $path = Join-Path $temp 'quota-threshold.json'
+        [IO.File]::WriteAllText($path, $report.Render($relaxed, 'Json'))
+        foreach ($case in @(
+            @{ Old = $strict; New = $path; Transition = 'Changed'; Reason = 'RulePredicateChanged' }
+            @{ Old = $path; New = $strict; Transition = 'Changed'; Reason = 'RulePredicateChanged' }
+            @{ Old = $strict; New = $corrected; Transition = 'Resolved' }
+            @{ Old = $corrected; New = $strict; Transition = 'New' }
+        )) {
+            $native = Compare-ADAnalyzerAssessment -Reference $case.Old -Difference $case.New
+            $direct = $comparer.Compare($case.Old, $case.New)
+            foreach ($result in $native, $direct) {
+                $change = @($result.Changes | Where-Object RuleId -ceq 'DOMAIN.MACHINE_ACCOUNT_QUOTA')
+                Assert-Equal 1 $change.Count
+                Assert-Equal $case.Transition $change[0].Change
+                Assert-Equal $case.Reason $change[0].Reason
+            }
+        }
     }
     Test-Assessment 'separate snapshots do not share nested evidence or configuration' {
         $data = New-AssessmentFixture
@@ -3866,7 +4129,11 @@ try {
             Assert-True ($null -eq $result.Data.Directory.PSObject.Properties['HostChecks']) 'Unexpected host configuration in snapshot.'
             Assert-Equal 2 $result.Data.Policies.Count
             Assert-Equal '55555555-5555-5555-5555-555555555555' $result.Errors[0].Target
-            Assert-Equal 'fixture policy read failed' $result.Data.Policies[0].ReadError
+            $boundedReason = 'The GPO report could not be read. Verify the report source and read access.'
+            Assert-Equal $boundedReason $result.Data.Policies[0].ReadError
+            Assert-Equal $boundedReason $result.Errors[0].Message
+            $published = ConvertTo-Json -InputObject $result -Depth 32 -Compress
+            Assert-True (-not $published.Contains('fixture policy read failed')) 'The raw provider message reached the assessment.'
             Assert-True (
                 $null -eq $result.Data.Policies[0].Files -and $null -eq $result.Data.Policies[0].UnparsedFiles
             ) 'The unreadable report did not preserve null metadata.'
@@ -4060,10 +4327,10 @@ $assessmentCollectorCases = [ordered]@{
     Construction = 2
     Direct = 11
     Isolation = 2
-    Composition = 8
+    Composition = 9
     GpoVersionCoverage = 42
     HostRegistryCoverage = 1
-    HostRegistryReturnCodes = 10
+    HostRegistryReturnCodes = 13
 }
 foreach ($case in $assessmentCollectorCases.Keys) {
     Test-Assessment ('assessment collector API: ' + $case) {

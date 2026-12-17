@@ -200,27 +200,20 @@ namespace ADAnalyzer.Packaging
             }
         }
 
-        internal void WriteToStage(Stream openedArchive, Func<string, Stream> openOwnedStageFile)
+        internal void WriteToStage(Stream openedArchive, Action<string, Action<FileStream>> writeOwnedStageFile)
         {
-            if (openOwnedStageFile == null)
-                throw new ArgumentNullException("openOwnedStageFile");
-
             using (var archive = ReadArchive(openedArchive))
             {
                 var entries = MatchArchive(archive);
                 foreach (string path in Paths())
                 {
                     using (var input = entries[path].Open())
-                    using (var output = openOwnedStageFile(path))
                     {
-                        if (output == null || !output.CanWrite)
-                            throw new IOException("The owned package stage is not writable.");
-                        VerifyContent(input, files[path], output);
-                        var file = output as FileStream;
-                        if (file != null)
-                            file.Flush(true);
-                        else
-                            output.Flush();
+                        writeOwnedStageFile(path, output =>
+                        {
+                            VerifyContent(input, files[path], output);
+                            output.Flush(true);
+                        });
                     }
                 }
             }

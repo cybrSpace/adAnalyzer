@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('RecordBaseline', 'Construction', 'Parity', 'PartialProfile', 'Types', 'Isolation', 'Secrets', 'Errors', 'Streaming', 'Order', 'OperatingSystem')]
+    [ValidateSet('RecordBaseline', 'Construction', 'Parity', 'PartialProfile', 'Types', 'Isolation', 'Secrets', 'Errors', 'Streaming', 'Order', 'Delegation', 'OperatingSystem')]
     [string]$Case = 'Construction'
 )
 
@@ -457,6 +457,9 @@ switch ($Case) {
                 @{ Observed = '0.25'; Expected = 0L; Status = 'Unknown' },
                 @{ Observed = '-0.25'; Expected = 0L; Status = 'Unknown' },
                 @{ Observed = '25e-2'; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = ''; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = " `t "; Expected = 0L; Status = 'Unknown' },
+                @{ Observed = " `t "; Expected = [pscustomobject]@{ Missing = $true }; Status = 'Unknown' },
                 @{ Observed = '0'; Expected = 0L; Status = 'Pass' },
                 @{ Observed = '1e-29'; Expected = 0L; Status = 'Unknown' },
                 @{ Observed = '1,234.5'; Expected = 2000L; Status = 'Unknown' },
@@ -641,6 +644,111 @@ switch ($Case) {
         Assert-Policy ($spn -gt 0 -and $trust -gt $spn -and $acl -gt $trust) 'Account/SPN/trust/ACL order changed.'
         Assert-Policy ($password -gt $acl -and $hostEvidence -gt $password) 'Password/host evidence order changed.'
         Assert-Policy ($rules[0] -eq 'DOMAIN.MACHINE_ACCOUNT_QUOTA' -and $rules[-1] -eq 'HOST.OBSERVATIONS') 'First or last policy phase changed.'
+    }
+
+    'Delegation' {
+        $context = New-PolicyContext
+        $approvedTarget = 'HTTP/approved.example.invalid'
+        $unapprovedTarget = 'HTTP/unapproved.example.invalid'
+        $unapprovedPrincipal = [pscustomobject]@{
+            AccessControlType = 'Allow'
+            IdentitySid = 'S-1-5-21-1-2-3-2200'
+        }
+        $context.Profile['ApprovedDelegationTargets'] = @($approvedTarget)
+        # Each row gives the saved fields, verdict, two typed flags, and whether schema is read.
+        $cases = @(
+            @('MissingFlags', @{}, 'Unknown', $null, $null, $false),
+            @('ExplicitFalse', @{ TrustedForDelegation = $false }, 'Unknown', $false, $null, $true),
+            @('ApprovedTarget', @{
+                    TrustedForDelegation = $false
+                    UserAccountControl = $null
+                    AllowedToDelegateTo = @($approvedTarget)
+                }, 'Unknown', $false, $null, $true),
+            @('ClearFlags', @{ UserAccountControl = 0L }, 'Pass', $false, $false, $true),
+            @('ControlPrecedence', @{
+                    TrustedForDelegation = $true
+                    UserAccountControl = 0L
+                }, 'Pass', $false, $false, $true),
+            @('UnreadableSchema', @{ UserAccountControl = 0L }, 'Unknown', $false, $false, $true),
+            @('UnconstrainedProjection', @{ TrustedForDelegation = $true }, 'Fail', $true, $null, $false),
+            @('UnconstrainedControl', @{ UserAccountControl = 524288L }, 'Fail', $true, $false, $false),
+            @('ProtocolTransition', @{ UserAccountControl = 16777216L }, 'Fail', $false, $true, $false),
+            @('UnapprovedTarget', @{
+                    TrustedForDelegation = $false
+                    AllowedToDelegateTo = @($unapprovedTarget)
+                }, 'Fail', $false, $null, $false),
+            @('UnapprovedPrincipal', @{
+                    ResourceBasedDelegation = @($unapprovedPrincipal)
+                }, 'Fail', $null, $null, $false)
+        )
+        $expectedSchemaReads = [Collections.Generic.List[string]]::new()
+        $context.Data.Objects = @(
+            foreach ($scenario in $cases) {
+                $row = [pscustomobject](@{
+                    DistinguishedName = 'CN=' + $scenario[0]
+                    ObjectClass = 'Other'
+                } + $scenario[1])
+                $row | Add-Member ScriptProperty DelegationSchemaStatus {
+                    $script:DelegationSchemaReads.Add($this.DistinguishedName)
+                    if ($this.DistinguishedName -ceq 'CN=UnreadableSchema') {
+                        return 'Unreadable'
+                    }
+
+                    return 'Collected'
+                }
+                if ($scenario[5]) {
+                    $expectedSchemaReads.Add($row.DistinguishedName)
+                }
+                $row
+            }
+        )
+
+        $failures = [Collections.Generic.List[string]]::new()
+        foreach ($route in @('Direct', 'Command')) {
+            $script:DelegationSchemaReads = [Collections.Generic.List[string]]::new()
+            $checks = if ($route -ceq 'Direct') {
+                [ADAnalyzerDirectoryPolicyEvaluator]::new().Evaluate($context.Data, $context.Profile)
+            }
+            else {
+                Test-ADAnalyzerDirectoryPolicy -Data $context.Data -Profile $context.Profile -ErrorAction Stop
+            }
+            $delegation = @($checks | Where-Object RuleId -eq DELEGATION.EXPOSURE)
+            Assert-Policy ($delegation.Count -eq $cases.Count) ($route + ' changed delegation check cardinality.')
+            Assert-Policy (
+                [string]::Join('|', $script:DelegationSchemaReads) -ceq [string]::Join('|', $expectedSchemaReads)
+            ) ($route + ' changed delegation schema getter scope or order.')
+
+            for ($index = 0; $index -lt $cases.Count; $index++) {
+                $scenario = $cases[$index]
+                $check = $delegation[$index]
+                $label = $route + '/' + $scenario[0]
+                Assert-Policy ($check.Target -ceq ('CN=' + $scenario[0])) ($label + ' changed delegation result order.')
+                if ($check.Status -cne $scenario[2]) {
+                    $failures.Add(($label + ' expected ' + $scenario[2] + ', got ' + $check.Status))
+                }
+                Assert-Policy (
+                    $check.Observed -is [hashtable] -and $check.Observed.Count -eq 4 -and
+                    $check.Observed.ContainsKey('Unconstrained') -and $check.Observed.ContainsKey('ProtocolTransition') -and
+                    [object]::Equals($check.Observed.Unconstrained, $scenario[3]) -and
+                    [object]::Equals($check.Observed.ProtocolTransition, $scenario[4]) -and
+                    $check.Observed.ConstrainedTargets -is [object[]] -and
+                    $check.Observed.ResourceBasedPrincipals -is [object[]] -and
+                    $check.Expected -is [object[]] -and $check.Expected.Count -eq 1 -and
+                    $check.Expected[0] -ceq $approvedTarget -and
+                    [object]::Equals($check.Evidence.EffectiveAccessCalculated, $false)
+                ) ($label + ' changed typed delegation evidence.')
+            }
+
+            $approved = ($delegation | Where-Object Target -CEQ 'CN=ApprovedTarget').Observed.ConstrainedTargets
+            $unapproved = ($delegation | Where-Object Target -CEQ 'CN=UnapprovedTarget').Observed.ConstrainedTargets
+            $principals = ($delegation | Where-Object Target -CEQ 'CN=UnapprovedPrincipal').Observed.ResourceBasedPrincipals
+            Assert-Policy (
+                $approved.Count -eq 1 -and $approved[0] -ceq $approvedTarget -and
+                $unapproved.Count -eq 1 -and $unapproved[0] -ceq $unapprovedTarget -and
+                $principals.Count -eq 1 -and [object]::ReferenceEquals($principals[0], $unapprovedPrincipal)
+            ) ($route + ' changed saved constrained targets or resource-based principals.')
+        }
+        Assert-Policy ($failures.Count -eq 0) ($failures -join [Environment]::NewLine)
     }
 
     'OperatingSystem' {

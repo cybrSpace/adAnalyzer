@@ -81,13 +81,6 @@ namespace ADAnalyzer.Assessment
             CheckpointRetentionTicket ticket;
             try
             {
-                using (var active = CheckpointStore.OpenExisting(directory, CheckpointSession.ActiveFile))
-                {
-                    Guid activeRequest;
-                    if (active != null &&
-                        (!TryGetActiveRequest(directory, active, out activeRequest) || admission.RequestId == activeRequest))
-                        return;
-                }
                 ticket = store.ConfirmRetention(admission, intent, progress);
                 RequireTicket(directory, ticket);
             }
@@ -101,6 +94,14 @@ namespace ADAnalyzer.Assessment
                 return;
             }
 
+            // Only the selected run's authenticated claim extends its recovery access.
+            using (var active = CheckpointStore.OpenExisting(directory, CheckpointSession.ActiveFile))
+            {
+                Guid activeRequest;
+                if (active != null && TryGetActiveRequest(directory, active, out activeRequest) &&
+                    admission.RequestId == activeRequest)
+                    return;
+            }
             ticket.RequireUnexpired(observedUtc);
         }
 

@@ -1814,6 +1814,40 @@ class ADAnalyzerGpoReportService {
     ADAnalyzerGpoReportService() {
     }
 
+    hidden static [string] UnreadableReason([string]$Message) {
+        # Only expose fixed, value-free causes. The parser's detailed error may carry an actual source path.
+        if ($Message -cin 'GPO path must be a directory', 'Unterminated quoted policy value', 'Invalid GPO server/domain') {
+            return $Message
+        }
+        if ($Message -cin 'Invalid registry setting in Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf',
+            'Invalid registry setting in User/Microsoft/Windows NT/SecEdit/GptTmpl.inf') {
+            return 'Invalid registry setting'
+        }
+        if ($Message.StartsWith("Unable to parse '", [StringComparison]::Ordinal)) {
+            foreach ($reason in @(
+                    'Invalid Registry.pol header/version'
+                    'Invalid Registry.pol opening delimiter'
+                    'Invalid Registry.pol key delimiter'
+                    'Invalid Registry.pol value delimiter'
+                    'Invalid Registry.pol type delimiter'
+                    'Invalid Registry.pol size delimiter'
+                    'Invalid Registry.pol data length'
+                    'Invalid Registry.pol closing delimiter'
+                    'Invalid UTF-16 registry value'
+                    'Invalid DWORD length'
+                    'Invalid big-endian DWORD length'
+                    'Invalid multi-string length'
+                    'Invalid QWORD length'
+                )) {
+                if ($Message.EndsWith("': $reason", [StringComparison]::Ordinal)) {
+                    return $reason
+                }
+            }
+        }
+
+        return 'The GPO report could not be read. Verify the report source and read access.'
+    }
+
     [object] Read([object]$Gpo) {
         return $this.Read($Gpo, [pscredential]::Empty)
     }

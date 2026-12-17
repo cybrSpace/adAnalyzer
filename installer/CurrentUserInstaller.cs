@@ -158,6 +158,7 @@ namespace ADAnalyzer.Packaging
         private readonly CheckpointDirectory.InstallDirectoryStage stage;
         private readonly PackageInventory inventory;
         private readonly string configuredProviderSha256;
+        private Exception cleanupFailure;
         private bool disposed;
 
         private InstallStage(IInstallationRoot root, CheckpointDirectory.InstallDirectoryStage stage,
@@ -172,6 +173,15 @@ namespace ADAnalyzer.Packaging
 
         public InstallWitness Witness { get; private set; }
 
+        public Exception CleanupFailure
+        {
+            get
+            {
+                lock (gate)
+                    return cleanupFailure;
+            }
+        }
+
         internal static InstallStage Open(Func<IInstallationRoot> openRoot, PackageInventory inventory,
             Stream approvedArchive, Guid generation, string configuredProviderSha256)
         {
@@ -185,14 +195,14 @@ namespace ADAnalyzer.Packaging
             CheckpointDirectory.InstallDirectoryStage stage = null;
             try
             {
-                inventory.WriteToStage(approvedArchive, path =>
+                inventory.WriteToStage(approvedArchive, (path, write) =>
                 {
                     if (stage == null)
                     {
                         directory = openRoot();
                         stage = directory.CreateStage();
                     }
-                    return stage.CreateFile(path);
+                    stage.WriteFile(path, write);
                 });
                 stage.Seal();
                 var result = new InstallStage(directory, stage, inventory, generation, configuredProviderSha256);
@@ -202,30 +212,26 @@ namespace ADAnalyzer.Packaging
             }
             catch (Exception error)
             {
-                try
-                {
-                    CloseStage(stage, directory);
-                }
-                catch (Exception cleanup)
-                {
+                Exception cleanup = CaptureCleanup(directory, CaptureCleanup(stage, null));
+                if (cleanup != null)
                     throw new IOException("The package staging operation and its cleanup failed.",
                         new AggregateException(error, cleanup));
-                }
                 throw;
             }
         }
 
-        private static void CloseStage(CheckpointDirectory.InstallDirectoryStage stage, IDisposable directory)
+        private static Exception CaptureCleanup(IDisposable resource, Exception previous)
         {
+            if (resource == null)
+                return previous;
             try
             {
-                if (stage != null)
-                    stage.Dispose();
+                resource.Dispose();
+                return previous;
             }
-            finally
+            catch (Exception error)
             {
-                if (directory != null)
-                    directory.Dispose();
+                return previous == null ? error : new AggregateException(previous, error);
             }
         }
 
@@ -263,9 +269,12 @@ namespace ADAnalyzer.Packaging
                     }
                     finally
                     {
-                        stage.Dispose();
+                        cleanupFailure = CaptureCleanup(stage, cleanupFailure);
                     }
 
+                    if (cleanupFailure != null)
+                        throw new IOException("The package stage could not confirm cleanup after publication.",
+                            failure == null ? cleanupFailure : new AggregateException(failure, cleanupFailure));
                     if (!committed && failure == null)
                         throw new IOException("The selected package generation already exists.");
 
@@ -296,7 +305,7 @@ namespace ADAnalyzer.Packaging
                     return;
 
                 disposed = true;
-                CloseStage(stage, root);
+                cleanupFailure = CaptureCleanup(root, CaptureCleanup(stage, cleanupFailure));
             }
         }
     }

@@ -7,6 +7,7 @@ function Initialize-ADAnalyzerAssessmentTypes {
     $compile = @{
         LiteralPath = @(
             Join-Path $PSScriptRoot 'AssessmentModel.cs'
+            Join-Path $PSScriptRoot 'DomainAssessment.cs'
             Join-Path $PSScriptRoot 'AssessmentOperations.cs'
             Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
             Join-Path $PSScriptRoot 'ArtifactSave.cs'
@@ -258,6 +259,16 @@ function New-ADAnalyzerAssessmentInstance {
 
         Read-ADAnalyzerUserPage -Request $Request -Credential $Credential
     }
+    $groups = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.GroupPage]] {
+        param($Request, [pscredential]$Credential)
+
+        Read-ADAnalyzerGroupPage -Request $Request -Credential $Credential
+    }
+    $gpos = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.GpoPage]] {
+        param($Request, [pscredential]$Credential)
+
+        Read-ADAnalyzerGpoPage -Request $Request -Credential $Credential
+    }
     if ($UseScanWorker) {
         $manifest = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../ADEnvironment.psd1'))
         $observeCaller = [Action] { $null = $ExecutionContext.SessionState }
@@ -276,10 +287,12 @@ function New-ADAnalyzerAssessmentInstance {
             Write-ADAnalyzerWorkerInformation $Record
         }
         return [ADAnalyzer.Assessment.Analyzer]::CreatePackagedWorker(
-            $Configuration, $reader, $identity, $users, $manifest, $observeCaller, $emit, $emitInformation
+            $Configuration, $reader, $identity, $users, $groups, $gpos, $manifest, $observeCaller, $emit, $emitInformation
         )
     }
-    [ADAnalyzer.Assessment.Analyzer]::new($Configuration, $reader, $identity, $users)
+    [ADAnalyzer.Assessment.Analyzer]::CreateWithInventoryReaders(
+        $Configuration, $reader, $identity, $users, $groups, $gpos
+    )
 }
 
 function Get-ADAnalyzerDirectoryCommand {
@@ -378,6 +391,11 @@ function Invoke-ADAnalyzerAuthorizedDirectoryRead {
 function Read-ADAnalyzerDirectoryIdentity {
     param($Request, [pscredential]$Credential)
 
+    if ($Request.Operation -ceq 'ReadDomainDirectoryIdentity') {
+        # Require a page-bearing provider before starting the Domain request.
+        return [ADAnalyzer.Assessment.DirectoryIdentity]::new($null, $null, $false)
+    }
+
     $command = Get-ADAnalyzerDirectoryCommand 'Get-ADRootDSE'
     if ($null -eq $command) {
         return [ADAnalyzer.Assessment.DirectoryIdentity]::new($null, $null, $false)
@@ -416,6 +434,11 @@ function Read-ADAnalyzerDirectoryIdentity {
 
 function Read-ADAnalyzerUserPage {
     param($Request, [pscredential]$Credential)
+
+    if ($Request.Operation -cin 'ReadDomainUserPage', 'ReadDomainComputerPage') {
+        # The native commands cannot supply bounded continuation or reader-view evidence.
+        return $Request.RefuseDomainPage($false)
+    }
 
     $command = Get-ADAnalyzerDirectoryCommand 'Get-ADUser'
     if ($null -eq $command) {
@@ -481,4 +504,19 @@ function Read-ADAnalyzerUserPage {
         }
         [ADAnalyzer.Assessment.UserPage]::new($null, $false, $false, $false, [datetimeoffset]::UtcNow, $reason)
     }
+}
+
+
+function Read-ADAnalyzerGroupPage {
+    param($Request, [pscredential]$Credential)
+
+    # A native Group inventory needs a provider that binds continuation and reader visibility.
+    return $Request.RefuseGroupPage($false)
+}
+
+function Read-ADAnalyzerGpoPage {
+    param($Request, [pscredential]$Credential)
+
+    # The legacy catalogue has different link and source scope and cannot attest these pages.
+    return $Request.RefuseGpoPage($false)
 }

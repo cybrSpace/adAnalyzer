@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$RepositoryRoot,
     [Parameter(Mandatory)]
-    [ValidateSet('Construction', 'Analysis', 'Export', 'Isolation', 'Collection')]
+    [ValidateSet('Construction', 'Analysis', 'Export', 'Isolation', 'Collection', 'VersionCoverage')]
     [string]$Mode,
     [switch]$RunspaceWorker,
     [string]$SharedPolicyPath,
@@ -669,6 +669,72 @@ function Invoke-InventoryCollectionCases {
     }
 }
 
+function Invoke-InventoryVersionCoverageCases {
+    $script:LocalSysvol = Join-Path $script:Temporary 'local-sysvol'
+    $catalogTrace = 'Import,RootDse,Domain,Policies,Links'
+    $script:ProviderAllowed = $true
+    Test-InventoryFixture 'collected credential absence requires matching versions when both are available' {
+        $root = Join-Path $script:LocalSysvol ('{0}/Policies/{1}' -f $script:DomainName, $script:Ids[0].ToString('B'))
+        $selection = @{
+            Domain = $script:DomainName
+            Server = $script:RequestedServer
+            Guid = $script:Ids[0]
+        }
+        try {
+            foreach ($case in @(
+                    @{ Version = 2; Secret = $false; Status = 'Unknown'; Present = $null; Warns = $true }
+                    @{ Version = 1; Secret = $false; Status = 'Pass'; Present = $false; Warns = $false }
+                    @{ Version = $null; Secret = $false; Status = 'Pass'; Present = $false; Warns = $false }
+                    @{ Version = 2; Secret = $true; Status = 'Fail'; Present = $true; Warns = $true }
+                )) {
+                New-InventoryPolicy $root $case.Secret
+                $versionPath = Join-Path $root 'GPT.INI'
+                if ($null -eq $case.Version) {
+                    [IO.File]::Delete($versionPath)
+                }
+                else {
+                    Write-InventoryText $versionPath ("[General]" + [Environment]::NewLine + "Version=$($case.Version)")
+                }
+                $script:Trace.Clear()
+                $stream = @(& { $owner.Collect($selection) } 3>&1)
+                $warnings = @($stream | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+                $rows = @($stream | Where-Object { $_ -isnot [Management.Automation.WarningRecord] })
+                Assert-InventoryTrace ($catalogTrace + ',ReadAmbient') $script:RequestedServer $false
+                $credential = @($rows | Where-Object RuleId -ceq 'GPO.Preferences.CPassword')
+                Assert-Inventory ($credential.Count -eq 1 -and $credential[0].Status -ceq $case.Status -and
+                    [object]::Equals($case.Present, $credential[0].Observed) -and
+                    [object]::Equals($case.Present, $credential[0].Evidence.ConfiguredSetting) -and
+                    [object]::Equals($case.Present, $credential[0].Evidence.RuleEvidence.SecretPresent) -and
+                    $credential[0].MetadataStatus -ceq 'Collected' -and
+                    $credential[0].Evidence.Gpo.Server -ceq $script:PinnedServer) (
+                    "Credential evidence for version $($case.Version), presence $($case.Secret) should be $($case.Status); " +
+                    "observed $($credential.Status -join ',')."
+                )
+                Assert-Inventory ($warnings.Count -eq [int]$case.Warns -and
+                    (-not $case.Warns -or [string]$warnings[0] -match 'directory and SYSVOL versions differ')) (
+                    'The report version warning changed.'
+                )
+                Assert-Inventory ((Get-InventoryJson $rows) -notlike "*$($script:Secret)*") 'Credential data escaped.'
+                if ($case.Status -ceq 'Unknown') {
+                    $provided = New-InventoryPacket $root
+                    $provided.VersionMismatch = $true
+                    $saved = Get-InventoryJson $provided
+                    $script:Trace.Clear()
+                    $offline = @($owner.AnalyzeProvided(@($provided)) | Where-Object RuleId -ceq 'GPO.Preferences.CPassword')
+                    Assert-Inventory ($offline.Count -eq 1 -and $offline[0].Status -ceq 'Pass' -and
+                        [object]::Equals($false, $offline[0].Observed) -and $offline[0].MetadataStatus -ceq 'Provided' -and
+                        (Get-InventoryJson $provided) -ceq $saved -and $script:Trace.Count -eq 0) (
+                        'Collected version checks changed caller-provided offline scope or data.'
+                    )
+                }
+            }
+        }
+        finally {
+            New-InventoryPolicy $root $false
+        }
+    }
+}
+
 $originalLocation = (Get-Location).Path
 $before = Get-InventoryDependencies
 $beforeClr = 'ADAnalyzer.ConfigurationState' -as [type]
@@ -699,6 +765,9 @@ try {
         }
         'Collection' {
             Invoke-InventoryCollectionCases
+        }
+        'VersionCoverage' {
+            Invoke-InventoryVersionCoverageCases
         }
     }
     Assert-Inventory ($script:ForeignCalls -eq 0 -and $script:OwnedDrives.Count -eq 0 -and

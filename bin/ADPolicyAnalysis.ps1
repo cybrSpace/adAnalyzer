@@ -1551,6 +1551,8 @@ class ADAnalyzerGpoPolicyEvaluator {
                 }
             }
         )
+        $identityParser = [ADAnalyzerGpoPolicyRecordParser]::new()
+        $occurrences = $identityParser.NewIdentityIndex()
         foreach ($row in $storedSecrets) {
             $name = [string](Get-ADAnalyzerPolicyValue $row ValueName (Get-ADAnalyzerPolicyValue $row Name 'secret'))
             $present = Get-ADAnalyzerPolicyValue $row SecretPresent $null
@@ -1561,6 +1563,12 @@ class ADAnalyzerGpoPolicyEvaluator {
                 $row.Source,
                 (Get-ADAnalyzerPolicyValue $row Key (Get-ADAnalyzerPolicyValue $row Section '')),
                 $name)
+            # Keep the first target and native streaming order. Later values at the
+            # same stored location need separate check IDs without using their contents.
+            $occurrences[$location] = $identityParser.NextIdentityOrdinal($occurrences[$location])
+            if ($occurrences[$location] -gt 1) {
+                $location = $identityParser.DuplicateIdentity($location, $occurrences[$location])
+            }
             $this.Emit($state, @{
                 RuleId = 'GPO.StoredSecret'
                 Status = $(if ($present) {
@@ -1600,7 +1608,7 @@ class ADAnalyzerGpoPolicyEvaluator {
             , @('LockoutDuration', 'LockoutDurationMinutes', 30, 'Duration', -1, 99999)
             , @('ResetLockoutCount', 'ResetLockoutMinutes', 30, 'Minimum', -4294967296, 4294967296)
             , @('PasswordComplexity', 'PasswordComplexity', $true, 'Boolean', 0, 1)
-            , @('ClearTextPassword', 'AllowReversibleEncryption', $false, 'Boolean', 0, 1)
+            , @('ClearTextPassword', 'AllowReversibleEncryption', $false, 'Permission', 0, 1)
         )
         foreach ($rule in $accountRules) {
             $rows = @($Policy.SecuritySettings | Where-Object { $_.Kind -eq 'Account' -and $_.Name -eq $rule[0] })
@@ -1627,10 +1635,15 @@ class ADAnalyzerGpoPolicyEvaluator {
                 if (-not (Test-ADAnalyzerPolicyValueValid $row)) {
                     $valid = $false
                 }
-                elseif ($rule[3] -eq 'Boolean') {
+                elseif ($rule[3] -in 'Boolean', 'Permission') {
                     $value = ConvertTo-ADAnalyzerPolicyBoolean $row.Value
                     $valid = $value.Valid
-                    $pass = $value.Value -eq $expected
+                    if ($rule[3] -eq 'Permission') {
+                        $pass = -not $value.Value -or $expected
+                    }
+                    else {
+                        $pass = $value.Value -eq $expected
+                    }
                 }
                 else {
                     $value = ConvertTo-ADAnalyzerPolicyNumber $row.Value

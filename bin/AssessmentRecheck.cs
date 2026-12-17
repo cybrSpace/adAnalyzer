@@ -369,8 +369,11 @@ namespace ADAnalyzer.Assessment
                 observation.ReaderViewId != actualRequest.ReaderViewId)
                 return null;
 
-            if (requireBoundSubject ? observation.SubjectGuid != approved.Selection.SubjectGuid :
-                !observation.Window.Contains(page.ObservedAt))
+            // A legacy receipt can omit its subject, but an explicit subject must always match.
+            if ((requireBoundSubject || observation.SubjectGuid.HasValue) &&
+                observation.SubjectGuid != approved.Selection.SubjectGuid)
+                return null;
+            if (!requireBoundSubject && !observation.Window.Contains(page.ObservedAt))
                 return null;
 
             return observation;

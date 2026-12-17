@@ -890,6 +890,16 @@ foreach($operation in @('apply','undo')){
     Assert-Plan ($blocked -and $script:FixtureMutations -eq ($before+1)) 'Explicit executor confirmation was suppressed'
 }
 Assert-Plan ($ConfirmPreference -eq 'High') 'Caller confirmation preference changed'
+$reportPath=Join-Path $OutputDirectory 'unattended-assessment'
+$null=Start-ADAnalyzer -Operation report -OutputPath $reportPath -Confirm:$false
+Assert-Plan ([IO.File]::Exists($reportPath+'.json') -and [IO.File]::Exists($reportPath+'.html') -and
+    [IO.File]::Exists($reportPath+'.csv')) 'Explicit unattended assessment export did not publish every format'
+$beforeReport=[IO.File]::ReadAllText($reportPath+'.json')
+$blocked=$false
+try{$null=Start-ADAnalyzer -Operation report -OutputPath $reportPath -Confirm}
+catch{$blocked=$_.Exception.GetBaseException().Message -match 'NonInteractive'}
+Assert-Plan ($blocked -and [IO.File]::ReadAllText($reportPath+'.json') -ceq $beforeReport) (
+    'Explicit assessment report confirmation was suppressed or changed the existing report')
 'PASS unattended inert plan export and guarded mutation delegation'
 '@
         $output = @(& (Get-Process `
@@ -902,6 +912,18 @@ Assert-Plan ($ConfirmPreference -eq 'High') 'Caller confirmation preference chan
                 -OutputDirectory $temporary)
         Assert-Equal 0 $LASTEXITCODE
         Assert-True (($output -join ' ') -match 'PASS unattended inert plan export') 'Confirmation fixture did not finish'
+    }
+    foreach ($operation in 'plan', 'remediate') {
+        Invoke-Test ('standalone CLI saves only projected plans and reports assessment status for ' + $operation) {
+            $fixture = Join-Path $PSScriptRoot 'StandalonePlanCliFixture.ps1'
+            $engine = (Get-Process -Id $PID).Path
+            $output = @(& $engine -NoLogo -NoProfile -NonInteractive -File $fixture -RepositoryRoot $RepositoryRoot -Operation $operation)
+            Assert-Equal 0 $LASTEXITCODE
+            $marker = 'PASS standalone inert plan ' + $operation + ' 15'
+            Assert-Equal 1 @($output | Where-Object { $_ -ceq $marker }).Count
+            Assert-Equal $marker $output[-1]
+            Write-Host $marker
+        }
     }
     Invoke-Test 'profile validation rejects unknown settings and executable input formats' {
         Assert-Throws { Import-ADAnalyzerProfile -Profile @{
@@ -1331,6 +1353,20 @@ exit $LASTEXITCODE
                 'Export-ADAnalyzerAssessment')) {
             Assert-True ($manifest.FunctionsToExport -contains $name) "Missing public command $name"
         }
+    }
+    Invoke-Test 'manifest regeneration preserves the shipped command exports' {
+        $root = Join-Path $temporary 'generated-manifest'
+        $directory = Join-Path $root 'etc'
+        $null = [IO.Directory]::CreateDirectory($directory)
+        $generator = Join-Path $directory 'CreateModuleManifest.ps1'
+        Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'etc/CreateModuleManifest.ps1') -Destination $generator
+        & $generator
+
+        $shipped = Import-PowerShellDataFile (Join-Path $RepositoryRoot 'ADEnvironment.psd1')
+        $generated = Import-PowerShellDataFile (Join-Path $root 'ADEnvironment.psd1')
+        Assert-True (($shipped.FunctionsToExport -join '|') -ceq ($generated.FunctionsToExport -join '|')) (
+            'Manifest generation changed the shipped public command exports.'
+        )
     }
 }
 finally {

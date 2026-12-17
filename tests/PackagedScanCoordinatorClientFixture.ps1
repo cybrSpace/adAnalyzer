@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('Hold', 'Blocked', 'CancelOwner', 'BlockedAfterCancel', 'SettledOwner', 'Complete',
-        'OrphanedOwner', 'Expired')]
+        'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainReopened', 'DomainChanged', 'ScheduledCollision',
+        'DomainAttestationRejected', 'ReceiptUnavailable')]
     [string]$Role,
     [Parameter(Mandatory)][string]$PrivateRoot,
     [Parameter(Mandatory)][string]$OtherRoot,
@@ -134,6 +135,68 @@ try {
             Assert-ClientFixture ($terminal.Phase -ceq 'Completed' -and $terminal.DirectoryReadAttempts -eq 2 -and
                 $terminal.ResultAvailable -and -not $terminal.CancellationRequested) (
                 'The next approved scan did not produce its two bounded provider reads and usable result.'
+            )
+        }
+        'DomainAttestationRejected' {
+            $null = $client.Start($Route, $Request)
+            $terminal = Wait-ClientSettlement
+            Assert-ClientFixture ($terminal.Phase -ceq 'Failed' -and $terminal.DirectoryReadAttempts -eq 0 -and
+                -not $terminal.ResultAvailable -and -not $terminal.CancellationRequested) (
+                'The worker attestation fault did not settle without a provider attempt.'
+            )
+        }
+        'DomainComplete' {
+            $accepted = $client.Start($Route, $Request)
+            Assert-ClientFixture ($accepted.Phase -cnotin @('Unknown', 'Denied', 'Busy', 'Conflict', 'Unavailable')) (
+                'The Domain request did not start after the shared slot was released.'
+            )
+            $terminal = Wait-ClientSettlement
+            $replay = $client.Start($Route, $Request)
+            foreach ($snapshot in $terminal, $replay) {
+                Assert-ClientFixture ($snapshot.Phase -ceq 'Completed' -and $snapshot.DirectoryReadAttempts -eq 3 -and
+                    $snapshot.ResultAvailable -and -not $snapshot.CancellationRequested) (
+                    'The Domain result or same-intent replay did not retain the identity read and two settled pages.'
+                )
+            }
+        }
+        { $_ -cin @('DomainReopened', 'DomainChanged') } {
+            $recorded = $client.Status($Request)
+            $repeat = $client.Start($Route, $Request)
+            $preserved = $client.Status($Request)
+            foreach ($snapshot in $recorded, $preserved) {
+                Assert-ClientFixture ($snapshot.Phase -ceq 'Completed' -and $snapshot.DirectoryReadAttempts -eq 3 -and
+                    -not $snapshot.ResultAvailable -and -not $snapshot.CancellationRequested) (
+                    'The restarted broker lost the durable Domain receipt or claimed a retained result.'
+                )
+            }
+            if ($Role -ceq 'DomainReopened') {
+                Assert-ClientFixture ($repeat.Phase -ceq 'Completed' -and $repeat.DirectoryReadAttempts -eq 3 -and
+                    -not $repeat.ResultAvailable) 'The exact intent did not return its durable Domain receipt.'
+            }
+            else {
+                Assert-ClientFixture ($repeat.Phase -ceq 'Conflict' -and $repeat.DirectoryReadAttempts -eq 0 -and
+                    -not $repeat.ResultAvailable) 'Changed intent reused an already settled Domain request.'
+            }
+        }
+        'ReceiptUnavailable' {
+            $responses = @(
+                $client.Status($Request)
+                $client.Cancel($Request)
+                $client.Start($Route, $Request)
+            )
+            Assert-ClientFixture ($responses.Count -eq 3) 'A contended receipt lookup did not return a response.'
+            foreach ($snapshot in $responses) {
+                Assert-ClientFixture ($snapshot.Phase -ceq 'Unavailable' -and -not $snapshot.Settled -and
+                    $snapshot.DirectoryReadAttempts -eq 0 -and -not $snapshot.CancellationRequested -and
+                    -not $snapshot.ResultAvailable) 'An unreadable receipt was treated as missing or settled.'
+            }
+        }
+        'ScheduledCollision' {
+            $refused = $client.Start($Route, $Request)
+            $status = $client.Status($Request)
+            Assert-ClientFixture ($refused.Phase -ceq 'Conflict' -and $refused.DirectoryReadAttempts -eq 0 -and
+                $status.Phase -ceq 'Unknown' -and -not $status.ResultAvailable) (
+                'The ordinary pipe bypassed pending scheduled ownership or exposed its state.'
             )
         }
     }

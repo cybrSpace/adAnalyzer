@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
@@ -78,7 +77,8 @@ namespace ADAnalyzer.Assessment
             private readonly string path;
             private readonly Dictionary<string, SafeFileHandle> childDirectories =
                 new Dictionary<string, SafeFileHandle>(StringComparer.Ordinal);
-            private readonly List<FileStream> childFiles = new List<FileStream>();
+            private readonly Dictionary<string, SafeFileHandle> childFiles =
+                new Dictionary<string, SafeFileHandle>(StringComparer.Ordinal);
             private bool sealedStage;
             private bool attempted;
             private bool disposedStage;
@@ -112,7 +112,7 @@ namespace ADAnalyzer.Assessment
 
             internal string Id { get; private set; }
 
-            internal Stream CreateFile(string relativePath)
+            internal void WriteFile(string relativePath, Action<FileStream> write)
             {
                 if (relativePath == null)
                     throw new ArgumentNullException("relativePath");
@@ -134,7 +134,8 @@ namespace ADAnalyzer.Assessment
                         if (!childDirectories.TryGetValue(folder, out parent))
                         {
                             parent = CreateChild(stage, path, folder,
-                                ListDirectory | AddFile | ReadAttributes | ReadControl, ReadShare | WriteShare, true);
+                                ListDirectory | AddFile | ReadAttributes | ReadControl | DeleteAccess,
+                                ReadShare | WriteShare, true);
                             childDirectories.Add(folder, parent);
                         }
                         parentPath = Path.Combine(path, folder);
@@ -143,17 +144,61 @@ namespace ADAnalyzer.Assessment
                     }
 
                     var handle = CreateChild(parent, parentPath, name,
-                        GenericWrite | ReadAttributes | ReadControl, 0, false);
+                        GenericWrite | ReadAttributes | ReadControl | DeleteAccess, 0, false);
                     try
                     {
-                        var file = new FileStream(handle, FileAccess.Write);
-                        childFiles.Add(file);
-                        return file;
+                        childFiles.Add(relativePath, handle);
                     }
                     catch
                     {
                         handle.Dispose();
                         throw;
+                    }
+
+                    // The stage owns the original handle. Its stream borrow ends inside this
+                    // lock, including failures, before another stage operation can close it.
+                    bool borrowedReference = false;
+                    try
+                    {
+                        handle.DangerousAddRef(ref borrowedReference);
+                        using (var borrowed = new SafeFileHandle(handle.DangerousGetHandle(), false))
+                        {
+                            var output = new FileStream(borrowed, FileAccess.Write);
+                            WriteAndClose(output, () => write(output));
+                        }
+                    }
+                    finally
+                    {
+                        if (borrowedReference)
+                            handle.DangerousRelease();
+                    }
+                }
+            }
+
+            private static void WriteAndClose(IDisposable output, Action write)
+            {
+                Exception failure = null;
+                try
+                {
+                    write();
+                }
+                catch (Exception error)
+                {
+                    failure = error;
+                    throw;
+                }
+                finally
+                {
+                    try
+                    {
+                        output.Dispose();
+                    }
+                    catch (Exception cleanup)
+                    {
+                        if (failure == null)
+                            throw;
+                        throw new IOException("The package file write and its stream cleanup failed.",
+                            new AggregateException(failure, cleanup));
                     }
                 }
             }
@@ -187,7 +232,6 @@ namespace ADAnalyzer.Assessment
                 lock (syncRoot)
                 {
                     RequireWritable();
-                    CloseDescendants();
                     sealedStage = true;
                 }
             }
@@ -204,6 +248,7 @@ namespace ADAnalyzer.Assessment
                     VerifyObject(stage, path, true);
                     verifyPermissions(stage);
                     attempted = true;
+                    CloseDescendants();
                     return RenameRelative(parent, stage, destination,
                         "The package generation could not be committed without replacement.");
                 }
@@ -218,28 +263,75 @@ namespace ADAnalyzer.Assessment
                 verifyPermissions(stage);
             }
 
-            private void CloseDescendants()
+            private void DiscardUnsubmittedStage()
             {
-                ExceptionDispatchInfo failure = null;
-                foreach (FileStream file in childFiles)
+                requireRoot();
+                VerifyObject(stage, path, true);
+                verifyPermissions(stage);
+                if (ReadStoreId(stage) != Id)
+                    throw new UnauthorizedAccessException("The unsubmitted package stage identity changed.");
+
+                RequireExactChildren(path, string.Empty);
+                foreach (var child in childDirectories)
                 {
-                    try
-                    {
-                        file.Dispose();
-                    }
-                    catch (Exception error)
-                    {
-                        if (failure == null)
-                            failure = ExceptionDispatchInfo.Capture(error);
-                    }
+                    string childPath = Path.Combine(path, child.Key);
+                    VerifyObject(child.Value, childPath, true);
+                    verifyPermissions(child.Value);
+                    RequireExactChildren(childPath, child.Key);
+                }
+                foreach (var child in childFiles)
+                {
+                    string childPath = Path.Combine(path, child.Key.Replace('/', Path.DirectorySeparatorChar));
+                    VerifyObject(child.Value, childPath, false);
+                    verifyPermissions(child.Value);
                 }
 
+                foreach (var file in childFiles.Values)
+                    DiscardCreatedObject(file);
+                foreach (var directory in childDirectories.Values)
+                    DiscardCreatedObject(directory);
+                DiscardCreatedObject(stage);
+            }
+
+            private void RequireExactChildren(string folderPath, string folder)
+            {
+                var expected = new HashSet<string>(StringComparer.Ordinal);
+                if (folder.Length == 0)
+                    expected.UnionWith(childDirectories.Keys);
+                foreach (string file in childFiles.Keys)
+                {
+                    int separator = file.IndexOf('/');
+                    string parent = separator < 0 ? string.Empty : file.Substring(0, separator);
+                    if (parent == folder)
+                        expected.Add(file.Substring(separator + 1));
+                }
+
+                foreach (string entry in Directory.EnumerateFileSystemEntries(folderPath))
+                {
+                    if (!expected.Remove(Path.GetFileName(entry)))
+                        throw new UnauthorizedAccessException("The unsubmitted package stage contains an unowned object.");
+                }
+                if (expected.Count != 0)
+                    throw new UnauthorizedAccessException("An owned package stage object is missing.");
+            }
+
+            private static void DiscardCreatedObject(SafeFileHandle handle)
+            {
+                byte deleteFile = 1;
+                if (!SetFileInformationByHandle(handle, FileDispositionInfo, ref deleteFile, sizeof(byte)))
+                    throw LastError("Could not discard an owned unsubmitted package object.");
+                handle.Dispose();
+            }
+
+            private void CloseDescendants()
+            {
+                foreach (SafeFileHandle file in childFiles.Values)
+                    file.Dispose();
                 childFiles.Clear();
-                foreach (SafeFileHandle child in childDirectories.Values)
-                    child.Dispose();
+
+                foreach (SafeFileHandle directory in childDirectories.Values)
+                    directory.Dispose();
                 childDirectories.Clear();
-                if (failure != null)
-                    failure.Throw();
             }
 
             public void Dispose()
@@ -252,10 +344,12 @@ namespace ADAnalyzer.Assessment
                     disposedStage = true;
                     try
                     {
-                        CloseDescendants();
+                        if (!attempted)
+                            DiscardUnsubmittedStage();
                     }
                     finally
                     {
+                        CloseDescendants();
                         stage.Dispose();
                     }
                 }

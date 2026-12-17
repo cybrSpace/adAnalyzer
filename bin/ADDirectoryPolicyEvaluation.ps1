@@ -336,7 +336,8 @@ class ADAnalyzerDirectoryPolicyEvaluator {
         # Keep native casts in order and preserve the original values for the check.
         $quotaCount = $null
         $maximumCount = 0L
-        if ($null -ne $quota) {
+        $blankQuota = $quota -is [string] -and [string]::IsNullOrWhiteSpace($quota)
+        if ($null -ne $quota -and -not $blankQuota) {
             $quotaCount = [long]$quota
             $maximumCount = [long]$expectedQuota
 
@@ -690,6 +691,25 @@ class ADAnalyzerDirectoryPolicyEvaluator {
                 Get-ADAnalyzerDirectoryField $object 'UserAccountControl'
             }
             $unconstrained = Get-ADAnalyzerDirectoryField $object 'TrustedForDelegation'
+            if (-not $scopedUser -and $null -ne $uac) {
+                # The native cast accepts hex but can also round or invent a zero bitfield.
+                if ($uac -is [bool] -or ($uac -is [string] -and [string]::IsNullOrWhiteSpace($uac))) {
+                    $uac = $null
+                }
+                elseif ($uac -is [string] -or $uac -is [double] -or $uac -is [single] -or $uac -is [decimal]) {
+                    $bits = [long]$uac
+                    $observedBits = $uac
+                    if ($uac -is [string]) {
+                        $observedBits = $uac -as [decimal]
+                        if ($observedBits -eq 0) {
+                            $observedBits = $uac -as [double]
+                        }
+                    }
+                    if ($null -ne $observedBits -and $observedBits -ne $bits) {
+                        $uac = $null
+                    }
+                }
+            }
             if ($null -ne $uac) {
                 $unconstrained = ([long]$uac -band 524288) -ne 0
             }
@@ -711,7 +731,11 @@ class ADAnalyzerDirectoryPolicyEvaluator {
             elseif ($null -eq $unconstrained -and $null -eq $protocol) {
                 'Unknown'
             }
-            elseif ((Get-ADAnalyzerDirectoryField $object 'DelegationSchemaStatus') -ne 'Collected') {
+            elseif (
+                (Get-ADAnalyzerDirectoryField $object 'DelegationSchemaStatus') -ne 'Collected' -or
+                $null -eq $unconstrained -or
+                $null -eq $protocol
+            ) {
                 'Unknown'
             }
             else {

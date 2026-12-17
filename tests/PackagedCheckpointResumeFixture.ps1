@@ -39,6 +39,7 @@ $readbackMarker = 'PASS packaged checkpoint independent first subject readback'
 $restartMarker = 'PASS packaged checkpoint same-host Resume dispatched pending subject only'
 $heldMarker = 'PASS packaged checkpoint competing owner refused while provider held'
 $abandonedMarker = 'PASS packaged checkpoint unresolved provider attempt retained after process loss'
+$unboundClaimMarker = 'PASS packaged checkpoint refused expired readback with an unbound active claim'
 $unacknowledgedMarker = 'PASS packaged checkpoint original caller left completed work unacknowledged'
 $resumeUnacknowledgedMarker = 'PASS packaged checkpoint independently read unacknowledged work and resumed'
 $preCommitMarker = 'PASS packaged checkpoint first publication failure preserved unresolved evidence'
@@ -777,6 +778,23 @@ if ($Role -ne 'Parent') {
             Assert-ResumeRefusal {
                 Invoke-ResumedAccessClock $selection $earlier ([DateTimeOffset]::UtcNow.AddDays(31))
             } 'retention period has expired'
+            # The active claim belongs to another run. Losing its admission cannot extend the first run.
+            $otherAdmission = Join-Path $privateRoot ($RequestId.ToString('N') + '.scan')
+            $heldAdmission = Join-Path $FixtureRoot 'unacknowledged.admission.held'
+            [IO.File]::Move($otherAdmission, $heldAdmission)
+            try {
+                $before = @(Get-ResumeStoreWitness) -join '|'
+                Assert-ResumeRefusal {
+                    Invoke-ResumedAccessClock $selection $earlier ([DateTimeOffset]::UtcNow.AddDays(31))
+                } 'retention period has expired'
+                Assert-ResumeFixture ((@(Get-ResumeStoreWitness) -join '|') -ceq $before) (
+                    'A refused expired read changed protected files.'
+                )
+            }
+            finally {
+                [IO.File]::Move($heldAdmission, $otherAdmission)
+            }
+            Write-Output $unboundClaimMarker
             Assert-ResumeTrace $Role $firstTrace
             $operation.Dispose()
             # The original caller never consumes the committed result or reads its receipt.
@@ -1296,6 +1314,7 @@ function Invoke-ResumeFixtureUser {
 
     $request = [guid]::NewGuid()
     $unacknowledged = Start-ResumeFixtureChild Unacknowledged $request
+    Assert-ResumeFixtureChild $unacknowledged Unacknowledged $unboundClaimMarker
     Assert-ResumeFixtureChild $unacknowledged Unacknowledged $unacknowledgedMarker
     $resumeUnacknowledged = Start-ResumeFixtureChild ResumeUnacknowledged $request
     Assert-ResumeFixtureChild $resumeUnacknowledged ResumeUnacknowledged $resumeUnacknowledgedMarker
@@ -1324,6 +1343,7 @@ function Invoke-ResumeFixtureUser {
     Write-Output $coldMarker
     Write-Output $heldMarker
     Write-Output $abandonedMarker
+    Write-Output $unboundClaimMarker
     Write-Output $unacknowledgedMarker
     Write-Output $resumeUnacknowledgedMarker
     Write-Output $preCommitMarker

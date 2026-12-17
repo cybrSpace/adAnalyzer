@@ -5,6 +5,29 @@
 . (Join-Path $PSScriptRoot 'ADAccountControl.ps1')
 . (Join-Path $PSScriptRoot 'ADPolicyValueSemantics.ps1')
 
+function Set-ADAnalyzerUnverifiedCredentialAbsence {
+    param($Check, [string]$RuleId, [string]$Message)
+
+    if ($Check.RuleId -cne $RuleId -or
+        $Check.Status -cne 'Pass' -or $Check.Observed -isnot [bool] -or $Check.Observed) {
+        return $Check
+    }
+
+    $evidence = $Check.Evidence
+    if ($evidence -isnot [hashtable] -or $evidence['SecretPresent'] -isnot [bool] -or
+        $evidence['SecretPresent']) {
+        return $Check
+    }
+
+    $qualified = $Check.PSObject.Copy()
+    $qualified.Evidence = $evidence.Clone()
+    $qualified.Evidence['SecretPresent'] = $null
+    $qualified.Observed = $null
+    $qualified.Status = 'Unknown'
+    $qualified.Message = $Message
+    return $qualified
+}
+
 class ADAnalyzerEvidenceProjector {
     ADAnalyzerEvidenceProjector() {
     }
@@ -389,6 +412,20 @@ class ADAnalyzerEvidenceProjector {
                     $labels = @('Name', 'Attribute', 'AttributeName', 'Property',
                         'PropertyName', 'SettingName', 'ValueName')
                     if ($State.LabelIndex -ge $labels.Count) {
+                        # A case-sensitive map can hold both Name and name. Check each
+                        # alternate spelling before projecting a payload in any position.
+                        if (-not $State.TaggedSecret -and $InputObject -is [Collections.IDictionary]) {
+                            foreach ($field in $State.Properties) {
+                                $key = $field.Name
+                                if ($key -is [string] -and $key -in $labels -and $key -cnotin $labels) {
+                                    $field.LabelValue = $InputObject[$key]
+                                    if ($secretService.IsSecretName([string]$field.LabelValue)) {
+                                        $State.TaggedSecret = $true
+                                        break
+                                    }
+                                }
+                            }
+                        }
                         $State.Stage = 'Properties'
                         continue
                     }
@@ -407,9 +444,13 @@ class ADAnalyzerEvidenceProjector {
                         $this.FinishRecord($State)
                         continue
                     }
-                    $State.Name = $State.Properties[$State.Index].Name
+                    $field = $State.Properties[$State.Index]
+                    $State.Name = $field.Name
                     $State.Index++
-                    if ($InputObject -is [Collections.IDictionary]) {
+                    if ($field.ContainsKey('LabelValue')) {
+                        $State.Value = $field.LabelValue
+                    }
+                    elseif ($InputObject -is [Collections.IDictionary]) {
                         $State.Value = $InputObject[$State.Name]
                     }
                     else {

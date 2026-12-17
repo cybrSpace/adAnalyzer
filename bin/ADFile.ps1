@@ -30,7 +30,8 @@ function Test-ADAnalyzerSavedReportParentAlias {
 
     try {
         $name = [IO.Path]::GetFileName($Source)
-        if (-not $name -or -not $name.Equals([IO.Path]::GetFileName($Destination), [StringComparison]::Ordinal)) {
+        $destinationName = [IO.Path]::GetFileName($Destination)
+        if (-not $name -or -not $name.Equals($destinationName, [StringComparison]::OrdinalIgnoreCase)) {
             return $false
         }
         $sourceParent = [IO.Path]::GetDirectoryName($Source)
@@ -45,7 +46,7 @@ function Test-ADAnalyzerSavedReportParentAlias {
         return $false
     }
 
-    # A shared parent and literal leaf identify the entry that publication replaces.
+    # Windows uses the same case comparison here as for the full destination path.
     if (-not ('ADAnalyzer.WindowsDirectoryIdentity' -as [type])) {
         $null = Microsoft.PowerShell.Utility\Add-Type -Path (
             Join-Path $PSScriptRoot 'ADFileIdentity.cs'
@@ -54,7 +55,29 @@ function Test-ADAnalyzerSavedReportParentAlias {
     if ($windows) {
         return [ADAnalyzer.WindowsDirectoryIdentity]::IsSameDirectory($sourceParent, $destinationParent)
     }
-    return [ADAnalyzer.MacFileIdentity]::IsSameDirectory($sourceParent, $destinationParent)
+    if (-not [ADAnalyzer.MacFileIdentity]::IsSameDirectory($sourceParent, $destinationParent)) {
+        return $false
+    }
+    if ($name.Equals($destinationName, [StringComparison]::Ordinal)) {
+        return $true
+    }
+    if (-not [ADAnalyzer.MacFileIdentity]::IsSameEntry($Source, $Destination)) {
+        return $false
+    }
+
+    # Two case-distinct hard links can share an inode on a case-sensitive Mac volume.
+    # Only allow replacement if both literal names exist in the shared directory.
+    $foundSource = $false
+    $foundDestination = $false
+    foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($sourceParent)) {
+        $leaf = [IO.Path]::GetFileName($entry)
+        $foundSource = $foundSource -or $leaf.Equals($name, [StringComparison]::Ordinal)
+        $foundDestination = $foundDestination -or $leaf.Equals($destinationName, [StringComparison]::Ordinal)
+        if ($foundSource -and $foundDestination) {
+            return $false
+        }
+    }
+    return $true
 }
 
 function Get-ADAnalyzerJsonReadParameters {

@@ -4,6 +4,13 @@ namespace ADAnalyzer.Assessment
 {
     public static class Reports
     {
+        public static DomainReport ForDomainScan(ScanResult scan)
+        {
+            if (scan == null || scan.Domain == null)
+                throw new ArgumentException("Select an issued Domain evaluation.", "scan");
+            return new DomainReport(scan);
+        }
+
         public static AccountEvidenceReport ForOpened(OpenedAccountEvidence opened)
         {
             if (opened == null)

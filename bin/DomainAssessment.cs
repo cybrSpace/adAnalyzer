@@ -1,0 +1,1110 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.Management.Automation;
+
+namespace ADAnalyzer.Assessment
+{
+    public sealed class DomainCheck
+    {
+        public string CheckId { get; private set; }
+        public string RuleId { get { return Rule.RuleId; } }
+        public bool AllowPasswordNeverExpires { get; private set; }
+        internal AccountRule Rule { get; private set; }
+
+        internal string ObjectFamily { get { return Rule.TargetsComputer ? "Computers" : "Users"; } }
+
+        internal DomainCheck(object definition, bool explicitFamilies)
+        {
+            var fields = AssessmentInput.CaptureNativeMap(definition, 3, "domain check");
+            CheckId = Profile.TakeText(fields, "CheckId");
+            if (CheckId.Length > 128)
+                throw new ArgumentException("The Domain check ID exceeds its bound.", "Checks");
+            Rule = AccountRule.Select(Profile.TakeText(fields, "RuleId"));
+
+            if (!Rule.IsPasswordNeverExpires && Rule.RuleId != "ACCOUNT.PASSWORD_NOT_REQUIRED" &&
+                !(explicitFamilies && Rule.TargetsComputer))
+                throw new ArgumentException("The Domain profile selects an unsupported check.", "Checks");
+
+            if (fields.ContainsKey("AllowPasswordNeverExpires"))
+            {
+                if (!Rule.IsPasswordNeverExpires || !(fields["AllowPasswordNeverExpires"] is bool))
+                    throw new ArgumentException("AllowPasswordNeverExpires requires a Boolean and the Password never expires check.");
+                AllowPasswordNeverExpires = (bool)fields["AllowPasswordNeverExpires"];
+                fields.Remove("AllowPasswordNeverExpires");
+            }
+            if (fields.Count != 0)
+                throw new ArgumentException("The Domain check contains unsupported fields.", "Checks");
+        }
+
+        internal bool Matches(DomainCheck other)
+        {
+            return CheckId == other.CheckId && Rule == other.Rule &&
+                AllowPasswordNeverExpires == other.AllowPasswordNeverExpires;
+        }
+    }
+
+    public sealed class DomainSettings
+    {
+        private const int MaximumPageSize = 128;
+        private const int StandardPageLimit = 32;
+        private const int ExpandedPageLimit = 1024;
+        private const int ExpandedRowLimit = 100000;
+
+        public ReadOnlyCollection<DomainCheck> Checks { get; private set; }
+        public int PageSize { get; private set; }
+        public int MaximumPages { get; private set; }
+        internal int MaximumRows { get; private set; }
+        internal ReadOnlyCollection<string> ExplicitFamilies { get; private set; }
+        internal bool IncludesGroups { get { return ExplicitFamilies != null && ExplicitFamilies.Contains("Groups"); } }
+        internal bool IncludesGpos { get { return ExplicitFamilies != null && ExplicitFamilies.Contains("GPOs"); } }
+
+        internal static bool IsInventoryFamily(string family)
+        {
+            return family == "Groups" || family == "GPOs";
+        }
+
+        public ReadOnlyCollection<string> GetObjectFamilies()
+        {
+            return ExplicitFamilies ?? Array.AsReadOnly(new[] { "Users" });
+        }
+
+        internal DomainSettings(IDictionary fields)
+        {
+            ReadPagingPolicy(fields);
+            if (fields.Contains("ObjectFamilies"))
+                ExplicitFamilies = TakeFamilies(fields);
+            if (!UsesAutomaticPaging() && ExplicitFamilies != null && MaximumPages < ExplicitFamilies.Count)
+                throw new ArgumentException("MaximumPages must allow an initial request for every selected object family.");
+
+            object input = fields["Checks"];
+            if (input == null || (input.GetType() != typeof(object[]) &&
+                input.GetType() != typeof(Hashtable[]) && input.GetType() != typeof(OrderedDictionary[])))
+                throw new ArgumentException(ExplicitFamilies == null
+                    ? "The Domain checks require a native array of two check definitions."
+                    : "The selected object families require a native array of check definitions.", "Checks");
+            var definitions = (object[])input;
+            if (ExplicitFamilies == null && definitions.Length != 2)
+                throw new ArgumentException("Select two distinct supported Domain checks.", "Checks");
+            bool inventoryOnly = ExplicitFamilies != null &&
+                System.Linq.Enumerable.All(ExplicitFamilies, IsInventoryFamily);
+            if (ExplicitFamilies != null && ((!inventoryOnly && definitions.Length < 1) || definitions.Length > 3))
+                throw new ArgumentException("Select one to three checks for the requested object families.", "Checks");
+
+            var checks = new List<DomainCheck>(definitions.Length);
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var rules = new HashSet<AccountRule>();
+            var checkedFamilies = new HashSet<string>(StringComparer.Ordinal);
+            foreach (object definition in definitions)
+            {
+                var check = new DomainCheck(definition, ExplicitFamilies != null);
+                if (!ids.Add(check.CheckId) || !rules.Add(check.Rule))
+                    throw new ArgumentException("The Domain checks must have distinct check and rule identities.", "Checks");
+                checkedFamilies.Add(check.ObjectFamily);
+                checks.Add(check);
+            }
+            if (ExplicitFamilies != null && !checkedFamilies.SetEquals(
+                System.Linq.Enumerable.Where(ExplicitFamilies, family => !IsInventoryFamily(family))))
+                throw new ArgumentException("The Domain checks must match the selected object families.", "Checks");
+
+            Checks = checks.AsReadOnly();
+            fields.Remove("Checks");
+        }
+
+        private void ReadPagingPolicy(IDictionary fields)
+        {
+            if (!fields.Contains("MaximumPages") && !fields.Contains("MaximumRows"))
+            {
+                // Zero is reserved for omitted totals. Explicit limits must still be positive.
+                PageSize = fields.Contains("PageSize") ? TakeLimit(fields, "PageSize", MaximumPageSize) : MaximumPageSize;
+                return;
+            }
+
+            PageSize = TakeLimit(fields, "PageSize", MaximumPageSize);
+            bool usesExpandedBudget = fields.Contains("MaximumRows");
+            MaximumPages = TakeLimit(fields, "MaximumPages", usesExpandedBudget ? ExpandedPageLimit : StandardPageLimit);
+            int pageRowCapacity = PageSize * MaximumPages;
+            int rowLimit = ExpandedRowLimit;
+            object requestedRows = fields["MaximumRows"];
+            if (requestedRows is int && (int)requestedRows > ExpandedRowLimit && fields.Contains("ObjectFamilies"))
+            {
+                // Increase only explicit multi-family budgets, within the Plan's existing page envelope.
+                ExplicitFamilies = TakeFamilies(fields);
+                if (ExplicitFamilies.Count > 1)
+                    rowLimit = Math.Max(ExpandedRowLimit, pageRowCapacity);
+            }
+
+            MaximumRows = usesExpandedBudget ? TakeLimit(fields, "MaximumRows", rowLimit) : pageRowCapacity;
+        }
+
+        public bool UsesAutomaticPaging()
+        {
+            return MaximumPages == 0;
+        }
+
+        public int GetMaximumRows()
+        {
+            return MaximumRows;
+        }
+
+        internal bool Matches(DomainSettings candidate)
+        {
+            if (candidate == null || PageSize != candidate.PageSize || MaximumPages != candidate.MaximumPages ||
+                MaximumRows != candidate.MaximumRows || Checks.Count != candidate.Checks.Count ||
+                (ExplicitFamilies == null) != (candidate.ExplicitFamilies == null))
+                return false;
+            if (ExplicitFamilies != null && !System.Linq.Enumerable.SequenceEqual(ExplicitFamilies, candidate.ExplicitFamilies))
+                return false;
+            for (int index = 0; index < Checks.Count; index++)
+            {
+                if (!Checks[index].Matches(candidate.Checks[index]))
+                    return false;
+            }
+            return true;
+        }
+
+        internal static bool IsRequested(object definition)
+        {
+            if (definition != null && definition.GetType() == typeof(PSObject))
+                definition = ((PSObject)definition).ImmediateBaseObject;
+            if (definition == null || (definition.GetType() != typeof(Hashtable) &&
+                definition.GetType() != typeof(OrderedDictionary)))
+                return false;
+            foreach (DictionaryEntry entry in (IDictionary)definition)
+            {
+                if (StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "Scope"))
+                    return StringComparer.Ordinal.Equals(entry.Value as string, "Domain");
+            }
+            return false;
+        }
+
+        internal static Hashtable Capture(object definition)
+        {
+            object value = definition != null && definition.GetType() == typeof(PSObject)
+                ? ((PSObject)definition).ImmediateBaseObject : definition;
+            int maximumFields = 14;
+            if (value != null && (value.GetType() == typeof(Hashtable) ||
+                value.GetType() == typeof(OrderedDictionary)))
+            {
+                var source = (IDictionary)value;
+                if (source.Count == 15)
+                {
+                    foreach (DictionaryEntry entry in source)
+                    {
+                        if (StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "ObjectFamilies"))
+                            maximumFields = 15;
+                    }
+                }
+            }
+            var fields = AssessmentInput.CaptureNativeMap(definition, maximumFields, "Domain profile");
+            if (fields.Contains("ObjectFamilies") && fields.Contains("SubjectGuid"))
+                throw new ArgumentException("Explicit Domain profiles select object families without a subject GUID.", "SubjectGuid");
+            int extraFields = (fields.Contains("MaximumRows") ? 1 : 0) + (fields.Contains("ObjectFamilies") ? 1 : 0);
+            if (fields.Count > 13 + extraFields)
+                throw new ArgumentException("The Domain profile has too many fields.", "definition");
+            foreach (DictionaryEntry field in fields)
+            {
+                string name = (string)field.Key;
+                if (StringComparer.OrdinalIgnoreCase.Equals(name, "Checks") ||
+                    StringComparer.OrdinalIgnoreCase.Equals(name, "PageSize") ||
+                    StringComparer.OrdinalIgnoreCase.Equals(name, "MaximumPages") ||
+                    StringComparer.OrdinalIgnoreCase.Equals(name, "ObjectFamilies") ||
+                    StringComparer.OrdinalIgnoreCase.Equals(name, "MaximumRows"))
+                    continue;
+                var text = field.Value as string;
+                if (text == null || text.Length > 4096)
+                    throw new ArgumentException("The Domain profile contains an unsupported field value.", "definition");
+            }
+            return fields;
+        }
+
+        private static ReadOnlyCollection<string> TakeFamilies(IDictionary fields)
+        {
+            object input = fields["ObjectFamilies"];
+            if (input == null || (input.GetType() != typeof(object[]) && input.GetType() != typeof(string[])))
+                throw new ArgumentException("ObjectFamilies requires a native array.", "ObjectFamilies");
+            var selected = (object[])input;
+            if (selected.Length < 1 || selected.Length > 4)
+                throw new ArgumentException("Select up to four supported object families.", "ObjectFamilies");
+
+            var families = new List<string>(selected.Length);
+            foreach (object selection in selected)
+            {
+                var family = selection as string;
+                if ((family != "Users" && family != "Computers" && !IsInventoryFamily(family)) || families.Contains(family))
+                    throw new ArgumentException("ObjectFamilies must contain distinct supported family names.", "ObjectFamilies");
+                families.Add(family);
+            }
+            fields.Remove("ObjectFamilies");
+            return families.AsReadOnly();
+        }
+
+        private static int TakeLimit(IDictionary fields, string name, int maximum)
+        {
+            object supplied = fields[name];
+            if (!(supplied is int) || (int)supplied < 1 || (int)supplied > maximum)
+                throw new ArgumentException("Select a positive Domain limit within the supported bound.", name);
+            fields.Remove(name);
+            return (int)supplied;
+        }
+    }
+
+    internal interface IInventoryRecord
+    {
+        Guid? ObjectGuid { get; }
+        string ObjectFamily { get; }
+        long TextLength { get; }
+        bool IsInScope(string searchBase);
+    }
+
+    public sealed class GroupRecord : IInventoryRecord
+    {
+        private readonly bool groupClass;
+        private readonly string category;
+
+        public Guid? ObjectGuid { get; private set; }
+        public string DistinguishedName { get; private set; }
+
+        public GroupRecord(Guid? objectGuid, string distinguishedName, string[] objectClasses, string objectCategory)
+        {
+            ObjectGuid = objectGuid;
+            DistinguishedName = distinguishedName;
+            category = objectCategory;
+            if (objectClasses != null && objectClasses.Length <= 16)
+            {
+                foreach (string value in objectClasses)
+                {
+                    if (string.IsNullOrWhiteSpace(value) ||
+                        StringComparer.OrdinalIgnoreCase.Equals(value, "groupPolicyContainer") ||
+                        StringComparer.OrdinalIgnoreCase.Equals(value, "user") ||
+                        StringComparer.OrdinalIgnoreCase.Equals(value, "computer") ||
+                        StringComparer.OrdinalIgnoreCase.Equals(value, "contact"))
+                    {
+                        groupClass = false;
+                        break;
+                    }
+                    if (StringComparer.OrdinalIgnoreCase.Equals(value, "group"))
+                        groupClass = true;
+                }
+            }
+        }
+
+        string IInventoryRecord.ObjectFamily { get { return "Groups"; } }
+        long IInventoryRecord.TextLength { get { return (long)DistinguishedName.Length + category.Length; } }
+
+        bool IInventoryRecord.IsInScope(string searchBase)
+        {
+            return ObjectGuid.HasValue && ObjectGuid.Value != Guid.Empty && groupClass &&
+                DistinguishedName != null && DistinguishedName.Length <= 4096 &&
+                category != null && category.Length <= 4096 && DirectoryName.IsGroupCategory(category) &&
+                DirectoryName.IsDomainObject(DistinguishedName, searchBase);
+        }
+    }
+
+    public sealed class GroupPage
+    {
+        internal DomainPage Evidence { get; private set; }
+
+        private GroupPage(DomainPage evidence)
+        {
+            Evidence = evidence;
+        }
+
+        internal static GroupPage Capture(DirectoryRequest request, GroupRecord[] rows, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, string nextToken)
+        {
+            return new GroupPage(DomainPage.CaptureInventory(request, rows, terminal, readerViewVerified, observedAt, nextToken));
+        }
+
+        internal static GroupPage Refuse(DirectoryRequest request, bool denied)
+        {
+            return new GroupPage(DomainPage.Unavailable(request, denied, null));
+        }
+    }
+
+    public sealed class GpoRecord : IInventoryRecord
+    {
+        private readonly bool policyClass;
+
+        public Guid? ObjectGuid { get; private set; }
+        public Guid? PolicyGuid { get; private set; }
+        public string DistinguishedName { get; private set; }
+
+        public GpoRecord(Guid? objectGuid, string policyName, string distinguishedName, string[] objectClasses)
+        {
+            ObjectGuid = objectGuid;
+            DistinguishedName = distinguishedName;
+            Guid policy;
+            if (policyName != null && policyName.Length == 38 && Guid.TryParseExact(policyName, "B", out policy))
+                PolicyGuid = policy;
+            if (objectClasses != null && objectClasses.Length <= 16)
+            {
+                foreach (string value in objectClasses)
+                {
+                    if (StringComparer.OrdinalIgnoreCase.Equals(value, "groupPolicyContainer"))
+                        policyClass = true;
+                    else if (!StringComparer.OrdinalIgnoreCase.Equals(value, "top") &&
+                        !StringComparer.OrdinalIgnoreCase.Equals(value, "container"))
+                    {
+                        policyClass = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        string IInventoryRecord.ObjectFamily { get { return "GPOs"; } }
+        long IInventoryRecord.TextLength { get { return DistinguishedName.Length; } }
+
+        bool IInventoryRecord.IsInScope(string searchBase)
+        {
+            return ObjectGuid.HasValue && ObjectGuid.Value != Guid.Empty && policyClass &&
+                PolicyGuid.HasValue && PolicyGuid.Value != Guid.Empty &&
+                DistinguishedName != null && DistinguishedName.Length <= 4096 &&
+                DirectoryName.IsPolicyObject(DistinguishedName, searchBase, PolicyGuid.Value);
+        }
+    }
+
+    public sealed class GpoPage
+    {
+        internal DomainPage Evidence { get; private set; }
+
+        private GpoPage(DomainPage evidence)
+        {
+            Evidence = evidence;
+        }
+
+        internal static GpoPage Capture(DirectoryRequest request, GpoRecord[] rows, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, string nextToken)
+        {
+            return new GpoPage(DomainPage.CaptureInventory(request, rows, terminal, readerViewVerified, observedAt, nextToken));
+        }
+
+        internal static GpoPage Refuse(DirectoryRequest request, bool denied)
+        {
+            return new GpoPage(DomainPage.Unavailable(request, denied, null));
+        }
+    }
+
+    internal sealed class DomainPage
+    {
+        internal DirectoryRequest DomainRequest { get; private set; }
+        internal bool Available { get; private set; }
+        internal bool Denied { get; private set; }
+        internal bool Terminal { get; private set; }
+        internal bool ReaderViewVerified { get; private set; }
+        internal DateTimeOffset ObservedAt { get; private set; }
+        internal string NextToken { get; private set; }
+        internal string DomainPageRefusal { get; private set; }
+        internal ReadOnlyCollection<UserRecord> Accounts { get; private set; }
+        internal IReadOnlyList<IInventoryRecord> Inventory { get; private set; }
+        internal int RowCount { get { return Inventory == null ? Accounts.Count : Inventory.Count; } }
+
+        internal DomainPage(DirectoryRequest request, bool available, bool denied, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, string nextToken, string refusal, ReadOnlyCollection<UserRecord> accounts,
+            IReadOnlyList<IInventoryRecord> inventory)
+        {
+            DomainRequest = request;
+            Available = available;
+            Denied = denied;
+            Terminal = terminal;
+            ReaderViewVerified = readerViewVerified;
+            ObservedAt = observedAt;
+            NextToken = nextToken;
+            DomainPageRefusal = refusal;
+            Accounts = accounts;
+            Inventory = inventory;
+        }
+
+        internal static DomainPage FromAccounts(UserPage page)
+        {
+            if (page == null)
+                return null;
+            return new DomainPage(page.DomainRequest, page.Available, page.Denied, page.Terminal, page.ReaderViewVerified,
+                page.ObservedAt, page.NextToken, page.DomainPageRefusal, page.Rows, null);
+        }
+
+        internal static DomainPage CaptureInventory<T>(DirectoryRequest request, T[] rows, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, string nextToken) where T : class, IInventoryRecord
+        {
+            string refusal = ObserveCapture(request, rows == null ? 0 : rows.Length, terminal, ref nextToken);
+            if (refusal != null)
+                return Unavailable(request, false, refusal);
+
+            var captured = Array.AsReadOnly(rows == null ? new T[0] : (T[])rows.Clone());
+            return new DomainPage(request, true, false, terminal, readerViewVerified, observedAt, nextToken,
+                null, null, captured);
+        }
+
+        internal static DomainPage Unavailable(DirectoryRequest request, bool denied, string refusal)
+        {
+            return new DomainPage(request, false, denied, false, false, DateTimeOffset.MinValue, null, refusal,
+                null, null);
+        }
+
+        internal static string ObserveCapture(DirectoryRequest request, int rowCount, bool terminal, ref string nextToken)
+        {
+            if (string.IsNullOrEmpty(nextToken))
+                nextToken = null;
+
+            if (rowCount > request.PageSize)
+                return "PageLimitExceeded";
+            if (nextToken != null && (nextToken.Length > 4096 || terminal))
+                return "PageContinuationInvalid";
+            if (!terminal && nextToken == null)
+                return "PageContinuationUnavailable";
+            return null;
+        }
+    }
+
+    public sealed class DomainBatch
+    {
+        public int Ordinal { get; private set; }
+        public int FirstRowIndex { get; private set; }
+        public int RowCount { get; private set; }
+        public DateTimeOffset ObservedAt { get; private set; }
+        public bool ReaderViewVerified { get; private set; }
+
+        internal DomainBatch(int ordinal, int firstRowIndex, DomainPage page)
+        {
+            Ordinal = ordinal;
+            FirstRowIndex = firstRowIndex;
+            RowCount = page.RowCount;
+            ObservedAt = page.ObservedAt;
+            ReaderViewVerified = page.ReaderViewVerified;
+        }
+    }
+
+    public sealed class DomainFamilyEvidence
+    {
+        public string ObjectFamily { get; private set; }
+        public int ProviderPageCalls { get; private set; }
+        public int AcceptedBatchCount { get; private set; }
+        public int ObservedRowCount { get; private set; }
+        public DateTimeOffset? ObservedAt { get; private set; }
+        public bool ReaderViewVerified { get; private set; }
+        public bool TerminalPage { get; private set; }
+        public string Coverage { get { return Reason == null ? "Complete" : "Limited"; } }
+        public string Reason { get; private set; }
+        internal int FirstRowIndex { get; private set; }
+
+        internal DomainFamilyEvidence(string family, int firstRowIndex, int rows, int calls, int batches,
+            DateTimeOffset? observedAt, string reason, bool readerViewVerified, bool terminalPage)
+        {
+            ObjectFamily = family;
+            FirstRowIndex = firstRowIndex;
+            ObservedRowCount = rows;
+            ProviderPageCalls = calls;
+            AcceptedBatchCount = batches;
+            ObservedAt = observedAt;
+            Reason = reason;
+            ReaderViewVerified = readerViewVerified;
+            TerminalPage = terminalPage;
+        }
+
+        internal DomainFamilyEvidence WithIdentityConflict(string reason = "SubjectIdentityAmbiguous")
+        {
+            if (Reason != null)
+                return this;
+            return new DomainFamilyEvidence(ObjectFamily, FirstRowIndex, ObservedRowCount, ProviderPageCalls,
+                AcceptedBatchCount, ObservedAt, reason, ReaderViewVerified, TerminalPage);
+        }
+    }
+
+    // Bound the retained evidence across all families without guessing the population.
+    // These estimates reserve space for indexes, decisions and guidance. Actual memory use varies.
+    internal sealed class DomainBufferBudget
+    {
+        internal const int EmptyPageLimit = 32;
+        private long remaining = 512L * 1024 * 1024;
+
+        // Check selector sizes before parsing names or walking the class hierarchy.
+        internal static bool HasBoundedSelectors(DomainPage page)
+        {
+            if (page.Accounts == null)
+                return true;
+
+            foreach (var account in page.Accounts)
+            {
+                if (account == null)
+                    continue;
+                if ((account.DistinguishedName != null && account.DistinguishedName.Length > 4096) ||
+                    (account.ObjectCategory != null && account.ObjectCategory.Length > 4096) ||
+                    account.ObjectClasses.Count > 16)
+                    return false;
+            }
+            return true;
+        }
+
+        internal bool TryReserve(DomainPage page)
+        {
+            long charge = 256L + TextBytes(page.NextToken);
+            if (page.Inventory != null)
+            {
+                foreach (var item in page.Inventory)
+                    charge += 512L + sizeof(char) * item.TextLength;
+            }
+            else
+            {
+                foreach (var account in page.Accounts)
+                {
+                    charge += 1024L;
+                    if (account == null)
+                        continue;
+
+                    charge += TextBytes(account.DistinguishedName) + TextBytes(account.ObjectCategory);
+                    foreach (var name in account.ObjectClasses)
+                    {
+                        charge += 32L + TextBytes(name);
+                        if (charge > remaining)
+                            return false;
+                    }
+                }
+            }
+
+            if (charge > remaining)
+                return false;
+            remaining -= charge;
+            return true;
+        }
+
+        private static long TextBytes(string value)
+        {
+            return value == null ? 0L : (long)value.Length * sizeof(char);
+        }
+    }
+
+    public sealed class DomainCollection
+    {
+        public Guid RunId { get; private set; }
+        public Guid CollectionId { get; private set; }
+        public int ProviderPageCalls { get; private set; }
+        public ReadOnlyCollection<DomainBatch> Batches { get; private set; }
+        public int AcceptedBatchCount { get { return Batches.Count; } }
+        public int ObservedRowCount { get { return Rows.Count; } }
+        public DateTimeOffset? ObservedAt { get; private set; }
+        public string Coverage { get { return Reason == null ? "Complete" : "Limited"; } }
+        public string Reason { get; private set; }
+
+        internal ReadOnlyCollection<DomainRow> Rows { get; private set; }
+        internal bool ReaderViewVerified { get; private set; }
+        internal bool TerminalPage { get; private set; }
+        internal HashSet<Guid> AmbiguousSubjects { get; private set; }
+        private ReadOnlyCollection<DomainFamilyEvidence> Families { get; set; }
+
+        public ReadOnlyCollection<DomainFamilyEvidence> GetFamilyEvidence()
+        {
+            return Families;
+        }
+
+        private DomainCollection(Guid runId, List<DomainRow> rows, List<DomainBatch> batches,
+            List<DomainFamilyEvidence> families, HashSet<Guid> ambiguousSubjects = null)
+        {
+            RunId = runId;
+            CollectionId = Guid.NewGuid();
+            Batches = batches.AsReadOnly();
+            Rows = rows.AsReadOnly();
+            Families = families.AsReadOnly();
+            AmbiguousSubjects = ambiguousSubjects;
+            ReaderViewVerified = batches.Count != 0;
+            TerminalPage = true;
+            foreach (var family in families)
+            {
+                ProviderPageCalls += family.ProviderPageCalls;
+                Reason = Reason ?? family.Reason;
+                if (family.ObservedAt.HasValue && (!ObservedAt.HasValue || family.ObservedAt.Value > ObservedAt.Value))
+                    ObservedAt = family.ObservedAt;
+                if (family.AcceptedBatchCount != 0 && !family.ReaderViewVerified)
+                    ReaderViewVerified = false;
+                if (!family.TerminalPage)
+                    TerminalPage = false;
+            }
+        }
+
+        internal static DomainCollection Capture(Plan plan, object credential,
+            Func<DirectoryRequest, object, UserPage> readAccounts, Func<DirectoryRequest, object, GroupPage> readGroups,
+            Func<DirectoryRequest, object, GpoPage> readGpos, DirectoryIdentity identity,
+            bool sourceMatches, ScanOperation execution)
+        {
+            var rows = new List<DomainRow>();
+            var batches = new List<DomainBatch>();
+            var families = new List<DomainFamilyEvidence>();
+            var runId = execution == null ? Guid.NewGuid() : execution.Id;
+            var requested = plan.Domain;
+            var selectedFamilies = requested.GetObjectFamilies();
+            if (!sourceMatches)
+            {
+                string reason = identity == null || !identity.Available
+                    ? "DirectoryIdentityUnavailable" : "DirectoryIdentityMismatch";
+                foreach (string family in selectedFamilies)
+                    families.Add(new DomainFamilyEvidence(family, 0, 0, 0, 0, null, reason, false, false));
+                return new DomainCollection(runId, rows, batches, families);
+            }
+
+            var buffer = requested.UsesAutomaticPaging() ? new DomainBufferBudget() : null;
+            int pagesRemaining = requested.MaximumPages;
+            var requests = plan.DomainRequests;
+            for (int index = 0; index < requests.Count; index++)
+            {
+                // A populated first family cannot consume the remaining families' first request.
+                int pageLimit = buffer == null ? pagesRemaining - (requests.Count - index - 1) : 0;
+                string name = selectedFamilies[index];
+                Func<DirectoryRequest, DomainPage> readPage = request => DomainPage.FromAccounts(readAccounts(request, credential));
+                if (name == "Groups")
+                {
+                    readPage = request =>
+                    {
+                        var page = readGroups(request, credential);
+                        return page == null ? null : page.Evidence;
+                    };
+                }
+                else if (name == "GPOs")
+                {
+                    readPage = request =>
+                    {
+                        var page = readGpos(request, credential);
+                        return page == null ? null : page.Evidence;
+                    };
+                }
+                var family = CaptureFamily(name, requests[index], requested, pageLimit, buffer,
+                    readPage, rows, batches, execution);
+                families.Add(family);
+                if (buffer == null)
+                    pagesRemaining -= family.ProviderPageCalls;
+            }
+            var ambiguousSubjects = requested.ExplicitFamilies == null
+                ? null : MarkAmbiguousFamilies(rows, families);
+            if (requested.IncludesGpos)
+                MarkAmbiguousPolicies(rows, families, ambiguousSubjects);
+            return new DomainCollection(runId, rows, batches, families, ambiguousSubjects);
+        }
+
+        private static DomainFamilyEvidence CaptureFamily(string family, DirectoryRequest issuedRequest,
+            DomainSettings requested, int pageLimit, DomainBufferBudget buffer, Func<DirectoryRequest, DomainPage> readPage,
+            List<DomainRow> rows, List<DomainBatch> batches, ScanOperation execution)
+        {
+            int firstRow = rows.Count;
+            int firstBatch = batches.Count;
+            var seenTokens = new HashSet<string>(StringComparer.Ordinal);
+            int calls = 0;
+            DateTimeOffset? observedAt = null;
+            bool readerViewVerified = false;
+            bool terminalPage = false;
+            string reason = "PageBudgetExhausted";
+            string token = null;
+            int emptyPages = 0;
+            while (buffer != null || calls < pageLimit)
+            {
+                if (execution != null)
+                    execution.BeforeDirectoryRead();
+
+                var request = issuedRequest.ForContinuation(token);
+                var page = readPage(request);
+                calls++;
+                reason = ValidatePage(page, request, observedAt, seenTokens);
+                if (reason != null)
+                    break;
+
+                // Accept a whole bound page or retain only the previously admitted batches.
+                if (buffer == null && page.RowCount > requested.MaximumRows - rows.Count)
+                {
+                    reason = "RowBudgetExhausted";
+                    break;
+                }
+                if (buffer != null && !DomainBufferBudget.HasBoundedSelectors(page))
+                {
+                    reason = "PageFieldLimitExceeded";
+                    break;
+                }
+                if (requested.ExplicitFamilies != null && !MatchesFamily(page, family, request.SearchBase))
+                {
+                    reason = "DomainFamilyEvidenceUnverified";
+                    break;
+                }
+
+                if (buffer != null)
+                {
+                    // A short page can have a successor. Only the provider can signal the end.
+                    emptyPages = page.RowCount == 0 ? emptyPages + 1 : 0;
+                    if (!page.Terminal && emptyPages >= DomainBufferBudget.EmptyPageLimit)
+                    {
+                        reason = "PageProgressUnavailable";
+                        break;
+                    }
+                    if (!buffer.TryReserve(page))
+                    {
+                        reason = "EvidenceBudgetExhausted";
+                        break;
+                    }
+                }
+
+                readerViewVerified = page.ReaderViewVerified && (batches.Count == firstBatch || readerViewVerified);
+                batches.Add(new DomainBatch(batches.Count + 1, rows.Count, page));
+                if (page.Inventory != null)
+                {
+                    foreach (var item in page.Inventory)
+                        rows.Add(new DomainInventoryRow(item, page.ReaderViewVerified));
+                }
+                else
+                {
+                    foreach (var account in page.Accounts)
+                        rows.Add(new DomainAccountRow(account, page.ReaderViewVerified));
+                }
+                observedAt = page.ObservedAt;
+
+                if (page.Terminal)
+                {
+                    terminalPage = true;
+                    if (!readerViewVerified)
+                        reason = "ReaderViewUnverified";
+                    else if (rows.Count == firstRow && !DomainSettings.IsInventoryFamily(family))
+                        reason = "NoSubjectsObserved";
+                    break;
+                }
+                token = page.NextToken;
+                reason = "PageBudgetExhausted";
+            }
+            return new DomainFamilyEvidence(family, firstRow, rows.Count - firstRow, calls,
+                batches.Count - firstBatch, observedAt, reason, readerViewVerified, terminalPage);
+        }
+
+        private static bool MatchesFamily(DomainPage page, string family, string namingContext)
+        {
+            if (DomainSettings.IsInventoryFamily(family))
+            {
+                if (page.Inventory == null)
+                    return false;
+                foreach (var item in page.Inventory)
+                {
+                    if (item == null || item.ObjectFamily != family || !item.IsInScope(namingContext))
+                        return false;
+                }
+                return true;
+            }
+            var expected = family == "Computers" ? AccountKind.Computer : AccountKind.User;
+            foreach (var row in page.Accounts)
+            {
+                if (row == null || !row.ObjectGuid.HasValue ||
+                    !DirectoryName.IsDomainObject(row.DistinguishedName, namingContext) ||
+                    AccountSettingEvaluator.ClassifyAccount(row) != expected)
+                    return false;
+            }
+            return true;
+        }
+
+        private static HashSet<Guid> MarkAmbiguousFamilies(List<DomainRow> rows, List<DomainFamilyEvidence> families)
+        {
+            var seen = new Dictionary<Guid, int>();
+            var ambiguousSubjects = new HashSet<Guid>();
+            var ambiguousFamilies = new bool[families.Count];
+            for (int index = 0; index < families.Count; index++)
+            {
+                var family = families[index];
+                int end = family.FirstRowIndex + family.ObservedRowCount;
+                for (int row = family.FirstRowIndex; row < end; row++)
+                {
+                    Guid subject = rows[row].ObjectGuid.Value;
+                    int previousFamily;
+                    if (seen.TryGetValue(subject, out previousFamily))
+                    {
+                        ambiguousSubjects.Add(subject);
+                        ambiguousFamilies[previousFamily] = true;
+                        ambiguousFamilies[index] = true;
+                    }
+                    else
+                        seen.Add(subject, index);
+                }
+            }
+            for (int index = 0; index < families.Count; index++)
+            {
+                if (ambiguousFamilies[index])
+                    families[index] = families[index].WithIdentityConflict();
+            }
+            return ambiguousSubjects;
+        }
+
+        private static void MarkAmbiguousPolicies(List<DomainRow> rows, List<DomainFamilyEvidence> families,
+            HashSet<Guid> ambiguousSubjects)
+        {
+            int familyIndex = families.FindIndex(family => family.ObjectFamily == "GPOs");
+            var gpos = families[familyIndex];
+            var firstObjectForPolicy = new Dictionary<Guid, Guid>();
+            bool conflict = false;
+            int end = gpos.FirstRowIndex + gpos.ObservedRowCount;
+            for (int index = gpos.FirstRowIndex; index < end; index++)
+            {
+                var gpo = (GpoRecord)((DomainInventoryRow)rows[index]).Record;
+                Guid firstObject;
+                if (firstObjectForPolicy.TryGetValue(gpo.PolicyGuid.Value, out firstObject))
+                {
+                    ambiguousSubjects.Add(firstObject);
+                    ambiguousSubjects.Add(gpo.ObjectGuid.Value);
+                    conflict = true;
+                }
+                else
+                    firstObjectForPolicy.Add(gpo.PolicyGuid.Value, gpo.ObjectGuid.Value);
+            }
+            if (conflict)
+                families[familyIndex] = gpos.WithIdentityConflict("PolicyIdentityAmbiguous");
+        }
+
+        private static string ValidatePage(DomainPage page, DirectoryRequest request, DateTimeOffset? prior,
+            HashSet<string> seenTokens)
+        {
+            if (page == null)
+                return "DirectoryReadUnavailable";
+            if (!ReferenceEquals(page.DomainRequest, request))
+                return "DirectoryPageBindingMismatch";
+            if (page.DomainPageRefusal != null)
+                return page.DomainPageRefusal;
+            if (!page.Available)
+                return page.Denied ? "DirectoryReadDenied" : "DirectoryReadUnavailable";
+            if (page.ObservedAt == DateTimeOffset.MinValue || (prior.HasValue && page.ObservedAt < prior.Value))
+                return "ObservationTimeUnverified";
+            if (page.Terminal)
+                return null;
+            if (!seenTokens.Add(page.NextToken))
+                return "PageContinuationRepeated";
+            return null;
+        }
+    }
+
+    internal abstract class DomainRow
+    {
+        protected DomainRow(bool readerViewVerified)
+        {
+            ReaderViewVerified = readerViewVerified;
+        }
+
+        internal abstract Guid? ObjectGuid { get; }
+        internal bool ReaderViewVerified { get; private set; }
+    }
+
+    internal sealed class DomainAccountRow : DomainRow
+    {
+        internal DomainAccountRow(UserRecord account, bool readerViewVerified) : base(readerViewVerified)
+        {
+            Account = account;
+        }
+
+        internal UserRecord Account { get; private set; }
+        internal override Guid? ObjectGuid { get { return Account == null ? null : Account.ObjectGuid; } }
+    }
+
+    internal sealed class DomainInventoryRow : DomainRow
+    {
+        internal DomainInventoryRow(IInventoryRecord record, bool readerViewVerified) : base(readerViewVerified)
+        {
+            Record = record;
+        }
+
+        internal IInventoryRecord Record { get; private set; }
+        internal override Guid? ObjectGuid { get { return Record.ObjectGuid; } }
+    }
+
+    public sealed class DomainCheckResult
+    {
+        public string CheckId { get; private set; }
+        public string RuleId { get; private set; }
+        public ReadOnlyCollection<AccountResult> Results { get; private set; }
+
+        internal DomainCheckResult(DomainCheck check, List<AccountResult> results)
+        {
+            CheckId = check.CheckId;
+            RuleId = check.RuleId;
+            Results = results.AsReadOnly();
+        }
+    }
+
+    public sealed class DomainEvaluation
+    {
+        public Guid EvaluationId { get; private set; }
+        public DomainCollection Collection { get; private set; }
+        public string Status { get; private set; }
+        public ReadOnlyCollection<DomainCheckResult> Checks { get; private set; }
+        internal ReadOnlyCollection<DomainGuidance> Guidance { get; private set; }
+
+        private DomainEvaluation(DomainCollection collection, string status, List<DomainCheckResult> checks,
+            List<DomainGuidance> guidance)
+        {
+            Collection = collection;
+            Status = status;
+            Checks = checks.AsReadOnly();
+            Guidance = guidance.AsReadOnly();
+            EvaluationId = Guid.NewGuid();
+        }
+
+        internal static ScanResult Evaluate(Plan plan, DomainCollection collection, AccountSettingEvaluator evaluator)
+        {
+            var duplicates = collection.AmbiguousSubjects;
+            if (duplicates == null)
+            {
+                var seen = new HashSet<Guid>();
+                duplicates = new HashSet<Guid>();
+                foreach (var item in collection.Rows)
+                {
+                    Guid? subject = item.ObjectGuid;
+                    if (subject.HasValue && !seen.Add(subject.Value))
+                        duplicates.Add(subject.Value);
+                }
+            }
+
+            bool limited = collection.Coverage != "Complete";
+            var checks = new List<DomainCheckResult>(plan.Domain.Checks.Count);
+            var guidance = new List<DomainGuidance>();
+            if (collection.Reason != null)
+                guidance.Add(new DomainGuidance(collection.Reason));
+
+            foreach (var check in plan.Domain.Checks)
+            {
+                var family = System.Linq.Enumerable.First(collection.GetFamilyEvidence(),
+                    candidate => candidate.ObjectFamily == check.ObjectFamily);
+                var decisions = new List<AccountResult>(family.ObservedRowCount);
+                for (int index = family.FirstRowIndex; index < family.FirstRowIndex + family.ObservedRowCount; index++)
+                {
+                    var item = (DomainAccountRow)collection.Rows[index];
+                    Guid? subject = item.ObjectGuid;
+                    var decision = subject.HasValue && duplicates.Contains(subject.Value)
+                        ? new AccountResult("Unknown", "SubjectIdentityAmbiguous", subject)
+                        : evaluator.EvaluateDomainAccount(plan.Profile, check, item.Account,
+                            item.ReaderViewVerified, family.Coverage == "Complete");
+                    decisions.Add(decision);
+                    if (decision.Outcome == "Unknown")
+                    {
+                        limited = true;
+                        guidance.Add(new DomainGuidance(decision.Reason, check.CheckId, decisions.Count, decision.ObjectGuid));
+                    }
+                }
+                checks.Add(new DomainCheckResult(check, decisions));
+            }
+            return new ScanResult(plan, new DomainEvaluation(collection, limited ? "Limited" : "Complete", checks, guidance));
+        }
+    }
+
+    public sealed class DomainReport
+    {
+        public string ScopeId { get; private set; }
+        public string NamingContext { get; private set; }
+        public DomainEvaluation Evaluation { get; private set; }
+
+        internal DomainReport(ScanResult scan)
+        {
+            ScopeId = scan.Plan.Profile.ScopeId;
+            NamingContext = scan.Plan.Profile.NamingContext;
+            Evaluation = scan.Domain;
+        }
+
+        public ReadOnlyCollection<DomainGuidance> GetGuidance()
+        {
+            return Evaluation.Guidance;
+        }
+
+        public ReadOnlyCollection<GroupRecord> GetGroups()
+        {
+            return GetInventory<GroupRecord>("Groups");
+        }
+
+        public ReadOnlyCollection<GpoRecord> GetGpos()
+        {
+            return GetInventory<GpoRecord>("GPOs");
+        }
+
+        private ReadOnlyCollection<T> GetInventory<T>(string name) where T : class, IInventoryRecord
+        {
+            var inventory = new List<T>();
+            var collection = Evaluation.Collection;
+            var family = System.Linq.Enumerable.FirstOrDefault(collection.GetFamilyEvidence(),
+                candidate => candidate.ObjectFamily == name);
+            if (family != null)
+            {
+                int end = family.FirstRowIndex + family.ObservedRowCount;
+                for (int index = family.FirstRowIndex; index < end; index++)
+                {
+                    var row = (DomainInventoryRow)collection.Rows[index];
+                    if (row.ReaderViewVerified && !collection.AmbiguousSubjects.Contains(row.ObjectGuid.Value))
+                        inventory.Add((T)row.Record);
+                }
+            }
+            return inventory.AsReadOnly();
+        }
+    }
+
+    public sealed class DomainGuidance
+    {
+        public string Reason { get; private set; }
+        public string CheckId { get; private set; }
+        public int? RowOrdinal { get; private set; }
+        public Guid? ObjectGuid { get; private set; }
+        public string NextSafeObservation { get; private set; }
+
+        internal DomainGuidance(string reason, string checkId = null, int? rowOrdinal = null, Guid? objectGuid = null)
+        {
+            // Show only recognized reasons. Future providers may supply details that do not belong in a report.
+            var next = DescribeNextObservation(reason);
+            Reason = next == null ? "EvidenceQualificationRequired" : reason;
+            CheckId = checkId;
+            RowOrdinal = rowOrdinal;
+            ObjectGuid = objectGuid;
+            NextSafeObservation = next ?? "Identify the missing evidence qualification within the approved scope.";
+        }
+
+        private static string DescribeNextObservation(string reason)
+        {
+            switch (reason)
+            {
+                case "DirectoryIdentityUnavailable":
+                    return "Establish the identity of the approved directory source before requesting another observation.";
+                case "DirectoryIdentityMismatch":
+                    return "Confirm that the configured source is the approved directory before requesting another observation.";
+                case "DirectoryReadDenied":
+                    return "Confirm authorized read access for the existing scope and reader before requesting another observation.";
+                case "DirectoryReadUnavailable":
+                    return "Verify availability of the approved source and bounded page provider.";
+                case "DirectoryPageBindingMismatch":
+                    return "Verify that the provider binds each page to its active approved request.";
+                case "DomainFamilyEvidenceUnverified":
+                    return "Confirm the returned object family, identity and location before accepting this page.";
+                case "ObservationTimeUnverified":
+                    return "Verify the observation times and order of the directory pages.";
+                case "PageFieldLimitExceeded":
+                    return "Check the returned account names, categories and class counts against the supported bounds.";
+                case "PageProgressUnavailable":
+                    return "Check why the provider returned consecutive empty pages without a terminal reply.";
+                case "EvidenceBudgetExhausted":
+                    return "Review the size of the returned evidence or select fewer object families in one assessment.";
+                case "PageBudgetExhausted":
+                    return "Review whether an independently approved page budget can cover the same scope.";
+                case "RowBudgetExhausted":
+                    return "Review whether an independently approved row budget can cover the same scope.";
+                case "PageLimitExceeded":
+                    return "Qualify provider replies within the approved rows-per-page limit.";
+                case "PageContinuationInvalid":
+                case "PageContinuationRepeated":
+                case "PageContinuationUnavailable":
+                    return "Verify bounded page continuation with the approved provider.";
+                case "ReaderViewUnverified":
+                    return "Establish the approved reader's visibility before treating the observed scope as covered.";
+                case "NoSubjectsObserved":
+                    return "Confirm population coverage for the approved selector before concluding that no subjects match.";
+                case "PolicyIdentityAmbiguous":
+                    return "Establish a single directory object for the policy identity in the selected domain.";
+                case "SubjectIdentityAmbiguous":
+                case "SubjectIdentityUnverified":
+                    return "Verify the subject's unique directory identity within the approved scope.";
+                case "SubjectKindUnverified":
+                case "SubjectOutOfScope":
+                case "SubjectOutOfSelector":
+                    return "Verify that the returned object matches the approved user scope and selector.";
+                case "UserAccountControlInvalid":
+                case "UserAccountControlMissing":
+                    return "Obtain a usable account-control fact for the same subject and approved reader view.";
+                case "PageIncomplete":
+                    return "Establish terminal coverage for the same approved scope before drawing an absence conclusion.";
+                default:
+                    return null;
+            }
+        }
+    }
+}

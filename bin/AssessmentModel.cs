@@ -49,7 +49,7 @@ namespace ADAnalyzer.Assessment
 
         public string ProfileId { get; private set; }
         public string CheckId { get; private set; }
-        public string RuleId { get { return AccountRule.RuleId; } }
+        public string RuleId { get { return Domain == null ? AccountRule.RuleId : null; } }
         public string DirectoryAuthority { get; private set; }
         public string NamingContext { get; private set; }
         public string SourceId { get; private set; }
@@ -59,12 +59,13 @@ namespace ADAnalyzer.Assessment
         public string ScopeId { get; private set; }
         public string SearchBase { get; private set; }
         public bool AllowPasswordNeverExpires { get; private set; }
+        internal DomainSettings Domain { get; private set; }
 
         internal AccountRule AccountRule { get; private set; }
         internal Guid? SubjectGuid { get; private set; }
 
         public Profile(IDictionary definition)
-            : this(definition, false)
+            : this(DomainSettings.IsRequested(definition) ? DomainSettings.Capture(definition) : definition, false)
         {
         }
 
@@ -83,7 +84,11 @@ namespace ADAnalyzer.Assessment
             }
 
             ProfileId = TakeText(fields, "ProfileId");
-            CheckId = TakeText(fields, "CheckId");
+            object selectedScope;
+            bool domainRequested = fields.TryGetValue("Scope", out selectedScope) &&
+                "Domain".Equals(selectedScope as string, StringComparison.Ordinal);
+            if (!domainRequested)
+                CheckId = TakeText(fields, "CheckId");
             DirectoryAuthority = TakeText(fields, "DirectoryAuthority");
             NamingContext = TakeText(fields, "NamingContext");
             SourceId = TakeText(fields, "SourceId");
@@ -92,6 +97,24 @@ namespace ADAnalyzer.Assessment
             ReaderIdentity = TakeText(fields, "ReaderIdentity");
             ScopeId = TakeText(fields, "ScopeId");
             SearchBase = TakeText(fields, "SearchBase");
+
+            if (domainRequested)
+            {
+                if (!DomainSettings.IsRequested(definition))
+                    throw new ArgumentException("The Domain profile requires a bounded native map.", "definition");
+                fields.Remove("Scope");
+                Domain = new DomainSettings(fields);
+                if (fields.Count != 0)
+                    throw new ArgumentException("The Domain profile contains unsupported fields.");
+                if (Uri.CheckHostName(Server) != UriHostNameType.Dns || Server.IndexOf('.') < 0)
+                    throw new ArgumentException("Server must identify an explicit directory host by DNS name.");
+                if (!StringComparer.OrdinalIgnoreCase.Equals(SearchBase, NamingContext) ||
+                    !DirectoryName.IsDomainContext(NamingContext))
+                    throw new ArgumentException("The Domain search base must match the selected domain naming context.");
+                AccountRule = AccountRule.PasswordNeverExpires;
+                this.workerAdmitted = workerAdmitted;
+                return;
+            }
 
             object ruleId;
             AccountRule = fields.TryGetValue("RuleId", out ruleId)
@@ -131,7 +154,9 @@ namespace ADAnalyzer.Assessment
 
         public static Profile FromWorkerProfile(object definition)
         {
-            return new Profile(CaptureBoundedProfile(definition, "worker profile"), true);
+            var fields = DomainSettings.IsRequested(definition)
+                ? DomainSettings.Capture(definition) : CaptureBoundedProfile(definition, "worker profile");
+            return new Profile(fields, true);
         }
 
         internal static Hashtable CaptureBoundedProfile(object definition, string description)
@@ -172,12 +197,11 @@ namespace ADAnalyzer.Assessment
             return guid;
         }
 
-        private static string TakeText(IDictionary<string, object> fields, string name)
+        internal static string TakeText(IDictionary fields, string name)
         {
-            object value;
-            if (!fields.TryGetValue(name, out value))
+            if (!fields.Contains(name))
                 throw new ArgumentException("The scoped profile requires " + name + ".");
-            var text = value as string;
+            var text = fields[name] as string;
             if (string.IsNullOrWhiteSpace(text) || text != text.Trim())
                 throw new ArgumentException(name + " must be nonempty text without surrounding whitespace.");
             foreach (char character in text)
@@ -192,7 +216,8 @@ namespace ADAnalyzer.Assessment
         internal bool Matches(Profile candidate)
         {
             return ProfileId == candidate.ProfileId && CheckId == candidate.CheckId && RuleId == candidate.RuleId &&
-                MatchesReadContext(candidate) && AllowPasswordNeverExpires == candidate.AllowPasswordNeverExpires;
+                MatchesReadContext(candidate) && AllowPasswordNeverExpires == candidate.AllowPasswordNeverExpires &&
+                (Domain == null ? candidate.Domain == null : Domain.Matches(candidate.Domain));
         }
 
         internal bool MatchesReadContext(Profile candidate)
@@ -211,6 +236,18 @@ namespace ADAnalyzer.Assessment
         public DirectoryRequest IdentityRequest { get; private set; }
         public DirectoryRequest UserRequest { get; private set; }
         public string EvidenceBoundary { get; private set; }
+        internal DomainSettings Domain { get { return Profile.Domain; } }
+        internal ReadOnlyCollection<DirectoryRequest> DomainRequests { get; private set; }
+
+        public DomainSettings GetDomainSettings()
+        {
+            return Domain;
+        }
+
+        public ReadOnlyCollection<DirectoryRequest> GetDomainRequests()
+        {
+            return DomainRequests;
+        }
 
         internal object Owner { get; private set; }
         internal Guid? SubjectGuid { get; private set; }
@@ -227,7 +264,28 @@ namespace ADAnalyzer.Assessment
             AuthorizedRead = authorizedRead;
             IdentityRequest = new DirectoryRequest(profile, false, null);
             UserRequest = approvedUserRequest ?? new DirectoryRequest(profile, true, SubjectGuid,
-                authorizedRead || profile.AccountRule.TargetsComputer ? 1 : 4);
+                Domain != null ? Domain.PageSize : authorizedRead || profile.AccountRule.TargetsComputer ? 1 : 4);
+            if (Domain != null)
+            {
+                if (Domain.ExplicitFamilies != null)
+                {
+                    var requests = new List<DirectoryRequest>(Domain.ExplicitFamilies.Count);
+                    foreach (string family in Domain.ExplicitFamilies)
+                    {
+                        requests.Add(family == "Users" ? UserRequest :
+                            new DirectoryRequest(profile, true, null, Domain.PageSize, domainFamily: family));
+                    }
+                    DomainRequests = requests.AsReadOnly();
+                    UserRequest = DomainRequests[0];
+                    EvidenceBoundary = "One selected domain and reader, with bounded pages for the selected object families. " +
+                        "Population coverage is established separately for each family.";
+                    return;
+                }
+                DomainRequests = Array.AsReadOnly(new[] { UserRequest });
+                EvidenceBoundary = "One selected domain and reader, with bounded user pages. " +
+                    "Decisions apply to observed users. Population coverage requires a verified view and a terminal page.";
+                return;
+            }
             EvidenceBoundary = profile.AccountRule.TargetsComputer
                 ? "One selected source and reader, one OU level, one bounded computer page. "
                 : "One selected source and reader, one OU level, one bounded user page. ";
@@ -236,6 +294,48 @@ namespace ADAnalyzer.Assessment
             if (OriginalSubjectGuid.HasValue)
                 EvidenceBoundary += "Origin preparation is scoped to " + OriginalSubjectGuid.Value.ToString("D") + ". ";
             EvidenceBoundary += "The observed account setting does not establish resultant policy or directory-wide visibility.";
+        }
+
+        internal Plan DetachDomainIntent()
+        {
+            var intent = (Plan)MemberwiseClone();
+            intent.Owner = null;
+            if (!HasConsistentDomainRequests())
+            {
+                // Preserve the mismatch for the worker's existing pre-dispatch refusal.
+                intent.UserRequest = null;
+                intent.DomainRequests = null;
+                return intent;
+            }
+            intent.IdentityRequest = IdentityRequest.ForDispatch();
+            var requests = new List<DirectoryRequest>(DomainRequests.Count);
+            foreach (var request in DomainRequests)
+                requests.Add(request.ForDispatch());
+            intent.DomainRequests = requests.AsReadOnly();
+            intent.UserRequest = intent.DomainRequests[0];
+            return intent;
+        }
+
+        internal bool MatchesDomainIntent(Plan candidate)
+        {
+            if (candidate == null || Domain == null || !Profile.Matches(candidate.Profile) ||
+                !HasConsistentDomainRequests() || !candidate.HasConsistentDomainRequests() ||
+                SubjectGuid != candidate.SubjectGuid || OriginalSubjectGuid != candidate.OriginalSubjectGuid ||
+                AuthorizedRead != candidate.AuthorizedRead || EvidenceBoundary != candidate.EvidenceBoundary ||
+                !IdentityRequest.Matches(candidate.IdentityRequest) || DomainRequests.Count != candidate.DomainRequests.Count)
+                return false;
+            for (int index = 0; index < DomainRequests.Count; index++)
+            {
+                if (!DomainRequests[index].Matches(candidate.DomainRequests[index]))
+                    return false;
+            }
+            return true;
+        }
+
+        private bool HasConsistentDomainRequests()
+        {
+            return UserRequest != null && DomainRequests != null && DomainRequests.Count != 0 &&
+                ReferenceEquals(UserRequest, DomainRequests[0]);
         }
     }
 
@@ -253,22 +353,45 @@ namespace ADAnalyzer.Assessment
         public string PopulationFilter { get; private set; }
         public ReadOnlyCollection<string> Properties { get; private set; }
         public int PageSize { get; private set; }
-        public string ContinuationToken { get { return null; } }
+        private string continuationToken;
+        public string ContinuationToken { get { return continuationToken; } }
 
-        internal DirectoryRequest(Profile profile, bool users, Guid? subjectGuid, int pageSize = 4)
+        internal DirectoryRequest(Profile profile, bool users, Guid? subjectGuid, int pageSize = 4,
+            string domainFamily = null)
         {
             DirectoryAuthority = profile.DirectoryAuthority;
             SourceId = profile.SourceId;
             Server = profile.Server;
             ReaderViewId = profile.ReaderViewId;
             ReaderIdentity = profile.ReaderIdentity;
-            if (users)
+            if (domainFamily == "GPOs")
             {
-                bool computer = profile.AccountRule.TargetsComputer;
-                Operation = computer ? "ReadScopedComputerPage" : "ReadScopedUserPage";
+                Operation = "ReadDomainGpoPage";
+                ScopeId = profile.ScopeId;
+                SearchBase = "CN=Policies,CN=System," + profile.SearchBase;
+                SearchScope = "OneLevel";
+                PopulationFilter = "(objectClass=groupPolicyContainer)";
+                Properties = Array.AsReadOnly(new[] { "objectGUID", "name", "objectClass", "distinguishedName" });
+                PageSize = pageSize;
+            }
+            else if (domainFamily == "Groups")
+            {
+                Operation = "ReadDomainGroupPage";
                 ScopeId = profile.ScopeId;
                 SearchBase = profile.SearchBase;
-                SearchScope = "OneLevel";
+                SearchScope = "Subtree";
+                PopulationFilter = "(&(objectClass=group)(objectCategory=group))";
+                Properties = Array.AsReadOnly(new[] { "objectGUID", "objectClass", "objectCategory", "distinguishedName" });
+                PageSize = pageSize;
+            }
+            else if (users)
+            {
+                bool computer = domainFamily == "Computers" || profile.AccountRule.TargetsComputer;
+                Operation = profile.Domain != null ? (computer ? "ReadDomainComputerPage" : "ReadDomainUserPage") :
+                    computer ? "ReadScopedComputerPage" : "ReadScopedUserPage";
+                ScopeId = profile.ScopeId;
+                SearchBase = profile.SearchBase;
+                SearchScope = profile.Domain == null ? "OneLevel" : "Subtree";
                 var classClauses = computer
                     ? "(objectClass=computer)(objectCategory=computer)"
                     : "(objectClass=user)(objectCategory=person)";
@@ -287,14 +410,89 @@ namespace ADAnalyzer.Assessment
             }
             else
             {
-                Operation = "ReadBoundDirectoryIdentity";
+                Operation = profile.Domain == null ? "ReadBoundDirectoryIdentity" : "ReadDomainDirectoryIdentity";
                 Properties = Array.AsReadOnly(new[] { "dnsHostName", "defaultNamingContext" });
             }
+        }
+
+        public UserPage CaptureDomainPage(UserRecord[] rows, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, string nextToken)
+        {
+            RequireDomainPageRequest();
+            return UserPage.Capture(this, rows, terminal, readerViewVerified, observedAt, nextToken);
+        }
+
+        public UserPage RefuseDomainPage(bool denied)
+        {
+            RequireDomainPageRequest();
+            return UserPage.Refuse(this, denied);
+        }
+
+        public GroupPage CaptureGroupPage(GroupRecord[] rows, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, string nextToken)
+        {
+            RequireGroupPageRequest();
+            return GroupPage.Capture(this, rows, terminal, readerViewVerified, observedAt, nextToken);
+        }
+
+        public GroupPage RefuseGroupPage(bool denied)
+        {
+            RequireGroupPageRequest();
+            return GroupPage.Refuse(this, denied);
+        }
+
+        public GpoPage CaptureGpoPage(GpoRecord[] rows, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, string nextToken)
+        {
+            RequireGpoPageRequest();
+            return GpoPage.Capture(this, rows, terminal, readerViewVerified, observedAt, nextToken);
+        }
+
+        public GpoPage RefuseGpoPage(bool denied)
+        {
+            RequireGpoPageRequest();
+            return GpoPage.Refuse(this, denied);
+        }
+
+        private void RequireGpoPageRequest()
+        {
+            if (Operation != "ReadDomainGpoPage")
+                throw new InvalidOperationException("Select a Domain GPO page request.");
+        }
+
+        private void RequireGroupPageRequest()
+        {
+            if (Operation != "ReadDomainGroupPage")
+                throw new InvalidOperationException("Select a Domain group page request.");
+        }
+
+        private void RequireDomainPageRequest()
+        {
+            if (Operation != "ReadDomainUserPage" && Operation != "ReadDomainComputerPage")
+                throw new InvalidOperationException("Select a Domain user page request.");
         }
 
         internal DirectoryRequest ForDispatch()
         {
             return (DirectoryRequest)MemberwiseClone();
+        }
+
+        internal DirectoryRequest ForContinuation(string token)
+        {
+            var request = ForDispatch();
+            request.continuationToken = token;
+            return request;
+        }
+
+        internal bool Matches(DirectoryRequest candidate)
+        {
+            return Operation == candidate.Operation && DirectoryAuthority == candidate.DirectoryAuthority &&
+                SourceId == candidate.SourceId && Server == candidate.Server &&
+                ReaderViewId == candidate.ReaderViewId && ReaderIdentity == candidate.ReaderIdentity &&
+                ScopeId == candidate.ScopeId && SearchBase == candidate.SearchBase &&
+                SearchScope == candidate.SearchScope && PopulationFilter == candidate.PopulationFilter &&
+                PageSize == candidate.PageSize && ContinuationToken == candidate.ContinuationToken &&
+                System.Linq.Enumerable.SequenceEqual(Properties, candidate.Properties, StringComparer.Ordinal);
         }
 
         private static string FormatGuidClause(Guid guid)
@@ -407,6 +605,35 @@ namespace ADAnalyzer.Assessment
         public DateTimeOffset ObservedAt { get; private set; }
 
         internal DecisiveAccountObservation DecisiveObservation { get; private set; }
+        internal string NextToken { get; private set; }
+        internal DirectoryRequest DomainRequest { get; private set; }
+        internal string DomainPageRefusal { get; private set; }
+
+        internal static UserPage Capture(DirectoryRequest request, UserRecord[] rows, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, string nextToken)
+        {
+            string refusal = DomainPage.ObserveCapture(request, rows == null ? 0 : rows.Length,
+                terminal, ref nextToken);
+            if (refusal != null)
+            {
+                return new UserPage(null, false, false, false, observedAt) {
+                    DomainRequest = request,
+                    DomainPageRefusal = refusal
+                };
+            }
+            return new UserPage(rows, true, terminal, readerViewVerified, observedAt) {
+                DomainRequest = request,
+                NextToken = nextToken
+            };
+        }
+
+        internal static UserPage Refuse(DirectoryRequest request, bool denied)
+        {
+            return new UserPage(null, false, false, false, DateTimeOffset.MinValue,
+                denied ? "DirectoryReadDenied" : null) {
+                DomainRequest = request
+            };
+        }
 
         public UserPage(UserRecord[] rows, bool available, bool terminal,
             bool readerViewVerified, DateTimeOffset observedAt)
@@ -469,20 +696,48 @@ namespace ADAnalyzer.Assessment
         internal CollectionExecution Collection { get; private set; }
         internal bool AuthorizedRead { get; private set; }
         internal string ReadRefusal { get; private set; }
+        internal DomainCollection Domain { get; private set; }
+
+        public DomainCollection GetDomainCollection()
+        {
+            return Domain;
+        }
+
+        internal DirectoryEvidence(Plan plan, DomainCollection domain)
+        {
+            Profile = plan.Profile;
+            Domain = domain;
+        }
 
         public DateTimeOffset? ObservedAt
         {
-            get { return Page == null || Page.ObservedAt == DateTimeOffset.MinValue ? null : (DateTimeOffset?)Page.ObservedAt; }
+            get
+            {
+                if (Domain != null)
+                    return Domain.ObservedAt;
+                return Page == null || Page.ObservedAt == DateTimeOffset.MinValue ? null : (DateTimeOffset?)Page.ObservedAt;
+            }
         }
 
         public bool ReaderViewVerified
         {
-            get { return Page != null && Page.Available && !PageLimitExceeded && Page.ReaderViewVerified; }
+            get
+            {
+                // This qualifies admitted batches even if a later page was refused.
+                if (Domain != null)
+                    return Domain.ReaderViewVerified;
+                return Page != null && Page.Available && !PageLimitExceeded && Page.ReaderViewVerified;
+            }
         }
 
         public bool TerminalPage
         {
-            get { return Page != null && Page.Available && !PageLimitExceeded && Page.Terminal; }
+            get
+            {
+                if (Domain != null)
+                    return Domain.TerminalPage;
+                return Page != null && Page.Available && !PageLimitExceeded && Page.Terminal;
+            }
         }
 
         internal DirectoryEvidence(Plan plan, DirectoryIdentity identity, bool sourceMatches, UserPage page,
@@ -542,6 +797,19 @@ namespace ADAnalyzer.Assessment
         public string Status { get; private set; }
         public ReadOnlyCollection<AccountResult> Results { get; private set; }
         public DateTimeOffset? ObservedAt { get; private set; }
+        internal DomainEvaluation Domain { get; private set; }
+
+        public DomainEvaluation GetDomainEvaluation()
+        {
+            return Domain;
+        }
+
+        internal ScanResult(Plan plan, DomainEvaluation domain)
+            : this(plan, domain.Status, new AccountResult[0], domain.Collection.ObservedAt)
+        {
+            Domain = domain;
+            EvaluationId = domain.EvaluationId;
+        }
 
         internal Guid CaptureId { get; private set; }
         internal Guid EvaluationId { get; private set; }
@@ -614,12 +882,53 @@ namespace ADAnalyzer.Assessment
             return EndsWith(scope, context);
         }
 
+        internal static bool IsDomainContext(string context)
+        {
+            var parts = Split(context);
+            if (parts == null)
+                return false;
+            foreach (var part in parts)
+            {
+                if (!part.StartsWith("DC=", StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            return true;
+        }
+
+        internal static bool IsDomainObject(string dn, string context)
+        {
+            var child = Split(dn);
+            var domain = Split(context);
+            if (child == null || domain == null || child.Count <= domain.Count ||
+                !child[0].StartsWith("CN=", StringComparison.OrdinalIgnoreCase) || !EndsWith(child, domain))
+                return false;
+
+            // A child domain shares the selected suffix but is a different naming context.
+            int containers = child.Count - domain.Count;
+            for (int i = 1; i < containers; i++)
+            {
+                if (!child[i].StartsWith("OU=", StringComparison.OrdinalIgnoreCase) &&
+                    !child[i].StartsWith("CN=", StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            return true;
+        }
+
         internal static bool IsImmediateChild(string dn, string scope)
         {
             var child = Split(dn);
             var parent = Split(scope);
             return child != null && parent != null && child.Count == parent.Count + 1 &&
                 child[0].StartsWith("CN=", StringComparison.OrdinalIgnoreCase) &&
+                EndsWith(child, parent);
+        }
+
+        internal static bool IsPolicyObject(string dn, string container, Guid policyGuid)
+        {
+            var child = Split(dn);
+            var parent = Split(container);
+            return child != null && parent != null && child.Count == parent.Count + 1 &&
+                StringComparer.OrdinalIgnoreCase.Equals(child[0], "CN=" + policyGuid.ToString("B")) &&
                 EndsWith(child, parent);
         }
 
@@ -631,6 +940,11 @@ namespace ADAnalyzer.Assessment
         internal static bool IsComputerCategory(string category)
         {
             return IsSchemaCategory(category, "Computer", "CN=Computer");
+        }
+
+        internal static bool IsGroupCategory(string category)
+        {
+            return IsSchemaCategory(category, "Group", "CN=Group");
         }
 
         private static bool IsSchemaCategory(string category, string schemaClass, string schemaRdn)

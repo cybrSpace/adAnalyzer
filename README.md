@@ -47,13 +47,21 @@ $selection = @{
 & ./installer/Install-ADAnalyzer.ps1 @selection -PackageArchive $approvedPackagePath
 ```
 
-Retain the emitted staged witness outside the installation if you may need to verify an interrupted publication. Use the same independently approved inputs and pass that witness's `RootIdentity` and `DirectoryIdentity` to `-VerifyPublished`. Verification checks the exact generation without changing it.
+Retain the emitted staged witness outside the installation if you may need to verify an interrupted publication. Use the same independently approved inputs and pass that witness's `RootIdentity` and `DirectoryIdentity` to `-VerifyPublished`. Verification checks the exact generation without changing it. When using the installer class directly, retain the stage witness and inspect `CleanupFailure` after disposal if the stage remains. Disposal records cleanup failures separately so a caller’s original error remains available. An unresolved stage still requires ownership verification before cleanup.
 
 To verify provider first use, start a fresh Windows PowerShell process with `ADPS_LoadDefaultDrive=0`. Pass the independently approved provider SHA-256 explicitly. The verifier checks the staged bytes, loads the exact manifest, and reports the implementing assembly for the bundled commands without invoking those commands.
 
 ```powershell
 $env:ADPS_LoadDefaultDrive = '0'
 & ./installer/Install-ADAnalyzer.ps1 @selection -VerifyProvider -ConfiguredProviderSha256 $approvedProviderSha256
+```
+
+To bind the assembly check to the physical installation you previously approved, pass both witness identities to the same command. The verifier holds that exact root and generation during metadata inspection. An identical copy at a different identity is refused before provider import.
+
+```powershell
+& ./installer/Install-ADAnalyzer.ps1 @selection -VerifyProvider `
+    -ConfiguredProviderSha256 $approvedProviderSha256 `
+    -RootIdentity $approvedWitness.RootIdentity -DirectoryIdentity $approvedWitness.DirectoryIdentity
 ```
 
 Installer package checks use isolated remapped Windows locations and disposable fixture signers. They check native publication and loaded metadata in that scope. Installation at the production known folders and live directory or SYSVOL qualification require separate evidence.
@@ -165,9 +173,65 @@ $assessment.Results
 
 Evaluate reuses the immutable captured observation and makes no directory reads. Missing decisive facts, denied reads, or unproved coverage can leave a decision Unknown. A Limited assessment may still contain a qualified positive finding. The default native mapper gives Limited coverage when reader visibility or terminal paging is unproved. The opt-in named rule `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING` requests one additional account field. Qualified pending evidence describes the selected account at that observation and gives no reset-completion guarantee. Synthetic coverage against the packaged routes establishes behavior for the exercised inputs.
 
+### Inspect a bounded multi-check Domain plan
+
+Select the domain, reader, object families and checks. Scan follows each family’s continuation until the provider returns a terminal page. You can reuse the same Plan as the population grows or shrinks. This example uses synthetic identity values and only calls Plan.
+
+```powershell
+$domainProfile = @{
+    ProfileId          = 'domain-account-review'
+    Scope              = 'Domain'
+    DirectoryAuthority = 'example.invalid'
+    NamingContext      = 'DC=example,DC=invalid'
+    SourceId           = 'dc1.example.invalid'
+    Server             = 'dc1.example.invalid'
+    ReaderViewId       = 'reviewed-domain-reader'
+    ReaderIdentity     = 'reader@example.invalid'
+    ScopeId            = 'reviewed-domain'
+    SearchBase         = 'DC=example,DC=invalid'
+    ObjectFamilies     = @('Users')
+    Checks             = @(
+        @{
+            CheckId = 'expiry-review'
+            RuleId  = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+        }
+        @{
+            CheckId = 'required-review'
+            RuleId  = 'ACCOUNT.PASSWORD_NOT_REQUIRED'
+        }
+    )
+}
+$domainAssessment = (New-ADAnalyzer -DirectoryProfile $domainProfile).Assessment
+$domainPlan = $domainAssessment.Plan()
+$domainPlan.GetDomainSettings().Checks
+$domainPlan.GetDomainSettings().UsesAutomaticPaging()
+$domainPlan.UserRequest
+```
+
+An explicit `ObjectFamilies` array can select `Users`, `Computers`, `Groups`, and `GPOs` in the desired collection order. Select at least one supported check for each selected account family. Users support the two checks shown above. Computers support `COMPUTER.DISABLED_STATE`. Groups and GPOs are inventory only. A plan that selects only inventory families uses `Checks = @()`. For example, set `ObjectFamilies = @("GPOs")` for a GPO inventory. `$domainPlan.GetDomainRequests()` shows the ordered directory requests. Each family uses its own continuation and evidence. A short or empty page can have a successor. Inspect `$scan.GetDomainEvaluation().Collection.GetFamilyEvidence()` for the admitted observations, terminal replies, and limitations for each family. The packaged typed paths exercise these selections with synthetic replies. The Windows coordinator binds the original ordered family selection and every request when it replays an ordinary or scheduled scan. For example, use one approved profile for interactive Users and Groups and another for scheduled Computers and GPOs. Each scan covers its own approved families and reader observation. Native Domain paging and SYSVOL acquisition require separate qualification.
+
+**Automatic paging.** Omit both `MaximumPages` and `MaximumRows`. No population estimate or count query is needed. The default `PageSize` is 128 and you can select a smaller positive size. `UsesAutomaticPaging()` returns true and both total limits read as zero to indicate omission. Supplying zero explicitly is invalid. A scan stops a family after 32 consecutive empty nonterminal replies or when a whole page would exceed the shared 512 MiB estimated evidence budget. The estimate charges for retained text, continuations, batches, rows and decision storage. Actual process memory varies. Automatic paging also refuses an account page before parsing if a distinguished name or category exceeds 4,096 characters or an account has more than 16 classes. Check `GetFamilyEvidence()` for `PageFieldLimitExceeded`, `PageProgressUnavailable` or `EvidenceBudgetExhausted`. Prior accepted batches remain available with Limited coverage. Completion describes the observed pages and reader view. A changing directory can prevent a point-in-time population claim.
+
+**Explicit limits.** To require a fixed ceiling, supply `PageSize` and `MaximumPages` (up to 32). With `MaximumRows` supplied, the page ceiling can be up to 1,024. The row ceiling is 100,000 for a single family. Multiple explicit families can request more within their page envelope. The collector reserves one initial page request per remaining family. A page exceeding the remaining row budget is refused as a whole. These limits stay bound to the approved Plan and scheduled occurrence.
+
+A qualified typed page provider admits each reply through the active request, which checks the row limit before copying it. The two user checks evaluate the same acquired users and account-control values. A computer check evaluates only the admitted computers. The Domain report’s `GetGroups()` method returns the directory GUID and distinguished name of each verified, unambiguous Group observation in collection order. Inspect the Group family’s coverage before interpreting that inventory. Group discovery does not read or evaluate membership. `GetGpos()` returns verified directory object GUIDs, policy GUIDs, and distinguished names from the selected domain’s policy container. This inventory does not read policy files, resolve links, or evaluate effective policy. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and page coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
+
+The package includes an internal LDAP paging adapter for synthetic tests. Only the fixture compiles it. It builds page requests and decodes supplied directory attributes and response cookies. A terminal reply ends that search. Reader visibility remains unverified, so the assessment stays Limited. No operator setting enables the adapter or opens a live connection.
+
+With a qualified typed page provider, `$domainAssessment.Collect($domainPlan, $approvedReaderCredential)` returns `DirectoryEvidence`. Its `ReaderViewVerified` property describes the admitted batches, and `TerminalPage` indicates that all selected families admitted a terminal reply. Coverage can still be `Limited`, for example when a later page request fails or an explicit family contains repeated object identities. Previously verified batches keep their reader-view evidence.
+
+To see why a Domain result is limited and what evidence would help, inspect the report's guidance.
+
+```powershell
+$report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)
+$report.GetGuidance() | Format-List CheckId, RowOrdinal, ObjectGuid, Reason, NextSafeObservation
+```
+
+A collection-wide entry leaves `CheckId` and `RowOrdinal` empty. Later entries describe Unknown decisions in configured check and observed row order. The evaluation issues this guidance. The report displays it and leaves follow-up to the operator.
+
 ### Run a scan on the packaged worker
 
-In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. The worker accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:
+In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:
 
 ```powershell
 $env:ADPS_LoadDefaultDrive = '0'
@@ -219,6 +283,23 @@ $progress = $client.Cancel($approvedRequestId)
 Only one coordinated scan or checkpoint step can run at a time across Windows operators and stores. A competing start receives Busy before opening a store or invoking a provider. Cancel and client exit preserve that charge until the worker confirms settlement and the coordinator records it durably. Repeating the same request reads its reserved or terminal state. A broker restart keeps unresolved work charged and makes no new dispatch for it. The protected journal keeps a bounded history of 16,384 terminal receipts and refuses new work when that history is full. Preserve an unresolved journal for investigation. Broker-owned output can be read through `GetScanResult` or `GetCheckpointProgress` for the latest settled operation. Dispose the coordinator only after its locally owned work settles.
 
 The supported managed configuration directs operators through the coordinator and keeps provider credentials with the broker. Existing direct, standalone and legacy routes have their own supported behavior. Native AD and physical SYSVOL settlement, service installation and production credentials require separate qualification.
+
+An already running coordinator also offers a broker-owned entry for one scheduled scan occurrence. The trusted broker supplies an independently approved ordinary scan route, stable occurrence GUID, and nominal UTC due time. Reissue the same selection after a lost response or broker restart. Each occurrence has one fixed deadline four hours after its due time.
+
+Enable scheduling once on the approved journal before using that entry. Settle and stop the current coordinator before calling `[ADAnalyzer.Assessment.ScanCoordinator]::EnableScheduledStorage()` under its originating Windows identity. The same call resumes an interrupted transition after exclusive ownership and existing work are checked again. Ordinary storage does not enable scheduling. A transitioned journal requires the scheduling-aware broker generation, which continues to read earlier ordinary receipts. Preserve the protected journal during a package rollback.
+
+```powershell
+$occurrence = [ADAnalyzer.Assessment.ScheduledScanApproval]::new(
+    $approvedRouteId, $approvedOccurrenceId, $approvedDueUtc
+)
+$queued = $coordinator.QueueScheduledScan($occurrence)
+$status = $coordinator.GetScheduledScanStatus($occurrence)
+$progress = $coordinator.AdvanceScheduledScan($occurrence)
+```
+
+Queue records the occurrence without starting provider work. Advance checks the same approved route and the time when it acquires the shared slot. It records that UTC admission before the worker starts. The four-hour limit applies to waiting for the slot. A scan that acquired it in time can continue through durable admission and settlement after the deadline. Advance or a later eligible ordinary Start records `Skipped` if the waiter expires before acquisition. An unresolved admitted occurrence stays charged through broker restart. Status reads the stored disposition without starting a scan or expiring a pending occurrence. The broker must keep a trusted UTC clock across restart. This API requires an explicit broker invocation and does not register a Windows task or service. Use one qualified broker generation for the protected journal.
+
+The trusted broker can call `$coordinator.CancelScheduledScan($occurrence)` for an exact occurrence it is running. The cancellation request leaves the slot charged through worker cleanup and durable settlement. A pending occurrence keeps its original deadline, and a settled occurrence returns its recorded disposition.
 
 ### Check two settings for one approved account
 
@@ -429,6 +510,8 @@ $policy.UnparsedFiles
 ```
 
 Parsed settings describe configured policy. Scope, link applicability, and effective policy need their own evidence. During live collection the reader uses the selected server and checks directory and SYSVOL version agreement when available. When the default collected `GPT.INI` read observes malformed or repeated version metadata, it cannot establish agreement or credential absence, including when the directory version is unavailable. Known mismatches retain their diagnostic. Confirmed credential presence and offline parsing retain their behavior.
+
+If a collected GPO report cannot be read, the general assessment shows an unreadable `GPO.READ` check and retains the affected GPO identity. The legacy Group Policy view shows an unreadable finding and a warning. Those diagnostics use a bounded reason, keeping provider exception detail out of the warning and exported findings. Ask the policy owner to verify the approved report source and the selected reader's access before interpreting the gap.
 
 On Windows, check one independently approved local copied Preferences XML file for stored credential presence. In a fresh process, disable the default directory drive before importing the manifest. Supply the exact path and the SHA-256 from the approved evidence record:
 

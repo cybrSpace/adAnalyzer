@@ -1582,17 +1582,56 @@ Write-Output ('PASS offline XML row isolation ' + $count)
         Write-FixtureText $fixture @'
 param([string]$Root)
 $ErrorActionPreference='Stop'
-$module=New-Module -Name ADAnalyzerPublicFixture -ArgumentList $Root -ScriptBlock {
-    param($Root)
+$trace = [Collections.Generic.List[string]]::new()
+$module=New-Module -Name ADAnalyzerPublicFixture -ArgumentList $Root, $trace -ScriptBlock {
+    param($Root, $Trace)
     foreach($file in @('ADProfile','ADGpo','ADPolicyAnalysis','ADOperations')){. (Join-Path $Root ('bin/'+$file+'.ps1'))}
     function Get-ADAnalyzerGpo {
         param($Domain,$Server,$Credential,$Name,[guid]$Guid,[switch]$All)
+        $Trace.Add('Catalog')
         [pscustomobject]@{Id=[guid]'11111111-1111-1111-1111-111111111111';DisplayName=$Name;Domain=$Domain;Server=$Server;Flags=0;Version=1;Links=@()}
     }
     function Get-ADAnalyzerGpoReport {
         param($Gpo,$Credential,[switch]$AsObject)
-        if($Gpo.DisplayName -eq 'failure'){throw 'fixture read failure'}
-        [pscustomobject]@{Gpo=$Gpo;Policy=[pscustomobject]@{Files=@();UnparsedFiles=@();SecuritySettings=@();RegistrySettings=@();IniSettings=@();XmlFiles=@();SysvolVersion=1}}
+        $Trace.Add('Read')
+        if ($Gpo.DisplayName -eq 'failure') {
+            throw 'fixture read failure'
+        }
+        $mismatch = $Gpo.DisplayName -in 'clear-mismatch', 'present-mismatch'
+        $version = 1
+        if ($mismatch) {
+            $version = 2
+            Write-Warning 'Fixture directory and SYSVOL versions differ.'
+        }
+        elseif ($Gpo.DisplayName -eq 'missing-version') {
+            $version = $null
+        }
+        $xml = @()
+        if ($Gpo.DisplayName -eq 'present-mismatch') {
+            $xml = @([pscustomobject]@{
+                Scope = 'Computer'
+                Kind = 'Preferences'
+                Path = 'Machine/Preferences/Groups/Groups.xml'
+                Xml = '<Groups><User uid="fixture"><Properties cpasswordPresent="true" /></User></Groups>'
+            })
+        }
+        $report = [ADAnalyzerGpoReportService]::new().BuildReport(@{
+            Gpo = $Gpo
+            VersionMismatch = $mismatch
+            Policy = [pscustomobject]@{
+                Files = @()
+                UnparsedFiles = @()
+                SecuritySettings = @()
+                RegistrySettings = @()
+                IniSettings = @()
+                XmlFiles = $xml
+                SysvolVersion = $version
+            }
+        })
+        if ($Gpo.DisplayName -ceq 'missing-marker') {
+            $report.PSObject.Properties.Remove('VersionMismatch')
+        }
+        return $report
     }
     Export-ModuleMember -Function Get-ADAnalyzerGpo,Get-ADAnalyzerGpoReport,Test-ADAnalyzerGpoPolicy,Import-ADAnalyzerProfile,Export-ADAnalyzerAssessment
 }
@@ -1600,16 +1639,44 @@ Microsoft.PowerShell.Core\Import-Module $module -Global
 function Import-Module {
     [CmdletBinding()]param($Name)
     if([IO.Path]::GetFileName([string]$Name) -ne 'ADEnvironment.psd1'){throw 'Unexpected import'}
+    $trace.Add('Import')
 }
 if(Get-Command New-ADAnalyzerCheck -ErrorAction SilentlyContinue){throw 'Private check helper leaked from fixture module'}
 if(Get-Command ConvertTo-ADAnalyzerSafeData -ErrorAction SilentlyContinue){throw 'Private projection helper leaked from fixture module'}
+if (Get-Command Set-ADAnalyzerUnverifiedCredentialAbsence -ErrorAction SilentlyContinue) {
+    throw 'Private credential coverage helper leaked from fixture module.'
+}
 . (Join-Path $Root 'etc/Get-LocalAdminGPO.ps1')
 $rows=@(Get-ADAnalyzerLocalAdminGpo -Domain example.invalid -Name success)
 if($rows.Count -lt 3 -or $rows[0].MetadataStatus -ne 'Collected'){throw 'Clean public live call failed'}
+foreach ($case in @(
+        @{ Name = 'clear-mismatch'; Status = 'Unknown'; Present = $null; Warns = $true }
+        @{ Name = 'present-mismatch'; Status = 'Fail'; Present = $true; Warns = $true }
+        @{ Name = 'success'; Status = 'Pass'; Present = $false; Warns = $false }
+        @{ Name = 'missing-version'; Status = 'Pass'; Present = $false; Warns = $false }
+        @{ Name = 'missing-marker'; Status = 'Pass'; Present = $false; Warns = $false }
+    )) {
+    $trace.Clear()
+    $warnings = @()
+    $rows = @(Get-ADAnalyzerLocalAdminGpo -Domain example.invalid -Name $case.Name -WarningVariable warnings)
+    if (($trace -join '|') -cne 'Import|Catalog|Read') {
+        throw "Unexpected native acquisition for $($case.Name)."
+    }
+    $credential = @($rows | Where-Object RuleId -CEQ 'GPO.Preferences.CPassword')
+    if ($credential.Count -ne 1 -or $credential[0].Status -cne $case.Status -or
+        -not [object]::Equals($case.Present, $credential[0].Observed) -or
+        -not [object]::Equals($case.Present, $credential[0].Evidence.RuleEvidence.SecretPresent) -or
+        $credential[0].MetadataStatus -cne 'Collected' -or $warnings.Count -ne [int]$case.Warns) {
+        throw "Unexpected native credential outcome for $($case.Name). Expected $($case.Status), observed $($credential.Status -join ',')."
+    }
+}
 $failure=@(Get-ADAnalyzerLocalAdminGpo -Domain example.invalid -Name failure | Where-Object RuleId -eq GPO.READ)
 if($failure.Count -ne 1 -or $failure[0].Status -ne 'Unreadable'){throw 'Clean read-error helper failed'}
 if(Get-Command New-ADAnalyzerCheck -ErrorAction SilentlyContinue){throw 'Adapter check helper escaped its call'}
 if(Get-Command ConvertTo-ADAnalyzerSafeData -ErrorAction SilentlyContinue){throw 'Adapter projection helper escaped its call'}
+if (Get-Command Set-ADAnalyzerUnverifiedCredentialAbsence -ErrorAction SilentlyContinue) {
+    throw 'Adapter credential coverage helper escaped its call.'
+}
 Write-Output 'PASS clean public API boundary'
 '@
         $output = & (Get-Process -Id $PID).Path -NoLogo -NoProfile -NonInteractive -File $fixture -Root $RepositoryRoot
@@ -1835,7 +1902,7 @@ Write-Output ('PASS legacy '+$Script+' '+$Mode)
         Required = 6
         Dictionary = 18
         Getters = 84
-        Export = 60
+        Export = 72
         Presence = 12
     }
     foreach ($case in $optionalMetadataCases.Keys) {
@@ -1870,6 +1937,7 @@ Write-Output ('PASS legacy '+$Script+' '+$Mode)
         Export = 5
         Isolation = 3
         Collection = 6
+        VersionCoverage = 1
     }
     foreach ($case in $inventoryCases.Keys) {
         Invoke-AuxiliaryTest ('local-admin GPO inventory class: ' + $case) {

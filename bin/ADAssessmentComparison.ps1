@@ -35,7 +35,7 @@ class ADAnalyzerAssessmentComparer {
             DifferenceDomainSid = $differenceSid
         }
         $changes = @(
-            foreach ($key in @(@($oldMap.Keys) + @($newMap.Keys) | Sort-Object -Unique)) {
+            foreach ($key in $this.GetComparisonKeys($oldMap, $newMap)) {
                 $hasOld = $oldMap.ContainsKey($key)
                 $hasNew = $newMap.ContainsKey($key)
                 $old = @(
@@ -79,7 +79,7 @@ class ADAnalyzerAssessmentComparer {
     }
 
     hidden [hashtable] IndexSnapshot([object]$Snapshot, [ADAnalyzerEvidenceProjector]$Projector) {
-        $map = @{}
+        $map = $this.NewComparisonIndex()
         $rows = @(Get-ADAnalyzerOperationValue $Snapshot ($this.CheckNames()) @())
         foreach ($row in $rows) {
             if ($null -eq $row) {
@@ -235,12 +235,32 @@ class ADAnalyzerAssessmentComparer {
         return $Path -is [string] -and $ValueName -is [string]
     }
 
+    hidden [hashtable] NewComparisonIndex() {
+        # Use stable key equality on every supported PowerShell engine.
+        return [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    }
+
     hidden [Collections.ArrayList] GetOrCreateBucket([hashtable]$Map, [string]$Rule, [string]$Target) {
         $key = $Rule.ToUpperInvariant() + [char]0 + $Target.ToUpperInvariant()
         if (-not $Map.ContainsKey($key)) {
             $Map[$key] = [Collections.ArrayList]::new()
         }
         return $Map[$key]
+    }
+
+    hidden [string[]] GetComparisonKeys([hashtable]$Reference, [hashtable]$Difference) {
+        $keys = [Collections.Generic.List[string]]::new()
+        foreach ($key in $Reference.Keys) {
+            $keys.Add($key)
+        }
+
+        # Map membership defines identity. Sorting can consider distinct strings equal.
+        foreach ($key in $Difference.Keys) {
+            if (-not $Reference.ContainsKey($key)) {
+                $keys.Add($key)
+            }
+        }
+        return @($keys | Sort-Object)
     }
 
     hidden [hashtable] ClassifyPresence([bool]$HasBefore, [bool]$HasAfter) {
@@ -562,12 +582,45 @@ class ADAnalyzerAssessmentComparer {
         [hashtable]$DifferenceIndex,
         [ADAnalyzerEvidenceProjector]$Projector
     ) {
+        if ($Observation.Change -in 'Resolved', 'New' -and
+            $Key.StartsWith(('DOMAIN.MACHINE_ACCOUNT_QUOTA' + [char]0), [StringComparison]::Ordinal) -and
+            $Before.Count -eq 1 -and $After.Count -eq 1) {
+            $this.QualifyQuotaTransition($Before[0], $After[0], $Observation, $Projector)
+            return
+        }
         $this.QualifyHostServiceTransition($Key, $Before, $After, $Observation, $Projector)
         $this.QualifyHostRegistryTransition($Key, $Before, $After, $Observation, $Projector)
 
         # A changed predicate takes precedence over version evidence for the same rule.
         $this.QualifyGpoRuleTransition($Key, $Before, $After, $Observation)
         $this.QualifyGpoVersionTransition($Key, $ReferenceIndex, $DifferenceIndex, $Observation, $Projector)
+    }
+
+    hidden [void] QualifyQuotaTransition(
+        [object]$Before,
+        [object]$After,
+        [hashtable]$Observation,
+        [ADAnalyzerEvidenceProjector]$Projector
+    ) {
+        $prior = $null
+        foreach ($row in $Before, $After) {
+            $observed = $this.GetRecordedEvidenceMember($row, 'Observed', $Projector, $null)
+            $expected = $this.GetRecordedEvidenceMember($row, 'Expected', $Projector, $null)
+            $status = $this.GetRecordedEvidenceMember($row, 'Status', $Projector, $null)
+            if (-not $this.IsRecordedInteger($observed) -or $observed -lt 0 -or $observed -gt [int]::MaxValue -or
+                -not $this.IsRecordedInteger($expected) -or $expected -lt 0 -or $expected -gt [int]::MaxValue -or
+                $status -isnot [string] -or $status -cnotin 'Pass', 'Fail' -or
+                (($observed -gt $expected) -ne ($status -ceq 'Fail'))) {
+                return
+            }
+            if ($null -ne $prior -and $observed -ne $prior) {
+                return
+            }
+            $prior = $observed
+        }
+        # Opposite, substantiated verdicts on the same quota require different limits.
+        $Observation.Change = 'Changed'
+        $Observation.Reason = 'RulePredicateChanged'
     }
 
     hidden [void] QualifyHostServiceTransition(
@@ -1195,6 +1248,15 @@ class ADAnalyzerAssessmentComparer {
         )
     }
 
+    hidden [object[]] OrderSerializedMultiset([string[]]$Members) {
+        # Bind serializer output as strings and use the final comparison's collation.
+        [array]::Sort($Members, [Collections.IComparer][StringComparer]::InvariantCulture)
+        # Desktop can preserve a typed array through an array subexpression.
+        $ordered = [Array]::CreateInstance([object], $Members.Length)
+        [Array]::Copy($Members, $ordered, $Members.Length)
+        return $ordered
+    }
+
     hidden [object] NormalizeValue([object]$Value, [string]$Field) {
         $kind = $this.GetValueKind($Value)
         if ($kind -eq 'Scalar') {
@@ -1207,11 +1269,12 @@ class ADAnalyzerAssessmentComparer {
                 }
             )
             if ($this.IsMultiset($Field)) {
-                return @(
+                $serialized = @(
                     $items | ForEach-Object {
                         ConvertTo-Json -InputObject $_ -Depth 100 -Compress
-                    } | Sort-Object
+                    }
                 )
+                return $this.OrderSerializedMultiset($serialized)
             }
             return $items
         }
@@ -1267,10 +1330,13 @@ function ConvertTo-ADAnalyzerComparableValue {
             }
         )
         if ($comparer.IsMultiset($Field)) {
+            # Preserve native serializer error capture before imposing an ordinal order.
             return , @(
-                foreach ($serialized in @($items | ForEach-Object {
-                            ConvertTo-Json -InputObject $_ -Depth 100 -Compress
-                        } | Sort-Object)) {
+                foreach ($serialized in $comparer.OrderSerializedMultiset(@(
+                            $items | ForEach-Object {
+                                ConvertTo-Json -InputObject $_ -Depth 100 -Compress
+                            } | Sort-Object
+                        ))) {
                     $serialized
                 }
             )
@@ -1338,7 +1404,10 @@ function Compare-ADAnalyzerAssessment {
         throw 'Cannot compare different recorded directory domain SIDs as configuration drift'
     }
 
-    $maps = @(@{}, @{})
+    $maps = @(
+        $comparer.NewComparisonIndex()
+        $comparer.NewComparisonIndex()
+    )
     foreach ($pair in @(@($before, 0), @($after, 1))) {
         $rows = @(Get-ADAnalyzerOperationValue $pair[0] ($comparer.CheckNames()) @())
         foreach ($row in $rows) {
@@ -1399,7 +1468,7 @@ function Compare-ADAnalyzerAssessment {
     $failureStatuses = $comparer.FailureStatuses()
     $adequateStatuses = $comparer.AdequateStatuses()
     $changes = @(
-        foreach ($key in @(@($maps[0].Keys) + @($maps[1].Keys) | Sort-Object -Unique)) {
+        foreach ($key in $comparer.GetComparisonKeys($maps[0], $maps[1])) {
             $old = @(
                 if ($maps[0].ContainsKey($key)) {
                     $maps[0][$key]

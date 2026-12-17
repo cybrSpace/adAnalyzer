@@ -330,7 +330,7 @@ try {
 '@
     Assert-ClassEqual 1 $r.Policies
     Assert-ClassEqual 0 $r.Reports
-    Assert-ClassEqual 'fixture unreadable SYSVOL' $r.Error
+    Assert-ClassEqual 'The GPO report could not be read. Verify the report source and read access.' $r.Error
 }
 
 Invoke-ClassTest 'empty anonymous lists and required LDAP signing do not trigger false findings' {

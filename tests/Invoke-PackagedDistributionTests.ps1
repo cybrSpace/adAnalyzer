@@ -179,14 +179,20 @@ function Test-ManagedInstallerPackage {
         $results = @(& $engine @childArguments -Scope $scope -Mode Metadata)
         $code = $LASTEXITCODE
         $results | Write-Host
+        $discarded = "PASS remapped $scope discarded only the owned unsubmitted stage and kept the primary staging failure"
         $wrongPin = "PASS remapped $scope wrong configured provider digest refused before any provider load"
         $altered = "PASS remapped $scope refused altered provider bytes before package load"
         $selected = "PASS remapped $scope selected signed staged provider Cmdlet metadata with no provider calls"
+        $wrongWitness = "PASS remapped $scope refused wrong or copied published witnesses before provider load"
+        $witnessedProvider = "PASS remapped $scope attested provider metadata under the exact held published witness"
         $receipts = @($results | Where-Object { $_ -clike 'BUNDLED_AD_INSTALLER_RECEIPT=*' })
         if ($code -ne 0 -or $receipts.Count -ne 1 -or
+            @($results | Where-Object { $_ -ceq $discarded }).Count -ne 1 -or
             @($results | Where-Object { $_ -ceq $wrongPin }).Count -ne 1 -or
             @($results | Where-Object { $_ -ceq $altered }).Count -ne 1 -or
-            @($results | Where-Object { $_ -ceq $selected }).Count -ne 1) {
+            @($results | Where-Object { $_ -ceq $selected }).Count -ne 1 -or
+            @($results | Where-Object { $_ -ceq $wrongWitness }).Count -ne 1 -or
+            @($results | Where-Object { $_ -ceq $witnessedProvider }).Count -ne 1) {
             throw "The remapped $scope installer metadata fixture did not execute all required checks."
         }
         $receipt = ConvertFrom-Json -InputObject $receipts[0].Substring('BUNDLED_AD_INSTALLER_RECEIPT='.Length)
@@ -219,6 +225,13 @@ function Test-ManagedInstallerPackage {
         }
     }
     Write-Host 'PASS remapped signed Windows installer publication and loaded provider identity'
+    [pscustomobject]@{
+        Bootstrap = $library
+        BootstrapSha256 = $built.Sha256
+        BaseInventory = $signedInput
+        Archive = $PackageArchive
+        ProviderSha256 = $ProviderSha256
+    }
 }
 
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4E2D + ' ' + [Guid]::NewGuid().ToString('N'))
@@ -298,8 +311,10 @@ try {
                 throw 'The manifest and direct binary selected different directory implementations.'
             }
             Write-Host 'PASS unpacked Windows bundled assembly identity via Manifest and Binary'
-            Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
+            $installerInputs = Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
                 -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
+            $installerInputsPath = Join-Path $temporaryRoot 'installer inputs.json'
+            [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
         }
 
         if ($case -in $cases) {
@@ -313,6 +328,7 @@ try {
                 Smoke = @(
                     ('PASS unpacked package deferred host coverage via ' + $case)
                     ('PASS unpacked package offline report and plan via ' + $case)
+                    'PASS unpacked checkpoint finish clock before journal publication'
                 )
                 CollectLinked = @(
                     ('PASS unpacked package linked assessment collection via ' + $case)
@@ -439,8 +455,8 @@ try {
                 PasswordExpiryDirect = 'PASS unpacked package password expiry direct C# evaluator 11'
                 AccountFlagsPackaged = 'PASS unpacked package account flags Plan and Scan 14'
                 AccountFlagsDirect = 'PASS unpacked package account flags direct C# evaluator 25'
-                NamedDisabledUserPackaged = 'PASS unpacked package named disabled-user Plan and Scan 13'
-                NamedDisabledUserDirect = 'PASS unpacked package named disabled-user direct C# evaluator 9'
+                NamedDisabledUserPackaged = 'PASS unpacked package named disabled-user Plan and Scan 23'
+                NamedDisabledUserDirect = 'PASS unpacked package named disabled-user direct C# evaluator 19'
                 NamedNondelegablePackaged = 'PASS unpacked package named nondelegable Plan and Scan 11'
                 NamedNondelegableDirect = 'PASS unpacked package named nondelegable direct C# evaluator 10'
                 NextLogonPasswordChange = 'PASS unpacked package named next-logon change Scan and direct evaluator 18'
@@ -518,6 +534,80 @@ try {
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
             }
 
+            $pagingArguments = @(
+                '-NoLogo'
+                '-NoProfile'
+                '-NonInteractive'
+                '-File'
+                (Join-Path $PSScriptRoot 'PackagedDomainPagingFixture.ps1')
+                '-PackageRoot'
+                $package
+                '-FixtureRoot'
+                (Join-Path $temporaryRoot ('protocol-' + $case))
+                '-Loader'
+                $case
+            )
+            $pagingOutput = @(& $engine @pagingArguments)
+            $pagingExit = $LASTEXITCODE
+            $pagingOutput | Write-Host
+            $pagingMarker = 'PASS packaged internal Domain paging adapter via ' + $case
+            $protocolReceipt = '^PAGING_PROTOCOL=System[.]DirectoryServices[.]Protocols, .+ MVID=[a-f0-9-]{36} SHA256=[A-F0-9]{64}$'
+            if ($pagingExit -ne 0 -or
+                @($pagingOutput | Where-Object { $_ -ceq $pagingMarker }).Count -ne 1 -or
+                @($pagingOutput | Where-Object { $_ -cmatch $protocolReceipt }).Count -ne 1) {
+                throw ('The internal Domain paging adapter did not qualify via ' + $case)
+            }
+
+            $domainArguments = @(
+                '-NoLogo'
+                '-NoProfile'
+                '-NonInteractive'
+                '-File'
+                (Join-Path $PSScriptRoot 'PackagedDomainAssessmentFixture.ps1')
+                '-PackageRoot'
+                $package
+                '-FixtureRoot'
+                (Join-Path $temporaryRoot ('domain-' + $case))
+                '-Loader'
+                $case
+            )
+            $domainOutput = @(& $engine @domainArguments)
+            $domainExit = $LASTEXITCODE
+            $domainOutput | Write-Host
+            $domainMarkers = @(
+                "PASS packaged Domain shared decisions and structured report via $case"
+                "PASS packaged Domain standalone Collect and Evaluate via $case"
+                "PASS packaged Domain retained accepted reader and terminal metadata via $case"
+                "PASS packaged Domain bounded partial and refused acquisition via $case"
+                "PASS packaged Domain request-bound admission and selector coverage via $case"
+                "PASS packaged Domain issued scope and row guidance via $case"
+                "PASS packaged Domain selected object family evaluation via $case"
+                "PASS packaged Domain distinguishes terminal and ambiguous family evidence via $case"
+                "PASS packaged Domain object class and category qualification via $case"
+                "PASS packaged Domain Group inventory qualification, coverage and shared limits via $case"
+                "PASS packaged Domain GPO metadata acquisition, identity and coverage via $case"
+                "PASS packaged Domain explicit shared capacity admission via $case"
+                "PASS packaged Domain automatic paging, partial replies and pressure limits via $case"
+            )
+            if ($case -ceq 'Command') {
+                $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
+                $domainMarkers += 'PASS packaged Domain automatic worker cancellation and readmission'
+                $domainMarkers += 'PASS packaged Domain detached object families and held coordination'
+                $domainMarkers += 'PASS packaged Domain worker rejected same-profile request drift before provider I/O'
+                $domainMarkers += 'PASS packaged Domain worker rejected explicit family request drift before provider I/O'
+                $domainMarkers += 'PASS packaged Domain Group inventory worker retained admitted intent'
+                $domainMarkers += 'PASS packaged Domain inventory refused changed coordinator requests'
+                $domainMarkers += 'PASS packaged Domain GPO metadata worker retained admitted intent'
+            }
+            if ($domainExit -ne 0) {
+                throw ('The packaged Domain assessment failed via ' + $case)
+            }
+            foreach ($marker in $domainMarkers) {
+                if (@($domainOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw ('Missing or repeated packaged Domain proof: ' + $marker)
+                }
+            }
+
             if ($windows) {
                 $copiedFileArguments = @(
                     '-NoLogo'
@@ -579,6 +669,7 @@ try {
                         'PASS packaged checkpoint fresh Class report retained resumed Unknown and Limited'
                         'PASS packaged checkpoint competing owner refused while provider held'
                         'PASS packaged checkpoint unresolved provider attempt retained after process loss'
+                        'PASS packaged checkpoint refused expired readback with an unbound active claim'
                         'PASS packaged checkpoint original caller left completed work unacknowledged'
                         'PASS packaged checkpoint independently read unacknowledged work and resumed'
                         'PASS packaged checkpoint first publication failure preserved unresolved evidence'
@@ -593,6 +684,12 @@ try {
                         'PASS packaged worker usable result while cleanup owns capacity'
                         'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
                     )
+                    'CoordinatorFamilyIntentFixture.ps1' = @(
+                        'PASS five fixed legacy coordinator route intent digests'
+                        'PASS explicit-family canonical digest, same-intent replay key and 22 independent mismatch controls'
+                        'PASS automatic Domain paging preserves distinct scheduled intent'
+                        'PASS zero provider attempts'
+                    )
                     'PackagedScanWorkerStopFixture.ps1' = @(
                         'PASS packaged worker foreground values, diagnostics and downstream cutoff'
                         'PASS packaged worker ordered typed information and Ignore'
@@ -604,6 +701,17 @@ try {
                     $workerWitnesses['PackagedScanCoordinatorFixture.ps1'] = @(
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
                         'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
+                        'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
+                        'PASS packaged Windows coordinator preserved a bounded scheduled occurrence through journal reopen and settled it once'
+                        'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
+                        'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
+                        'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'
+                        'PASS packaged Windows coordinator settled the held scan despite unrelated receipt sharing violations'
+                        'PASS packaged Windows coordinator replayed exact family scans and refused reordered intent'
+                        'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'
+                        'PASS packaged Windows coordinator retained scheduled admission across abrupt broker loss without redispatch'
+                        'PASS packaged Windows coordinator expired the recovered waiter while retaining the orphaned scan charge'
+                        'PASS signed remapped coordinator held the approved package through actual worker settlement'
                     )
                 }
                 foreach ($fixtureName in $workerWitnesses.Keys) {
@@ -622,7 +730,7 @@ try {
                         $fixtureRoot
                     )
                     if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1') {
-                        $workerArguments += '-HostedIdentityFixture'
+                        $workerArguments += @('-HostedIdentityFixture', '-InstallerInputs', $installerInputsPath)
                     }
                     $workerOutput = @(& $engine @workerArguments)
                     $workerExit = $LASTEXITCODE

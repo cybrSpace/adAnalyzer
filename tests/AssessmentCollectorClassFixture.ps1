@@ -498,7 +498,7 @@ if ($Case -eq 'Native') {
         })
         if ($Gpo.Id -eq $script:PolicyIds[1]) {
             if ($script:ScenarioName -eq 'MixedRows') {
-                throw [InvalidOperationException]::new('Report fixture denied one row')
+                throw [UnauthorizedAccessException]::new('Report fixture denied SYNTHETIC_GPO_PROVIDER_DETAIL')
             }
             if ($script:ScenarioName -eq 'ReportWriteError') {
                 Write-Warning 'report warning'
@@ -749,7 +749,8 @@ function Assert-NativeAssessment(
     [string]$Stages,
     [string]$TerminalId,
     [bool]$Strict = $false,
-    [switch]$Observe
+    [switch]$Observe,
+    [switch]$ExpectedBoundedReport
 ) {
     $script:ScenarioName = $Scenario
     $script:Trace = [Collections.Generic.List[object]]::new()
@@ -786,6 +787,18 @@ function Assert-NativeAssessment(
                 $contextProperty = $item.PSObject.Properties['Context']
                 if ($null -ne $contextProperty -and $null -ne $contextProperty.Value) {
                     $contextProperty.Value.PSObject.Properties.Remove('IncludeGpo')
+                }
+            }
+        }
+        if ($ExpectedBoundedReport) {
+            # Only the failed report's data diagnostic changed. Compare native diagnostics as captured.
+            foreach ($stage in $trace) {
+                if ($stage.Stage -ceq 'Evaluation') {
+                    foreach ($row in $stage.Values.Rows) {
+                        if ($row.Id -ceq [string]$script:PolicyIds[1] -and -not $row.Readable -and $null -ne $row.Error) {
+                            $row.Error = 'The GPO report could not be read. Verify the report source and read access.'
+                        }
+                    }
                 }
             }
         }
@@ -883,12 +896,18 @@ function Assert-NativeAssessment(
             ) 'Explicit null credential was bound to bootstrap or changed downstream.'
         }
         'MixedRows' {
+            $reason = 'The GPO report could not be read. Verify the report source and read access.'
             $rows = $result.Data.Policies
+            $checks = @($result.Checks | Where-Object RuleId -CEQ 'GPO.READ')
+            $errors = @($result.Errors | Where-Object Collection -CEQ 'GroupPolicy')
+            $published = ConvertTo-Json -InputObject $output -Depth 40 -Compress
             Assert-Fixture (
                 $result.State -ceq 'Partial' -and $rows.Count -eq 2 -and $rows[0].Gpo.Id -ceq [string]$script:PolicyIds[1] -and
-                $rows[0].ReadError -ceq 'Report fixture denied one row' -and $rows[1].Gpo.Id -ceq [string]$script:PolicyIds[2] -and
-                $null -eq $rows[1].ReadError
-            ) 'A report failure changed its identity, sibling survival, or assessment state.'
+                $rows[0].ReadError -ceq $reason -and $rows[1].Gpo.Id -ceq [string]$script:PolicyIds[2] -and
+                $null -eq $rows[1].ReadError -and $checks.Count -eq 1 -and $checks[0].Status -ceq 'Unreadable' -and
+                $checks[0].Message -ceq $reason -and $errors.Count -eq 1 -and $errors[0].Message -ceq $reason -and
+                -not $published.Contains('SYNTHETIC_GPO_PROVIDER_DETAIL')
+            ) 'A report failure changed its identity, safe diagnostics, sibling survival, or assessment state.'
             foreach ($entry in @($trace | Where-Object Stage -CEQ Report)) {
                 Assert-Fixture (
                     $entry.Values.AsObject -and -not $entry.Values.ExplicitErrorAction -and $entry.Values.Credential -ceq 'Exact'
@@ -949,7 +968,8 @@ function Assert-FixtureNativeIgnore([string]$Scenario, [string]$ProfilePath) {
         Set-Item -LiteralPath $functionPath -Value $accepted
         $installed = (Get-Command Get-ADAnalyzerAssessment -CommandType Function).ScriptBlock
         Assert-Fixture ($installed.ToString() -ceq $accepted.ToString()) 'The accepted native command was not installed.'
-        $expected = Assert-NativeAssessment $Scenario 'Ignore' $ProfilePath '' '' -Observe
+        $boundedReport = $Scenario -ceq 'ReportWriteError'
+        $expected = Assert-NativeAssessment $Scenario 'Ignore' $ProfilePath '' '' -Observe -ExpectedBoundedReport:$boundedReport
     }
     finally {
         Set-Item -LiteralPath $functionPath -Value $current
@@ -1593,7 +1613,11 @@ Invoke-CompositionProvider 'COMPOSITION_COMMAND' $PSBoundParameters
         foreach ($driveName in $script:CompositionOwned.Keys) {
             if ($LiteralPath.StartsWith($driveName + ':', [StringComparison]::OrdinalIgnoreCase)) {
                 Assert-Fixture ($script:CompositionOwned[$driveName] -ceq 'Sysvol') 'The report attempted a directory-drive file read.'
-                Add-CompositionEvent SysvolRead ($LiteralPath.Substring($LiteralPath.LastIndexOf('{')))
+                $policyId = $LiteralPath.Substring($LiteralPath.LastIndexOf('{'))
+                Add-CompositionEvent SysvolRead $policyId
+                if ($script:CompositionUnreadableGpo -and $policyId -ceq $script:CompositionGpoIds[0].ToString('B')) {
+                    throw [UnauthorizedAccessException]::new('Unable to read synthetic policy SYNTHETIC_GPO_PROVIDER_DETAIL')
+                }
             }
         }
         Microsoft.PowerShell.Management\Get-Item @PSBoundParameters
@@ -1986,6 +2010,18 @@ function New-CompositionRegistryResponse([string]$Scenario) {
         'Success' {
             $result.ReturnValue = [uint32]0
         }
+        'MissingStringValue' {
+            $result.ReturnValue = [uint32]0
+            $result.Remove('sValue')
+        }
+        'NullStringValue' {
+            $result.ReturnValue = [uint32]0
+            $result.sValue = $null
+        }
+        'EmptyStringValue' {
+            $result.ReturnValue = [uint32]0
+            $result.sValue = ''
+        }
         'Absent' {
             $result.ReturnValue = [uint32]2
         }
@@ -2075,7 +2111,7 @@ function Assert-CompositionRegistryReturnRows(
         ($later.Status -join ',') -ceq 'Observed,Observed' -and ($later.Value -join ',') -ceq 'NTP,NTP'
     ) "$Label changed known absence or a later registry result."
 
-    $expected = if ($Scenario -ceq 'Success') {
+    $expected = if ($Scenario -cin 'Success', 'EmptyStringValue') {
         'Observed'
     }
     else {
@@ -2087,6 +2123,9 @@ function Assert-CompositionRegistryReturnRows(
     $expectedValue = if ($Scenario -ceq 'Success') {
         'fixture provider value'
     }
+    elseif ($Scenario -ceq 'EmptyStringValue') {
+        ''
+    }
     Assert-Fixture (
         $primary[0].Value -ceq $expectedValue -and
         ($null -ne $expectedValue -or $null -eq $primary[0].Value)
@@ -2094,6 +2133,9 @@ function Assert-CompositionRegistryReturnRows(
 
     $typedCases = @{
         Success = 0
+        MissingStringValue = 0
+        NullStringValue = 0
+        EmptyStringValue = 0
         Absent = 2
         AccessDenied = 5
         UnexpectedFailure = 87
@@ -2182,7 +2224,7 @@ function Assert-CompositionRegistryReturnCoverage([object]$Assessment, [object]$
     Assert-CompositionRegistryReturnRows $Assessment.Data.Directory.Hosts $Scenario 'Composed route'
     Assert-CompositionRegistryReturnRows $Report.Data.Directory.Hosts $Scenario 'Saved JSON' -FromJson
 
-    $expectedCoverage = if ($Scenario -cin 'Success', 'Absent') {
+    $expectedCoverage = if ($Scenario -cin 'Success', 'EmptyStringValue', 'Absent') {
         'Collected'
     }
     else {
@@ -2226,6 +2268,7 @@ function Invoke-AssessmentCompositionFixture {
         [switch]$CimRegistryTimeout,
         [switch]$CimRegistryDenied,
         [string]$CimRegistryReturnCase,
+        [switch]$UnreadableGpo,
         [switch]$SkipGpo,
         [switch]$DisableGpoInProfile,
         [ValidateSet('Matching', 'Mismatch', 'UnavailableVersion', 'PresenceMismatch', 'Unreadable',
@@ -2243,6 +2286,7 @@ function Invoke-AssessmentCompositionFixture {
     $script:CompositionCallerPath = (Microsoft.PowerShell.Management\Get-Location).Path
     $script:CompositionSession = $null
     $script:CompositionNativeGpoEvidence = [bool]$NativeGpoEvidence
+    $script:CompositionUnreadableGpo = [bool]$UnreadableGpo
     $script:CompositionMissingDirectoryVersion = $PolicyEvidence -clike 'NoDirectoryVersion*'
     $script:CompositionCimCleanupError = [bool]$CimCleanupError
     $script:CompositionRegistryTimeout = [bool]$CimRegistryTimeout
@@ -2566,17 +2610,24 @@ function Invoke-AssessmentCompositionFixture {
         $readFailure = @($result.Checks | Where-Object RuleId -CEQ 'GPO.READ')
         $version = @($result.Checks | Where-Object RuleId -CEQ 'GPO.VERSION_CONSISTENCY')
         $collectionErrors = @($result.Errors | Where-Object Collection -CEQ 'GroupPolicy')
+        $reason = if ($UnreadableGpo) {
+            'The GPO report could not be read. Verify the report source and read access.'
+        }
+        else {
+            'Invalid Registry.pol header/version'
+        }
         Assert-Fixture (
             $policies.Count -eq 2 -and [string]$policies[0].Gpo.Id -ceq $script:CompositionGpoIds[0].ToString() -and
-            $policies[0].ReadError -like '*Invalid Registry.pol header/version*' -and
+            $policies[0].ReadError -ceq $reason -and
             [string]$policies[1].Gpo.Id -ceq $script:CompositionGpoIds[1].ToString() -and
             $null -eq $policies[1].ReadError -and 'GPT.INI' -in $policies[1].Files.Path -and
             'Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf' -in $policies[1].Files.Path -and
-            $readFailure.Count -eq 1 -and $readFailure[0].Status -ceq 'Unreadable' -and
+            $readFailure.Count -eq 1 -and $readFailure[0].Status -ceq 'Unreadable' -and $readFailure[0].Message -ceq $reason -and
             $version.Count -eq 1 -and $version[0].Status -ceq 'Pass' -and
             $collectionErrors.Count -eq 1 -and $collectionErrors[0].Target -ceq $script:CompositionGpoIds[0].ToString() -and
-            $result.State -ceq 'Partial'
-        ) 'A failed GPO read lost its cause, changed policy order or prevented the successful sibling.'
+            $collectionErrors[0].Message -ceq $reason -and $result.State -ceq 'Partial' -and
+            -not $json.Contains('SYNTHETIC_GPO_PROVIDER_DETAIL')
+        ) 'A failed GPO read changed its safe cause, policy order or successful sibling.'
         Assert-Fixture (
             (ConvertTo-Json -InputObject $result -Depth 40 -Compress) -notmatch 'PSCredential|SecureString|fixture.?.?composition'
         ) 'The assessment serialized its integration credential.'
@@ -2877,7 +2928,8 @@ if ($Case -eq 'HostRegistryReturnCodes') {
     $failures = [Collections.Generic.List[string]]::new()
     foreach ($scenario in @(
             'Success', 'Absent', 'AccessDenied', 'UnexpectedFailure', 'NullCode', 'MissingCode',
-            'TextZero', 'SingletonZero', 'MissingDwordValue', 'NullQwordValue'
+            'TextZero', 'SingletonZero', 'MissingDwordValue', 'NullQwordValue',
+            'MissingStringValue', 'NullStringValue', 'EmptyStringValue'
         )) {
         try {
             Test-Fixture ('returned registry response ' + $scenario) {
@@ -2899,6 +2951,9 @@ if ($Case -eq 'Composition') {
         Test-Fixture ('actual composition with ' + $transport) {
             Invoke-AssessmentCompositionFixture $transport $compositionCollector
         }
+    }
+    Test-Fixture 'actual composition publishes safe diagnostics after an unreadable GPO provider response' {
+        Invoke-AssessmentCompositionFixture Direct $compositionCollector -UnreadableGpo
     }
     Test-Fixture 'actual composition retains recoverable CIM cleanup evidence' {
         Invoke-AssessmentCompositionFixture Direct $compositionCollector -CimCleanupError
