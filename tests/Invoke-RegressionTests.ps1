@@ -913,6 +913,18 @@ Assert-Plan ($blocked -and [IO.File]::ReadAllText($reportPath+'.json') -ceq $bef
         Assert-Equal 0 $LASTEXITCODE
         Assert-True (($output -join ' ') -match 'PASS unattended inert plan export') 'Confirmation fixture did not finish'
     }
+    foreach ($operation in 'plan', 'remediate') {
+        Invoke-Test ('standalone CLI saves only projected plans and reports assessment status for ' + $operation) {
+            $fixture = Join-Path $PSScriptRoot 'StandalonePlanCliFixture.ps1'
+            $engine = (Get-Process -Id $PID).Path
+            $output = @(& $engine -NoLogo -NoProfile -NonInteractive -File $fixture -RepositoryRoot $RepositoryRoot -Operation $operation)
+            Assert-Equal 0 $LASTEXITCODE
+            $marker = 'PASS standalone inert plan ' + $operation + ' 15'
+            Assert-Equal 1 @($output | Where-Object { $_ -ceq $marker }).Count
+            Assert-Equal $marker $output[-1]
+            Write-Host $marker
+        }
+    }
     Invoke-Test 'profile validation rejects unknown settings and executable input formats' {
         Assert-Throws { Import-ADAnalyzerProfile -Profile @{
                 Policy = @{
