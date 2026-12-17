@@ -582,12 +582,45 @@ class ADAnalyzerAssessmentComparer {
         [hashtable]$DifferenceIndex,
         [ADAnalyzerEvidenceProjector]$Projector
     ) {
+        if ($Observation.Change -in 'Resolved', 'New' -and
+            $Key.StartsWith(('DOMAIN.MACHINE_ACCOUNT_QUOTA' + [char]0), [StringComparison]::Ordinal) -and
+            $Before.Count -eq 1 -and $After.Count -eq 1) {
+            $this.QualifyQuotaTransition($Before[0], $After[0], $Observation, $Projector)
+            return
+        }
         $this.QualifyHostServiceTransition($Key, $Before, $After, $Observation, $Projector)
         $this.QualifyHostRegistryTransition($Key, $Before, $After, $Observation, $Projector)
 
         # A changed predicate takes precedence over version evidence for the same rule.
         $this.QualifyGpoRuleTransition($Key, $Before, $After, $Observation)
         $this.QualifyGpoVersionTransition($Key, $ReferenceIndex, $DifferenceIndex, $Observation, $Projector)
+    }
+
+    hidden [void] QualifyQuotaTransition(
+        [object]$Before,
+        [object]$After,
+        [hashtable]$Observation,
+        [ADAnalyzerEvidenceProjector]$Projector
+    ) {
+        $prior = $null
+        foreach ($row in $Before, $After) {
+            $observed = $this.GetRecordedEvidenceMember($row, 'Observed', $Projector, $null)
+            $expected = $this.GetRecordedEvidenceMember($row, 'Expected', $Projector, $null)
+            $status = $this.GetRecordedEvidenceMember($row, 'Status', $Projector, $null)
+            if (-not $this.IsRecordedInteger($observed) -or $observed -lt 0 -or $observed -gt [int]::MaxValue -or
+                -not $this.IsRecordedInteger($expected) -or $expected -lt 0 -or $expected -gt [int]::MaxValue -or
+                $status -isnot [string] -or $status -cnotin 'Pass', 'Fail' -or
+                (($observed -gt $expected) -ne ($status -ceq 'Fail'))) {
+                return
+            }
+            if ($null -ne $prior -and $observed -ne $prior) {
+                return
+            }
+            $prior = $observed
+        }
+        # Opposite, substantiated verdicts on the same quota require different limits.
+        $Observation.Change = 'Changed'
+        $Observation.Reason = 'RulePredicateChanged'
     }
 
     hidden [void] QualifyHostServiceTransition(

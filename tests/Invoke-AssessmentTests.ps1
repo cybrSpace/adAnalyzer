@@ -1677,6 +1677,33 @@ try {
         Assert-Equal $history ($report.Render($first, 'Json'))
         Assert-Equal $original (ConvertTo-Json -InputObject $directory -Depth 100 -Compress)
     }
+    Test-Assessment 'changing only a machine account quota threshold cannot establish directory drift' {
+        $directory = New-AssessmentFixture
+        $directory.Domain.MachineAccountQuota = 10
+        $strict = Invoke-ADAnalyzerAssessment -DirectoryData $directory
+        $relaxed = Invoke-ADAnalyzerAssessment -DirectoryData $directory -Profile @{ Policy = @{ MachineAccountQuota = 10 } }
+        $directory.Domain.MachineAccountQuota = 0
+        $corrected = Invoke-ADAnalyzerAssessment -DirectoryData $directory
+        $comparer = [ADAnalyzerAssessmentComparer]::new()
+        $report = [ADAnalyzerAssessmentReport]::new()
+        $path = Join-Path $temp 'quota-threshold.json'
+        [IO.File]::WriteAllText($path, $report.Render($relaxed, 'Json'))
+        foreach ($case in @(
+            @{ Old = $strict; New = $path; Transition = 'Changed'; Reason = 'RulePredicateChanged' }
+            @{ Old = $path; New = $strict; Transition = 'Changed'; Reason = 'RulePredicateChanged' }
+            @{ Old = $strict; New = $corrected; Transition = 'Resolved' }
+            @{ Old = $corrected; New = $strict; Transition = 'New' }
+        )) {
+            $native = Compare-ADAnalyzerAssessment -Reference $case.Old -Difference $case.New
+            $direct = $comparer.Compare($case.Old, $case.New)
+            foreach ($result in $native, $direct) {
+                $change = @($result.Changes | Where-Object RuleId -ceq 'DOMAIN.MACHINE_ACCOUNT_QUOTA')
+                Assert-Equal 1 $change.Count
+                Assert-Equal $case.Transition $change[0].Change
+                Assert-Equal $case.Reason $change[0].Reason
+            }
+        }
+    }
     Test-Assessment 'separate snapshots do not share nested evidence or configuration' {
         $data = New-AssessmentFixture
         $a = Invoke-ADAnalyzerAssessment -DirectoryData $data
