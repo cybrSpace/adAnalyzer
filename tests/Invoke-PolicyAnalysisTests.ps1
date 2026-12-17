@@ -554,6 +554,48 @@ Test-Policy 'password and lockout sentinel values retain their meaning' {
     Assert-Policy (((Get-PolicyChecks $policy $profile) | Where-Object RuleId `
                 -eq GPO.Account.MaximumPasswordAge).Status -eq 'Pass') 'Never-expire profile override ignored'
 }
+Test-Policy 'GPO reversible encryption permission does not require weaker storage' {
+    $policy = New-PolicyFixture
+    $profile = Get-ADAnalyzerDefaultProfile
+    $profile.Policy.PasswordComplexity = $true
+    $evaluator = [ADAnalyzerGpoPolicyEvaluator]::new()
+    foreach ($allowed in $false, $true) {
+        $profile.Policy.AllowReversibleEncryption = $allowed
+        foreach ($value in 0, 1) {
+            $policy.SecuritySettings = @(
+                [pscustomobject]@{
+                    Kind = 'Account'
+                    Name = 'ClearTextPassword'
+                    Value = $value
+                    Scope = 'Computer'
+                }
+                [pscustomobject]@{
+                    Kind = 'Account'
+                    Name = 'PasswordComplexity'
+                    Value = $value
+                    Scope = 'Computer'
+                }
+            )
+            $expected = if ($value -eq 1 -and -not $allowed) { 'Fail' } else { 'Pass' }
+            $complexity = if ($value -eq 1) { 'Pass' } else { 'Fail' }
+            foreach ($route in 'Command', 'Class') {
+                $checks = if ($route -eq 'Command') {
+                    Get-PolicyChecks $policy $profile
+                }
+                else {
+                    $evaluator.Evaluate($script:Gpo, $policy, $profile)
+                }
+                $storage = @($checks | Where-Object RuleId -ceq 'GPO.Account.ClearTextPassword')
+                $other = @($checks | Where-Object RuleId -ceq 'GPO.Account.PasswordComplexity')
+                Assert-Policy ($storage.Count -eq 1 -and $storage[0].Status -ceq $expected -and
+                    $storage[0].Expected -eq $allowed -and $storage[0].Observed -eq $value) (
+                    "$route returned an incorrect storage decision for allowed=$allowed and value=$value.")
+                Assert-Policy ($other.Count -eq 1 -and $other[0].Status -ceq $complexity) (
+                    "$route changed an independent Boolean requirement.")
+            }
+        }
+    }
+}
 Test-Policy 'invalid account types are not coerced to compliance values' {
     $policy = New-PolicyFixture
     $policy.SecuritySettings = @([pscustomobject]@{

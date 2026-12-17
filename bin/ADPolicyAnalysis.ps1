@@ -1608,7 +1608,7 @@ class ADAnalyzerGpoPolicyEvaluator {
             , @('LockoutDuration', 'LockoutDurationMinutes', 30, 'Duration', -1, 99999)
             , @('ResetLockoutCount', 'ResetLockoutMinutes', 30, 'Minimum', -4294967296, 4294967296)
             , @('PasswordComplexity', 'PasswordComplexity', $true, 'Boolean', 0, 1)
-            , @('ClearTextPassword', 'AllowReversibleEncryption', $false, 'Boolean', 0, 1)
+            , @('ClearTextPassword', 'AllowReversibleEncryption', $false, 'Permission', 0, 1)
         )
         foreach ($rule in $accountRules) {
             $rows = @($Policy.SecuritySettings | Where-Object { $_.Kind -eq 'Account' -and $_.Name -eq $rule[0] })
@@ -1635,10 +1635,15 @@ class ADAnalyzerGpoPolicyEvaluator {
                 if (-not (Test-ADAnalyzerPolicyValueValid $row)) {
                     $valid = $false
                 }
-                elseif ($rule[3] -eq 'Boolean') {
+                elseif ($rule[3] -in 'Boolean', 'Permission') {
                     $value = ConvertTo-ADAnalyzerPolicyBoolean $row.Value
                     $valid = $value.Valid
-                    $pass = $value.Value -eq $expected
+                    if ($rule[3] -eq 'Permission') {
+                        $pass = -not $value.Value -or $expected
+                    }
+                    else {
+                        $pass = $value.Value -eq $expected
+                    }
                 }
                 else {
                     $value = ConvertTo-ADAnalyzerPolicyNumber $row.Value
