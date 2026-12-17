@@ -690,11 +690,26 @@ class ADAnalyzerDirectoryPolicyEvaluator {
             else {
                 Get-ADAnalyzerDirectoryField $object 'UserAccountControl'
             }
-            # PowerShell casts a blank string to zero, which is a valid observed bitfield.
-            if (-not $scopedUser -and $uac -is [string] -and [string]::IsNullOrWhiteSpace($uac)) {
-                $uac = $null
-            }
             $unconstrained = Get-ADAnalyzerDirectoryField $object 'TrustedForDelegation'
+            if (-not $scopedUser -and $null -ne $uac) {
+                # The native cast accepts hex but can also round or invent a zero bitfield.
+                if ($uac -is [bool] -or ($uac -is [string] -and [string]::IsNullOrWhiteSpace($uac))) {
+                    $uac = $null
+                }
+                elseif ($uac -is [string] -or $uac -is [double] -or $uac -is [single] -or $uac -is [decimal]) {
+                    $bits = [long]$uac
+                    $observedBits = $uac
+                    if ($uac -is [string]) {
+                        $observedBits = $uac -as [decimal]
+                        if ($observedBits -eq 0) {
+                            $observedBits = $uac -as [double]
+                        }
+                    }
+                    if ($null -ne $observedBits -and $observedBits -ne $bits) {
+                        $uac = $null
+                    }
+                }
+            }
             if ($null -ne $uac) {
                 $unconstrained = ([long]$uac -band 524288) -ne 0
             }

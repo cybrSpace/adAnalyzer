@@ -940,6 +940,84 @@ try {
             }
         }
     }
+    Test-Assessment 'legacy Boolean and fractional account control cannot establish flags or clear delegation' {
+        $decoded = ConvertFrom-Json -InputObject '{"Off":false,"On":true,"Fraction":0.25,"Whole":32.0}'
+        $cases = [ordered]@{
+            FalseValue = @{ Value = $decoded.Off; Trust = $false; Status = 'Unknown' }
+            TrueValue = @{ Value = $decoded.On; Trust = $true; Status = 'Fail' }
+            Fraction = @{ Value = $decoded.Fraction; Trust = $true; Status = 'Fail' }
+            Single = @{ Value = [single]-0.25; Trust = $false; Status = 'Unknown' }
+            Decimal = @{ Value = [decimal]31.75; Trust = $false; Status = 'Unknown' }
+            FractionText = @{ Value = '0.25'; Trust = $true; Status = 'Fail' }
+            TinyText = @{ Value = '1e-35'; Trust = $false; Status = 'Unknown' }
+            NumberText = @{ Value = '32'; Trust = $false; Status = 'Pass'; Flags = 'Fail,Pass,Pass,Pass' }
+            Whole = @{ Value = $decoded.Whole; Trust = $false; Status = 'Pass'; Flags = 'Fail,Pass,Pass,Pass' }
+            Zero = @{ Value = [double]0; Trust = $true; Status = 'Pass'; Flags = 'Pass,Pass,Pass,Pass' }
+        }
+        $directory = New-AssessmentFixture
+        $directory.Computers = @(
+            foreach ($name in $cases.Keys) {
+                [pscustomobject]@{
+                    ObjectClass = 'Computer'
+                    DistinguishedName = 'CN=' + $name + ',DC=example,DC=invalid'
+                    UserAccountControl = $cases[$name].Value
+                    TrustedForDelegation = $cases[$name].Trust
+                    DelegationSchemaStatus = 'Collected'
+                }
+            }
+        )
+        $directory.Objects = $directory.Computers
+        $flagIds = @(
+            'ACCOUNT.PASSWORD_NOT_REQUIRED'
+            'KERBEROS.PREAUTH_NOT_REQUIRED'
+            'KERBEROS.DES_ONLY'
+            'ACCOUNT.REVERSIBLE_ENCRYPTION'
+        )
+        $engine = [ADAnalyzerAssessmentEngine]::new()
+        $report = [ADAnalyzerAssessmentReport]::new()
+        foreach ($route in 'Class', 'Command') {
+            $evaluate = {
+                param($Data)
+                if ($route -eq 'Class') {
+                    $engine.Evaluate($Data)
+                }
+                else {
+                    Invoke-ADAnalyzerAssessment -DirectoryData $Data -ErrorAction Stop
+                }
+            }
+            $result = & $evaluate $directory
+            $path = Join-Path $temp ('legacy-numeric-account-control-' + $route + '.json')
+            [IO.File]::WriteAllText($path, $report.Render($result, 'Json'))
+            $saved = [ADAnalyzerOperationDocumentReader]::new().Read($path)
+            $replay = & $evaluate $saved.Data.Directory
+            foreach ($snapshot in $result, $saved, $replay) {
+                foreach ($name in $cases.Keys) {
+                    $case = $cases[$name]
+                    $target = 'CN=' + $name + ',DC=example,DC=invalid'
+                    $label = $route + '/' + $name
+                    $rows = @($snapshot.Data.Directory.Objects | Where-Object DistinguishedName -ceq $target)
+                    Assert-True ($rows.Count -eq 1 -and $null -ne $rows[0].UserAccountControl -and
+                        ($rows[0].UserAccountControl -is [bool]) -eq ($case.Value -is [bool]) -and
+                        $rows[0].UserAccountControl -eq $case.Value) ($label + ' lost the original observation.')
+                    $checks = @($snapshot.Checks | Where-Object Target -ceq $target)
+                    $delegation = @($checks | Where-Object RuleId -ceq 'DELEGATION.EXPOSURE')
+                    $flags = @($checks | Where-Object { $_.RuleId -cin $flagIds })
+                    Assert-True ($delegation.Count -eq 1 -and $delegation[0].Status -ceq $case.Status) (
+                        $label + ' produced the wrong delegation decision.')
+                    if ($case.ContainsKey('Flags')) {
+                        Assert-Equal ($flagIds -join ',') ($flags.RuleId -join ',')
+                        Assert-Equal $case.Flags ($flags.Status -join ',')
+                    }
+                    else {
+                        Assert-True ($flags.Count -eq 0 -and
+                            $null -eq $delegation[0].Observed.ProtocolTransition -and
+                            $delegation[0].Observed.Unconstrained -eq $case.Trust) (
+                            $label + ' invented flags or discarded independent delegation evidence.')
+                    }
+                }
+            }
+        }
+    }
     Test-Assessment 'scoped password expiration uses one typed account-control observation' {
         $ruleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
         $scope = 'OU=Selected,DC=example,DC=invalid'
