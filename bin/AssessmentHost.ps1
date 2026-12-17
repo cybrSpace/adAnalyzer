@@ -388,6 +388,13 @@ function Invoke-ADAnalyzerAuthorizedDirectoryRead {
     }
 }
 
+function Open-ADAnalyzerPopulationSession {
+    param([pscredential]$Credential)
+
+    # No ambient transport qualifies the required paging and visibility contract.
+    return $null
+}
+
 function Read-ADAnalyzerDirectoryIdentity {
     param($Request, [pscredential]$Credential)
 

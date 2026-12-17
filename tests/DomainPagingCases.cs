@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.DirectoryServices.Protocols;
 using System.Linq;
+using System.Management.Automation.Runspaces;
 using System.Reflection;
 using System.Text;
 using System.Threading;
@@ -33,6 +34,240 @@ namespace ADAnalyzer.Assessment
         {
             if (!condition)
                 throw new InvalidOperationException(reason);
+        }
+
+        private const string Reviewed = "OU=Reviewed," + Context;
+        private const string Reader = "reader@domain.fixture.invalid";
+        private static readonly Guid Peer = new Guid("22345678-4321-4321-9012-123456789abc");
+        private static ReviewedSession population;
+        private static int otherAttempts;
+
+        public static void RefuseAlternate()
+        {
+            Interlocked.Increment(ref otherAttempts);
+            throw new InvalidOperationException("The population fixture refused an alternate provider.");
+        }
+
+        public static void ConfirmAlternateGuard()
+        {
+            Require(Interlocked.Exchange(ref otherAttempts, 0) == 1, "The alternate provider guard was not exercised.");
+        }
+
+        public static void PreparePopulation(string scenario)
+        {
+            Require(population == null && otherAttempts == 0, "A previous provider was not released.");
+            population = new ReviewedSession(scenario);
+        }
+
+        public static object OpenPopulation(string identity)
+        {
+            Require(population != null && identity == Reader, "The worker did not select the approved reader.");
+            population.OpenWorker();
+            return population;
+        }
+
+        public static void VerifyPopulationPlan(Plan plan)
+        {
+            population.AssertIdle();
+            var settings = plan.GetDomainSettings();
+            Require(plan.Profile.NamingContext == Context && plan.GetDomainRequests().Count == 1 &&
+                plan.IdentityRequest.Operation == "ReadDomainDirectoryIdentity" &&
+                string.Join("|", plan.IdentityRequest.Properties) == "dnsHostName|defaultNamingContext" &&
+                settings.GetObjectFamilies().Single() == "Users" && settings.Checks.Single().CheckId == "expiry" &&
+                settings.GetLimits().MaximumProviderAttempts == 3 && otherAttempts == 0,
+                "Planning changed the approved population or contacted an unrelated provider.");
+            RequirePopulationRequest(plan.UserRequest, null);
+        }
+
+        private static void RequirePopulationRequest(DirectoryRequest request, string continuation)
+        {
+            Require(request.Operation == "ReadDomainUserPage" && request.DirectoryAuthority == "approved-domain" &&
+                request.SourceId == "directory" && request.Server == Host && request.ReaderIdentity == Reader &&
+                request.ReaderViewId == "inventory" && request.ScopeId == "domain" && request.SearchBase == Reviewed &&
+                request.SearchScope == "OneLevel" && request.PopulationFilter == Users && request.PageSize == 1 &&
+                string.Join("|", request.Properties) == AccountFields && request.ContinuationToken == continuation,
+                "The selected population request changed scope, context, fields or continuation.");
+        }
+
+        // This session supplies raw wire values. Visibility comes from an independent, pre-read grant.
+        private sealed class ReviewedSession : PopulationSession
+        {
+            internal readonly string Scenario;
+            private readonly Guid caller = Runspace.DefaultRunspace.InstanceId;
+            private Guid worker;
+            private int opens;
+            private int searches;
+            private int grants;
+            private int closes;
+
+            internal ReviewedSession(string scenario)
+            {
+                Scenario = scenario;
+            }
+
+            internal override string Server { get { return Host; } }
+            internal override string ReaderIdentity { get { return Reader; } }
+
+            internal void AssertIdle()
+            {
+                Require(opens == 0 && searches == 0 && grants == 0 && closes == 0, "Plan contacted the provider.");
+            }
+
+            internal void OpenWorker()
+            {
+                worker = Runspace.DefaultRunspace.InstanceId;
+                Require(++opens == 1 && worker != caller && worker != Guid.Empty, "Expected one fresh scan worker.");
+            }
+
+            private void RequireOwner()
+            {
+                Require(closes == 0 && Runspace.DefaultRunspace.InstanceId == (opens == 0 ? caller : worker),
+                    "A population request escaped its owning runspace.");
+            }
+
+            internal override PopulationVisibility Visibility(DirectoryRequest request)
+            {
+                RequireOwner();
+                Require(++grants == searches && grants <= 2, "Visibility was not sampled before the page send.");
+                RequirePopulationRequest(request, grants == 1 ? null : Convert.ToBase64String(Cookie));
+                if (Scenario == "Blind")
+                    return null;
+
+                var subjects = Scenario == "WrongSubject" ? new[] { Peer } : new[] { Subject, Peer };
+                var fields = Scenario == "HiddenField"
+                    ? "objectGUID|objectClass|objectCategory|distinguishedName"
+                    : AccountFields;
+                return new PopulationVisibility(Scenario == "WrongRequest" ? request.ForDispatch() : request,
+                    "approved-domain", Host, Context, Scenario == "WrongSource" ? "unapproved" : "directory", "domain", Reviewed,
+                    Scenario == "WrongReader" ? "other" : Reader, "inventory", subjects, fields.Split('|'), Scenario != "Omitted");
+            }
+
+            internal override DomainSearchReply Search(SearchRequest request)
+            {
+                RequireOwner();
+                searches++;
+                var fields = string.Join("|", request.Attributes.Cast<string>());
+                Require(!request.TypesOnly && request.Aliases == DereferenceAlias.Never, "Invalid LDAP read mode.");
+                if (searches == 1)
+                {
+                    Require(grants == 0 && request.Scope == SearchScope.Base && request.DistinguishedName == "" &&
+                        (string)request.Filter == "(objectClass=*)" && request.SizeLimit == 1 &&
+                        request.Controls.Count == 0 && fields == "dnsHostName|defaultNamingContext",
+                        "The raw bootstrap request changed.");
+                    var entry = new[] { Text("dnsHostName", Host), Text("defaultNamingContext", Context) };
+                    return Success(request, new[] { entry });
+                }
+
+                Require(searches <= 3 && grants == searches - 1 && request.DistinguishedName == Reviewed &&
+                    request.Scope == SearchScope.OneLevel && (string)request.Filter == Users && fields == AccountFields &&
+                    request.SizeLimit == 0 && request.Controls.Count == 1, "Unexpected page, retry or targeted read.");
+                var page = request.Controls[0] as PageResultRequestControl;
+                Require(page != null && page.PageSize == 1 && page.ServerSide && page.IsCritical &&
+                    page.Type == "1.2.840.113556.1.4.319" && page.Cookie.SequenceEqual(searches == 2 ? Empty : Cookie),
+                    "The provider lost the approved continuation.");
+                if (searches == 2)
+                {
+                    var first = Row(Subject, "First", (Scenario == "SetDenied" || Scenario == "AllowedDenied") ? "66048" : "512");
+                    if (Scenario == "MissingField")
+                        first = first.Take(4).ToArray();
+                    return Success(request, new[] { first }, (byte[])Cookie.Clone());
+                }
+                if (Scenario == "Omitted")
+                    return Success(request, new DirectoryAttribute[0][], Empty);
+                if (Scenario == "Complete" || Scenario == "Conflict")
+                {
+                    var second = Row(Scenario == "Conflict" ? Subject : Peer, "Second", "66048");
+                    return Success(request, new[] { second }, Empty);
+                }
+                return new DomainSearchReply(request, ResultCode.InsufficientAccessRights, false,
+                    new DirectoryAttribute[0][], new byte[0][]);
+            }
+
+            private static DirectoryAttribute[] Row(Guid id, string name, string control)
+            {
+                return new[] {
+                    new DirectoryAttribute("objectGUID", id.ToByteArray()),
+                    Text("objectClass", "top", "person", "user"),
+                    Text("objectCategory", "Person"),
+                    Text("distinguishedName", "CN=" + name + "," + Reviewed),
+                    Text("userAccountControl", control)
+                };
+            }
+
+            public override void Dispose()
+            {
+                closes++;
+            }
+
+            internal void Closed(bool usedWorker)
+            {
+                Require(opens == (usedWorker ? 1 : 0) && searches == 3 && grants == 2 && closes == 1 &&
+                    otherAttempts == 0, "Expected one bootstrap, two approved page attempts, no retries and one close.");
+            }
+        }
+
+        public static ScanResult EvaluatePopulation(Operations assessment, Plan plan, Profile approval)
+        {
+            var evidence = DomainPaging.Collect(plan, approval, population);
+            return assessment.Evaluate(plan, evidence);
+        }
+
+        public static void VerifyPopulation(Plan plan, ScanResult scan, bool worker)
+        {
+            var scenario = population.Scenario;
+            var report = Reports.ForDomainScan(scan);
+            population.Closed(worker);
+            var evaluation = report.Evaluation;
+            var collection = evaluation.Collection;
+            var family = collection.GetFamilyEvidence().Single();
+            var check = evaluation.Checks.Single();
+            bool pair = scenario == "Complete" || scenario == "Conflict";
+            bool terminal = pair || scenario == "Omitted";
+            string limit = scenario == "Complete" ? null :
+                scenario == "Conflict" ? "SubjectIdentityAmbiguous" :
+                scenario == "Omitted" ? "PopulationCoverageUnverified" : "DirectoryReadDenied";
+            var status = limit == null ? "Complete" : "Limited";
+            Require(ReferenceEquals(scan.Plan, plan) && ReferenceEquals(evaluation, scan.GetDomainEvaluation()) &&
+                report.NamingContext == Context && report.ScopeId == "domain" &&
+                scan.Status == status && evaluation.Status == status && collection.Coverage == status &&
+                collection.Reason == limit && family.Coverage == status && family.Reason == limit &&
+                family.TerminalPage == terminal && family.ProviderPageCalls == 2 &&
+                family.AcceptedBatchCount == (terminal ? 2 : 1) && family.ObservedRowCount == (pair ? 2 : 1) &&
+                collection.GetBudgetUsage().ProviderAttempts == 3 && check.CheckId == "expiry" &&
+                check.Results.Count == family.ObservedRowCount, "The report changed population evidence for " + scenario);
+
+            var first = check.Results[0];
+            bool set = scenario == "SetDenied";
+            bool qualified = scenario == "ClearDenied" || set || scenario == "Complete" || scenario == "Omitted";
+            string outcome = qualified ? (set ? "Finding" : "ScopedNonfinding") : "Unknown";
+            string reason = qualified ? (set ? "PasswordNeverExpiresSet" : "PasswordNeverExpiresClear") :
+                scenario == "MissingField" ? "UserAccountControlMissing" :
+                scenario == "AllowedDenied" ? "PageIncomplete" :
+                scenario == "Conflict" ? "SubjectIdentityAmbiguous" : "ReaderViewUnverified";
+            Require(first.ObjectGuid == Subject && first.Outcome == outcome && first.Reason == reason &&
+                first.GetObservationId().HasValue == qualified &&
+                (qualified ? first.GetObservationWindow().Contains(collection.Batches[0].ObservedAt) :
+                    first.GetObservationWindow() == null) &&
+                (!qualified || (first.Enabled == true && first.PasswordNeverExpires == set &&
+                    first.GetObservationId().Value != Guid.Empty &&
+                    first.GetObservationId() == collection.Batches[0].GetObservationId(Subject))),
+                "The report lost or invented a decisive observation for " + scenario);
+            if (scenario == "Complete")
+            {
+                var second = check.Results[1];
+                Require(second.ObjectGuid == Peer && second.Outcome == "Finding" &&
+                    second.Reason == "PasswordNeverExpiresSet" && second.GetObservationId().HasValue &&
+                    second.GetObservationId() == collection.Batches[1].GetObservationId(Peer) &&
+                    second.GetObservationId() != first.GetObservationId(), "Two observed users shared a decision.");
+            }
+            else if (scenario == "Conflict")
+            {
+                var second = check.Results[1];
+                Require(second.ObjectGuid == Subject && second.Outcome == "Unknown" &&
+                    second.Reason == "SubjectIdentityAmbiguous" && !second.GetObservationId().HasValue,
+                    "A conflicting identity retained a decisive verdict.");
+            }
+            population = null;
         }
 
         private sealed class Session : IDomainPageSession

@@ -108,7 +108,12 @@ namespace ADAnalyzer.Assessment
                     throw new ArgumentException("The Domain profile contains unsupported fields.");
                 if (Uri.CheckHostName(Server) != UriHostNameType.Dns || Server.IndexOf('.') < 0)
                     throw new ArgumentException("Server must identify an explicit directory host by DNS name.");
-                if (!StringComparer.OrdinalIgnoreCase.Equals(SearchBase, NamingContext) ||
+                if (Domain.OneLevel)
+                {
+                    if (!DirectoryName.IsDomainContext(NamingContext) || !DirectoryName.IsOuInContext(SearchBase, NamingContext))
+                        throw new ArgumentException("Select one bounded OU in the approved naming context.");
+                }
+                else if (!StringComparer.OrdinalIgnoreCase.Equals(SearchBase, NamingContext) ||
                     !DirectoryName.IsDomainContext(NamingContext))
                     throw new ArgumentException("The Domain search base must match the selected domain naming context.");
                 AccountRule = AccountRule.PasswordNeverExpires;
@@ -379,6 +384,7 @@ namespace ADAnalyzer.Assessment
             Server = profile.Server;
             ReaderViewId = profile.ReaderViewId;
             ReaderIdentity = profile.ReaderIdentity;
+            DomainContext = profile.NamingContext;
             if (domainFamily == "GPOs")
             {
                 Operation = "ReadDomainGpoPage";
@@ -409,7 +415,7 @@ namespace ADAnalyzer.Assessment
                     computer ? "ReadScopedComputerPage" : "ReadScopedUserPage";
                 ScopeId = profile.ScopeId;
                 SearchBase = profile.SearchBase;
-                SearchScope = profile.Domain == null ? "OneLevel" : "Subtree";
+                SearchScope = profile.Domain == null || profile.Domain.OneLevel ? "OneLevel" : "Subtree";
                 var classClauses = computer
                     ? "(objectClass=computer)(objectCategory=computer)"
                     : "(objectClass=user)(objectCategory=person)";
@@ -440,6 +446,8 @@ namespace ADAnalyzer.Assessment
                 Properties = Plan.Freeze(new[] { "dnsHostName", "defaultNamingContext" });
             }
         }
+
+        internal string DomainContext { get; private set; }
 
         private object membershipDispatch;
         private int issuedMemberships;
@@ -560,6 +568,7 @@ namespace ADAnalyzer.Assessment
         internal bool Matches(DirectoryRequest candidate)
         {
             return Operation == candidate.Operation && DirectoryAuthority == candidate.DirectoryAuthority &&
+                DomainContext == candidate.DomainContext &&
                 SourceId == candidate.SourceId && Server == candidate.Server &&
                 ReaderViewId == candidate.ReaderViewId && ReaderIdentity == candidate.ReaderIdentity &&
                 ScopeId == candidate.ScopeId && SearchBase == candidate.SearchBase &&
@@ -692,6 +701,14 @@ namespace ADAnalyzer.Assessment
         internal string NextToken { get; private set; }
         internal DirectoryRequest DomainRequest { get; private set; }
         internal string DomainPageRefusal { get; private set; }
+
+        internal PopulationEvidence Population { get; private set; }
+
+        internal void BindPopulation(bool verified, PopulationEvidence evidence)
+        {
+            Population = evidence;
+            ReaderViewVerified = verified;
+        }
 
         internal object PopulationDispatch { get; private set; }
         internal bool KnownSubjectMissing { get; private set; }
@@ -887,6 +904,25 @@ namespace ADAnalyzer.Assessment
         public bool? Enabled { get; private set; }
         public bool? PasswordNeverExpires { get; private set; }
         internal bool? Eligible { get; private set; }
+
+        internal SubjectObservation Observation { get; private set; }
+
+        public Guid? GetObservationId()
+        {
+            return Observation == null ? (Guid?)null : Observation.Id;
+        }
+
+        public ObservationWindow GetObservationWindow()
+        {
+            return Observation == null ? null : Observation.Window;
+        }
+
+        internal void AttachObservation(SubjectObservation observation)
+        {
+            if (Observation != null || observation == null || observation.Subject != ObjectGuid || Outcome == "Unknown")
+                throw new InvalidOperationException("The observation does not identify this decision.");
+            Observation = observation;
+        }
 
         internal AccountResult(string outcome, string reason, Guid? guid = null,
             bool? enabled = null, bool? neverExpires = null, bool? eligible = null)

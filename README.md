@@ -255,7 +255,26 @@ Use distinct check IDs. To compare two password-expiry settings on the same obse
 
 A qualified typed page provider admits each reply through the active request, which checks the row limit before copying it. The two user checks evaluate the same acquired users and account-control values. A computer check evaluates only the admitted computers. The Domain report’s `GetGroups()` method returns the directory GUID and distinguished name of each verified, unambiguous Group observation in collection order. Inspect the Group family’s coverage before interpreting that inventory. Group inventory alone does not establish membership. `GetGpos()` returns verified directory object GUIDs, policy GUIDs, and distinguished names from the selected domain’s policy container. This inventory does not read policy files, resolve links, or evaluate effective policy. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and page coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
 
-The package includes an internal LDAP paging adapter for synthetic tests. Only the fixture compiles it. It builds page requests and decodes supplied directory attributes and response cookies. A terminal reply ends that search. Reader visibility remains unverified, so the assessment stays Limited. No operator setting enables the adapter or opens a live connection.
+The package includes an internal LDAP paging adapter. The synthetic fixture compiles it with a raw provider and uses the packaged scan worker. There is no production connection setting. A successful page alone leaves reader visibility unverified.
+
+**Controlled OU population scan.** With the synthetic provider, use the Domain profile above with an explicit Users selection, an approved OU immediately below or nested in the naming context, and the Password never expires check. The example requires the Windows manifest worker. It only creates a Plan.
+
+```powershell
+$population = $domainProfile.Clone()
+$population.SearchScope = 'OneLevel'
+$population.SearchBase = 'OU=Reviewed Users,' + $population.NamingContext
+$population.ObjectFamilies = @('Users')
+$population.Checks = @(
+    @{
+        CheckId = 'expiry'
+        RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+    }
+)
+$assessment = (New-ADAnalyzer -WorkerProfile $population -UseScanWorker).Assessment
+$populationPlan = $assessment.Plan()
+```
+
+The provider must qualify the selected reader, subject and fields for each request. In the Domain report, a visible enabled user's explicit clear bit yields `ScopedNonfinding` with reason `PasswordNeverExpiresClear`. The set bit normally yields a finding. A later denied page leaves both decisions usable and the population `Limited`. Keep the family reason and review the affected scope before drawing a wider conclusion. `GetObservationId()` on the decision identifies the observation within its batch. Missing, ambiguous or unverified evidence yields no decisive reference. An omitted account has no issued result. Recheck its visibility before making any claim about it.
 
 With a qualified typed page provider, `$domainAssessment.Collect($domainPlan, $approvedReaderCredential)` returns `DirectoryEvidence`. Its `ReaderViewVerified` property describes the admitted batches, and `TerminalPage` indicates that all selected families admitted a terminal reply. Coverage can still be `Limited`, for example when a later page request fails or an explicit family contains repeated object identities. Previously verified batches keep their reader-view evidence.
 

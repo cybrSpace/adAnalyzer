@@ -124,7 +124,7 @@ namespace ADAnalyzer.Assessment
     {
         internal static AccountResult Decide(AccountSettingEvaluator evaluator, string searchBase,
             bool domain, Guid? subjectGuid, AccountRule rule, bool allowPasswordNeverExpires,
-            UserRecord row, bool readerViewVerified, bool terminalPage)
+            UserRecord row, bool readerViewVerified, bool terminalPage, bool subjectObserved = false)
         {
             if (row == null || !row.ObjectGuid.HasValue)
                 return new AccountResult("Unknown", "SubjectIdentityUnverified");
@@ -167,8 +167,11 @@ namespace ADAnalyzer.Assessment
             if (rule.ReadsPasswordLastSet)
                 return evaluator.EvaluateNextLogonPasswordChange(rule, guid.Value, row.PasswordLastSet,
                     enabled, flagSet, readerViewVerified, terminalPage);
+            // A visible clear bit is a fact about this user, even if the next page failed.
+            bool covered = terminalPage ||
+                (rule.IsPasswordNeverExpires && subjectObserved && enabled && !flagSet);
             return evaluator.EvaluateSetting(rule, allowPasswordNeverExpires, guid.Value, enabled, flagSet,
-                readerViewVerified, terminalPage);
+                readerViewVerified, covered);
         }
     }
 
@@ -221,12 +224,12 @@ namespace ADAnalyzer.Assessment
         }
 
         internal AccountResult EvaluateSetting(AccountRule rule, bool allowPasswordNeverExpires, Guid guid,
-            bool enabled, bool flagSet, bool readerViewVerified, bool terminalPage)
+            bool enabled, bool flagSet, bool readerViewVerified, bool decisionCovered)
         {
             bool? neverExpires = rule.IsPasswordNeverExpires ? (bool?)flagSet : null;
             if (!readerViewVerified)
                 return new AccountResult("Unknown", "ReaderViewUnverified", guid, enabled, neverExpires, eligible: true);
-            if (rule.TargetsComputer && !terminalPage)
+            if (rule.TargetsComputer && !decisionCovered)
                 return new AccountResult("Unknown", "PageIncomplete", guid, enabled, eligible: true);
             if (!rule.AppliesTo(enabled))
                 return new AccountResult("NotApplicable", "AccountDisabled", guid, enabled, neverExpires, eligible: true);
@@ -235,7 +238,7 @@ namespace ADAnalyzer.Assessment
             bool allowedByProfile = rule.IsPasswordNeverExpires && allowPasswordNeverExpires;
             if (isFinding && !allowedByProfile)
                 return new AccountResult("Finding", observedReason, guid, enabled, neverExpires, eligible: true);
-            if (!terminalPage)
+            if (!decisionCovered)
                 return new AccountResult("Unknown", "PageIncomplete", guid, enabled, neverExpires, eligible: true);
             return new AccountResult("ScopedNonfinding",
                 isFinding ? "AllowedByProfile" : observedReason, guid, enabled, neverExpires, eligible: true);
@@ -744,7 +747,8 @@ namespace ADAnalyzer.Assessment
         }
 
         internal ScanResult ScanInWorker(Profile expected, Guid? subject, Guid? originalSubject,
-            PSCredential credential, ScanOperation execution, Plan domainIntent = null)
+            PSCredential credential, ScanOperation execution, Plan domainIntent = null,
+            Func<PSCredential, object> openPopulation = null)
         {
             if (!ReferenceEquals(expected, profile))
                 throw new ArgumentException("The worker assessment must use the approved profile.", "expected");
@@ -753,7 +757,16 @@ namespace ADAnalyzer.Assessment
                 (domainIntent != null && !domainIntent.MatchesDomainIntent(plan)))
                 throw new ArgumentException("The worker could not rebind the exact Domain plan.", "expected");
             ValidateCredential(credential);
-            var evidence = collector.Collect(plan, credential, execution: execution);
+            DirectoryEvidence evidence;
+            if (plan.Domain != null && plan.Domain.OneLevel)
+            {
+                var source = openPopulation == null ? null : openPopulation(credential) as PopulationReader;
+                if (source == null)
+                    throw new InvalidOperationException("The approved bounded population provider is unavailable.");
+                evidence = source.Read(plan, execution);
+            }
+            else
+                evidence = collector.Collect(plan, credential, execution: execution);
             execution.BeforeEvaluation();
             return EvaluateEvidence(plan, evidence);
         }

@@ -485,7 +485,7 @@ Assert-DomainFixture (-not (Test-Path -LiteralPath $FixtureRoot)) 'Use a fresh o
 function Install-InputObserver([string]$Source) {
     $code = [IO.File]::ReadAllText($Source)
     $calls = @{
-        'EvaluateSetting' = 'rule.RuleId, allowPasswordNeverExpires, guid, enabled, flagSet, readerViewVerified, terminalPage'
+        'EvaluateSetting' = 'rule.RuleId, allowPasswordNeverExpires, guid, enabled, flagSet, readerViewVerified, decisionCovered'
         'EvaluateNextLogonPasswordChange' = 'rule.RuleId, guid, lastSet, enabled, neverExpires, readerViewVerified, terminalPage'
     }
     foreach ($method in $calls.Keys) {

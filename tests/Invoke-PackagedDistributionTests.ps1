@@ -562,6 +562,13 @@ try {
                 @($pagingOutput | Where-Object { $_ -cmatch $protocolReceipt }).Count -ne 1) {
                 throw ('The internal Domain paging adapter did not qualify via ' + $case)
             }
+            foreach ($scenario in 'ClearDenied', 'SetDenied', 'AllowedDenied', 'Complete', 'Omitted', 'MissingField',
+                'Blind', 'Conflict', 'WrongSource', 'WrongSubject', 'HiddenField', 'WrongRequest', 'WrongReader') {
+                $marker = 'PASS packaged raw population ' + $scenario + ' via ' + $case
+                if (@($pagingOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw ('Missing or duplicate raw population receipt: ' + $marker)
+                }
+            }
 
             $domainArguments = @(
                 '-NoLogo'

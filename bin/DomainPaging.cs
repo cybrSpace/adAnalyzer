@@ -16,6 +16,69 @@ namespace ADAnalyzer.Assessment
         DomainSearchReply Search(SearchRequest request);
     }
 
+    // The source, reader and field grant are independent of the search result.
+    internal sealed class PopulationVisibility
+    {
+        private readonly DirectoryRequest request;
+        private readonly HashSet<Guid> subjects = new HashSet<Guid>();
+        private readonly bool population;
+
+        internal PopulationVisibility(DirectoryRequest selected, string authority, string server,
+            string context, string source, string scope, string searchBase, string reader, string view,
+            Guid[] visibleSubjects, string[] fields, bool fullPopulation)
+        {
+            if (selected == null || selected.DirectoryAuthority != authority || selected.Server != server ||
+                selected.DomainContext != context || selected.SourceId != source || selected.ScopeId != scope ||
+                selected.SearchBase != searchBase || selected.ReaderIdentity != reader || selected.ReaderViewId != view ||
+                selected.SearchScope != "OneLevel" || selected.Operation != "ReadDomainUserPage" ||
+                selected.PopulationFilter != "(&(objectClass=user)(objectCategory=person))" ||
+                fields == null || !selected.Properties.SequenceEqual(fields, StringComparer.Ordinal) ||
+                visibleSubjects == null || visibleSubjects.Length > 128)
+                return;
+
+            foreach (var subject in visibleSubjects)
+            {
+                if (subject == Guid.Empty || !subjects.Add(subject))
+                    return;
+            }
+            request = selected;
+            population = fullPopulation;
+        }
+
+        internal void Bind(DirectoryRequest actual, UserPage page, ObservationWindow window)
+        {
+            if (!ReferenceEquals(actual, request) || window == null || !window.Contains(page.ObservedAt))
+                return;
+            var observed = new List<UserRecord>();
+            bool verified = true;
+            foreach (var row in page.Rows)
+            {
+                if (!row.ObjectGuid.HasValue || !subjects.Contains(row.ObjectGuid.Value))
+                    verified = false;
+                else if (row.UserAccountControl.HasValue)
+                    observed.Add(row);
+            }
+            page.BindPopulation(verified, new PopulationEvidence(population && verified, observed, window));
+        }
+    }
+
+    // A host provides one bound raw session. Request creation, mapping and decisions stay in the engine.
+    internal abstract class PopulationSession : PopulationReader, IDomainPageSession
+    {
+        internal abstract string Server { get; }
+        internal abstract string ReaderIdentity { get; }
+        internal abstract DomainSearchReply Search(SearchRequest request);
+        internal abstract PopulationVisibility Visibility(DirectoryRequest request);
+        string IDomainPageSession.Server { get { return Server; } }
+        string IDomainPageSession.ReaderIdentity { get { return ReaderIdentity; } }
+        DomainSearchReply IDomainPageSession.Search(SearchRequest request) { return Search(request); }
+
+        internal sealed override DirectoryEvidence Read(Plan plan, ScanOperation execution)
+        {
+            return DomainPaging.Collect(plan, plan.Profile, this, execution: execution);
+        }
+    }
+
     internal sealed class DomainSearchReply
     {
         internal readonly SearchRequest Request;
@@ -63,7 +126,7 @@ namespace ADAnalyzer.Assessment
         }
 
         internal static DirectoryEvidence Collect(Plan plan, Profile approved, IDomainPageSession session,
-            CancellationToken cancellation = default(CancellationToken))
+            CancellationToken cancellation = default(CancellationToken), ScanOperation execution = null)
         {
             if (session == null)
                 throw new ArgumentNullException("session");
@@ -87,7 +150,7 @@ namespace ADAnalyzer.Assessment
                     () => DateTimeOffset.UtcNow, reader.Groups, reader.Policies);
                 // The caller may reuse its cancellation token. Each collection still owns a new run ID.
                 cancellation.ThrowIfCancellationRequested();
-                evidence = collector.Collect(bound, session);
+                evidence = collector.Collect(bound, session, execution: execution);
             }
             catch (Exception failure)
             {
@@ -234,10 +297,17 @@ namespace ADAnalyzer.Assessment
 
         private UserPage Accounts(DirectoryRequest request, object credential)
         {
-            return Read<UserRecord, UserPage>(request, fields => new UserRecord(
+            var population = session as PopulationSession;
+            var visibility = population != null && request.SearchScope == "OneLevel"
+                ? population.Visibility(request) : null;
+            var before = DateTimeOffset.UtcNow;
+            var page = Read<UserRecord, UserPage>(request, fields => new UserRecord(
                 fields.Identity(), fields.Text("distinguishedName"), fields.Classes(),
                 fields.Text("objectCategory"), fields.AccountControl(), fields.LastSet()),
                 request.CaptureDomainPage, request.RefuseDomainPage);
+            if (visibility != null && page.Available && page.ObservedAt >= before)
+                visibility.Bind(request, page, new ObservationWindow(before, page.ObservedAt));
+            return page;
         }
 
         private GroupPage Groups(DirectoryRequest request, object credential)

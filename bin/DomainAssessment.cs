@@ -119,6 +119,8 @@ namespace ADAnalyzer.Assessment
             return ExplicitFamilies ?? Array.AsReadOnly(new[] { "Users" });
         }
 
+        internal bool OneLevel { get; private set; }
+
         private readonly DomainLimits limits;
 
         public DomainLimits GetLimits()
@@ -176,6 +178,15 @@ namespace ADAnalyzer.Assessment
                 System.Linq.Enumerable.Where(ExplicitFamilies, family => !IsInventoryFamily(family))))
                 throw new ArgumentException("The Domain checks must match the selected object families.", "Checks");
 
+            if (fields.Contains("SearchScope"))
+            {
+                if ((fields["SearchScope"] as string) != "OneLevel" || ExplicitFamilies == null ||
+                    ExplicitFamilies.Count != 1 || ExplicitFamilies[0] != "Users" ||
+                    checks.Exists(check => check.Rule != AccountRule.PasswordNeverExpires))
+                    throw new ArgumentException("OneLevel requires explicit Users and Password never expires checks.");
+                fields.Remove("SearchScope");
+                OneLevel = true;
+            }
             Checks = Plan.Freeze(checks);
             fields.Remove("Checks");
         }
@@ -218,7 +229,7 @@ namespace ADAnalyzer.Assessment
 
         internal bool Matches(DomainSettings candidate)
         {
-            if (candidate == null || PageSize != candidate.PageSize || MaximumPages != candidate.MaximumPages ||
+            if (candidate == null || OneLevel != candidate.OneLevel || PageSize != candidate.PageSize || MaximumPages != candidate.MaximumPages ||
                 MaximumRows != candidate.MaximumRows || Checks.Count != candidate.Checks.Count ||
                 (limits == null ? candidate.limits != null : !limits.Matches(candidate.limits)) ||
                 (ExplicitFamilies == null) != (candidate.ExplicitFamilies == null))
@@ -257,12 +268,13 @@ namespace ADAnalyzer.Assessment
                 value.GetType() == typeof(OrderedDictionary)))
             {
                 var source = (IDictionary)value;
-                if (source.Count == 15 || source.Count == 16)
+                if (source.Count >= 15 && source.Count <= 17)
                 {
                     foreach (DictionaryEntry entry in source)
                     {
                         if (StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "ObjectFamilies") ||
-                            StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "Limits"))
+                            StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "Limits") ||
+                            StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "SearchScope"))
                             maximumFields++;
                     }
                 }
@@ -272,6 +284,8 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("Explicit Domain profiles select object families without a subject GUID.", "SubjectGuid");
             int extraFields = (fields.Contains("MaximumRows") ? 1 : 0) + (fields.Contains("ObjectFamilies") ? 1 : 0);
             if (fields.Contains("Limits"))
+                extraFields++;
+            if (fields.Contains("SearchScope"))
                 extraFields++;
             if (fields.Count > 13 + extraFields)
                 throw new ArgumentException("The Domain profile has too many fields.", "definition");
@@ -664,6 +678,49 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // The optional transport owns one session. Ordinary packaged loads need no protocol assembly.
+    internal abstract class PopulationReader : IDisposable
+    {
+        internal abstract DirectoryEvidence Read(Plan plan, ScanOperation execution);
+        public abstract void Dispose();
+    }
+
+    internal sealed class SubjectObservation
+    {
+        internal readonly Guid Id = Guid.NewGuid();
+        internal readonly Guid Subject;
+        internal readonly ObservationWindow Window;
+
+        internal SubjectObservation(Guid subject, ObservationWindow window)
+        {
+            Subject = subject;
+            Window = window;
+        }
+    }
+
+    internal sealed class PopulationEvidence
+    {
+        private readonly Dictionary<Guid, SubjectObservation> observations =
+            new Dictionary<Guid, SubjectObservation>();
+        internal readonly bool Complete;
+
+        internal PopulationEvidence(bool complete, IEnumerable<UserRecord> observed, ObservationWindow window)
+        {
+            Complete = complete;
+            foreach (var row in observed)
+            {
+                var id = row.ObjectGuid.Value;
+                observations[id] = observations.ContainsKey(id) ? null : new SubjectObservation(id, window);
+            }
+        }
+
+        internal SubjectObservation Find(Guid subject)
+        {
+            SubjectObservation value;
+            return observations.TryGetValue(subject, out value) ? value : null;
+        }
+    }
+
     internal sealed class DomainPage
     {
         internal DirectoryRequest DomainRequest { get; private set; }
@@ -677,6 +734,8 @@ namespace ADAnalyzer.Assessment
         internal ReadOnlyCollection<UserRecord> Accounts { get; private set; }
         internal IReadOnlyList<IInventoryRecord> Inventory { get; private set; }
         internal int RowCount { get { return Inventory == null ? Accounts.Count : Inventory.Count; } }
+
+        internal PopulationEvidence Population { get; private set; }
 
         internal DomainPage(DirectoryRequest request, bool available, bool denied, bool terminal, bool readerViewVerified,
             DateTimeOffset observedAt, string nextToken, string refusal, ReadOnlyCollection<UserRecord> accounts,
@@ -699,7 +758,7 @@ namespace ADAnalyzer.Assessment
             if (page == null)
                 return null;
             return new DomainPage(page.DomainRequest, page.Available, page.Denied, page.Terminal, page.ReaderViewVerified,
-                page.ObservedAt, page.NextToken, page.DomainPageRefusal, page.Rows, null);
+                page.ObservedAt, page.NextToken, page.DomainPageRefusal, page.Rows, null) { Population = page.Population };
         }
 
         internal static DomainPage CaptureInventory<T>(DirectoryRequest request, T[] rows, bool terminal,
@@ -743,8 +802,17 @@ namespace ADAnalyzer.Assessment
         public DateTimeOffset ObservedAt { get; private set; }
         public bool ReaderViewVerified { get; private set; }
 
+        private readonly PopulationEvidence population;
+
+        public Guid? GetObservationId(Guid subject)
+        {
+            var observation = population == null ? null : population.Find(subject);
+            return observation == null ? (Guid?)null : observation.Id;
+        }
+
         internal DomainBatch(int ordinal, int firstRowIndex, DomainPage page)
         {
+            population = page.Population;
             Ordinal = ordinal;
             FirstRowIndex = firstRowIndex;
             RowCount = page.RowCount;
@@ -1150,6 +1218,7 @@ namespace ADAnalyzer.Assessment
             DateTimeOffset? observedAt = null;
             bool readerViewVerified = false;
             bool terminalPage = false;
+            bool populationComplete = true;
             string reason = "PageBudgetExhausted";
             string token = null;
             int emptyPages = 0;
@@ -1184,7 +1253,7 @@ namespace ADAnalyzer.Assessment
                     reason = "PageFieldLimitExceeded";
                     break;
                 }
-                if (requested.ExplicitFamilies != null && !MatchesFamily(page, family, request.SearchBase))
+                if (requested.ExplicitFamilies != null && !MatchesFamily(page, family, request.SearchBase, requested.OneLevel))
                 {
                     reason = "DomainFamilyEvidenceUnverified";
                     break;
@@ -1205,6 +1274,8 @@ namespace ADAnalyzer.Assessment
                     // Admit the whole batch, including its decisions. Later acquisition
                     // exhaustion must never prevent sealing these already charged rows.
                     long charge = DomainBufferBudget.Estimate(page);
+                    if (requested.OneLevel)
+                        charge += 512L + 256L * page.RowCount;
                     // Include bounded links and the reverse graph even for later offline evaluation.
                     if (requested.ReadsMembership && (family == "Users" || family == "Groups"))
                         charge += (family == "Groups" ? 4096L : 1536L) * page.RowCount;
@@ -1222,6 +1293,8 @@ namespace ADAnalyzer.Assessment
                     }
                 }
 
+                if (requested.OneLevel)
+                    populationComplete &= page.Population != null && page.Population.Complete;
                 readerViewVerified = page.ReaderViewVerified && (batches.Count == firstBatch || readerViewVerified);
                 batches.Add(new DomainBatch(batches.Count + 1, rows.Count, page));
                 if (page.Inventory != null)
@@ -1232,7 +1305,7 @@ namespace ADAnalyzer.Assessment
                 else
                 {
                     foreach (var account in page.Accounts)
-                        rows.Add(new DomainAccountRow(account, page.ReaderViewVerified, request));
+                        rows.Add(new DomainAccountRow(account, page.ReaderViewVerified, request, page.Population));
                 }
                 observedAt = page.ObservedAt;
 
@@ -1241,6 +1314,8 @@ namespace ADAnalyzer.Assessment
                     terminalPage = true;
                     if (!readerViewVerified)
                         reason = "ReaderViewUnverified";
+                    else if (!populationComplete)
+                        reason = "PopulationCoverageUnverified";
                     else if (rows.Count == firstRow && !DomainSettings.IsInventoryFamily(family))
                         reason = "NoSubjectsObserved";
                     break;
@@ -1252,7 +1327,7 @@ namespace ADAnalyzer.Assessment
                 batches.Count - firstBatch, observedAt, reason, readerViewVerified, terminalPage);
         }
 
-        private static bool MatchesFamily(DomainPage page, string family, string namingContext)
+        private static bool MatchesFamily(DomainPage page, string family, string namingContext, bool oneLevel)
         {
             if (DomainSettings.IsInventoryFamily(family))
             {
@@ -1269,7 +1344,8 @@ namespace ADAnalyzer.Assessment
             foreach (var row in page.Accounts)
             {
                 if (row == null || !row.ObjectGuid.HasValue ||
-                    !DirectoryName.IsDomainObject(row.DistinguishedName, namingContext) ||
+                    !(oneLevel ? DirectoryName.IsImmediateChild(row.DistinguishedName, namingContext)
+                        : DirectoryName.IsDomainObject(row.DistinguishedName, namingContext)) ||
                     AccountSettingEvaluator.ClassifyAccount(row) != expected)
                     return false;
             }
@@ -1370,11 +1446,16 @@ namespace ADAnalyzer.Assessment
 
     internal sealed class DomainAccountRow : DomainRow
     {
-        internal DomainAccountRow(UserRecord account, bool readerViewVerified, DirectoryRequest request)
+        internal readonly SubjectObservation Observation;
+
+        internal DomainAccountRow(UserRecord account, bool readerViewVerified, DirectoryRequest request,
+            PopulationEvidence population)
             : base(readerViewVerified, request, account == null ? null : account.ObjectGuid,
                 account == null ? null : account.Membership)
         {
             Account = account;
+            if (population != null && account != null && account.ObjectGuid.HasValue)
+                Observation = population.Find(account.ObjectGuid.Value);
         }
 
         internal UserRecord Account { get; private set; }
@@ -1468,7 +1549,10 @@ namespace ADAnalyzer.Assessment
                     else
                         decision = AccountProjection.Decide(evaluator, plan.Profile.SearchBase, true, null,
                             check.Rule, check.AllowPasswordNeverExpires, item.Account,
-                            item.ReaderViewVerified, family.Coverage == "Complete");
+                            plan.Domain.OneLevel ? item.Observation != null : item.ReaderViewVerified,
+                            family.Coverage == "Complete", item.Observation != null);
+                    if (decision.Outcome != "Unknown" && item.Observation != null)
+                        decision.AttachObservation(item.Observation);
                     decisions.Add(decision);
                     if (decision.Outcome == "Unknown")
                     {
@@ -1592,6 +1676,8 @@ namespace ADAnalyzer.Assessment
                 case "UserAccountControlInvalid":
                 case "UserAccountControlMissing":
                     return "Obtain a usable account-control fact for the same subject and approved reader view.";
+                case "PopulationCoverageUnverified":
+                    return "Confirm population coverage for the approved OU and reader before drawing a population conclusion.";
                 case "PageIncomplete":
                     return "Establish terminal coverage for the same approved scope before drawing an absence conclusion.";
                 default:

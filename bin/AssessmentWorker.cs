@@ -337,13 +337,20 @@ namespace ADAnalyzer.Assessment
             this.checkpoint = checkpoint;
         }
 
+        public bool UsesPopulation { get { return Profile.Domain != null && Profile.Domain.OneLevel; } }
+
         public ScanResult Execute(Operations assessment, PSCredential credential)
+        {
+            return Execute(assessment, credential, null);
+        }
+
+        public ScanResult Execute(Operations assessment, PSCredential credential, Func<PSCredential, object> openPopulation)
         {
             if (checkpoint != null || assessment == null || Interlocked.Exchange(ref executed, 1) != 0)
                 throw new InvalidOperationException("The worker requires one new assessment execution.");
 
             operation.RequireActive();
-            var result = assessment.ScanInWorker(Profile, subject, originalSubject, credential, operation, domainIntent);
+            var result = assessment.ScanInWorker(Profile, subject, originalSubject, credential, operation, domainIntent, openPopulation);
             return operation.PublishResult(result);
         }
 
@@ -613,7 +620,16 @@ $DebugPreference = 'Continue'
             }
             else {
                 $analyzer = New-ADAnalyzerAssessmentInstance -Configuration $Work.Profile
-                $Work.Execute($analyzer.Assessment, $Credential)
+                if ($Work.UsesPopulation) {
+                    $open = [Func[pscredential, object]] {
+                        param([pscredential]$Selected)
+                        Open-ADAnalyzerPopulationSession -Credential $Selected
+                    }
+                    $Work.Execute($analyzer.Assessment, $Credential, $open)
+                }
+                else {
+                    $Work.Execute($analyzer.Assessment, $Credential)
+                }
             }
         } $Work $Credential
     }
