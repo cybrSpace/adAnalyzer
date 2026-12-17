@@ -668,6 +668,7 @@ try {
                         'PASS packaged checkpoint fresh Class report retained resumed Unknown and Limited'
                         'PASS packaged checkpoint competing owner refused while provider held'
                         'PASS packaged checkpoint unresolved provider attempt retained after process loss'
+                        'PASS packaged checkpoint refused expired readback with an unbound active claim'
                         'PASS packaged checkpoint original caller left completed work unacknowledged'
                         'PASS packaged checkpoint independently read unacknowledged work and resumed'
                         'PASS packaged checkpoint first publication failure preserved unresolved evidence'
