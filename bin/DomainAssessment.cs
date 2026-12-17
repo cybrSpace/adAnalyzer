@@ -276,7 +276,9 @@ namespace ADAnalyzer.Assessment
             {
                 foreach (string value in objectClasses)
                 {
-                    if (StringComparer.OrdinalIgnoreCase.Equals(value, "user") ||
+                    if (string.IsNullOrWhiteSpace(value) ||
+                        StringComparer.OrdinalIgnoreCase.Equals(value, "groupPolicyContainer") ||
+                        StringComparer.OrdinalIgnoreCase.Equals(value, "user") ||
                         StringComparer.OrdinalIgnoreCase.Equals(value, "computer") ||
                         StringComparer.OrdinalIgnoreCase.Equals(value, "contact"))
                     {
@@ -781,20 +783,12 @@ namespace ADAnalyzer.Assessment
                 }
                 return true;
             }
+            var expected = family == "Computers" ? AccountKind.Computer : AccountKind.User;
             foreach (var row in page.Accounts)
             {
                 if (row == null || !row.ObjectGuid.HasValue ||
                     !DirectoryName.IsDomainObject(row.DistinguishedName, namingContext) ||
-                    AccountSettingEvaluator.ContainsClass(row, "contact"))
-                    return false;
-                bool computer = AccountSettingEvaluator.ContainsClass(row, "computer");
-                if (family == "Computers")
-                {
-                    if (!computer || !DirectoryName.IsComputerCategory(row.ObjectCategory))
-                        return false;
-                }
-                else if (computer || !AccountSettingEvaluator.ContainsClass(row, "user") ||
-                    !DirectoryName.IsPersonCategory(row.ObjectCategory))
+                    AccountSettingEvaluator.ClassifyAccount(row) != expected)
                     return false;
             }
             return true;

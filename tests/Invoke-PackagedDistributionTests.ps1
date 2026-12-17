@@ -455,8 +455,8 @@ try {
                 PasswordExpiryDirect = 'PASS unpacked package password expiry direct C# evaluator 11'
                 AccountFlagsPackaged = 'PASS unpacked package account flags Plan and Scan 14'
                 AccountFlagsDirect = 'PASS unpacked package account flags direct C# evaluator 25'
-                NamedDisabledUserPackaged = 'PASS unpacked package named disabled-user Plan and Scan 13'
-                NamedDisabledUserDirect = 'PASS unpacked package named disabled-user direct C# evaluator 9'
+                NamedDisabledUserPackaged = 'PASS unpacked package named disabled-user Plan and Scan 23'
+                NamedDisabledUserDirect = 'PASS unpacked package named disabled-user direct C# evaluator 19'
                 NamedNondelegablePackaged = 'PASS unpacked package named nondelegable Plan and Scan 11'
                 NamedNondelegableDirect = 'PASS unpacked package named nondelegable direct C# evaluator 10'
                 NextLogonPasswordChange = 'PASS unpacked package named next-logon change Scan and direct evaluator 18'
@@ -583,6 +583,7 @@ try {
                 "PASS packaged Domain issued scope and row guidance via $case"
                 "PASS packaged Domain selected object family evaluation via $case"
                 "PASS packaged Domain distinguishes terminal and ambiguous family evidence via $case"
+                "PASS packaged Domain object class and category qualification via $case"
                 "PASS packaged Domain Group inventory qualification, coverage and shared limits via $case"
                 "PASS packaged Domain GPO metadata acquisition, identity and coverage via $case"
                 "PASS packaged Domain explicit shared capacity admission via $case"

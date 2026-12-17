@@ -111,6 +111,14 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    internal enum AccountKind
+    {
+        Unverified,
+        User,
+        Computer,
+        Contact
+    }
+
     public sealed class AccountSettingEvaluator
     {
         public AccountResult Evaluate(Plan plan, UserRecord row,
@@ -151,30 +159,23 @@ namespace ADAnalyzer.Assessment
                 : DirectoryName.IsDomainObject(row.DistinguishedName, profile.SearchBase);
             if (!inScope)
                 return new AccountResult("Unknown", "SubjectOutOfScope", guid);
-            if (row.ObjectClasses.Count == 0 || string.IsNullOrWhiteSpace(row.ObjectCategory))
-                return new AccountResult("Unknown", "SubjectKindUnverified", guid);
-            bool isUser = ContainsClass(row, "user");
-            bool isPerson = DirectoryName.IsPersonCategory(row.ObjectCategory);
-            bool isComputer = ContainsClass(row, "computer");
-            bool isContact = ContainsClass(row, "contact");
+            var kind = ClassifyAccount(row);
             if (rule.TargetsComputer)
             {
-                if (!isComputer && isUser && isPerson && !isContact && readerViewVerified && terminalPage)
+                if (kind == AccountKind.User && readerViewVerified && terminalPage)
                     return new AccountResult("NotApplicable", "SubjectIsNotComputer", guid, eligible: false);
-                if (!isComputer || isContact || !DirectoryName.IsComputerCategory(row.ObjectCategory))
+                if (kind != AccountKind.Computer)
                     return new AccountResult("Unknown", "SubjectKindUnverified", guid);
             }
-            else
+            else if (kind != AccountKind.User)
             {
-                // Computer records can include the inherited user class. A partial class list proves neither kind.
-                if ((isComputer && !isPerson && !isContact) || (isContact && !isUser && !isComputer))
-                {
-                    if (profile.Domain != null)
-                        return new AccountResult("Unknown", "SubjectOutOfSelector", guid);
-                    return new AccountResult("NotApplicable", "SubjectIsNotUser", guid, eligible: false);
-                }
-                if (!isUser || !isPerson || isComputer || isContact)
+                if (kind == AccountKind.Unverified)
                     return new AccountResult("Unknown", "SubjectKindUnverified", guid);
+                if (profile.Domain != null)
+                    return new AccountResult("Unknown", "SubjectOutOfSelector", guid);
+                if (!readerViewVerified || !terminalPage)
+                    return new AccountResult("Unknown", "SubjectKindUnverified", guid);
+                return new AccountResult("NotApplicable", "SubjectIsNotUser", guid, eligible: false);
             }
             if (!row.UserAccountControl.HasValue)
             {
@@ -242,14 +243,32 @@ namespace ADAnalyzer.Assessment
                 isFinding ? "AllowedByProfile" : observedReason, guid, enabled, neverExpires, eligible: true);
         }
 
-        internal static bool ContainsClass(UserRecord row, string name)
+        internal static AccountKind ClassifyAccount(UserRecord row)
         {
-            foreach (string objectClass in row.ObjectClasses)
+            bool user = false;
+            bool computer = false;
+            bool contact = false;
+            var comparer = StringComparer.OrdinalIgnoreCase;
+            foreach (string name in row.ObjectClasses)
             {
-                if (StringComparer.OrdinalIgnoreCase.Equals(objectClass, name))
-                    return true;
+                if (string.IsNullOrWhiteSpace(name) || comparer.Equals(name, "group") ||
+                    comparer.Equals(name, "groupPolicyContainer"))
+                    return AccountKind.Unverified;
+                if (comparer.Equals(name, "user"))
+                    user = true;
+                else if (comparer.Equals(name, "computer"))
+                    computer = true;
+                else if (comparer.Equals(name, "contact"))
+                    contact = true;
             }
-            return false;
+
+            // A provider may return just the leaf class or include the inherited user class of a computer.
+            if (contact)
+                return !user && !computer && DirectoryName.IsPersonCategory(row.ObjectCategory)
+                    ? AccountKind.Contact : AccountKind.Unverified;
+            if (computer)
+                return DirectoryName.IsComputerCategory(row.ObjectCategory) ? AccountKind.Computer : AccountKind.Unverified;
+            return user && DirectoryName.IsPersonCategory(row.ObjectCategory) ? AccountKind.User : AccountKind.Unverified;
         }
     }
 

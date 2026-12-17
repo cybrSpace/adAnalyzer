@@ -455,6 +455,12 @@ function Read-DomainFamilyFixture {
         if ($scenario -ceq 'FamiliesDeniedUsers') {
             return $Request.RefuseDomainPage($true)
         }
+        if ($scenario -ceq 'FamiliesUserGroup') {
+            $conflict = [ADAnalyzer.Assessment.UserRecord]::new(
+                $user.ObjectGuid, $user.DistinguishedName, [string[]]@('user', 'Group'), 'Person', 512
+            )
+            return $Request.CaptureDomainPage(@($conflict), $true, $true, $observedAt, $null)
+        }
         if ($scenario -ceq 'FamiliesPageBudget') {
             return $Request.CaptureDomainPage(@($user), $false, $true, $observedAt, 'unread-unused-page')
         }
@@ -475,6 +481,12 @@ function Read-DomainFamilyFixture {
     $enabledGuid = [guid]'2c2fdff8-c53b-47d6-ace2-a00773ddcffd'
     if ($scenario -ceq 'FamiliesDuplicateComputers') {
         $enabledGuid = $computerGuid
+    }
+    if ($scenario -ceq 'FamiliesComputerPolicy') {
+        $computerClasses = [string[]]@('GROUPPOLICYCONTAINER', 'user', 'computer')
+    }
+    elseif ($scenario -ceq 'FamiliesLeafComputer') {
+        $computerClasses = [string[]]@('computer')
     }
     $enabled = [ADAnalyzer.Assessment.UserRecord]::new(
         $enabledGuid, 'CN=Enabled,CN=Computers,DC=domain,DC=fixture,DC=invalid',
@@ -530,6 +542,12 @@ function Read-ADAnalyzerGroupPage {
     $classes = [string[]]@('top', 'group')
     if ($scenario -ceq 'FamiliesGroupsWrongClass') {
         $classes = [string[]]@('top', 'group', 'user')
+    }
+    elseif ($scenario -ceq 'FamiliesGroupsPolicyClass') {
+        $classes = [string[]]@('top', 'group', 'GroupPolicyContainer')
+    }
+    elseif ($scenario -ceq 'FamiliesGroupsBlankClass') {
+        $classes = [string[]]@('top', 'group', '  ')
     }
     $record = [ADAnalyzer.Assessment.GroupRecord]::new($guid, $dn, $classes, 'Group')
     $classes[1] = 'mutated-after-construction'
@@ -946,6 +964,38 @@ function Read-ADAnalyzerGpoPage {
     )
     'PASS packaged Domain distinguishes terminal and ambiguous family evidence via ' + $Loader
 
+    [DomainAssessmentFixture]::Reset('FamiliesUserGroup', 2)
+    $rejectedUsers = $mixedAssessment.Scan($mixedPlan, $credential).GetDomainEvaluation()
+    $evidence = $rejectedUsers.Collection.GetFamilyEvidence()
+    Assert-DomainAttempts 'Identity|Users|Computers'
+    Assert-DomainFixture ($rejectedUsers.Status -ceq 'Limited' -and
+        $evidence[0].Reason -ceq 'DomainFamilyEvidenceUnverified' -and $evidence[0].AcceptedBatchCount -eq 0 -and
+        $rejectedUsers.Checks[0].Results.Count -eq 0 -and $rejectedUsers.Checks[1].Results.Count -eq 0 -and
+        $evidence[1].Coverage -ceq 'Complete' -and
+        ($rejectedUsers.Checks[2].Results.Outcome -join '|') -ceq 'Finding|ScopedNonfinding') (
+        'Contradictory user and group classes qualified a user or suppressed independent computer results.'
+    )
+
+    [DomainAssessmentFixture]::Reset('FamiliesComputerPolicy', 2)
+    $rejectedComputers = $mixedAssessment.Scan($mixedPlan, $credential).GetDomainEvaluation()
+    $evidence = $rejectedComputers.Collection.GetFamilyEvidence()
+    Assert-DomainAttempts 'Identity|Users|Computers'
+    Assert-DomainFixture ($rejectedComputers.Status -ceq 'Limited' -and
+        $evidence[1].Reason -ceq 'DomainFamilyEvidenceUnverified' -and $evidence[1].AcceptedBatchCount -eq 0 -and
+        $rejectedComputers.Checks[2].Results.Count -eq 0 -and $evidence[0].Coverage -ceq 'Complete' -and
+        $rejectedComputers.Checks[0].Results[0].Outcome -ceq 'Finding' -and
+        $rejectedComputers.Checks[1].Results[0].Outcome -ceq 'ScopedNonfinding') (
+        'A conflicting second computer row leaked a partial page or altered independent user results.'
+    )
+
+    [DomainAssessmentFixture]::Reset('FamiliesLeafComputer', 2)
+    $leaf = $mixedAssessment.Scan($mixedPlan, $credential).GetDomainEvaluation()
+    Assert-DomainAttempts 'Identity|Users|Computers'
+    Assert-DomainFixture ($leaf.Status -ceq 'Complete' -and
+        ($leaf.Checks[2].Results.Reason -join '|') -ceq 'ComputerDisabledSet|ComputerDisabledClear') (
+        'A valid computer leaf class or its inherited user class failed to qualify.'
+    )
+
     [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
     $rowBudget = New-SelectedFamilyProfile @('Computers', 'Users')
     $rowBudget.MaximumRows = 2
@@ -1040,6 +1090,8 @@ function Read-ADAnalyzerGpoPage {
         @{ Name = 'Stale'; Trace = $fullTrace; Reason = 'DirectoryPageBindingMismatch'; Terminal = $false; Verified = $true; Observed = 1; Issued = 1 }
         @{ Name = 'Duplicates'; Trace = $fullTrace; Reason = 'SubjectIdentityAmbiguous'; Terminal = $true; Verified = $true; Observed = 2; Issued = 0 }
         @{ Name = 'WrongClass'; Trace = 'Identity|Groups:initial'; Reason = 'DomainFamilyEvidenceUnverified'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
+        @{ Name = 'PolicyClass'; Trace = 'Identity|Groups:initial'; Reason = 'DomainFamilyEvidenceUnverified'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
+        @{ Name = 'BlankClass'; Trace = 'Identity|Groups:initial'; Reason = 'DomainFamilyEvidenceUnverified'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
         @{ Name = 'WrongDomain'; Trace = 'Identity|Groups:initial'; Reason = 'DomainFamilyEvidenceUnverified'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
         @{ Name = 'Held'; Trace = 'Identity|Groups:initial'; Reason = 'DirectoryReadUnavailable'; Terminal = $false; Verified = $false; Observed = 0; Issued = 0 }
     )
@@ -1072,6 +1124,7 @@ function Read-ADAnalyzerGpoPage {
         }
         $previousRun = $groupCollection.RunId
     }
+    'PASS packaged Domain object class and category qualification via ' + $Loader
 
     $groupUserProfile = New-SelectedFamilyProfile @('Groups', 'Users')
     $groupUserProfile.MaximumPages = 3

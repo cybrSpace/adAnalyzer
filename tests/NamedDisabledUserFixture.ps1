@@ -110,6 +110,30 @@ function Invoke-NamedDisabledUserFixture([string]$Case) {
         Computer = [ADAnalyzer.Assessment.UserRecord]::new(
             $identity, $subjectDn, [string[]]@('top', 'person', 'organizationalPerson', 'user', 'computer'), 'computer', 512
         )
+        LeafUser = [ADAnalyzer.Assessment.UserRecord]::new(
+            $identity, $subjectDn, [string[]]@('UsEr'), 'CN=Person,CN=Schema,CN=Configuration,DC=fixture,DC=invalid', 512
+        )
+        Contact = [ADAnalyzer.Assessment.UserRecord]::new(
+            $identity, $subjectDn, [string[]]@('top', 'person', 'contact'), 'Person', 512
+        )
+        WrongComputerCategory = [ADAnalyzer.Assessment.UserRecord]::new(
+            $identity, $subjectDn, [string[]]@('computer'), 'group', 512
+        )
+        WrongContactCategory = [ADAnalyzer.Assessment.UserRecord]::new(
+            $identity, $subjectDn, [string[]]@('contact'), 'Computer', 512
+        )
+        GroupUser = [ADAnalyzer.Assessment.UserRecord]::new(
+            $identity, $subjectDn, [string[]]@('user', 'GROUP'), 'Person', 512
+        )
+        PolicyUser = [ADAnalyzer.Assessment.UserRecord]::new(
+            $identity, $subjectDn, [string[]]@('groupPolicyContainer', 'user'), 'Person', 514
+        )
+        EmptyClass = [ADAnalyzer.Assessment.UserRecord]::new(
+            $identity, $subjectDn, [string[]]@('', 'user'), 'Person', 514
+        )
+        BlankClass = [ADAnalyzer.Assessment.UserRecord]::new(
+            $identity, $subjectDn, [string[]]@('  ', 'user'), 'Person', 514
+        )
     }
     $cases = @(
         @{ Row = 'Enabled'; Outcome = 'ScopedNonfinding'; Reason = 'AccountDisabledClear'; Enabled = $true; Status = 'Complete' }
@@ -118,6 +142,16 @@ function Invoke-NamedDisabledUserFixture([string]$Case) {
         @{ Row = 'Foreign'; Outcome = 'Unknown'; Reason = 'SubjectIdentityMismatch'; Status = 'Limited' }
         @{ Row = 'Enabled'; Outcome = 'Unknown'; Reason = 'PageIncomplete'; Enabled = $true; Status = 'Limited'; Nonterminal = $true }
         @{ Row = 'Computer'; Outcome = 'NotApplicable'; Reason = 'SubjectIsNotUser'; Status = 'Complete' }
+        @{ Row = 'LeafUser'; Outcome = 'ScopedNonfinding'; Reason = 'AccountDisabledClear'; Enabled = $true; Status = 'Complete' }
+        @{ Row = 'Contact'; Outcome = 'NotApplicable'; Reason = 'SubjectIsNotUser'; Status = 'Complete' }
+        @{ Row = 'Computer'; Outcome = 'Unknown'; Reason = 'SubjectKindUnverified'; Status = 'Limited'; UnverifiedReader = $true }
+        @{ Row = 'Contact'; Outcome = 'Unknown'; Reason = 'SubjectKindUnverified'; Status = 'Limited'; Nonterminal = $true }
+        @{ Row = 'WrongComputerCategory'; Outcome = 'Unknown'; Reason = 'SubjectKindUnverified'; Status = 'Limited' }
+        @{ Row = 'WrongContactCategory'; Outcome = 'Unknown'; Reason = 'SubjectKindUnverified'; Status = 'Limited' }
+        @{ Row = 'GroupUser'; Outcome = 'Unknown'; Reason = 'SubjectKindUnverified'; Status = 'Limited' }
+        @{ Row = 'PolicyUser'; Outcome = 'Unknown'; Reason = 'SubjectKindUnverified'; Status = 'Limited' }
+        @{ Row = 'EmptyClass'; Outcome = 'Unknown'; Reason = 'SubjectKindUnverified'; Status = 'Limited' }
+        @{ Row = 'BlankClass'; Outcome = 'Unknown'; Reason = 'SubjectKindUnverified'; Status = 'Limited' }
         @{ Row = 'Enabled'; Outcome = 'Unknown'; Reason = 'ReaderViewUnverified'; Enabled = $true; Status = 'Limited'; UnverifiedReader = $true }
     )
     $evaluator = [ADAnalyzer.Assessment.AccountSettingEvaluator]::new()
