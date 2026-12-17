@@ -1624,7 +1624,11 @@ class UserObject : OrderedDictionary {
                 { $value.enabled -and $value.acctType -eq 'non-personal' -and -not [String]::IsNullOrEmpty($value.'privilegedGroup') } {
                     $list.AddFinding($value, 'Validate - Non-Personal Privileged Group Membership')
                 }
-                { $value.adminCount -eq 1 -and -not $value.WellKnownSID -and [String]::IsNullOrEmpty($value.'privilegedGroup') } {
+                {
+                    $value.adminCount -eq 1 -and -not $value.WellKnownSID -and
+                    [String]::IsNullOrEmpty($value.'privilegedGroup') -and
+                    $value.privilegeResolution -is [string] -and $value.privilegeResolution -eq 'Complete'
+                } {
                     $list.AddFinding($value, 'Defect - Protected User Not in Privileged Group')
                 }
 

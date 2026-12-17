@@ -163,3 +163,37 @@ $count
 '@
     Assert-ClassEqual 3 $count
 }
+
+Invoke-ClassTest 'legacy protected user exclusion requires complete membership evidence' {
+    $results = Invoke-ClassScope @'
+foreach ($sample in @(
+    @{ Resolution = 'Unknown' }
+    @{ Resolution = $null }
+    @{ Resolution = 'Complete'; Negative = 1 }
+    @{ Resolution = 'Unknown'; Group = 'fixture'; Positive = 1 }
+    @{ Resolution = 'Complete'; Group = 'fixture'; Positive = 1 }
+    @{ Resolution = 'Complete'; WellKnown = $true }
+)) {
+    $row = [ordered]@{
+        enabled = $true
+        adminCount = 1
+        acctType = 'personal'
+        WellKnownSID = [bool]$sample.WellKnown
+        privilegedGroup = $sample.Group
+        privilegeResolution = $sample.Resolution
+    }
+    $findings = @([UserObject]::Analyze($row) | ForEach-Object finding)
+    [pscustomobject]@{
+        ExpectedNegative = [int]$sample.Negative
+        Negative = @($findings | Where-Object { $_ -eq 'Defect - Protected User Not in Privileged Group' }).Count
+        ExpectedPositive = [int]$sample.Positive
+        Positive = @($findings | Where-Object { $_ -eq 'Defect - Personal Privileged Group Membership' }).Count
+    }
+}
+'@
+    Assert-ClassEqual 6 $results.Count
+    foreach ($result in $results) {
+        Assert-ClassEqual $result.ExpectedNegative $result.Negative
+        Assert-ClassEqual $result.ExpectedPositive $result.Positive
+    }
+}
