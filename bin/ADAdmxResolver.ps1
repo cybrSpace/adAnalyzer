@@ -447,6 +447,11 @@ class ADAnalyzerAdmxResolver {
     }
 
     hidden [pscustomobject] BuildRecord([hashtable]$Raw, [hashtable]$Selection) {
+        $state = $Selection.State
+        # Replay still identifies the list definition after a named deletion.
+        if ($Selection.Definition.Kind -eq 'list' -and $Raw.Deleted -is [bool] -and $Raw.Deleted) {
+            $state = 'Unknown'
+        }
         return [pscustomobject]@{
             Scope = $Raw.Scope
             Hive = $Raw.Hive
@@ -460,7 +465,7 @@ class ADAnalyzerAdmxResolver {
             DeletionDirective = $Raw.DeletionDirective
             Deleted = $Raw.Deleted
             MetadataStatus = $Selection.Status
-            State = $Selection.State
+            State = $state
             PolicyId = $Selection.Definition.Common.PolicyId
             PolicyNamespace = $Selection.Definition.Common.PolicyNamespace
             DisplayName = $Selection.Definition.Common.DisplayName

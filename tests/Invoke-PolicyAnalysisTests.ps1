@@ -1710,6 +1710,29 @@ try {
         Assert-Policy ($resolved[2].Options[0].Label -eq 'Option two' -and
             $resolved[3].DefinitionType -eq 'list') 'Enum resource or list definition was not resolved'
     }
+    Test-Policy 'a deleted ADMX list entry keeps its definition without claiming a configured value' {
+        $settings = @(
+            New-RegistryFixture 'Software\Fixture\List' Entry1 'old' 1
+            New-RegistryFixture 'Software\Fixture\List' '**del.Entry1' '' 1
+            New-RegistryFixture 'Software\Fixture\List' Entry2 'current' 1
+        )
+        $rows = @(Get-ADAnalyzerEffectiveRegistryRecords $settings)
+        foreach ($route in 'Class', 'Command') {
+            $resolved = if ($route -eq 'Class') {
+                [ADAnalyzerAdmxResolver]::new().Resolve($rows, $taskTemp)
+            }
+            else {
+                Resolve-ADAnalyzerRegistryPolicy -RegistrySettings $rows -TemplatePath $taskTemp
+            }
+            $gone = @($resolved | Where-Object ValueName -ceq 'Entry1')
+            $live = @($resolved | Where-Object ValueName -ceq 'Entry2')
+            Assert-Policy ($resolved.Count -eq 2 -and $gone.Count -eq 1 -and $live.Count -eq 1 -and
+                $gone[0].Deleted -and $gone[0].State -ceq 'Unknown' -and $null -eq $gone[0].Value -and
+                $gone[0].MetadataStatus -ceq 'Resolved' -and $gone[0].DefinitionType -ceq 'list' -and
+                $live[0].State -ceq 'Configured' -and $live[0].Value -ceq 'current') (
+                "$route did not distinguish a deletion from a configured list entry.")
+        }
+    }
     Test-Policy 'ADMX key selection retains comparer, getter, and catalogue freshness semantics' {
         $indexPath = Join-Path $taskTemp 'key-selection'
         $localePath = Join-Path $indexPath 'en-US'
