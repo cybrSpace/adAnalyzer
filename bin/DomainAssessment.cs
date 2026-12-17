@@ -698,15 +698,54 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // Closure evidence belongs to the reader. It never supplies identities to the search.
+    internal sealed class PopulationRoster
+    {
+        internal const int MaximumSubjects = 128;
+        internal const long ReservationBytes = MaximumSubjects * 128L;
+
+        private readonly string provenance;
+        private readonly HashSet<Guid> expected;
+
+        internal PopulationRoster(string provenance, Guid[] subjects)
+        {
+            if (string.IsNullOrWhiteSpace(provenance) || provenance.Length > 128 ||
+                subjects == null || subjects.Length == 0 || subjects.Length > MaximumSubjects)
+                return;
+
+            var identities = new HashSet<Guid>(subjects);
+            if (identities.Count != subjects.Length || identities.Contains(Guid.Empty))
+                return;
+            this.provenance = provenance;
+            expected = identities;
+        }
+
+        internal bool Matches(PopulationRoster other)
+        {
+            return expected != null && other != null && provenance == other.provenance &&
+                expected.SetEquals(other.expected);
+        }
+
+        internal bool Covers(List<DomainRow> rows, int start)
+        {
+            var remaining = new HashSet<Guid>(expected);
+            for (int i = start; i < rows.Count; i++)
+            {
+                var subject = rows[i].ObjectGuid;
+                if (!subject.HasValue || !remaining.Remove(subject.Value))
+                    return false;
+            }
+            return remaining.Count == 0;
+        }
+    }
+
     internal sealed class PopulationEvidence
     {
         private readonly Dictionary<Guid, SubjectObservation> observations =
             new Dictionary<Guid, SubjectObservation>();
-        internal readonly bool Complete;
 
-        internal PopulationEvidence(bool complete, IEnumerable<UserRecord> observed, ObservationWindow window)
+        internal PopulationEvidence(IEnumerable<UserRecord> observed, ObservationWindow window)
         {
-            Complete = complete;
             foreach (var row in observed)
             {
                 var id = row.ObjectGuid.Value;
@@ -736,6 +775,7 @@ namespace ADAnalyzer.Assessment
         internal int RowCount { get { return Inventory == null ? Accounts.Count : Inventory.Count; } }
 
         internal PopulationEvidence Population { get; private set; }
+        internal PopulationRoster Roster { get; private set; }
 
         internal DomainPage(DirectoryRequest request, bool available, bool denied, bool terminal, bool readerViewVerified,
             DateTimeOffset observedAt, string nextToken, string refusal, ReadOnlyCollection<UserRecord> accounts,
@@ -758,7 +798,11 @@ namespace ADAnalyzer.Assessment
             if (page == null)
                 return null;
             return new DomainPage(page.DomainRequest, page.Available, page.Denied, page.Terminal, page.ReaderViewVerified,
-                page.ObservedAt, page.NextToken, page.DomainPageRefusal, page.Rows, null) { Population = page.Population };
+                page.ObservedAt, page.NextToken, page.DomainPageRefusal, page.Rows, null)
+            {
+                Population = page.Population,
+                Roster = page.Roster
+            };
         }
 
         internal static DomainPage CaptureInventory<T>(DirectoryRequest request, T[] rows, bool terminal,
@@ -850,7 +894,7 @@ namespace ADAnalyzer.Assessment
 
         internal DomainFamilyEvidence WithIdentityConflict(string reason = "SubjectIdentityAmbiguous")
         {
-            if (Reason != null)
+            if (Reason != null && Reason != "PopulationRosterMismatch")
                 return this;
             return new DomainFamilyEvidence(ObjectFamily, FirstRowIndex, ObservedRowCount, ProviderPageCalls,
                 AcceptedBatchCount, ObservedAt, reason, ReaderViewVerified, TerminalPage);
@@ -1218,7 +1262,8 @@ namespace ADAnalyzer.Assessment
             DateTimeOffset? observedAt = null;
             bool readerViewVerified = false;
             bool terminalPage = false;
-            bool populationComplete = true;
+            PopulationRoster roster = null;
+            bool consistentRoster = true;
             string reason = "PageBudgetExhausted";
             string token = null;
             int emptyPages = 0;
@@ -1275,7 +1320,12 @@ namespace ADAnalyzer.Assessment
                     // exhaustion must never prevent sealing these already charged rows.
                     long charge = DomainBufferBudget.Estimate(page);
                     if (requested.OneLevel)
+                    {
                         charge += 512L + 256L * page.RowCount;
+                        // Keep one bounded roster and reserve space for its terminal comparison.
+                        if (batches.Count == firstBatch)
+                            charge += PopulationRoster.ReservationBytes;
+                    }
                     // Include bounded links and the reverse graph even for later offline evaluation.
                     if (requested.ReadsMembership && (family == "Users" || family == "Groups"))
                         charge += (family == "Groups" ? 4096L : 1536L) * page.RowCount;
@@ -1294,7 +1344,11 @@ namespace ADAnalyzer.Assessment
                 }
 
                 if (requested.OneLevel)
-                    populationComplete &= page.Population != null && page.Population.Complete;
+                {
+                    if (batches.Count == firstBatch)
+                        roster = page.Roster;
+                    consistentRoster &= roster != null && roster.Matches(page.Roster);
+                }
                 readerViewVerified = page.ReaderViewVerified && (batches.Count == firstBatch || readerViewVerified);
                 batches.Add(new DomainBatch(batches.Count + 1, rows.Count, page));
                 if (page.Inventory != null)
@@ -1314,8 +1368,10 @@ namespace ADAnalyzer.Assessment
                     terminalPage = true;
                     if (!readerViewVerified)
                         reason = "ReaderViewUnverified";
-                    else if (!populationComplete)
+                    else if (!consistentRoster)
                         reason = "PopulationCoverageUnverified";
+                    else if (requested.OneLevel && !roster.Covers(rows, firstRow))
+                        reason = "PopulationRosterMismatch";
                     else if (rows.Count == firstRow && !DomainSettings.IsInventoryFamily(family))
                         reason = "NoSubjectsObserved";
                     break;
@@ -1676,6 +1732,8 @@ namespace ADAnalyzer.Assessment
                 case "UserAccountControlInvalid":
                 case "UserAccountControlMissing":
                     return "Obtain a usable account-control fact for the same subject and approved reader view.";
+                case "PopulationRosterMismatch":
+                    return "Reconcile returned identities with the sealed population before relying on aggregate coverage.";
                 case "PopulationCoverageUnverified":
                     return "Confirm population coverage for the approved OU and reader before drawing a population conclusion.";
                 case "PageIncomplete":

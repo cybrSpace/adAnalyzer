@@ -39,6 +39,7 @@ namespace ADAnalyzer.Assessment
         private const string Reviewed = "OU=Reviewed," + Context;
         private const string Reader = "reader@domain.fixture.invalid";
         private static readonly Guid Peer = new Guid("22345678-4321-4321-9012-123456789abc");
+        private static readonly Guid Substitute = new Guid("32345678-4321-4321-9012-123456789abc");
         private static ReviewedSession population;
         private static int otherAttempts;
 
@@ -135,13 +136,20 @@ namespace ADAnalyzer.Assessment
                 if (Scenario == "Blind")
                     return null;
 
-                var subjects = Scenario == "WrongSubject" ? new[] { Peer } : new[] { Subject, Peer };
+                // All three identities are visible. Only two belong to the independently sealed population.
+                var subjects = Scenario == "WrongSubject" ? new[] { Peer } : new[] { Subject, Peer, Substitute };
+                var expected = Scenario == "RosterDrift" && grants == 1
+                    ? new[] { Subject, Substitute } : new[] { Subject, Peer };
+                var cohort = Scenario == "CohortDrift" && grants == 2 ? "other" : "reviewed";
+                var roster = Scenario == "MissingRoster" ? null : new PopulationRoster(cohort, expected);
+                expected[0] = Guid.Empty;
                 var fields = Scenario == "HiddenField"
                     ? "objectGUID|objectClass|objectCategory|distinguishedName"
                     : AccountFields;
                 return new PopulationVisibility(Scenario == "WrongRequest" ? request.ForDispatch() : request,
                     "approved-domain", Host, Context, Scenario == "WrongSource" ? "unapproved" : "directory", "domain", Reviewed,
-                    Scenario == "WrongReader" ? "other" : Reader, "inventory", subjects, fields.Split('|'), Scenario != "Omitted");
+                    Scenario == "WrongReader" ? "other" : Reader, "inventory", subjects, fields.Split('|'),
+                    Scenario != "UnverifiedPopulation", roster);
             }
 
             internal override DomainSearchReply Search(SearchRequest request)
@@ -174,11 +182,13 @@ namespace ADAnalyzer.Assessment
                         first = first.Take(4).ToArray();
                     return Success(request, new[] { first }, (byte[])Cookie.Clone());
                 }
-                if (Scenario == "Omitted")
+                if (Scenario == "Omitted" || Scenario == "UnverifiedPopulation")
                     return Success(request, new DirectoryAttribute[0][], Empty);
-                if (Scenario == "Complete" || Scenario == "Conflict")
+                if (Scenario == "Complete" || Scenario == "Conflict" || Scenario == "Substituted" ||
+                    Scenario == "RosterDrift" || Scenario == "CohortDrift" || Scenario == "MissingRoster")
                 {
-                    var second = Row(Scenario == "Conflict" ? Subject : Peer, "Second", "66048");
+                    var id = Scenario == "Conflict" ? Subject : Scenario == "Substituted" ? Substitute : Peer;
+                    var second = Row(id, "Second", "66048");
                     return Success(request, new[] { second }, Empty);
                 }
                 return new DomainSearchReply(request, ResultCode.InsufficientAccessRights, false,
@@ -223,11 +233,13 @@ namespace ADAnalyzer.Assessment
             var collection = evaluation.Collection;
             var family = collection.GetFamilyEvidence().Single();
             var check = evaluation.Checks.Single();
-            bool pair = scenario == "Complete" || scenario == "Conflict";
-            bool terminal = pair || scenario == "Omitted";
+            bool unsealed = scenario == "CohortDrift" || scenario == "MissingRoster" || scenario == "RosterDrift";
+            bool pair = scenario == "Complete" || scenario == "Conflict" || scenario == "Substituted" || unsealed;
+            bool terminal = pair || scenario == "Omitted" || scenario == "UnverifiedPopulation";
             string limit = scenario == "Complete" ? null :
                 scenario == "Conflict" ? "SubjectIdentityAmbiguous" :
-                scenario == "Omitted" ? "PopulationCoverageUnverified" : "DirectoryReadDenied";
+                scenario == "Omitted" || scenario == "Substituted" ? "PopulationRosterMismatch" :
+                terminal ? "PopulationCoverageUnverified" : "DirectoryReadDenied";
             var status = limit == null ? "Complete" : "Limited";
             Require(ReferenceEquals(scan.Plan, plan) && ReferenceEquals(evaluation, scan.GetDomainEvaluation()) &&
                 report.NamingContext == Context && report.ScopeId == "domain" &&
@@ -240,7 +252,7 @@ namespace ADAnalyzer.Assessment
 
             var first = check.Results[0];
             bool set = scenario == "SetDenied";
-            bool qualified = scenario == "ClearDenied" || set || scenario == "Complete" || scenario == "Omitted";
+            bool qualified = scenario == "ClearDenied" || set || (terminal && scenario != "Conflict");
             string outcome = qualified ? (set ? "Finding" : "ScopedNonfinding") : "Unknown";
             string reason = qualified ? (set ? "PasswordNeverExpiresSet" : "PasswordNeverExpiresClear") :
                 scenario == "MissingField" ? "UserAccountControlMissing" :
@@ -254,12 +266,18 @@ namespace ADAnalyzer.Assessment
                     first.GetObservationId().Value != Guid.Empty &&
                     first.GetObservationId() == collection.Batches[0].GetObservationId(Subject))),
                 "The report lost or invented a decisive observation for " + scenario);
-            if (scenario == "Complete")
+            if (scenario == "Omitted" || scenario == "Substituted")
+            {
+                Require(collection.Batches.All(batch => batch.ReaderViewVerified && !batch.GetObservationId(Peer).HasValue) &&
+                    !check.Results.Any(row => row.ObjectGuid == Peer), "The omitted peer acquired evidence.");
+            }
+            if (scenario == "Complete" || scenario == "Substituted" || unsealed)
             {
                 var second = check.Results[1];
-                Require(second.ObjectGuid == Peer && second.Outcome == "Finding" &&
+                var expected = scenario == "Substituted" ? Substitute : Peer;
+                Require(second.ObjectGuid == expected && second.Outcome == "Finding" &&
                     second.Reason == "PasswordNeverExpiresSet" && second.GetObservationId().HasValue &&
-                    second.GetObservationId() == collection.Batches[1].GetObservationId(Peer) &&
+                    second.GetObservationId() == collection.Batches[1].GetObservationId(expected) &&
                     second.GetObservationId() != first.GetObservationId(), "Two observed users shared a decision.");
             }
             else if (scenario == "Conflict")

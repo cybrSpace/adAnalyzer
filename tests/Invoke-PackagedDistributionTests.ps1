@@ -554,6 +554,11 @@ try {
             )
             $pagingOutput = @(& $engine @pagingArguments)
             $pagingExit = $LASTEXITCODE
+            if ($case -ceq 'Command' -and @($pagingOutput | Where-Object {
+                        $_ -ceq 'PASS wrapped population session retained original owner and disposed once'
+                    }).Count -ne 1) {
+                throw 'The wrapped population worker did not confirm ownership and cleanup.'
+            }
             $pagingOutput | Write-Host
             $pagingMarker = 'PASS packaged internal Domain paging adapter via ' + $case
             $protocolReceipt = '^PAGING_PROTOCOL=System[.]DirectoryServices[.]Protocols, .+ MVID=[a-f0-9-]{36} SHA256=[A-F0-9]{64}$'
@@ -562,7 +567,8 @@ try {
                 @($pagingOutput | Where-Object { $_ -cmatch $protocolReceipt }).Count -ne 1) {
                 throw ('The internal Domain paging adapter did not qualify via ' + $case)
             }
-            foreach ($scenario in 'ClearDenied', 'SetDenied', 'AllowedDenied', 'Complete', 'Omitted', 'MissingField',
+            foreach ($scenario in 'ClearDenied', 'SetDenied', 'AllowedDenied', 'Complete', 'Omitted', 'Substituted',
+                'UnverifiedPopulation', 'RosterDrift', 'CohortDrift', 'MissingRoster', 'MissingField',
                 'Blind', 'Conflict', 'WrongSource', 'WrongSubject', 'HiddenField', 'WrongRequest', 'WrongReader') {
                 $marker = 'PASS packaged raw population ' + $scenario + ' via ' + $case
                 if (@($pagingOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {

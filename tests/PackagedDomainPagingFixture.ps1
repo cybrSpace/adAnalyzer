@@ -267,7 +267,8 @@ function Get-ADAnalyzerDirectoryCommand {
     $password = [Security.SecureString]::new()
     try {
         $credential = [pscredential]::new('reader@domain.fixture.invalid', $password)
-        foreach ($scenario in 'ClearDenied', 'SetDenied', 'AllowedDenied', 'Complete', 'Omitted', 'MissingField',
+        foreach ($scenario in 'ClearDenied', 'SetDenied', 'AllowedDenied', 'Complete', 'Omitted', 'Substituted',
+            'UnverifiedPopulation', 'RosterDrift', 'CohortDrift', 'MissingRoster', 'MissingField',
             'Blind', 'Conflict', 'WrongSource', 'WrongSubject', 'HiddenField', 'WrongRequest', 'WrongReader') {
             $population.Checks[0].AllowPasswordNeverExpires = $scenario -ceq 'AllowedDenied'
             [ADAnalyzer.Assessment.DomainPagingCases]::PreparePopulation($scenario)
@@ -297,6 +298,9 @@ function Get-ADAnalyzerDirectoryCommand {
                 $scan = [ADAnalyzer.Assessment.DomainPagingCases]::EvaluatePopulation($reader, $plan, $approval)
             }
             [ADAnalyzer.Assessment.DomainPagingCases]::VerifyPopulation($plan, $scan, $useWorker)
+            if ($useWorker -and $scenario -ceq 'AllowedDenied') {
+                'PASS wrapped population session retained original owner and disposed once'
+            }
             'PASS packaged raw population ' + $scenario + ' via ' + $Loader
         }
     }

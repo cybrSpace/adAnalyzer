@@ -21,11 +21,11 @@ namespace ADAnalyzer.Assessment
     {
         private readonly DirectoryRequest request;
         private readonly HashSet<Guid> subjects = new HashSet<Guid>();
-        private readonly bool population;
+        private readonly PopulationRoster roster;
 
         internal PopulationVisibility(DirectoryRequest selected, string authority, string server,
             string context, string source, string scope, string searchBase, string reader, string view,
-            Guid[] visibleSubjects, string[] fields, bool fullPopulation)
+            Guid[] visibleSubjects, string[] fields, bool fullPopulation, PopulationRoster sealedRoster)
         {
             if (selected == null || selected.DirectoryAuthority != authority || selected.Server != server ||
                 selected.DomainContext != context || selected.SourceId != source || selected.ScopeId != scope ||
@@ -33,7 +33,7 @@ namespace ADAnalyzer.Assessment
                 selected.SearchScope != "OneLevel" || selected.Operation != "ReadDomainUserPage" ||
                 selected.PopulationFilter != "(&(objectClass=user)(objectCategory=person))" ||
                 fields == null || !selected.Properties.SequenceEqual(fields, StringComparer.Ordinal) ||
-                visibleSubjects == null || visibleSubjects.Length > 128)
+                visibleSubjects == null || visibleSubjects.Length > PopulationRoster.MaximumSubjects)
                 return;
 
             foreach (var subject in visibleSubjects)
@@ -42,7 +42,8 @@ namespace ADAnalyzer.Assessment
                     return;
             }
             request = selected;
-            population = fullPopulation;
+            if (fullPopulation)
+                roster = sealedRoster;
         }
 
         internal void Bind(DirectoryRequest actual, UserPage page, ObservationWindow window)
@@ -58,7 +59,7 @@ namespace ADAnalyzer.Assessment
                 else if (row.UserAccountControl.HasValue)
                     observed.Add(row);
             }
-            page.BindPopulation(verified, new PopulationEvidence(population && verified, observed, window));
+            page.BindPopulation(verified, new PopulationEvidence(observed, window), verified ? roster : null);
         }
     }
 

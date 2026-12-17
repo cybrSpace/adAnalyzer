@@ -704,8 +704,11 @@ namespace ADAnalyzer.Assessment
 
         internal PopulationEvidence Population { get; private set; }
 
-        internal void BindPopulation(bool verified, PopulationEvidence evidence)
+        internal PopulationRoster Roster { get; private set; }
+
+        internal void BindPopulation(bool verified, PopulationEvidence evidence, PopulationRoster roster)
         {
+            Roster = roster;
             Population = evidence;
             ReaderViewVerified = verified;
         }
