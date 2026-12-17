@@ -691,10 +691,17 @@ namespace ADAnalyzer.Assessment
         internal readonly Guid Subject;
         internal readonly ObservationWindow Window;
 
-        internal SubjectObservation(Guid subject, ObservationWindow window)
+        internal readonly string ViewEpoch;
+        internal readonly bool WithinDispatch;
+        internal readonly DateTimeOffset ObservedAt;
+
+        internal SubjectObservation(Guid subject, ObservationWindow dispatch, ObservationWindow source, string viewEpoch)
         {
             Subject = subject;
-            Window = window;
+            Window = source ?? dispatch;
+            ObservedAt = Window.Latest;
+            ViewEpoch = viewEpoch;
+            WithinDispatch = dispatch.Contains(Window.Earliest) && dispatch.Contains(Window.Latest);
         }
     }
 
@@ -744,12 +751,13 @@ namespace ADAnalyzer.Assessment
         private readonly Dictionary<Guid, SubjectObservation> observations =
             new Dictionary<Guid, SubjectObservation>();
 
-        internal PopulationEvidence(IEnumerable<UserRecord> observed, ObservationWindow window)
+        internal PopulationEvidence(IEnumerable<UserRecord> observed, ObservationWindow window,
+            ObservationWindow source, string viewEpoch)
         {
             foreach (var row in observed)
             {
                 var id = row.ObjectGuid.Value;
-                observations[id] = observations.ContainsKey(id) ? null : new SubjectObservation(id, window);
+                observations[id] = observations.ContainsKey(id) ? null : new SubjectObservation(id, window, source, viewEpoch);
             }
         }
 

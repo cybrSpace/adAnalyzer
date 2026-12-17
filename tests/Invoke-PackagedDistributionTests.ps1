@@ -576,6 +576,26 @@ try {
                 }
             }
 
+            if ($case -ceq 'Command') {
+                $linkedMarkers = @(
+                    'PASS population exact selection and pre-dispatch refusals'
+                    'PASS population wrong source refused before fresh I/O'
+                    'PASS population invalidation at worker dispatch'
+                    'PASS population authority checked at settlement and report'
+                    'PASS population issued Limited original with selected gap'
+                    foreach ($scenario in 'LinkedClear', 'LinkedSet', 'ClearDenied', 'SetDenied', 'LinkedDenied',
+                        'LinkedEmpty', 'LinkedOmitted', 'LinkedHidden', 'LinkedMissing', 'LinkedDisabled',
+                        'LinkedEarlier', 'LinkedOverlap', 'LinkedOtherView', 'LinkedStandalone', 'LinkedReplace') {
+                        'PASS packaged population recheck ' + $scenario
+                    }
+                )
+                foreach ($marker in $linkedMarkers) {
+                    if (@($pagingOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                        throw ('Missing or duplicate population recheck receipt: ' + $marker)
+                    }
+                }
+            }
+
             $domainArguments = @(
                 '-NoLogo'
                 '-NoProfile'

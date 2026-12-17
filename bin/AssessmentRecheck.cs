@@ -124,13 +124,236 @@ namespace ADAnalyzer.Assessment
         public int PageSize { get { return Recheck.UserRequest.PageSize; } }
     }
 
+    // The grant is local to a controlled read. Revocation applies to all of its outstanding plans.
+    public sealed class PopulationApproval
+    {
+        internal readonly AccountOriginSelection Selection;
+        internal readonly string CheckId;
+        internal readonly bool Standalone;
+        internal readonly PopulationValidity Validity;
+
+        public PopulationApproval(AccountOriginSelection selection, string checkId, bool allowStandalone)
+        {
+            if (selection == null || !SavedFields.IsText(checkId))
+                throw new ArgumentException("Approve the exact original and configured population check.");
+            Selection = selection;
+            CheckId = checkId;
+            Standalone = allowStandalone;
+            Validity = new PopulationValidity(selection.Finding);
+        }
+
+        public void Revoke()
+        {
+            Validity.Revoke();
+        }
+
+        internal bool Current(DateTimeOffset now)
+        {
+            return Validity.Current(now);
+        }
+    }
+
+    // A result can check disclosure authority without retaining paths, keys or the origin bytes.
+    internal sealed class PopulationValidity
+    {
+        private readonly DateTimeOffset after;
+        private readonly DateTimeOffset through;
+        private int revoked;
+
+        internal PopulationValidity(AccountRecheckSelection selection)
+        {
+            after = selection.OriginalWindow.Latest;
+            through = selection.ValidThrough;
+        }
+
+        internal void Revoke()
+        {
+            System.Threading.Interlocked.Exchange(ref revoked, 1);
+        }
+
+        internal bool Current(DateTimeOffset now)
+        {
+            return now > after && now <= through && System.Threading.Volatile.Read(ref revoked) == 0;
+        }
+
+        internal void RequireCurrent()
+        {
+            if (!Current(DateTimeOffset.UtcNow))
+                throw new InvalidOperationException("The population recheck approval has expired or been revoked.");
+        }
+    }
+
+    public sealed class PopulationRecheckPlan
+    {
+        internal readonly Plan Population;
+        internal readonly DomainCheck Check;
+        internal readonly PopulationApproval Approval;
+
+        internal PopulationRecheckPlan(Plan population, PopulationApproval approval)
+        {
+            if (approval == null)
+                throw new ArgumentNullException("approval");
+            Check = SelectCheck(population, approval.CheckId);
+            Population = population;
+            Approval = approval;
+        }
+
+        internal static DomainCheck SelectCheck(Plan plan, string checkId)
+        {
+            if (plan.Domain != null && plan.Domain.OneLevel)
+            {
+                foreach (var check in plan.Domain.Checks)
+                {
+                    if (check.CheckId == checkId && check.Rule.IsPasswordNeverExpires && !check.AllowPasswordNeverExpires)
+                        return check;
+                }
+            }
+            throw new ArgumentException("Select the approved population and its configured Password never expires check.");
+        }
+
+        internal static AccountResult Find(DomainEvaluation evaluation, string checkId, Guid subject)
+        {
+            foreach (var check in evaluation.Checks)
+            {
+                if (check.CheckId != checkId)
+                    continue;
+                foreach (var row in check.Results)
+                {
+                    // Evaluation has already classified all occurrences of a duplicate as ambiguous.
+                    if (row.ObjectGuid == subject)
+                        return row;
+                }
+            }
+            return null;
+        }
+
+        internal static AccountResult RequireFinding(ScanResult scan, string checkId, Guid subject)
+        {
+            if (scan == null || scan.Domain == null || subject == Guid.Empty)
+                throw new ArgumentException("Select an issued population finding.");
+            SelectCheck(scan.Plan, checkId);
+            var row = Find(scan.Domain, checkId, subject);
+            if (row == null || row.Observation == null || !row.GetFindingId().HasValue ||
+                row.Outcome != "Finding" || row.Reason != AccountRule.PasswordNeverExpires.SetReason ||
+                row.Eligible != true || row.Enabled != true || row.PasswordNeverExpires != true)
+                throw new ArgumentException("Select one observed, in-scope finding for the approved check.");
+            return row;
+        }
+    }
+
+    // Retain the two admitted captures, never their handles or a provider, through worker settlement.
+    internal sealed class PopulationPin
+    {
+        internal readonly OriginAdmission Admission;
+        private readonly PopulationApproval authority;
+
+        internal PopulationPin(PopulationApproval authority, OriginAdmission admission)
+        {
+            this.authority = authority;
+            Admission = admission;
+        }
+
+        internal void RequireCurrent()
+        {
+            if (!authority.Current(DateTimeOffset.UtcNow) || !ReferenceEquals(Admission.PinnedOrigin, authority.Selection) ||
+                Admission.OriginBytes == null || Admission.Reason != null)
+                throw new InvalidOperationException("The population read is no longer authorized.");
+        }
+    }
+
+    public sealed class PopulationRecheckResult
+    {
+        internal readonly PopulationValidity Validity;
+        internal readonly SavedEvaluation Original;
+        internal readonly Guid OriginalRun;
+        internal readonly Guid OriginalCollection;
+        internal readonly int OriginalVersion;
+        internal readonly Guid Subject;
+        internal readonly string OriginalOriginSha256;
+        internal readonly string OriginalFindingId;
+        internal readonly string OriginalObservationId;
+        internal readonly ObservationWindow OriginalWindow;
+        internal readonly ScanResult Fresh;
+        internal readonly AccountResult Selected;
+        internal readonly AccountResult Standalone;
+        internal readonly string Outcome;
+        internal readonly string Reason;
+        internal readonly string CheckId;
+
+        internal PopulationRecheckResult(PopulationRecheckPlan plan, OriginAdmission admission,
+            ScanResult fresh, TimeSpan maximumAge, bool standalone)
+        {
+            var original = admission.Original;
+            var selection = plan.Approval.Selection.Finding;
+            Original = original.Recorded;
+            OriginalRun = original.PopulationRun.Value;
+            OriginalCollection = original.PopulationCollection.Value;
+            OriginalVersion = original.PopulationVersion;
+            Subject = selection.SubjectGuid;
+            OriginalFindingId = selection.FindingId;
+            OriginalObservationId = selection.ObservationId;
+            Validity = plan.Approval.Validity;
+            CheckId = plan.Check.CheckId;
+            Outcome = "Incomplete";
+            if (admission.Reason != null)
+            {
+                Reason = admission.Reason;
+                return;
+            }
+
+            Validity.RequireCurrent();
+            OriginalWindow = selection.OriginalWindow;
+            OriginalOriginSha256 = admission.PinnedOrigin.OriginSha256;
+            Fresh = fresh;
+            var evaluation = fresh.Domain;
+            var collection = evaluation.Collection;
+            Selected = PopulationRecheckPlan.Find(evaluation, CheckId, selection.SubjectGuid);
+            if (Selected == null)
+            {
+                Reason = collection.TerminalPage ? "SubjectNotObserved" : collection.Reason ?? "PageIncomplete";
+                return;
+            }
+            if (Selected.Observation == null || Selected.Eligible != true || Selected.Enabled != true ||
+                !Selected.PasswordNeverExpires.HasValue)
+            {
+                Reason = Selected.Reason;
+                return;
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var observation = Selected.Observation;
+            var window = observation.Window;
+            bool timely = observation.WithinDispatch && window.Latest <= now && now - window.Earliest <= maximumAge;
+            bool current = plan.Approval.Current(now);
+            if (standalone && current && timely && observation.ViewEpoch != null)
+                Standalone = Selected;
+            if (!current || !timely || observation.ViewEpoch != admission.ViewEpoch ||
+                window.Earliest <= OriginalWindow.Latest || observation.Id.ToString("D") == OriginalObservationId ||
+                OriginalRun == collection.RunId || OriginalCollection == collection.CollectionId)
+            {
+                Reason = "FreshObservationNotComparable";
+                return;
+            }
+
+            Outcome = Selected.PasswordNeverExpires.Value ? "Persists" : "VerifiedAbsentWithinCheckedScope";
+            Reason = Selected.Reason;
+        }
+    }
+
+
     internal sealed class OriginAdmission
     {
-        internal OriginAdmission(SavedAccountEvidence original, string reason, AccountOriginSelection pinnedOrigin = null)
+        internal readonly byte[] OriginBytes;
+        internal readonly string ViewEpoch;
+
+        internal OriginAdmission(SavedAccountEvidence original, string reason, AccountOriginSelection pinnedOrigin = null,
+            byte[] originBytes = null, string viewEpoch = null)
         {
             Original = original;
             Reason = reason;
             PinnedOrigin = pinnedOrigin;
+            OriginBytes = originBytes;
+            ViewEpoch = viewEpoch;
         }
 
         internal SavedAccountEvidence Original { get; private set; }

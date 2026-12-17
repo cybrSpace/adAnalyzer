@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.DirectoryServices.Protocols;
+using System.IO;
 using System.Linq;
 using System.Management.Automation.Runspaces;
 using System.Reflection;
@@ -60,9 +61,49 @@ namespace ADAnalyzer.Assessment
             population = new ReviewedSession(scenario);
         }
 
+        public static void VerifyPopulationReads(bool worker)
+        {
+            population.Closed(worker);
+            population = null;
+        }
+
+        public static void ConfigureOriginal(AccountOriginSelection original)
+        {
+            ConfigureOriginal(original, null);
+        }
+
+        public static void ConfigureOriginal(AccountOriginSelection original, PopulationApproval revoke)
+        {
+            population.Original = original;
+            population.Revoke = revoke;
+        }
+
+        public static void AssertPopulationIdle()
+        {
+            population.AssertIdle();
+            Require(otherAttempts == 0, "Linked Plan touched an unrelated provider.");
+        }
+
+        public static void VerifyRevokedWorker()
+        {
+            population.Revoked();
+            population = null;
+        }
+
+        public static void VerifyNoPopulationReads()
+        {
+            population.AssertIdle();
+            Require(otherAttempts == 0, "A refused request tried an alternate provider.");
+            population = null;
+        }
+
         public static object OpenPopulation(string identity)
         {
-            Require(population != null && identity == Reader, "The worker did not select the approved reader.");
+            if (population == null || identity != Reader)
+            {
+                Interlocked.Increment(ref otherAttempts);
+                throw new InvalidOperationException("The worker did not select the approved reader.");
+            }
             population.OpenWorker();
             if (population.Scenario == "AllowedDenied")
                 return System.Management.Automation.PSObject.AsPSObject(population);
@@ -96,6 +137,10 @@ namespace ADAnalyzer.Assessment
         private sealed class ReviewedSession : PopulationSession
         {
             internal readonly string Scenario;
+            internal AccountOriginSelection Original;
+            internal PopulationApproval Revoke;
+            private FileStream heldOriginal;
+            private FileStream heldOrigin;
             private readonly Guid caller = Runspace.DefaultRunspace.InstanceId;
             private Guid worker;
             private int opens;
@@ -120,6 +165,29 @@ namespace ADAnalyzer.Assessment
             {
                 worker = Runspace.DefaultRunspace.InstanceId;
                 Require(++opens == 1 && worker != caller && worker != Guid.Empty, "Expected one fresh scan worker.");
+                if (Revoke != null && Scenario != "LinkedRevokeLate")
+                    Revoke.Revoke();
+                if (Scenario == "LinkedReplace")
+                {
+                    File.WriteAllText(Original.ArtifactPath, "replaced");
+                    File.WriteAllText(Original.OriginPath, "replaced");
+                    heldOriginal = File.Open(Original.ArtifactPath, FileMode.Open, FileAccess.Read, FileShare.None);
+                    try
+                    {
+                        heldOrigin = File.Open(Original.OriginPath, FileMode.Open, FileAccess.Read, FileShare.None);
+                    }
+                    catch
+                    {
+                        heldOriginal.Dispose();
+                        throw;
+                    }
+                }
+            }
+
+            internal void Revoked()
+            {
+                Require(opens == 1 && searches == 0 && grants == 0 && closes == 1 && otherAttempts == 0,
+                    "The worker failed to revalidate after opening, before the first provider send.");
             }
 
             private void RequireOwner()
@@ -137,7 +205,9 @@ namespace ADAnalyzer.Assessment
                     return null;
 
                 // All three identities are visible. Only two belong to the independently sealed population.
-                var subjects = Scenario == "WrongSubject" ? new[] { Peer } : new[] { Subject, Peer, Substitute };
+                var subjects = Scenario == "WrongSubject" || Scenario == "LinkedHidden"
+                    ? new[] { Peer }
+                    : new[] { Subject, Peer, Substitute };
                 var expected = Scenario == "RosterDrift" && grants == 1
                     ? new[] { Subject, Substitute } : new[] { Subject, Peer };
                 var cohort = Scenario == "CohortDrift" && grants == 2 ? "other" : "reviewed";
@@ -149,7 +219,9 @@ namespace ADAnalyzer.Assessment
                 return new PopulationVisibility(Scenario == "WrongRequest" ? request.ForDispatch() : request,
                     "approved-domain", Host, Context, Scenario == "WrongSource" ? "unapproved" : "directory", "domain", Reviewed,
                     Scenario == "WrongReader" ? "other" : Reader, "inventory", subjects, fields.Split('|'),
-                    Scenario != "UnverifiedPopulation", roster);
+                    Scenario != "UnverifiedPopulation" && Scenario != "LinkedOmitted", roster,
+                    Scenario == "SelectedGap" ? null :
+                    Scenario == "LinkedOtherView" || Scenario == "LinkedStandalone" ? "view-b" : "view-a");
             }
 
             internal override DomainSearchReply Search(SearchRequest request)
@@ -175,11 +247,19 @@ namespace ADAnalyzer.Assessment
                 Require(page != null && page.PageSize == 1 && page.ServerSide && page.IsCritical &&
                     page.Type == "1.2.840.113556.1.4.319" && page.Cookie.SequenceEqual(searches == 2 ? Empty : Cookie),
                     "The provider lost the approved continuation.");
+                if (Scenario.StartsWith("Linked", StringComparison.Ordinal))
+                    return LinkedPage(request);
                 if (searches == 2)
                 {
-                    var first = Row(Subject, "First", (Scenario == "SetDenied" || Scenario == "AllowedDenied") ? "66048" : "512");
+                    var first = Row(Subject, "First", (Scenario == "SetDenied" || Scenario == "SelectedGap" || Scenario == "AllowedDenied") ? "66048" : "512");
                     if (Scenario == "MissingField")
                         first = first.Take(4).ToArray();
+                    if (Scenario == "SelectedGap")
+                    {
+                        var timestamp = DateTimeOffset.UtcNow;
+                        return new DomainSearchReply(request, ResultCode.Success, false, new[] { first },
+                            new[] { (byte[])Cookie.Clone() }, new ObservationWindow(timestamp, timestamp));
+                    }
                     return Success(request, new[] { first }, (byte[])Cookie.Clone());
                 }
                 if (Scenario == "Omitted" || Scenario == "UnverifiedPopulation")
@@ -195,6 +275,62 @@ namespace ADAnalyzer.Assessment
                     new DirectoryAttribute[0][], new byte[0][]);
             }
 
+            private DomainSearchReply LinkedPage(SearchRequest request)
+            {
+                // The peer contradicts the selected flag so a first-row shortcut fails.
+                if (searches == 2)
+                {
+                    var first = Scenario == "LinkedIncompletePeer"
+                        ? Row(Subject, "First", "66048")
+                        : Row(Peer, "Second", Scenario == "LinkedClear" ? "66048" : "512");
+                    return Success(request, new[] { first }, (byte[])Cookie.Clone());
+                }
+                DirectoryAttribute[] second;
+                switch (Scenario)
+                {
+                    case "LinkedEarlier":
+                    case "LinkedOverlap":
+                        var original = Original.Finding.OriginalWindow;
+                        var start = original.Earliest.AddSeconds(-1);
+                        var end = Scenario == "LinkedEarlier" ? start : original.Latest;
+                        return new DomainSearchReply(request, ResultCode.Success, false,
+                            new[] { Row(Subject, "First", "512") }, new[] { Empty },
+                            new ObservationWindow(start, end));
+                    case "LinkedDisabled":
+                        second = Row(Subject, "First", "514");
+                        break;
+                    case "LinkedRevokeLate":
+                        Revoke.Revoke();
+                        second = Row(Subject, "First", "512");
+                        break;
+                    case "LinkedReplace":
+                    case "LinkedOtherView":
+                    case "LinkedStandalone":
+                    case "LinkedClear":
+                    case "LinkedHidden":
+                        second = Row(Subject, "First", "512");
+                        break;
+                    case "LinkedSet":
+                        second = Row(Subject, "First", "66048");
+                        break;
+                    case "LinkedMissing":
+                        second = Row(Subject, "First", "512").Take(4).ToArray();
+                        break;
+                    case "LinkedIncompletePeer":
+                        second = Row(Peer, "Second", "512").Take(4).ToArray();
+                        break;
+                    case "LinkedOmitted":
+                    case "LinkedEmpty":
+                        return Success(request, new DirectoryAttribute[0][], Empty);
+                    case "LinkedDenied":
+                        return new DomainSearchReply(request, ResultCode.InsufficientAccessRights, false,
+                            new DirectoryAttribute[0][], new byte[0][]);
+                    default:
+                        throw new InvalidOperationException("Unknown linked raw fixture.");
+                }
+                return Success(request, new[] { second }, Empty);
+            }
+
             private static DirectoryAttribute[] Row(Guid id, string name, string control)
             {
                 return new[] {
@@ -208,6 +344,16 @@ namespace ADAnalyzer.Assessment
 
             public override void Dispose()
             {
+                try
+                {
+                    if (heldOriginal != null)
+                        heldOriginal.Dispose();
+                }
+                finally
+                {
+                    if (heldOrigin != null)
+                        heldOrigin.Dispose();
+                }
                 closes++;
             }
 
@@ -251,7 +397,7 @@ namespace ADAnalyzer.Assessment
                 check.Results.Count == family.ObservedRowCount, "The report changed population evidence for " + scenario);
 
             var first = check.Results[0];
-            bool set = scenario == "SetDenied";
+            bool set = scenario == "SetDenied" || scenario == "SelectedGap";
             bool qualified = scenario == "ClearDenied" || set || (terminal && scenario != "Conflict");
             string outcome = qualified ? (set ? "Finding" : "ScopedNonfinding") : "Unknown";
             string reason = qualified ? (set ? "PasswordNeverExpiresSet" : "PasswordNeverExpiresClear") :
@@ -260,8 +406,10 @@ namespace ADAnalyzer.Assessment
                 scenario == "Conflict" ? "SubjectIdentityAmbiguous" : "ReaderViewUnverified";
             Require(first.ObjectGuid == Subject && first.Outcome == outcome && first.Reason == reason &&
                 first.GetObservationId().HasValue == qualified &&
-                (qualified ? first.GetObservationWindow().Contains(collection.Batches[0].ObservedAt) :
-                    first.GetObservationWindow() == null) &&
+                (qualified ? (scenario == "SelectedGap"
+                    ? first.GetObservationWindow().Latest <= collection.Batches[0].ObservedAt
+                    : first.GetObservationWindow().Contains(collection.Batches[0].ObservedAt))
+                    : first.GetObservationWindow() == null) &&
                 (!qualified || (first.Enabled == true && first.PasswordNeverExpires == set &&
                     first.GetObservationId().Value != Guid.Empty &&
                     first.GetObservationId() == collection.Batches[0].GetObservationId(Subject))),

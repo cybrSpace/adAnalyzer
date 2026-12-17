@@ -521,6 +521,49 @@ namespace ADAnalyzer.Assessment
             return new Plan(profile, owner, authorizedRead: authorizedReader != null);
         }
 
+        public PopulationRecheckPlan PlanPopulationRecheck(PopulationApproval approval)
+        {
+            if (worker == null)
+                throw new InvalidOperationException("Population recheck requires the packaged worker.");
+            return new PopulationRecheckPlan(Plan(), approval);
+        }
+
+        public PopulationRecheckResult ScanPopulationRecheck(PopulationRecheckPlan plan,
+            PopulationApproval currentApproval, byte[] readerBindingKey, PSCredential credential,
+            TimeSpan maximumEvidenceAge, bool requestStandalone)
+        {
+            if (plan == null || !ReferenceEquals(plan.Approval, currentApproval) ||
+                !currentApproval.Current(DateTimeOffset.UtcNow) || (requestStandalone && !currentApproval.Standalone))
+                throw new ArgumentException("Select the current approval for this population recheck.", "currentApproval");
+            if (maximumEvidenceAge <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException("maximumEvidenceAge");
+
+            var selected = RequireWorkerCredential(plan.Population, credential, "Population recheck");
+            var binding = readerBindingKey == null ? null : ReaderBinding.Compute(profile, readerBindingKey);
+            OriginAdmission admission;
+            try
+            {
+                admission = Documents.AdmitOrigin(currentApproval.Selection, profile, binding, plan.Check);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                throw new UnauthorizedAccessException("Access to the approved population original was denied.");
+            }
+            catch (IOException)
+            {
+                throw new IOException("The exact approved population original could not be captured.");
+            }
+            ScanResult fresh = null;
+            if (admission.Reason == null)
+            {
+                var pin = new PopulationPin(currentApproval, admission);
+                pin.RequireCurrent();
+                var operation = worker.Start(plan.Population, selected, owner, populationPin: pin);
+                fresh = worker.GetResult(operation);
+            }
+            return new PopulationRecheckResult(plan, admission, fresh, maximumEvidenceAge, requestStandalone);
+        }
+
         public Plan PlanForOriginal(Guid subjectGuid)
         {
             RequireSingleCheck("Original evidence preparation");

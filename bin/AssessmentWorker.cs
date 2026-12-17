@@ -50,8 +50,17 @@ namespace ADAnalyzer.Assessment
         internal DomainBudget Budget { get; private set; }
         internal Task Completion { get { return completion.Task; } }
 
-        internal ScanOperation(object owner, Plan plan)
+        private readonly PopulationPin populationPin;
+
+        internal void RequirePopulationAuthority()
         {
+            if (populationPin != null)
+                populationPin.RequireCurrent();
+        }
+
+        internal ScanOperation(object owner, Plan plan, PopulationPin populationPin = null)
+        {
+            this.populationPin = populationPin;
             Owner = owner;
             callerPlan = plan;
             Budget = DomainBudget.Start(plan.Domain);
@@ -147,6 +156,7 @@ namespace ADAnalyzer.Assessment
             {
                 // The committed handoff may finish after cancellation. No later handoff can win.
                 RequireActive();
+                RequirePopulationAuthority();
                 if (budget != null && !budget.TryBeginRead(pageSize))
                     return false;
                 phase = "Collecting";
@@ -459,7 +469,7 @@ namespace ADAnalyzer.Assessment
         }
 
         internal ScanOperation Start(Plan plan, PSCredential credential, object owner, CheckpointStep checkpoint = null,
-            Action beforeDispatch = null)
+            Action beforeDispatch = null, PopulationPin populationPin = null)
         {
             RequireStartupPolicy();
             SecureString password = null;
@@ -482,7 +492,7 @@ namespace ADAnalyzer.Assessment
                     throw new InvalidOperationException("The packaged scan worker is at capacity.");
 
                 var workerCredential = new PSCredential(credential.UserName, password);
-                var operation = new ScanOperation(owner, plan);
+                var operation = new ScanOperation(owner, plan, populationPin);
                 var work = new ScanWork(plan, operation, checkpoint);
                 var task = new Task<WorkerCompletion>(() => Execute(work, workerCredential, operation));
                 task.ContinueWith(ended =>
@@ -574,7 +584,7 @@ namespace ADAnalyzer.Assessment
                     // Keep the charge and only the resources whose disposal is still uncertain.
                     Volatile.Write(ref retainedCleanup, work.UsesCheckpoint
                         ? new object[] { shell, runspace, password, work.CheckpointOwnership }
-                        : new object[] { shell, runspace, password });
+                        : new object[] { shell, runspace, password, operation });
                     outcome.CleanupPending = true;
                     if (outcome.Error == null)
                         outcome.Error = new InvalidOperationException("Packaged scan worker cleanup remains pending.");

@@ -22,10 +22,11 @@ namespace ADAnalyzer.Assessment
         private readonly DirectoryRequest request;
         private readonly HashSet<Guid> subjects = new HashSet<Guid>();
         private readonly PopulationRoster roster;
+        private readonly string viewEpoch;
 
         internal PopulationVisibility(DirectoryRequest selected, string authority, string server,
             string context, string source, string scope, string searchBase, string reader, string view,
-            Guid[] visibleSubjects, string[] fields, bool fullPopulation, PopulationRoster sealedRoster)
+            Guid[] visibleSubjects, string[] fields, bool fullPopulation, PopulationRoster sealedRoster, string viewEpoch = null)
         {
             if (selected == null || selected.DirectoryAuthority != authority || selected.Server != server ||
                 selected.DomainContext != context || selected.SourceId != source || selected.ScopeId != scope ||
@@ -42,11 +43,13 @@ namespace ADAnalyzer.Assessment
                     return;
             }
             request = selected;
+            if (!string.IsNullOrWhiteSpace(viewEpoch) && viewEpoch.Length <= 128)
+                this.viewEpoch = viewEpoch;
             if (fullPopulation)
                 roster = sealedRoster;
         }
 
-        internal void Bind(DirectoryRequest actual, UserPage page, ObservationWindow window)
+        internal void Bind(DirectoryRequest actual, UserPage page, ObservationWindow window, ObservationWindow source)
         {
             if (!ReferenceEquals(actual, request) || window == null || !window.Contains(page.ObservedAt))
                 return;
@@ -59,7 +62,7 @@ namespace ADAnalyzer.Assessment
                 else if (row.UserAccountControl.HasValue)
                     observed.Add(row);
             }
-            page.BindPopulation(verified, new PopulationEvidence(observed, window), verified ? roster : null);
+            page.BindPopulation(verified, new PopulationEvidence(observed, window, source, viewEpoch), verified ? roster : null);
         }
     }
 
@@ -87,16 +90,18 @@ namespace ADAnalyzer.Assessment
         internal readonly bool HasReferences;
         internal readonly DirectoryAttribute[][] Entries;
         internal readonly byte[][] PageCookies;
+        internal readonly ObservationWindow SourceWindow;
 
         // Preserve each response control. An absent control is different from one empty cookie.
         internal DomainSearchReply(SearchRequest request, ResultCode status, bool hasReferences,
-            DirectoryAttribute[][] entries, byte[][] pageCookies)
+            DirectoryAttribute[][] entries, byte[][] pageCookies, ObservationWindow sourceWindow = null)
         {
             Request = request;
             Status = status;
             HasReferences = hasReferences;
             Entries = entries;
             PageCookies = pageCookies;
+            SourceWindow = sourceWindow;
         }
     }
 
@@ -109,9 +114,12 @@ namespace ADAnalyzer.Assessment
         private readonly string server;
         private readonly string readerIdentity;
         private bool lostBinding;
+        private readonly ScanOperation operation;
 
-        private DomainPaging(IDomainPageSession session, Profile approval, CancellationToken cancellation)
+        private DomainPaging(IDomainPageSession session, Profile approval, CancellationToken cancellation,
+            ScanOperation operation)
         {
+            this.operation = operation;
             this.session = session;
             this.cancellation = cancellation;
             server = approval.Server;
@@ -143,7 +151,7 @@ namespace ADAnalyzer.Assessment
                     throw new ArgumentException("Membership requires a provider of resolved, scoped group links.");
 
                 var bound = new Plan(approved, plan.Owner);
-                var reader = new DomainPaging(session, approved, cancellation);
+                var reader = new DomainPaging(session, approved, cancellation, execution);
                 if (!bound.MatchesDomainIntent(plan) || !reader.IsBound())
                     throw new ArgumentException("The Domain request or reader differs from the approved selection.");
 
@@ -185,6 +193,9 @@ namespace ADAnalyzer.Assessment
             DomainSearchReply reply;
             try
             {
+                // The session opener and visibility provider can run after admission.
+                if (operation != null)
+                    operation.RequirePopulationAuthority();
                 reply = session.Search(search);
             }
             catch (TimeoutException)
@@ -273,7 +284,8 @@ namespace ADAnalyzer.Assessment
             DateTimeOffset observedAt, string next);
 
         private TPage Read<TRow, TPage>(DirectoryRequest request, Func<Attributes, TRow> decode,
-            CapturePage<TRow, TPage> capture, Func<bool, TPage> refuse)
+            CapturePage<TRow, TPage> capture, Func<bool, TPage> refuse,
+            Action<ObservationWindow> observeSource = null)
         {
             bool denied;
             string next;
@@ -292,6 +304,9 @@ namespace ADAnalyzer.Assessment
                 return refuse(false);
             }
 
+            if (observeSource != null)
+                observeSource(reply.SourceWindow);
+
             // A successful search does not independently establish the reader's visibility.
             return capture(rows, next == null, false, DateTimeOffset.UtcNow, next);
         }
@@ -301,13 +316,14 @@ namespace ADAnalyzer.Assessment
             var population = session as PopulationSession;
             var visibility = population != null && request.SearchScope == "OneLevel"
                 ? population.Visibility(request) : null;
+            ObservationWindow source = null;
             var before = DateTimeOffset.UtcNow;
             var page = Read<UserRecord, UserPage>(request, fields => new UserRecord(
                 fields.Identity(), fields.Text("distinguishedName"), fields.Classes(),
                 fields.Text("objectCategory"), fields.AccountControl(), fields.LastSet()),
-                request.CaptureDomainPage, request.RefuseDomainPage);
+                request.CaptureDomainPage, request.RefuseDomainPage, value => source = value);
             if (visibility != null && page.Available && page.ObservedAt >= before)
-                visibility.Bind(request, page, new ObservationWindow(before, page.ObservedAt));
+                visibility.Bind(request, page, new ObservationWindow(before, page.ObservedAt), source);
             return page;
         }
 

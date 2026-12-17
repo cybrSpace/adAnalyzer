@@ -303,6 +303,9 @@ function Get-ADAnalyzerDirectoryCommand {
             }
             'PASS packaged raw population ' + $scenario + ' via ' + $Loader
         }
+        if ($useWorker) {
+            . (Join-Path $PSScriptRoot 'PopulationRecheckFixture.ps1')
+        }
     }
     finally {
         $password.Dispose()

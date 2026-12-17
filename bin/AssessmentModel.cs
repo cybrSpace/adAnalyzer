@@ -910,6 +910,13 @@ namespace ADAnalyzer.Assessment
 
         internal SubjectObservation Observation { get; private set; }
 
+        private Guid? findingId;
+
+        public Guid? GetFindingId()
+        {
+            return findingId;
+        }
+
         public Guid? GetObservationId()
         {
             return Observation == null ? (Guid?)null : Observation.Id;
@@ -925,6 +932,8 @@ namespace ADAnalyzer.Assessment
             if (Observation != null || observation == null || observation.Subject != ObjectGuid || Outcome == "Unknown")
                 throw new InvalidOperationException("The observation does not identify this decision.");
             Observation = observation;
+            if (Outcome == "Finding")
+                findingId = Guid.NewGuid();
         }
 
         internal AccountResult(string outcome, string reason, Guid? guid = null,
