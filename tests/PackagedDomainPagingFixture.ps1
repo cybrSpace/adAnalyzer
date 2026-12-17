@@ -280,7 +280,17 @@ function Get-ADAnalyzerDirectoryCommand {
             $plan = $reader.Plan()
             [ADAnalyzer.Assessment.DomainPagingCases]::VerifyPopulationPlan($plan)
             if ($useWorker) {
-                $scan = $reader.Scan($plan, $credential)
+                try {
+                    $scan = $reader.Scan($plan, $credential)
+                }
+                catch {
+                    $cause = $_.Exception.GetBaseException()
+                    $category = $cause.GetType().FullName
+                    if ($cause.Message -ceq 'The approved bounded population provider is unavailable.') {
+                        $category = 'UnboundPopulationSession'
+                    }
+                    throw "The population worker failed in $scenario ($category)."
+                }
             }
             else {
                 $approval = [ADAnalyzer.Assessment.Profile]::new($population)

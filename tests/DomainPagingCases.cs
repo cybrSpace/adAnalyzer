@@ -63,6 +63,8 @@ namespace ADAnalyzer.Assessment
         {
             Require(population != null && identity == Reader, "The worker did not select the approved reader.");
             population.OpenWorker();
+            if (population.Scenario == "AllowedDenied")
+                return System.Management.Automation.PSObject.AsPSObject(population);
             return population;
         }
 

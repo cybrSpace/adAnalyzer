@@ -760,7 +760,10 @@ namespace ADAnalyzer.Assessment
             DirectoryEvidence evidence;
             if (plan.Domain != null && plan.Domain.OneLevel)
             {
-                var source = openPopulation == null ? null : openPopulation(credential) as PopulationReader;
+                // PowerShell can wrap the returned session. Keep the original owner and its cleanup.
+                var opened = openPopulation == null ? null : openPopulation(credential);
+                var wrapper = opened as PSObject;
+                var source = (wrapper == null ? opened : wrapper.ImmediateBaseObject) as PopulationReader;
                 if (source == null)
                     throw new InvalidOperationException("The approved bounded population provider is unavailable.");
                 evidence = source.Read(plan, execution);
