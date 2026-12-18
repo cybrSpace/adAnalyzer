@@ -609,6 +609,7 @@ try {
                 "PASS catalog configured dimension gaps via $case"
                 "PASS catalog adaptive memory and cross-batch replay via $case"
                 "PASS domain starter policy boundaries via $case"
+                "PASS user expiry and invalid service flags via $case"
                 "PASS domain inventory admission and check isolation via $case"
                 "PASS separate domain profiles and effective assignments via $case"
                 "PASS domain role selection and pre-read conflict detection via $case"

@@ -1860,6 +1860,8 @@ foreach ($rule in $templates) {
     }
     $rows = @(
         New-AgeObservation 'personal' 'personal' 89
+        New-AgeObservation 'personal' 'personal' ([long]89)
+        New-AgeObservation 'personal-long' 'personal' ([long]89)
         New-AgeObservation 'service' 'non-personal' 335
         New-AgeObservation 'no-class' 'unknown' 89
         New-AgeObservation 'no-time' 'personal' $null
@@ -1911,12 +1913,14 @@ foreach ($rule in $templates) {
             foreach ($id in $ids) {
                 $personal = $id.StartsWith('user.personal.')
                 $expected["personal/$id"] = if ($personal) { 'ScopedNonfinding' } else { 'NotApplicable' }
+                $expected["personal-long/$id"] = $expected["personal/$id"]
                 $expected["service/$id"] = if ($personal) { 'NotApplicable' } else { 'ScopedNonfinding' }
                 $expected["no-class/$id"] = 'Unknown'
                 $expected["no-time/$id"] = if ($personal) { 'Unknown' } else { 'NotApplicable' }
             }
             # 89 elapsed leaves 1 or 2 days. 335 elapsed leaves 30 or 31 days.
             $expected['personal/' + $ids[$change]] = 'Finding'
+            $expected['personal-long/' + $ids[$change]] = 'Finding'
             $expected['service/' + $ids[4 + $change]] = 'Finding'
             foreach ($decision in $report.Evaluation.Decisions) {
                 $key = $decision.SubjectId + '/' + $decision.CheckId
@@ -1926,8 +1930,18 @@ foreach ($rule in $templates) {
                 }
                 $expected.Remove($key)
             }
-            if ($expected.Count -or $report.Totals['Finding'] -ne 2 -or $report.Totals['Unknown'] -ne 11) {
+            if ($expected.Count -or $result.Evidence.DuplicateObservations -ne 1 -or
+                $report.Totals['Finding'] -ne 3 -or $report.Totals['Unknown'] -ne 11) {
                 throw "Missing expiry coverage on $route."
+            }
+            $replayed = $owner.Evaluate($plan, $owner.Collect($plan, $rows))
+            foreach ($view in $report, ([ADAnalyzer.Assessment.Reports]::ForCatalogScan($replayed))) {
+                $wide = @($view.FindingsByObject | Where-Object SubjectId -CEQ 'personal-long')
+                if ($wide.Count -ne 1 -or $wide[0].Findings.Count -ne 1 -or
+                    $wide[0].Findings[0].CheckId -cne $ids[$change] -or
+                    $wide[0].Findings[0].EvidenceId -cne 'age-personal-long') {
+                    throw "Missing Int64 expiry finding on $route with change $change."
+                }
             }
         }
     }
@@ -3473,10 +3487,52 @@ foreach ($rule in $templates) {
         manualServiceIdentity = $true
         passwordNeverExpires = $true
     } 'Finding'
+    # An invalid service flag must not settle a human or manual classification.
+    # The same observation still proves the unrelated inactivity finding.
+    $checks = @('account.expiry.flag', 'playbook.hygiene.password.age', 'user.inactivity.logon')
+    $templates = foreach ($id in $checks) { $Lookup[$id] }
+    $profile = [ADAnalyzer.Assessment.DomainProfile]::Create('flags', 'example.invalid', 'reader', $templates)
+    $owner = (New-ADAnalyzer -CatalogProfile $profile).Assessment
+    $plan = $owner.Plan()
+    foreach ($flag in 'managedServiceIdentity', 'manualServiceIdentity') {
+        $row = @{
+            Family = 'User'; SubjectId = 'sample'; EvidenceId = 'source'
+            ScopeId = 'example.invalid'; ReaderViewId = 'reader'; Qualified = $true
+            Facts = @{
+                enabled = $true; acctType = 'personal'; passwordNeverExpires = $true; passwordAgeDays = 90
+                wellKnownSid = $false; 'days.whenCreated' = 180; 'days.lastlogon' = 100; 'range.lastlogon' = 'known'
+            }
+        }
+        if ($flag -ceq 'managedServiceIdentity') {
+            $row.Facts.acctType = 'non-personal'
+            $row.Facts.manualServiceIdentity = $true
+            $row.Facts.passwordAgeDays = 365
+        }
+        $baseline = $owner.Scan($plan, @($row))
+        if (($baseline.Decisions.Outcome -join ',') -cne 'Finding,ScopedNonfinding,Finding') {
+            throw "An omitted $flag changed qualified evidence."
+        }
+        foreach ($invalid in 1, ([byte]1), @{ invalid = $true }) {
+            $row.Facts[$flag] = $invalid
+            $scan = $owner.Scan($plan, @($row))
+            $split = $owner.Evaluate($plan, $owner.Collect($plan, @($row)))
+            foreach ($view in $scan, $split) {
+                $summary = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($view)
+                if ($view.Status -cne 'Limited' -or ($view.Decisions.Outcome -join ',') -cne 'Unknown,Unknown,Finding' -or
+                    $null -ne $view.Decisions[0].EvidenceId -or $null -ne $view.Decisions[1].EvidenceId -or
+                    $summary.FindingsByObject.Count -ne 1 -or $summary.FindingsByObject[0].Findings.Count -ne 1 -or
+                    $summary.FindingsByObject[0].Findings[0].CheckId -cne 'user.inactivity.logon' -or
+                    $summary.FindingsByObject[0].Findings[0].EvidenceId -cne 'source') {
+                    throw "Invalid $flag ($($invalid.GetType().Name)) yielded $($view.Decisions.Outcome -join ',')."
+                }
+            }
+        }
+    }
     if ($Lookup['resultant.length'].parameters.minimumCharacters -ne 12 -or
         $Lookup['playbook.hygiene.lockout.threshold'].when.op -cne 'ne') {
         throw 'A new domain profile changed a supplied template.'
     }
+    Write-Host "PASS user expiry and invalid service flags via $Loader"
     Write-Host "PASS domain starter policy boundaries via $Loader"
 } $lookup $Loader
 

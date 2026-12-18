@@ -1220,7 +1220,9 @@ namespace ADAnalyzer.Assessment
                 }
                 catch (ArgumentException)
                 {
-                    // Do not let one malformed fact erase usable sibling evidence.
+                    // A malformed service flag must not look omitted to the credential classifier.
+                    if (Family == "User" && (key == "manualServiceIdentity" || key == "managedServiceIdentity"))
+                        cells[columns[key]] = ExplicitNull;
                     continue;
                 }
                 if (key == "acctType" && !Object.Equals(value, "personal") && !Object.Equals(value, "non-personal"))
@@ -1231,10 +1233,10 @@ namespace ADAnalyzer.Assessment
                     key == "distinctUsesWithinApplication" || key == "machineAccountQuota") &&
                     !(value is int && (int)value >= 0) && !(value is long && (long)value >= 0))
                     continue;
-                // The group reader accepts either integer width. Use one representation
-                // for equality with the profile's zero and for replayed counts.
-                if (Family == "Group" && key.EndsWith(".count", StringComparison.Ordinal) &&
-                    value is long && (long)value <= Int32.MaxValue)
+                // These integer facts drive exact comparisons and duplicate detection.
+                if (value is long && (long)value >= 0 && (long)value <= Int32.MaxValue &&
+                    ((Family == "Group" && key.EndsWith(".count", StringComparison.Ordinal)) ||
+                    (Family == "User" && key == "days.pwdLastSet")))
                     value = (int)(long)value;
                 if ((key.StartsWith("resultant.", StringComparison.Ordinal) ||
                     key == "distinctQualifyingGroupLowerBound") &&
