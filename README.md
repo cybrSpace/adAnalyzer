@@ -20,6 +20,18 @@ Each group keeps the original findings, including severity, guidance and evidenc
 
 The default profile includes all 52 packaged families and 264 enabled checks. Three checks remain held and the backup role requires explicit selection. Supply the domain's managed rotation interval to add managed-account checks. Use a [custom profile](#create-an-independent-domain-profile) for a narrower scope. The [reader example](#read-the-selected-families-in-pages) shows how to return pages. Existing readers and explicit templates keep their scope.
 
+### Review groups
+
+A group is an assessed object in its own right. Return one qualified `Group` observation per group from the authorized page reader. A group mentioned only in a user's membership path does not count as a group observation. To see the group findings from the same report, use the following filter.
+
+```powershell
+$report.FindingsByObject | Where-Object Family -CEQ 'Group' | ForEach-Object {
+    $_.Findings | Select-Object SubjectId, CheckId, Severity, EvidenceId, Guidance
+}
+```
+
+The profile checks missing ownership, owners outside the approved inventory, empty groups, nesting, built-in operator membership and foreign members in privileged groups. Supply the observed member and parent counts, including explicit zeros. Missing or unreadable counts leave the affected check unknown. Built-in groups are excluded from the general empty and nested checks. When requested, `sid` and `groupSid` must describe the same group. The owner approval and privileged SID checks use the domain's separate approved inventory.
+
 ## Tactical Hardening Playbook
 
 1. **Start with an offline report or an inert Plan.** If you already have an independently approved artifact, use [recorded reporting](#view-an-approved-recorded-report). Otherwise [plan one account check](#plan-a-bounded-account-assessment) with an approved source, reader view, and OU. Inspect the planned rule, request, and scope before supplying a credential.

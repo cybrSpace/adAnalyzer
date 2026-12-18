@@ -4653,3 +4653,132 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
     }
     Write-Host "PASS default catalog scan and findings by object via $Loader"
 }
+
+& {
+    $profile = New-ADAnalyzerDomainProfile -ProfileId 'groups' -ScopeId 'example.invalid' -ReaderViewId 'audit'
+    $profile.DomainPolicy.InventorySourceId = 'approved'
+    $profile.DomainPolicy.InventoryVersion = 1
+    $inventory = @{
+        Approved = $true
+        ApprovalId = 'synthetic'
+        DomainId = 'example.invalid'
+        ScopeId = 'example.invalid'
+        SourceId = 'approved'
+        Version = 1
+        ExpiresUtc = [DateTimeOffset]::UtcNow.AddHours(1)
+        Checks = @{
+            'group.privileged.foreign.member' = @{ Parameters = @{ 'Policy.PrivilegedSids' = @('S-1-5-32-548') } }
+            'playbook.hygiene.recorded.group.owner' = @{ Parameters = @{ approvedOwnerIds = @('owner') } }
+        }
+    }
+    function New-GroupSample([string]$Id) {
+        @{
+            Family = 'Group'
+            ScopeId = 'example.invalid'
+            ReaderViewId = 'audit'
+            SubjectId = $Id
+            EvidenceId = "group-$Id"
+            Qualified = $true
+            Facts = @{
+                'managedBy.empty' = $false
+                managerAssigned = $true
+                managerId = 'owner'
+                'orgUnit.L0' = 'Teams'
+                'members.count' = 1
+                'memberOf.count' = 0
+                'foreignSecurityPrincipalMembers.count' = 0
+            }
+        }
+    }
+    $team = New-GroupSample 'same'
+    $team.Facts['members.count'] = 0L
+    $team.Facts['memberOf.count'] = 1
+    $team.Facts['managedBy.empty'] = $true
+    $team.Facts.managerAssigned = $false
+    $team.Facts.Remove('managerId')
+    $operator = New-GroupSample 'operators'
+    $operator.Facts.sid = 's-1-5-32-548'
+    $operator.Facts.groupSid = 'S-1-5-32-548'
+    $operator.Facts['orgUnit.L0'] = 'BUILTIN'
+    $operator.Facts['foreignSecurityPrincipalMembers.count'] = 1
+    $hidden = New-GroupSample 'unknown'
+    $hidden.Facts.Remove('members.count')
+    $hidden.Facts.managerId = 'other'
+    $clash = New-GroupSample 'conflict'
+    $clash.Facts.sid = 'S-1-5-32-548'
+    $clash.Facts.groupSid = 'S-1-5-32-545'
+    $clash.Facts['orgUnit.L0'] = ''
+    $clash.Facts['members.count'] = 0
+    $invalid = New-GroupSample 'invalid'
+    $invalid.Facts.sid = 'unverified'
+    $invalid.Facts['members.count'] = 1L
+    $contradiction = New-GroupSample 'contradiction'
+    $contradiction.Facts['members.count'] = 0
+    $contradiction.Facts['foreignSecurityPrincipalMembers.count'] = 1
+    $account = @{
+        Family = 'User'
+        ScopeId = 'example.invalid'
+        ReaderViewId = 'audit'
+        SubjectId = 'same'
+        EvidenceId = 'user-same'
+        Qualified = $true
+        Facts = @{ enabled = $true; acctType = 'personal'; passwordNeverExpires = $true }
+    }
+    $trace = [Collections.Generic.List[string]]::new()
+    $read = {
+        param($request)
+        $trace.Add($request.Family)
+        if ($request.Family -ceq 'User') { return $request.Complete(@($account)) }
+        if ($request.Family -cne 'Group') { return $request.Complete(@()) }
+        if ($null -eq $request.ContinuationToken) { return $request.ContinueWith(@($team, $operator), 'next') }
+        if ($request.ContinuationToken -cne 'next') { throw 'Unexpected group continuation.' }
+        return $request.Complete(@($team, $hidden, $clash, $invalid, $contradiction))
+    }.GetNewClosure()
+    $api = (New-ADAnalyzer -CatalogProfile $profile -ApprovedInventory $inventory -PageSource $read).Assessment
+    $plan = $api.Plan()
+    if ($trace.Count) { throw 'Plan read group evidence.' }
+    $report = $api.ScanReport()
+    $scanned = $report.Evaluation
+    $replay = $api.Evaluate($plan, $scanned.Evidence)
+    $split = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($replay)
+    if ($trace.Count -ne 53 -or $scanned.Evidence.DuplicateObservations -ne 1 -or
+        $scanned.Evidence.FamilyStatus['Group'] -cne 'Terminal' -or $scanned.Status -cne 'Limited') {
+        throw 'Unexpected group acquisition, replay or coverage.'
+    }
+    foreach ($view in $report, $split) {
+        $groups = @($view.FindingsByObject | Where-Object Family -CEQ 'Group')
+        $decisions = @($view.Evaluation.Decisions | Where-Object Family -CEQ 'Group')
+        if ($decisions.Count -ne 36 -or ($groups.SubjectId -join ',') -cne 'same,operators,unknown' -or
+            ($groups[0].Findings.CheckId -join ',') -cne 'group.owner.missing,group.nested,group.empty,playbook.hygiene.recorded.group.owner' -or
+            ($groups[1].Findings.CheckId -join ',') -cne 'group.privileged.foreign.member,group.builtin.operators.members' -or
+            ($groups[2].Findings.CheckId -join ',') -cne 'playbook.hygiene.recorded.group.owner' -or
+            $groups[0].Findings[2].EvidenceId -cne 'group-same' -or
+            $view.FindingsByObject.Count -ne 4 -or $view.Totals['Finding'] -ne 9) {
+            throw 'Lost, combined or invented a group finding.'
+        }
+        if ($decisions[9].Outcome -cne 'NotApplicable' -or $decisions[10].Outcome -cne 'NotApplicable' -or
+            $decisions[28].Outcome -cne 'ScopedNonfinding') {
+            throw 'Incorrect built-in exclusion or wide member count.'
+        }
+        foreach ($index in 16, 19, 20, 21, 22, 26, 34) {
+            if ($decisions[$index].Outcome -cne 'Unknown' -or $null -ne $decisions[$index].EvidenceId) {
+                throw "Unverified group evidence became decisive at $index."
+            }
+        }
+    }
+    $narrow = [ADAnalyzer.Assessment.CatalogProfile]::new('groups', 'example.invalid', 'audit',
+        @('Group'), @($lookup['group.empty'], $lookup['group.nested']))
+    $negative = New-GroupSample 'blocked'
+    $negative.Qualified = $false
+    $negative.Facts['members.count'] = 0
+    $copy = $team.Clone()
+    $copy.Facts = $team.Facts.Clone()
+    $copy.Facts['members.count'] = 0
+    $plain = $narrow.Scan($narrow.Plan(), @($team, $copy, $operator, $negative))
+    if (($plain.Decisions.Outcome -join ',') -cne 'Finding,Finding,NotApplicable,NotApplicable,Unknown,Unknown' -or
+        $plain.Evidence.DuplicateObservations -ne 1 -or $team.Facts['members.count'] -isnot [long] -or
+        $operator.Facts.sid -cne 's-1-5-32-548' -or $operator.Facts['orgUnit.L0'] -cne 'BUILTIN') {
+        throw 'Group input mutation, replay, exclusion or evidence loss.'
+    }
+    Write-Host "PASS group findings and membership evidence via $Loader"
+}

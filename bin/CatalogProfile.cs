@@ -1230,12 +1230,55 @@ namespace ADAnalyzer.Assessment
                     key == "distinctUsesWithinApplication" || key == "machineAccountQuota") &&
                     !(value is int && (int)value >= 0) && !(value is long && (long)value >= 0))
                     continue;
+                // The group reader accepts either integer width. Use one representation
+                // for equality with the profile's zero and for replayed counts.
+                if (Family == "Group" && key.EndsWith(".count", StringComparison.Ordinal) &&
+                    value is long && (long)value <= Int32.MaxValue)
+                    value = (int)(long)value;
                 if ((key.StartsWith("resultant.", StringComparison.Ordinal) ||
                     key == "distinctQualifyingGroupLowerBound") &&
                     (value is long || value is decimal || (value is int && (int)value < 0)))
                     value = null;
                 cells[columns[key]] = value ?? ExplicitNull;
             }
+            if (Family == "Group")
+                NormalizeGroup();
+        }
+
+        private void NormalizeGroup()
+        {
+            object location;
+            if (TryRead("orgUnit.L0", out location))
+            {
+                string label = location as string;
+                if (String.IsNullOrWhiteSpace(label))
+                    cells[columns["orgUnit.L0"]] = null;
+                else if (String.Equals(label, "Builtin", StringComparison.OrdinalIgnoreCase))
+                    cells[columns["orgUnit.L0"]] = "Builtin";
+            }
+
+            // A confirmed foreign member rules out an empty member list.
+            object count, foreign;
+            if (TryRead("members.count", out count) && Int32.Equals(count, 0) &&
+                TryRead("foreignSecurityPrincipalMembers.count", out foreign) &&
+                ((foreign is int && (int)foreign > 0) || (foreign is long && (long)foreign > 0)))
+                cells[columns["members.count"]] = null;
+
+            // Both selectors describe this group's SID. Never borrow a missing selector.
+            object raw, other;
+            if (!TryRead("sid", out raw))
+                return;
+            string sid = raw as string;
+            if (!UserRightPolicy.ValidSid(sid))
+                cells[columns["sid"]] = null;
+            else if (TryRead("groupSid", out other) && UserRightPolicy.ValidSid(other as string) &&
+                !String.Equals(sid, (string)other, StringComparison.OrdinalIgnoreCase))
+            {
+                cells[columns["sid"]] = null;
+                cells[columns["groupSid"]] = null;
+            }
+            else
+                cells[columns["sid"]] = sid.ToUpperInvariant();
         }
 
         internal long Estimate(CatalogPlan plan)
