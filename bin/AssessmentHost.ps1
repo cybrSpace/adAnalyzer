@@ -15,6 +15,7 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'DomainProfile.cs'
             Join-Path $PSScriptRoot 'DomainDefaults.cs'
             Join-Path $PSScriptRoot 'DomainInventory.cs'
+            Join-Path $PSScriptRoot 'DomainRoles.cs'
             Join-Path $PSScriptRoot 'AssessmentOperations.cs'
             Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
             Join-Path $PSScriptRoot 'ArtifactSave.cs'

@@ -29,7 +29,8 @@ namespace ADAnalyzer.Assessment
 
         internal static bool IsField(string name)
         {
-            return name == "distinctQualifyingGroupLowerBound" || name == "membershipComplete" ||
+            return name == DomainRoles.Groups || name == DomainRoles.Complete ||
+                name == "distinctQualifyingGroupLowerBound" || name == "membershipComplete" ||
                 name == "privilegedGroup.count" || name == "privilegeResolution";
         }
 
@@ -58,6 +59,13 @@ namespace ADAnalyzer.Assessment
                 {
                     switch (name)
                     {
+                        case DomainRoles.Groups:
+                            facts[name] = paths.Groups.Keys.Select(id => id.ToString("D"))
+                                .OrderBy(id => id, StringComparer.Ordinal).ToArray();
+                            break;
+                        case DomainRoles.Complete:
+                            facts[name] = graph.Complete;
+                            break;
                         case "distinctQualifyingGroupLowerBound":
                             facts[name] = graph.Count;
                             break;

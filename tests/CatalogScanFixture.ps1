@@ -3759,7 +3759,446 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
     $p.Rules[0].parameters.minimumDays = 91
     $rejected = $false
     try { $null = (New-ADAnalyzer -CatalogProfile $p).Assessment.Plan() }
-    catch { $rejected = $_.Exception.Message -match 'unbound catalog' }
+    catch {
+        $message = $_.Exception.ToString()
+        $rejected = $message.Contains('class default (resultant.age.minimum)') -and
+            $message.Contains('class default (resultant.age.maximum)') -and
+            $message.Contains('contradict each other on resultant.passwordAgeDays')
+    }
     if (!$rejected) { throw 'Missing authority hid conflicting age bounds.' }
     Write-Host "PASS domain privilege authority and conflicting age bounds via $Loader"
 }
+
+& {
+    param([hashtable]$Lookup, [string]$Loader)
+    Set-StrictMode -Version 3.0
+    $ErrorActionPreference = 'Stop'
+    $PSModuleAutoLoadingPreference = 'None'
+    $attempts = [Collections.Generic.List[string]]::new()
+    function Stop-RoleProbe {
+        $attempts.Add($MyInvocation.InvocationName)
+        throw 'Unexpected acquisition during domain role selection.'
+    }
+    foreach ($command in 'Get-ADUser', 'Get-ADComputer', 'Get-ADGroup', 'Get-ADGroupMember',
+        'Get-ADObject', 'Get-ADPrincipalGroupMembership', 'Get-ADUserResultantPasswordPolicy',
+        'Resolve-DnsName', 'New-PSDrive', 'Invoke-WebRequest', 'Invoke-ADAnalyzerAuthorizedDirectoryRead') {
+        Set-Alias -Name $command -Value Stop-RoleProbe -Scope Local -Force
+    }
+    try { Get-ADGroupMember } catch { }
+    if ($attempts.Count -ne 1) { throw 'Role guard did not intercept acquisition.' }
+    $attempts.Clear()
+
+    function New-RoleDefinition($Id, $Selector, $Check, $Parameter, $Value) {
+        @{
+            Id = $Id
+            Family = 'User'
+            Selector = $Selector
+            Overrides = @(@{ CheckId = $Check; Parameter = $Parameter; Value = $Value })
+        }
+    }
+    function New-MemberRequirement($Id, $Selector, $Check, $Mode, $Target) {
+        @{
+            Id = $Id
+            Family = 'User'
+            Selector = $Selector
+            Overrides = @(@{ CheckId = $Check; Membership = $Mode; Target = $Target })
+        }
+    }
+    function New-RoleObservation($Id, $Age) {
+        @{
+            Family = 'User'
+            SubjectId = $Id
+            EvidenceId = "evidence-$Id"
+            ScopeId = 'example.invalid'
+            ReaderViewId = 'reader'
+            Qualified = $true
+            Facts = @{
+                enabled = $true
+                wellKnownSid = $false
+                acctType = 'personal'
+                'days.whenCreated' = 200
+                'days.lastlogon' = $Age
+                'range.lastlogon' = 'known'
+                passwordNeverExpires = $false
+            }
+        }
+    }
+
+    $age = 'user.inactivity.logon'
+    $key = 'Policy.UserInactivityDays'
+    $profile = [ADAnalyzer.Assessment.DomainProfile]::Create(
+        'roles', 'example.invalid', 'reader', @($Lookup[$age], $Lookup['account.expiry.flag']))
+    $profile.DomainPolicy.Roles = @(
+        New-RoleDefinition 'Operator' @{ Attribute = 'department'; Equals = 'Ops' } $age $key 45
+        New-RoleDefinition 'Admin' @{ NamePrefix = 'WK-' } $age $key 30
+    )
+    $all = [ADAnalyzer.Assessment.DomainProfile]::Create(
+        'all', 'example.invalid', 'reader', @($Lookup.Values))
+    $all.DomainPolicy.Roles = $profile.DomainPolicy.Roles
+    $allPlan = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($all).Assessment.Plan()
+    if ($allPlan.ActiveChecks.Count -ne 264 -or $allPlan.Families.Count -ne 52) {
+        throw 'Role projection changed template eligibility.'
+    }
+    $rows = @(
+        New-RoleObservation 'both' 35
+        New-RoleObservation 'one' 45
+        New-RoleObservation 'ordinary' 89
+        New-RoleObservation 'missing' 35
+        New-RoleObservation 'unverified' 35
+    )
+    $rows[0].Facts['role.name'] = 'wk-one'
+    $rows[1].Facts['role.name'] = 'account-two'
+    $rows[2].Facts['role.name'] = 'SVC-three'
+    $rows[4].Facts['role.name'] = 'account-five'
+    foreach ($i in 0, 1, 3) { $rows[$i].Facts['role.attribute.department'] = 'Ops' }
+    $rows[2].Facts['role.attribute.department'] = 'Finance'
+    $reads = [Collections.Generic.List[guid]]::new()
+    $source = {
+        param($request)
+        $reads.Add($request.CollectionId)
+        if ($request.Family -cne 'User' -or $request.ContinuationToken -or
+            $request.RequiredFacts -cnotcontains 'role.name' -or
+            $request.RequiredFacts -cnotcontains 'role.attribute.department' -or
+            $request.RequiredFacts -ccontains 'domainCredentialClass') {
+            throw 'Incorrect role request.'
+        }
+        return $request.Complete($rows)
+    }.GetNewClosure()
+    $factory = (New-ADAnalyzer -CatalogProfile $profile -PageSource $source).Assessment
+    $direct = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($profile).Assessment
+    [array]::Reverse($profile.DomainPolicy.Roles)
+    $reversed = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($profile).Assessment
+    [array]::Reverse($profile.DomainPolicy.Roles)
+    $plan = $factory.Plan()
+    $intent = $direct.Plan()
+    if ($reads.Count -ne 0) { throw 'Planning read a subject.' }
+    $profile.DomainPolicy.Roles[1].Overrides[0].Value = 99
+    $profile.DomainPolicy.Roles[0].Selector['Equals'] = 'Finance'
+    $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($factory.Scan($plan))
+    $capture = $direct.Collect($intent, $rows)
+    $opposite = $reversed.Scan($reversed.Plan(), $rows)
+    $rows[0].Facts['role.name'] = 'changed'
+    $expected = @('Finding', 'Finding', 'ScopedNonfinding', 'Unknown', 'Unknown')
+    foreach ($result in $report.Evaluation, $opposite, $direct.Evaluate($intent, $capture)) {
+        if ($result.Decisions.Count -ne 10 -or $result.Status -cne 'Limited') {
+            throw 'Role evaluation lost outcomes or uncertainty.'
+        }
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            $d = $result.Decisions[2 * $i]
+            if ($d.SubjectId -cne $rows[$i].SubjectId -or $d.CheckId -cne $age -or
+                $d.Outcome -cne $expected[$i] -or $result.Decisions[2 * $i + 1].Outcome -cne 'ScopedNonfinding') {
+                throw "Role selection changed outcome for row $i."
+            }
+            if ($i -ge 3 -and ($d.Reason -cnotlike 'RoleUnverified/*' -or $null -ne $d.EvidenceId)) {
+                throw 'Missing role evidence was treated as absence.'
+            }
+        }
+    }
+
+    $computer = [ADAnalyzer.Assessment.DomainProfile]::Create(
+        'hosts', 'example.invalid', 'reader', @($Lookup['computer.inactivity.logon']))
+    $server = New-RoleDefinition 'Server' @{ NamePrefix = 'SVR' } 'computer.inactivity.logon' 'Policy.ComputerInactivityDays' 180
+    $server.Family = 'Computer'
+    $computer.DomainPolicy.Roles = @($server)
+    $hosts = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($computer).Assessment
+    $machines = foreach ($name in 'svr-test', 'service', 'unknown') {
+        $hostRow = New-RoleObservation $name 100
+        $hostRow.Family = 'Computer'
+        if ($name -cne 'unknown') { $hostRow.Facts['role.name'] = $name }
+        $hostRow
+    }
+    $status = $hosts.Scan($hosts.Plan(), $machines)
+    if (($status.Decisions.Outcome -join ',') -cne 'ScopedNonfinding,Finding,Unknown') {
+        throw 'A computer role failed to replace the class default only on a qualified selector.'
+    }
+
+    $authority = @{ SourceId = 'page'; ForestId = 'forest'; DomainId = 'example.invalid' }
+    $policy = [ADAnalyzer.Assessment.DomainProfile]::Create(
+        'credential', 'example.invalid', 'reader', @($Lookup['resultant.length']))
+    $policy.PolicyAuthority = $authority
+    $policy.DomainPolicy.Roles = @(
+        New-RoleDefinition 'Staff' @{ NamePrefix = 'OPS' } 'resultant.length' minimumCharacters 12
+        New-RoleDefinition 'Manager' @{ Attribute = 'isManager'; Equals = $true } 'resultant.length' minimumCharacters 14
+        New-RoleDefinition 'Worker' @{ NamePrefix = 'OPS' } 'resultant.length' manualMinimumCharacters 28
+    )
+    $page = {
+        param($request)
+        $reads.Add($request.CollectionId)
+        $batch = foreach ($i in 0, 1, 2, 3) {
+            $facts = @{
+                'role.name' = 'OPS-user'
+                'role.attribute.isManager' = ($i -eq 0)
+                'resultant.minimumLengthCharacters' = 80
+                domainCredentialClass = 'Human'
+            }
+            if ($i -lt 2) { $facts.acctType = 'personal' }
+            if ($i -eq 2) { $facts.manualServiceIdentity = $true }
+            $length = if ($i -eq 2) { 26 } else { 13 }
+            $selected = @{
+                Kind = 'Constructed'
+                PolicyId = [guid]'00000000-0000-0000-0000-000000000701'
+                Version = 1 + $i
+                Precedence = 1
+                Visible = $true
+                Values = @{ 'resultant.minimumLengthCharacters' = $length }
+            }
+            $row = @{
+                Family = 'User'
+                SubjectId = "person-$i"
+                EvidenceId = "obs-$i"
+                ScopeId = 'example.invalid'
+                ReaderViewId = 'reader'
+            }
+            $row.Policy = $row.Clone() + $authority + @{
+                ObservedFrom = $request.StartedAt
+                ObservedThrough = [DateTimeOffset]::UtcNow
+                CollectionId = $request.CollectionId
+                RequestId = $request.RequestId
+                Eligible = $true
+                Visible = $true
+                DefaultProven = $false
+                Candidates = @($selected)
+            }
+            $row.Qualified = $true
+            $row.Facts = $facts
+            $row
+        }
+        return $request.Complete($batch)
+    }.GetNewClosure()
+    $owner = (New-ADAnalyzer -CatalogProfile $policy -PageSource $page).Assessment
+    $actual = $owner.Scan($owner.Plan())
+    if (($actual.Decisions.Outcome -join ',') -cne 'Finding,ScopedNonfinding,Finding,Unknown' -or
+        $actual.Decisions[0].Policy.Version -ne 1 -or $actual.Decisions[2].Policy.Version -ne 3) {
+        throw 'The role target changed the policy source, credential partition or compatible constraints.'
+    }
+
+    $group = '00000000-0000-0000-0000-000000000702'
+    $ou = '00000000-0000-0000-0000-000000000703'
+    $inventory = @{
+        DomainId = 'example.invalid'
+        ScopeId = 'example.invalid'
+        SourceId = 'approvals'
+        Version = 1
+        Approved = $true
+        ApprovalId = 'review'
+        ExpiresUtc = [DateTimeOffset]::UtcNow.AddHours(1)
+        Roles = @{
+            Office = @{ Ou = $ou }
+            Operator = @{ Group = $group }
+            Equivalent = @{ Group = $group }
+        }
+    }
+    $profile.DomainPolicy.InventorySourceId = 'approvals'
+    $profile.DomainPolicy.InventoryVersion = 1
+    $profile.DomainPolicy.Roles = @(
+        New-RoleDefinition 'Operator' @{ Group = $true } $age $key 10
+        New-MemberRequirement 'Office' @{ Ou = $true } 'office.member' 'Require' 'Operator'
+    )
+    $bound = [ADAnalyzer.Assessment.DomainProfile]::WithInventory($profile, $inventory)
+    $item = New-RoleObservation 'bound' 25
+    $item.Facts['role.ouId'] = $ou
+    $item.Facts['role.groupIds'] = @()
+    $item.Facts['role.groupsComplete'] = $true
+    # Without MembershipAuthority, these rows exercise qualified normalized inputs only.
+    $direct = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($bound).Assessment
+    $expected = @('ScopedNonfinding,ScopedNonfinding,Finding', 'Unknown,ScopedNonfinding,Unknown',
+        'Finding,ScopedNonfinding,ScopedNonfinding')
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($i -eq 1) { $item.Facts['role.groupsComplete'] = $false }
+        if ($i -eq 2) { $item.Facts['role.groupIds'] = @($group) }
+        $result = $direct.Scan($direct.Plan(), @($item))
+        if (($result.Decisions.Outcome -join ',') -cne $expected[$i]) {
+            throw "Group evidence closure failed in case $i."
+        }
+    }
+
+    # A bound graph owns membership and overrides any conflicting scalar input.
+    $profile.MembershipAuthority = $authority
+    $graphSource = {
+        param($request)
+        $reads.Add($request.CollectionId)
+        $node = @{
+            Id = [guid]$group
+            Sid = 'S-1-5-21-111-222-333-10702'
+            Visible = $true
+            Ranges = @(@{ Start = 0; Ids = @(); Terminal = $true })
+        }
+        $batch = foreach ($name in 'positive', 'absent', 'unverified') {
+            $row = @{
+                Family = 'User'
+                SubjectId = $name
+                EvidenceId = "graph-$name"
+                ScopeId = 'example.invalid'
+                ReaderViewId = 'reader'
+            }
+            if ($name -cne 'unverified') {
+                $row.Membership = $row.Clone() + $authority + @{
+                    ObservedFrom = $request.StartedAt
+                    ObservedThrough = [DateTimeOffset]::UtcNow
+                    CollectionId = $request.CollectionId
+                    RequestId = $request.RequestId
+                    Eligible = $true
+                    Visible = $true
+                    PrimaryComplete = $true
+                    PrimaryId = $null
+                    Ranges = @(@{ Start = 0; Ids = @(); Terminal = $true })
+                    Nodes = @($node)
+                }
+                if ($name -ceq 'positive') { $row.Membership.PrimaryId = [guid]$group }
+            }
+            $row.Qualified = $true
+            $row.Facts = $item.Facts.Clone()
+            $row.Facts['role.groupsComplete'] = $true
+            $row
+        }
+        return $request.Complete($batch)
+    }.GetNewClosure()
+    $owner = (New-ADAnalyzer -CatalogProfile $bound -PageSource $graphSource).Assessment
+    $gate = $owner.Plan()
+    $inventory.Roles.Operator.Group = $ou
+    $actual = $owner.Scan($gate)
+    if (($actual.Decisions.Outcome -join ',') -cne
+        'Finding,ScopedNonfinding,ScopedNonfinding,ScopedNonfinding,ScopedNonfinding,Finding,Unknown,ScopedNonfinding,Unknown') {
+        throw 'An unbound group fact bypassed the selected graph or a frozen mapping changed.'
+    }
+    $inventory.Roles.Operator.Group = $group
+    $profile.Remove('MembershipAuthority')
+    $missing = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($profile).Assessment
+    $blocked = $missing.Scan($missing.Plan(), @($item))
+    if ($blocked.BlockedChecks.Count -ne 2 -or $blocked.Status -cne 'Limited' -or
+        ($blocked.Decisions.Outcome -join ',') -cne 'Unknown,ScopedNonfinding,Unknown') {
+        throw 'Missing approved mappings were not isolated to their dependent checks.'
+    }
+
+    function Assert-RoleConflict($Profile, $Setting) {
+        $refused = $false
+        try {
+            $ref = (New-ADAnalyzer -CatalogProfile $Profile -PageSource $source).Assessment
+            $null = $ref.Plan()
+        }
+        catch {
+            $message = $_.Exception.ToString()
+            $refused = $message.Contains('Potentially overlapping roles') -and $message.Contains($Setting) -and
+                $message.Contains('First') -and $message.Contains('Second')
+        }
+        if (!$refused -or $reads.Count -ne 3) { throw "Domain plan failed to refuse overlapping $Setting." }
+    }
+    $profile.DomainPolicy.Roles = @(
+        New-MemberRequirement 'First' @{ NamePrefix = 'OP-' } 'member.first' 'Require' 'Operator'
+        New-MemberRequirement 'Second' @{ NamePrefix = 'op-a' } 'member.second' 'Prohibit' 'Equivalent'
+    )
+    Assert-RoleConflict $bound 'domain.group.membership'
+    $profile.DomainPolicy.Roles[1].Selector.NamePrefix = 'QA-'
+    $disjoint = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($bound).Assessment
+    $item.Facts['role.name'] = 'QA-test'
+    $actual = $disjoint.Scan($disjoint.Plan(), @($item))
+    if (($actual.Decisions.Outcome -join ',') -cne 'ScopedNonfinding,ScopedNonfinding,NotApplicable,Finding') {
+        throw 'Disjoint role constraints did not yield independent outcomes.'
+    }
+
+    $conflict = [ADAnalyzer.Assessment.DomainProfile]::Create(
+        'collision', 'example.invalid', 'reader',
+        @($Lookup['resultant.complexity'], $Lookup['playbook.password.policy.complexity']))
+    $conflict.DomainPolicy.Roles = @(
+        New-RoleDefinition 'First' @{ Attribute = 'team'; Equals = 'Ops' } 'resultant.complexity' required $true
+        New-RoleDefinition 'Second' @{ NamePrefix = 'OP-' } 'playbook.password.policy.complexity' requireComplexity $false
+    )
+    $conflict.PolicyAuthority = $authority
+    Assert-RoleConflict $conflict 'resultant.complexityRequired'
+    $agePolicy = [ADAnalyzer.Assessment.DomainProfile]::Create(
+        'collision', 'example.invalid', 'reader',
+        @($Lookup['resultant.age.minimum'], $Lookup['resultant.age.maximum']))
+    $agePolicy.DomainPolicy.Roles = @(
+        New-RoleDefinition 'First' @{ NamePrefix = 'A-' } 'resultant.age.minimum' minimumDays 40
+        New-RoleDefinition 'Second' @{ Attribute = 'department'; Equals = 'QA' } 'resultant.age.maximum' maximumDays 30
+    )
+    # A missing policy authority cannot hide a contradictory definition.
+    Assert-RoleConflict $agePolicy 'resultant.passwordAgeDays'
+    $agePolicy.DomainPolicy.Roles[1].Overrides[0].Value = 40
+    $agePolicy.PolicyAuthority = $authority
+    $owner = (New-ADAnalyzer -CatalogProfile $agePolicy -PageSource $source).Assessment
+    $null = $owner.Plan()
+    # Defaults remain authoritative where no roles apply. Missing policy
+    # observations cannot make intrinsically impossible targets valid.
+    function Assert-InvalidDomain($InputProfile) {
+        $failed = $false
+        try { $null = (New-ADAnalyzer -CatalogProfile $InputProfile -PageSource $source).Assessment.Plan() }
+        catch { $failed = $_.Exception.Message -match 'overlapping roles|unbound catalog|impossible target' }
+        if (!$failed -or $reads.Count -ne 3) { throw 'Invalid domain target was admitted.' }
+    }
+    $conflict.DomainPolicy.Remove('Roles')
+    $conflict.Rules[1].parameters.requireComplexity = $false
+    Assert-InvalidDomain $conflict
+    $agePolicy.DomainPolicy.Remove('Roles')
+    $agePolicy.Rules[0].parameters.minimumDays = 5
+    $agePolicy.Rules[1].parameters.manualMaximumDays = 2
+    Assert-InvalidDomain $agePolicy
+    $agePolicy.Rules[1].parameters.allowNeverExpires = $true
+    $agePolicy.Rules[1].parameters.manualMaximumDays = 0
+    $agePolicy.Rules[1].parameters.maximumDays = 0
+    $null = (New-ADAnalyzer -CatalogProfile $agePolicy -PageSource $source).Assessment.Plan()
+    $agePolicy.Rules[1].parameters.allowNeverExpires = $false
+    Assert-InvalidDomain $agePolicy
+    $lockout = [ADAnalyzer.Assessment.DomainProfile]::Create(
+        'lockout', 'example.invalid', 'reader', @($Lookup['playbook.hygiene.lockout.threshold']))
+    $lockout.DomainPolicy.Roles = @(
+        New-RoleDefinition 'First' @{ NamePrefix = 'A-' } 'playbook.hygiene.lockout.threshold' expectedAttempts 0
+    )
+    Assert-InvalidDomain $lockout
+    $server.Id = 'Operator'
+    $server.Selector = @{ Group = $true }
+    $computer.MembershipAuthority = $authority
+    $computer.DomainPolicy.InventorySourceId = 'approvals'
+    $computer.DomainPolicy.InventoryVersion = 1
+    $machines[0].Facts['role.groupIds'] = @($group)
+    $machines[0].Facts['role.groupsComplete'] = $true
+    $unsupported = {
+        param($request)
+        return $request.Complete(@($machines[0]))
+    }.GetNewClosure()
+    $catalog = (New-ADAnalyzer -CatalogProfile $computer -ApprovedInventory $inventory -PageSource $unsupported).Assessment
+    $status = $catalog.Scan($catalog.Plan())
+    if ($status.Decisions.Count -ne 1 -or $status.Decisions[0].Outcome -cne 'Unknown' -or
+        $status.Decisions[0].Reason -cne 'MembershipGraphUnavailable') {
+        throw 'A scalar replaced a required membership graph on an unsupported family.'
+    }
+    $cap = 'playbook.hygiene.membership.threshold'
+    $countProfile = [ADAnalyzer.Assessment.DomainProfile]::Create(
+        'counts', 'example.invalid', 'reader', @($Lookup[$cap]))
+    $countProfile.MembershipAuthority = $authority
+    $countProfile.DomainPolicy.InventorySourceId = 'approvals'
+    $countProfile.DomainPolicy.InventoryVersion = 1
+    $countInventory = $inventory.Clone()
+    $countInventory.Roles = $inventory.Roles.Clone()
+    $countInventory.Roles.Other = @{ Group = '00000000-0000-0000-0000-000000000704' }
+    $countInput = [ADAnalyzer.Assessment.DomainProfile]::WithInventory($countProfile, $countInventory)
+    $countProfile.DomainPolicy.Roles = @(
+        New-RoleDefinition 'First' @{ NamePrefix = 'OP-' } $cap maximumGroups 0
+        New-MemberRequirement 'Second' @{ NamePrefix = 'op-a' } 'second.group' 'Require' 'Operator'
+    )
+    Assert-RoleConflict $countInput 'maximumGroups'
+    # The broader override replaces the zero class default throughout the required scope.
+    $countProfile.Rules[0].parameters.maximumGroups = 0
+    $countProfile.DomainPolicy.Roles[0].Overrides[0].Value = 1
+    $null = (New-ADAnalyzer -CatalogProfile $countInput -PageSource $source).Assessment.Plan()
+    $countProfile.DomainPolicy.Roles[0].Selector.NamePrefix = 'OP-AB'
+    Assert-InvalidDomain $countInput
+
+    $countProfile.Rules[0].parameters.maximumGroups = 1
+    $countProfile.DomainPolicy.Roles = @(
+        New-MemberRequirement 'First' @{ NamePrefix = 'OP-' } 'first.group' 'Require' 'Equivalent'
+        New-MemberRequirement 'Second' @{ NamePrefix = 'op-a' } 'second.group' 'Require' 'Operator'
+    )
+    # Two aliases of one GUID fit. Two distinct GUIDs fit only on disjoint selectors.
+    $null = (New-ADAnalyzer -CatalogProfile $countInput -PageSource $source).Assessment.Plan()
+    $countProfile.DomainPolicy.Roles[1].Overrides[0].Target = 'Other'
+    Assert-RoleConflict $countInput 'maximumGroups'
+    $countProfile.DomainPolicy.Roles[0].Selector.NamePrefix = 'QA-'
+    $null = (New-ADAnalyzer -CatalogProfile $countInput -PageSource $source).Assessment.Plan()
+    $countProfile.DomainPolicy.Roles += @(
+        New-MemberRequirement 'FirstAlias' @{ NamePrefix = 'OP-' } 'alias.group' 'Require' 'Operator'
+    )
+    Assert-RoleConflict $countInput 'maximumGroups'
+    if ($reads.Count -ne 3 -or $attempts.Count -ne 0) { throw 'Unexpected role acquisition.' }
+    Write-Host "PASS domain role selection and pre-read conflict detection via $Loader"
+} $lookup $Loader

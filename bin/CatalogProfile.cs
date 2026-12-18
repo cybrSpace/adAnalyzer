@@ -202,6 +202,15 @@ namespace ADAnalyzer.Assessment
 
         internal readonly string BlockReason;
         internal readonly bool NeedsApproval;
+        internal DomainRoles RoleOverrides;
+        internal bool AllowsUnlimitedAge
+        {
+            get
+            {
+                object value;
+                return parameters != null && parameters.TryGetValue("allowNeverExpires", out value) && true.Equals(value);
+            }
+        }
 
         internal CatalogRule(object input, bool domainProfile = false, DomainInventory inventory = null,
             bool requirePolicyIds = false, bool hasMembership = false)
@@ -480,7 +489,9 @@ namespace ADAnalyzer.Assessment
                         minimumAge = Math.Max(minimumAge, (int)CatalogInput.Require(rule.parameters, "minimumDays"));
                         break;
                     case "resultant.age.maximum":
-                        maximumAge = Math.Min(maximumAge, (int)CatalogInput.Require(rule.parameters, "maximumDays"));
+                        int upper = (int)CatalogInput.Require(rule.parameters, "maximumDays");
+                        if (!domainProfile || upper != 0 || !rule.AllowsUnlimitedAge)
+                            maximumAge = Math.Min(maximumAge, upper);
                         break;
                     case "resultant.lockout.duration":
                     case "resultant.lockout.reset":
@@ -662,7 +673,8 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal CatalogDecision Decide(CatalogRow row, Dictionary<string, object> scratch = null)
+        internal CatalogDecision Decide(CatalogRow row, Dictionary<string, object> scratch = null,
+            bool ignoreRoles = false)
         {
             if (Dimensions.Any(name => !row.Dimensions.ContainsKey(name)))
                 return new CatalogDecision(this, row, "Unknown", "MissingDimension");
@@ -688,6 +700,8 @@ namespace ADAnalyzer.Assessment
             }
             if (projectCredential)
                 facts.Add(DomainDefaults.CredentialField, DomainDefaults.CredentialClass(facts));
+            if (RoleOverrides != null && !ignoreRoles)
+                return RoleOverrides.Decide(row, facts);
             // A domain default cannot satisfy a required fine-grained assignment.
             if (row.Policy != null && row.Policy.Basis == "Default")
             {
@@ -990,7 +1004,12 @@ namespace ADAnalyzer.Assessment
                 active.Add(rule.CheckId);
             }
             if (domain != null)
+            {
+                DomainRoles.Bind(domain.Roles, declarations, Rules.Values.SelectMany(items => items),
+                    domain.Inventory, policyAuthority != null, Membership != null);
+                domain.Roles = null;
                 domain.Inventory.ReleaseInputs();
+            }
             ActiveChecks = Plan.Freeze(active);
             DisabledChecks = Plan.Freeze(disabled);
             foreach (var family in Rules)
@@ -1000,7 +1019,13 @@ namespace ADAnalyzer.Assessment
                 DimensionChecks.Add(family.Key, family.Value.Count(item => item.ExpectedPositions != 0));
                 var fields = new SortedSet<string>(StringComparer.Ordinal);
                 foreach (var rule in family.Value)
+                {
+                    if (rule.RoleOverrides != null && (rule.BlockReason != null || rule.RoleOverrides.BlockReason != null))
+                        continue;
                     fields.UnionWith(rule.Fields);
+                    if (rule.RoleOverrides != null)
+                        fields.UnionWith(rule.RoleOverrides.Fields);
+                }
                 if (fields.Count > CatalogInput.MaximumFacts)
                     throw CatalogInput.Invalid();
                 projections.Add(family.Key, Plan.Freeze(fields));
@@ -1230,6 +1255,11 @@ namespace ADAnalyzer.Assessment
                 }
                 switch (entry.Key)
                 {
+                    // Do not rely on a path through a disputed identity for a role.
+                    case DomainRoles.Groups:
+                    case DomainRoles.Complete:
+                        cells[entry.Value] = null;
+                        break;
                     case "distinctQualifyingGroupLowerBound": cells[entry.Value] = count; break;
                     case "membershipComplete": cells[entry.Value] = false; break;
                     case "privilegedGroup.count": cells[entry.Value] = matches; break;
@@ -1690,7 +1720,10 @@ namespace ADAnalyzer.Assessment
                 {
                     if (rule.BlockReason != null)
                         blocked.Add(rule.CheckId, rule.BlockReason);
-                    else if (expired && rule.NeedsApproval)
+                    else if (rule.RoleOverrides != null && rule.RoleOverrides.BlockReason != null)
+                        blocked.Add(rule.CheckId, rule.RoleOverrides.BlockReason);
+                    else if (expired && (rule.NeedsApproval ||
+                        (rule.RoleOverrides != null && rule.RoleOverrides.NeedsInventory)))
                         blocked.Add(rule.CheckId, "InventoryExpired");
                 }
                 if (blocked.Count != 0)
@@ -1821,7 +1854,7 @@ namespace ADAnalyzer.Assessment
             {
                 domain = new DomainPolicy(fields["DomainPolicy"], inputs == null ? null : inputs.Inventory,
                     scope, authority, membership);
-                declarations = DomainProfile.CopyRules(declarations);
+                declarations = DomainRoles.WithMembership(domain.Roles, DomainProfile.CopyRules(declarations));
             }
             else if (inputs != null)
                 throw CatalogInput.Invalid();

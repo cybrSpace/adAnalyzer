@@ -611,6 +611,7 @@ try {
                 "PASS domain starter policy boundaries via $case"
                 "PASS domain inventory admission and check isolation via $case"
                 "PASS separate domain profiles and effective assignments via $case"
+                "PASS domain role selection and pre-read conflict detection via $case"
                 "PASS domain privilege authority and conflicting age bounds via $case"
                 "PASS CatalogPolicy $case 62 subjects, 248 decisions, 3 pages, no per-user lookups"
                 "PASS catalog policy version reservations via $case"

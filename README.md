@@ -474,6 +474,43 @@ Supply verified classification in `acctType` (`personal` for humans), `manualSer
 
 Keep approvals outside the profile. The trusted caller verifies the inventory independently before use. Set `DomainPolicy.DomainId` (initially the scope), `DomainPolicy.InventorySourceId` and positive integer `DomainPolicy.InventoryVersion`. Pass the separate map with `-ApprovedInventory`, or use `DomainProfile.WithInventory` as input to the C# catalog analyzer. The inventory must match `SourceId`, `Version`, `DomainId` and `ScopeId`, carry `Approved = $true`, an `ApprovalId` and a future `ExpiresUtc` as a DateTimeOffset. Its `Checks` map uses configured check IDs. Each entry supplies only the required external `Parameters` and `Bindings`, including approved identity and destination lists. A declaration or observed object cannot approve its own list. Missing, expired or mismatched approvals leave affected checks unknown. Inspect `Evaluation.BlockedChecks` on the report even when no subject was returned. Independent checks continue.
 
+Set `DomainPolicy.Roles` before creating the analyzer. Each role names a family, one selector and the configured checks it changes. Reusing the observation above, this explicit naming convention replaces its 90-day threshold with 45 days for matching accounts.
+
+```powershell
+$templates = Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment-02.psd1')
+$definition = New-ADAnalyzerDomainProfile -ProfileId 'roles' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -Templates @(
+    $templates.Rules | Where-Object id -CEQ 'user.inactivity.logon'
+)
+$definition.DomainPolicy.Roles = @(
+    @{
+        Id = 'Support'
+        Family = 'User'
+        Selector = @{ NamePrefix = 'SUP-' }
+        Overrides = @(
+            @{ CheckId = 'user.inactivity.logon'; Parameter = 'Policy.UserInactivityDays'; Value = 45 }
+        )
+    }
+)
+$account = $observation.Clone()
+$account.Facts = @{
+    enabled = $true
+    wellKnownSid = $false
+    acctType = 'personal'
+    'role.name' = 'SUP-example'
+    'days.whenCreated' = 180
+    'days.lastlogon' = 45
+    'range.lastlogon' = 'known'
+}
+$service = (New-ADAnalyzer -CatalogProfile $definition).Assessment
+$service.Scan($service.Plan(), @($account)).Decisions
+```
+
+There are no implicit prefixes. A qualified page supplies `role.name` for that selector or `role.attribute.department` for `@{ Attribute = 'department'; Equals = 'Support' }`. Supply a verified single value with the configured type. Strings use ordinal comparison ignoring case. An unknown selector produces a reason naming the role and missing evidence. The class default still applies to confirmed nonmatches.
+
+For `@{ Ou = $true }` or `@{ Group = $true }`, map the role ID to the corresponding `Ou` or `Group` GUID in the independently approved inventory's `Roles`. Use the immediate parent `role.ouId`. With `MembershipAuthority`, user groups come from the sealed membership graph. Other families that require that graph remain unverified. Without this authority, the normalized input contract expects independently qualified `role.groupIds` and `role.groupsComplete`. Presence can be established on a partial list. Absence requires closure. The three user privilege checks require the graph and the approved SID set. For the foreign-member group check, supply the observed `groupSid` instead of a privileged flag.
+
+Overrides apply to editable comparison targets, with a numeric bound or Boolean requirement. To require membership use `@{ CheckId = 'support.member'; Membership = 'Require'; Target = 'SupportGroup' }` and map `SupportGroup` to a group GUID in the same inventory. Use `Prohibit` for the inverse. All compatible matches apply. A 12- and a 14-character minimum together require at least 14. Contradictory requirements that could overlap reject the definition before acquisition, including opposing membership duties pointing to the same group. Correct the profile and create a new analyzer.
+
 ### Run a scan on the packaged worker
 
 In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:

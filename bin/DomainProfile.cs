@@ -104,11 +104,12 @@ namespace ADAnalyzer.Assessment
     {
         internal readonly DomainInventory Inventory;
         internal readonly string DomainId;
+        internal object[] Roles;
 
         internal DomainPolicy(object input, object inventory, string scope, PolicyAuthority policy, PolicyAuthority membership)
         {
-            var fields = CatalogInput.Map(input, 4);
-            var allowed = new[] { "Version", "DomainId", "InventorySourceId", "InventoryVersion" };
+            var fields = CatalogInput.Map(input, 5);
+            var allowed = new[] { "Version", "DomainId", "InventorySourceId", "InventoryVersion", "Roles" };
             if (fields.Keys.Any(key => !allowed.Contains(key)) || !Int32.Equals(1, CatalogInput.Require(fields, "Version")))
                 throw CatalogInput.Invalid();
             DomainId = CatalogInput.Name(CatalogInput.Require(fields, "DomainId"));
@@ -116,6 +117,14 @@ namespace ADAnalyzer.Assessment
                 (membership != null && membership.DomainId != DomainId))
                 throw CatalogInput.Invalid();
 
+            if (fields.ContainsKey("Roles"))
+            {
+                var roles = CatalogInput.Require(fields, "Roles") as object[];
+                if (roles == null || roles.Length > 128)
+                    throw CatalogInput.Invalid();
+                if (roles.Length != 0)
+                    Roles = DomainProfile.CopyRules(roles);
+            }
             Inventory = new DomainInventory(inventory, scope, DomainId, DateTimeOffset.UtcNow);
             if (fields.ContainsKey("InventorySourceId") || fields.ContainsKey("InventoryVersion"))
             {
