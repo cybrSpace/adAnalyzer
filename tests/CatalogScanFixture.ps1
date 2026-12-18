@@ -2161,7 +2161,7 @@ foreach ($rule in $templates) {
             throw "Unexpected $Id policy outcome. Expected $Expected and received $($decision.Outcome)."
         }
         if ($Expected -cin 'Finding', 'ScopedNonfinding') {
-            if ($null -eq $decision.Policy -or $decision.Policy.Basis -cne 'Constructed' -or
+            if ($null -eq $decision.Policy -or $decision.Policy.Basis -cne $trial.Candidate.Kind -or
                 $decision.Policy.PolicyId -ne $trial.Candidate.PolicyId -or
                 $decision.Policy.CollectionId -ne $answer.Evidence.CollectionId) {
                 throw "Unbound policy outcome for $Id."
@@ -2255,6 +2255,11 @@ foreach ($rule in $templates) {
             $trial.Candidate.Kind = 'Default'
             $trial.Row.Facts['resultant.policyId'] = $binding.ToLowerInvariant()
             Assert-PolicyOracle $owner $plan $id 'Unknown'
+            if ($id -ceq 'playbook.tier.fgpp.identity') {
+                # The domain default has a different identity from the required assignment.
+                $trial.Candidate.PolicyId = [guid]'99999999-1111-3333-0000-000000000002'
+                Assert-PolicyOracle $owner $plan $id 'Finding'
+            }
             $defaults++
         }
     }
@@ -2357,4 +2362,116 @@ foreach ($rule in $templates) {
         throw 'A repeated policy version could not use its reservation.'
     }
     Write-Host "PASS catalog policy version reservations via $Loader"
+} $lookup $Loader
+
+
+# Keep duplicate observations, losing candidates and policy versions independent.
+& {
+    param($Lookup, $Loader)
+    Set-StrictMode -Version 3.0
+    $tier = $Lookup['playbook.tier.fgpp.exact.property'].Clone()
+    $tier.parameters = @{ exactTierProperty = 'resultant.minimumLengthCharacters' }
+    $tier.bindings = @{ approvedTierPropertyValue = 14 }
+    $definition = @{
+        ProfileId = 'policy-disputes'; ScopeId = 'approved'; ReaderViewId = 'reader'
+        PolicyAuthority = @{ ForestId = 'forest'; DomainId = 'domain'; SourceId = 'source' }
+        Families = @('User', 'PrivilegedUser')
+        Rules = @($Lookup['account.expiry.flag'], $Lookup['resultant.lockout.attempts'], $tier)
+    }
+    function New-TestAssignment([int]$Number, [int]$Rank, [int]$Threshold, [int]$Version = 1) {
+        @{
+            Kind = 'Direct'; PolicyId = [guid]('00000000-0000-0000-0000-{0:D12}' -f $Number)
+            Version = $Version; Precedence = $Rank; Visible = $true
+            Values = @{ 'resultant.lockoutThreshold' = $Threshold }
+        }
+    }
+    $q = New-TestAssignment 4 10 7
+    $first = @{
+        replay = @(New-TestAssignment 1 20 4)
+        selected = @(New-TestAssignment 2 20 4)
+        rankA = @((New-TestAssignment 3 5 4), $q)
+        later = @(New-TestAssignment 1 20 4 2)
+    }
+    $second = @{
+        replay = @(New-TestAssignment 1 20 7)
+        peer = @(New-TestAssignment 1 20 4)
+        winner = @($q, (New-TestAssignment 2 20 7))
+        rankB = @((New-TestAssignment 3 15 4), $q)
+        alone = @($q)
+        Dependency = @(New-TestAssignment 1 20 7 2)
+        Excluded = @(New-TestAssignment 1 20 7 2)
+    }
+    $direct = New-TestAssignment 5 1 4
+    $direct.Values = @{ 'resultant.minimumLengthCharacters' = 14 }
+    $fallback = New-TestAssignment 6 1 4
+    $fallback.Values = @{ 'resultant.minimumLengthCharacters' = 14 }
+    $fallback.Kind = 'Default'
+    $privileged = @{ tierDirect = @($direct); tierDefault = @($fallback) }
+
+    foreach ($reverse in $false, $true) {
+        $pages = {
+            param($request)
+            $isTier = $request.Family -ceq 'PrivilegedUser'
+            $last = $null -ne $request.ContinuationToken
+            $batch = if ($isTier) { $privileged } elseif ($last -eq $reverse) { $first } else { $second }
+            $rows = foreach ($name in $batch.Keys) {
+                $row = @{
+                    Family = $request.Family; SubjectId = $name; EvidenceId = "input-$name"
+                    ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true; Facts = @{}
+                    Policy = @{
+                        Family = $request.Family; SubjectId = $name; EvidenceId = "input-$name"
+                        ScopeId = 'approved'; ReaderViewId = 'reader'
+                        ForestId = 'forest'; DomainId = 'domain'; SourceId = 'source'
+                        CollectionId = $request.CollectionId; RequestId = $request.RequestId
+                        ObservedFrom = $request.StartedAt; ObservedThrough = [DateTimeOffset]::UtcNow
+                        Eligible = $true; Visible = $true; CandidatesComplete = $true; MembershipComplete = $true
+                        DefaultProven = ($name -ceq 'tierDefault'); Candidates = $batch[$name]
+                    }
+                }
+                if ($isTier) { $row.Dimensions = @{ exactTierProperty = 'resultant.minimumLengthCharacters' } }
+                else { $row.Facts = @{ enabled = $true; passwordNeverExpires = $true } }
+                if ($name -cin 'Dependency', 'Excluded') { $row.Role = $name }
+                $row
+            }
+            if (!$isTier -and !$last) { return $request.ContinueWith(@($rows), 'last') }
+            return $request.Complete(@($rows))
+        }.GetNewClosure()
+        $owner = (New-ADAnalyzer -CatalogProfile $definition -PageSource $pages).Assessment
+        $plan = $owner.Plan()
+        $scan = $owner.Scan($plan)
+        $result = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($scan).Evaluation
+        $evidence = $result.Evidence
+        if ($result.Status -cne 'Limited' -or $evidence.PagesAttempted -ne 3 -or $evidence.Observed -ne 10 -or
+            $evidence.DuplicateObservations -ne 1 -or $evidence.Dependencies -ne 1 -or $evidence.Excluded -ne 1 -or
+            $evidence.FamilyStatus['User'] -cne 'Terminal' -or $evidence.FamilyStatus['PrivilegedUser'] -cne 'Terminal') {
+            throw "Unexpected dispute coverage in reverse order $reverse."
+        }
+        $expected = @{
+            'tierDirect/playbook.tier.fgpp.exact.property' = 'ScopedNonfinding'
+            'tierDefault/playbook.tier.fgpp.exact.property' = 'Unknown'
+        }
+        $thresholds = @{
+            replay = 'Unknown'; peer = 'Unknown'; selected = 'Unknown'; winner = 'Finding'
+            rankA = 'Unknown'; rankB = 'Unknown'; alone = 'Finding'; later = 'ScopedNonfinding'
+        }
+        foreach ($name in $thresholds.Keys) {
+            $expected.Add("$name/account.expiry.flag", 'Finding')
+            $expected.Add("$name/resultant.lockout.attempts", $thresholds[$name])
+        }
+        foreach ($decision in $result.Decisions) {
+            $key = $decision.SubjectId + '/' + $decision.CheckId
+            if (!$expected.ContainsKey($key) -or $decision.Outcome -cne $expected[$key] -or
+                ($decision.Outcome -ceq 'Unknown' -and $null -ne $decision.EvidenceId) -or
+                ($decision.Outcome -cne 'Unknown' -and $decision.EvidenceId -cne ('input-' + $decision.SubjectId)) -or
+                ($decision.CheckId -ceq 'account.expiry.flag' -and $null -ne $decision.Policy) -or
+                ($key -cin 'winner/resultant.lockout.attempts', 'alone/resultant.lockout.attempts' -and
+                    $decision.Policy.PolicyId -ne $q.PolicyId) -or
+                ($key -ceq 'later/resultant.lockout.attempts' -and $decision.Policy.Version -ne 2)) {
+                throw "Unexpected policy dispute result for $key in reverse order $reverse ($($decision.Outcome))."
+            }
+            $expected.Remove($key)
+        }
+        if ($expected.Count) { throw 'Missing policy dispute decisions.' }
+    }
+    Write-Host "PASS CatalogPolicyDisputes $Loader 2 page orders, 36 decisions, replay, candidate rank and tier default"
 } $lookup $Loader

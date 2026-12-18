@@ -51,8 +51,17 @@ namespace ADAnalyzer.Assessment
         public DateTimeOffset ObservedThrough { get; private set; }
         public Guid CollectionId { get; private set; }
 
-        internal PolicyReference(PolicyCandidate selected, DateTimeOffset from, DateTimeOffset through, Guid collection)
+        internal readonly Tuple<Guid, int>[] Ranked;
+
+        internal PolicyReference(PolicyCandidate selected, List<PolicyCandidate> candidates,
+            DateTimeOffset from, DateTimeOffset through, Guid collection)
         {
+            if ((selected.Kind == "Group" || selected.Kind == "Direct") &&
+                candidates.Count(item => item.Kind == selected.Kind) > 1)
+            {
+                Ranked = candidates.Where(item => item.Kind == selected.Kind)
+                    .OrderBy(item => item.Id).Select(item => Tuple.Create(item.Id, item.Version)).ToArray();
+            }
             PolicyId = selected.Id;
             Version = selected.Version;
             Basis = selected.Kind;
@@ -65,6 +74,7 @@ namespace ADAnalyzer.Assessment
         {
             return Object.ReferenceEquals(a, b) || (a != null && b != null && a.PolicyId == b.PolicyId &&
                 a.Version == b.Version && a.Basis == b.Basis && a.CollectionId == b.CollectionId &&
+                (a.Ranked == null ? b.Ranked == null : b.Ranked != null && a.Ranked.SequenceEqual(b.Ranked)) &&
                 a.ObservedFrom.EqualsExact(b.ObservedFrom) && a.ObservedThrough.EqualsExact(b.ObservedThrough));
         }
     }
@@ -95,16 +105,85 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // Keep only authorized scalar facts. A page contributes conflicts only
+    // after it passes the continuation, identity and retained-data checks.
+    internal sealed class PolicyVersions
+    {
+        private static readonly object Disputed = new object();
+        private const string Rank = "Precedence";
+        private readonly Dictionary<Tuple<Guid, int>, Dictionary<string, object>> versions =
+            new Dictionary<Tuple<Guid, int>, Dictionary<string, object>>();
+
+        private static void Include(Dictionary<string, object> fields, string name, object value)
+        {
+            object prior;
+            fields[name] = fields.TryGetValue(name, out prior) && !Object.Equals(prior, value) ? Disputed : value;
+        }
+
+        internal void Observe(List<PolicyCandidate> candidates, CatalogPageRequest request)
+        {
+            foreach (var item in candidates)
+            {
+                request.CancellationToken.ThrowIfCancellationRequested();
+                var key = Tuple.Create(item.Id, item.Version);
+                Dictionary<string, object> fields;
+                if (!versions.TryGetValue(key, out fields))
+                {
+                    fields = new Dictionary<string, object>(StringComparer.Ordinal);
+                    versions.Add(key, fields);
+                }
+                if (item.Kind == "Group" || item.Kind == "Direct")
+                    Include(fields, Rank, item.Precedence);
+                foreach (string name in request.RequiredFacts)
+                {
+                    object value;
+                    if (ResultantPolicy.IsField(name) && item.Values.TryGetValue(name, out value) &&
+                        ResultantPolicy.Admitted(name, value))
+                        Include(fields, name, value);
+                }
+            }
+        }
+
+        internal long Reservation(PolicyVersions page)
+        {
+            return 1280L * page.versions.Keys.Count(key => !versions.ContainsKey(key));
+        }
+
+        internal void Admit(PolicyVersions page)
+        {
+            foreach (var entry in page.versions)
+            {
+                Dictionary<string, object> fields;
+                if (!versions.TryGetValue(entry.Key, out fields))
+                    versions.Add(entry.Key, entry.Value);
+                else
+                    foreach (var fact in entry.Value)
+                        Include(fields, fact.Key, fact.Value);
+            }
+        }
+
+        internal bool RankDisputed(Tuple<Guid, int> key)
+        {
+            return Object.ReferenceEquals(versions[key][Rank], Disputed);
+        }
+
+        internal IEnumerable<string> ConflictingFields(PolicyReference policy)
+        {
+            foreach (var pair in versions[Tuple.Create(policy.PolicyId, policy.Version)])
+                if (pair.Key != Rank && Object.ReferenceEquals(pair.Value, Disputed))
+                    yield return pair.Key;
+        }
+    }
+
     internal static class ResultantPolicy
     {
         // A missing assignment is not proof of default applicability. An incomplete
         // membership graph cannot displace a complete direct assignment.
-        private static PolicyCandidate Select(Dictionary<string, object> evidence)
+        private static PolicyCandidate Select(Dictionary<string, object> evidence, List<PolicyCandidate> candidates)
         {
             var input = CatalogInput.Require(evidence, "Candidates") as object[];
             if (input == null || input.Length == 0 || input.Length > 256)
                 return null;
-            var candidates = new List<PolicyCandidate>();
             var seen = new HashSet<Guid>();
             foreach (object entry in input)
             {
@@ -145,7 +224,7 @@ namespace ADAnalyzer.Assessment
         }
 
         internal static PolicyReference Project(CatalogPageRequest request, CatalogRow row, object input,
-            Dictionary<string, object> facts)
+            Dictionary<string, object> facts, PolicyVersions versions)
         {
             if (request == null || input == null)
                 return null;
@@ -154,9 +233,12 @@ namespace ADAnalyzer.Assessment
                 var fields = CatalogInput.Map(input, 19);
                 if (!request.PolicyAuthority.Matches(fields, request, row))
                     return null;
-                var selected = Select(fields);
+                var candidates = new List<PolicyCandidate>();
+                var selected = Select(fields, candidates);
                 if (selected == null)
                     return null;
+                // Even losing candidates may contradict another subject's winner.
+                versions.Observe(candidates, request);
                 foreach (var name in request.RequiredFacts)
                 {
                     if (!IsField(name))
@@ -175,7 +257,7 @@ namespace ADAnalyzer.Assessment
                             facts[name] = null;
                     }
                 }
-                return new PolicyReference(selected, (DateTimeOffset)fields["ObservedFrom"],
+                return new PolicyReference(selected, candidates, (DateTimeOffset)fields["ObservedFrom"],
                     (DateTimeOffset)fields["ObservedThrough"], request.CollectionId);
             }
             catch (ArgumentException)
