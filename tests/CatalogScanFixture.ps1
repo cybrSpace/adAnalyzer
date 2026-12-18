@@ -1254,6 +1254,292 @@ foreach ($rule in $templates) {
     "PASS catalog dimension and policy isolation via $Loader"
 } $lookup $Loader
 
+# Synthetic request-bound policy evidence. No directory trust or population closure is implied.
+& {
+    param([hashtable]$Lookup, [string]$Loader)
+    Set-StrictMode -Version 3.0
+    $ErrorActionPreference = 'Stop'
+    $PSModuleAutoLoadingPreference = 'None'
+    $lookups = [Collections.Generic.List[string]]::new()
+    function Stop-PolicyLookup {
+        $lookups.Add($MyInvocation.InvocationName)
+        throw 'Unexpected policy lookup.'
+    }
+    foreach ($command in 'Get-ADUserResultantPasswordPolicy', 'Get-ADFineGrainedPasswordPolicy',
+        'Get-ADDefaultDomainPasswordPolicy', 'Get-ADUser', 'Get-ADObject', 'Get-ADGroupMember',
+        'Get-ADAnalyzerDirectoryCommand', 'Invoke-ADAnalyzerAuthorizedDirectoryRead') {
+        Set-Alias -Name $command -Value Stop-PolicyLookup -Scope Local -Force
+    }
+    try { Get-ADUserResultantPasswordPolicy } catch { }
+    if (($lookups -join ',') -cne 'Get-ADUserResultantPasswordPolicy') { throw 'Policy lookup guard failed.' }
+    $lookups.Clear()
+    $ids = @('account.expiry.flag', 'resultant.lockout.attempts', 'resultant.lockout.duration', 'resultant.lockout.reset')
+    $attempts = $Lookup[$ids[1]].Clone()
+    $attempts.parameters = @{ maximumAttempts = 5 }
+    $profile = @{
+        ProfileId = 'policy-proof'; ScopeId = 'approved'; ReaderViewId = 'reader'; Families = @('User')
+        PolicyAuthority = @{ ForestId = 'forest'; DomainId = 'domain'; SourceId = 'dc1' }
+        Rules = @($Lookup[$ids[0]], $attempts, $Lookup[$ids[2]], $Lookup[$ids[3]])
+    }
+    function New-PolicyCandidate([string]$Kind, [int]$Number, [int]$Rank, [int]$Threshold) {
+        @{
+            Kind = $Kind; PolicyId = [guid]('00000000-0000-0000-0000-{0:D12}' -f $Number)
+            Version = 1; Precedence = $Rank; Visible = $true
+            Values = @{
+                'resultant.lockoutThreshold' = $Threshold; 'resultant.unlockMode' = 'Timed'
+                'resultant.durationMinutes' = 30; 'resultant.resetWindowMinutes' = 30
+            }
+        }
+    }
+    # The expected results are specified per subject, independently of how the resolver chooses a policy.
+    $cases = [ordered]@{}
+    $expected = @{}
+    $pass = 'ScopedNonfinding|ScopedNonfinding|ScopedNonfinding'
+    $high = 'Finding|ScopedNonfinding|ScopedNonfinding'
+    $unknown = 'Unknown|Unknown|Unknown'
+    function Add-PolicyCase([string]$Name, [string]$Outcomes, [object[]]$Candidates,
+        [hashtable]$Changes = @{}, [string]$Omit = '') {
+        $cases.Add($Name, @{ Candidates = $Candidates; Changes = $Changes; Omit = $Omit })
+        $expiry = if ($Name -ceq 'no-policy') { 'Finding' } else { 'ScopedNonfinding' }
+        $answers = @($expiry) + $Outcomes.Split('|')
+        for ($i = 0; $i -lt $ids.Count; $i++) { $expected.Add("$Name/$($ids[$i])", $answers[$i]) }
+    }
+    $constructed = New-PolicyCandidate Constructed 1 1 7
+    $direct = New-PolicyCandidate Direct 2 10 4
+    $other = New-PolicyCandidate Direct 3 20 7
+    $group = New-PolicyCandidate Group 4 1 7
+    $default = New-PolicyCandidate Default 5 1 5
+    $tied = New-PolicyCandidate Direct 6 10 7
+    $incomplete = @{ CandidatesComplete = $false; MembershipComplete = $false }
+    Add-PolicyCase constructed $high @($constructed) $incomplete
+    Add-PolicyCase direct $pass @($group, $other, $direct)
+    Add-PolicyCase reordered $pass @($direct, $other, $group)
+    Add-PolicyCase group $high @((New-PolicyCandidate Group 7 2 5), $group)
+    Add-PolicyCase tied $pass @($tied, $direct) @{ TieWinner = $direct.PolicyId }
+    Add-PolicyCase unresolved-tie $unknown @($direct, $tied)
+    Add-PolicyCase wrong-tie $unknown @($tied, $direct) @{ TieWinner = $tied.PolicyId }
+    Add-PolicyCase default $pass @($default) @{ DefaultProven = $true }
+    Add-PolicyCase constructed-default $unknown @($constructed) @{ DefaultProven = $true }
+    Add-PolicyCase constructed-default-text $unknown @($constructed) @{ DefaultProven = 'false' }
+    Add-PolicyCase constructed-default-missing $unknown @($constructed) @{} 'DefaultProven'
+    Add-PolicyCase direct-default $unknown @($direct) @{ DefaultProven = $true }
+    Add-PolicyCase direct-default-text $unknown @($direct) @{ DefaultProven = 'false' }
+    Add-PolicyCase group-default-number $unknown @($group) @{ DefaultProven = 0 }
+    Add-PolicyCase absent-association $unknown @($default)
+    Add-PolicyCase partial-inventory $unknown @($direct) @{ CandidatesComplete = $false }
+    Add-PolicyCase missing-edge $unknown @($group) @{ MembershipComplete = $false }
+    Add-PolicyCase incomplete-default $unknown @($default) @{ DefaultProven = $true; MembershipComplete = $false }
+    Add-PolicyCase conflicting-constructed $unknown @($constructed, (New-PolicyCandidate Constructed 8 1 4)) $incomplete
+    Add-PolicyCase conflicting-policy $unknown @((New-PolicyCandidate Direct 12 10 4), (New-PolicyCandidate Direct 12 10 7))
+    $hidden = $direct.Clone()
+    $hidden.Visible = $false
+    Add-PolicyCase hidden-winner $unknown @($other, $hidden)
+    $missing = New-PolicyCandidate Direct 9 10 4
+    $missing['Values'].Remove('resultant.resetWindowMinutes')
+    Add-PolicyCase missing-reset 'ScopedNonfinding|ScopedNonfinding|Unknown' @($missing)
+    Add-PolicyCase zero 'Finding|NotApplicable|NotApplicable' @((New-PolicyCandidate Direct 10 10 0))
+    $admin = New-PolicyCandidate Direct 11 10 6
+    $admin['Values']['resultant.unlockMode'] = 'AdministratorOnly'
+    $admin['Values']['resultant.durationMinutes'] = 0
+    $admin['Values']['resultant.resetWindowMinutes'] = 29
+    Add-PolicyCase administrator-only 'Finding|ScopedNonfinding|Finding' @($admin)
+    $contradiction = New-PolicyCandidate Direct 13 10 4
+    $contradiction['Values']['resultant.unlockMode'] = 'AdministratorOnly'
+    foreach ($sample in 'disputed-zero', 'disputed-positive', 'mode-without-minutes', 'mode-invalid-minutes') {
+        $id = if ($sample -ceq 'mode-without-minutes') { 16 } elseif ($sample -ceq 'mode-invalid-minutes') { 17 } else { 15 }
+        $mode = New-PolicyCandidate Direct $id 10 4
+        $mode.Values['resultant.unlockMode'] = 'AdministratorOnly'
+        $answer = 'ScopedNonfinding|Unknown|ScopedNonfinding'
+        if ($sample -ceq 'disputed-zero') { $mode.Values['resultant.durationMinutes'] = 0 }
+        if ($sample -ceq 'mode-invalid-minutes') { $mode.Values['resultant.durationMinutes'] = 'zero' }
+        if ($sample -ceq 'mode-without-minutes') {
+            $mode.Values.Remove('resultant.durationMinutes')
+            $answer = $pass
+        }
+        Add-PolicyCase $sample $answer @($mode)
+    }
+    Add-PolicyCase contradictory-unlock 'ScopedNonfinding|Unknown|ScopedNonfinding' @($contradiction)
+
+    # One policy version cannot both disable lockout and allow seven attempts.
+    # The disagreement across pages invalidates both users' policy-based decisions.
+    Add-PolicyCase conflict-first $unknown @((New-PolicyCandidate Direct 14 10 0))
+    Add-PolicyCase conflict-last $unknown @((New-PolicyCandidate Direct 14 10 7))
+    $newRevision = New-PolicyCandidate Direct 14 10 4
+    $newRevision.Version = 2
+    Add-PolicyCase distinct-version $pass @($newRevision)
+
+    foreach ($key in 'Family', 'EvidenceId', 'SubjectId', 'SourceId', 'DomainId', 'ForestId', 'ScopeId', 'ReaderViewId') {
+        Add-PolicyCase "wrong-$key" $unknown @($direct) @{ $key = 'another' }
+    }
+    foreach ($key in 'CollectionId', 'RequestId', 'Family', 'EvidenceId', 'SubjectId', 'SourceId', 'DomainId', 'ForestId',
+        'ScopeId', 'ReaderViewId', 'ObservedFrom', 'ObservedThrough', 'Eligible', 'Visible') {
+        Add-PolicyCase "missing-$key" $unknown @($direct) @{} $key
+    }
+    Add-PolicyCase ineligible $unknown @($direct) @{ Eligible = $false }
+    Add-PolicyCase invisible $unknown @($direct) @{ Visible = $false }
+    foreach ($name in 'prior-run', 'prior-cursor', 'stale', 'future', 'inverted', 'no-policy') {
+        Add-PolicyCase $name $unknown @($direct)
+    }
+
+    $requests = [Collections.Generic.List[object]]::new()
+    $state = @{ Collection = [guid]::Empty; Prior = [guid]::Empty; First = [guid]::Empty }
+    $source = {
+        param($request)
+        $requests.Add($request)
+        $cursor = [string]$request.ContinuationToken
+        if ($cursor -ceq '') {
+            $state.Prior = $state.Collection
+            $state.Collection = $request.CollectionId
+            $state.First = $request.RequestId
+            $names = @('constructed', 'conflict-first')
+        }
+        elseif ($cursor -ceq 'mixed') {
+            $names = @($cases.Keys | Where-Object { $_ -cnotin 'constructed', 'no-policy', 'conflict-first', 'conflict-last', 'disputed-positive' })
+        }
+        elseif ($cursor -ceq 'raw') { $names = @('no-policy', 'conflict-last', 'disputed-positive') }
+        else { throw 'Unexpected policy cursor.' }
+        $rows = foreach ($name in $names) {
+            $sample = $cases[$name]
+            $row = @{
+                Family = 'User'; SubjectId = "$name"; EvidenceId = "input-$name"; Qualified = $true
+                ScopeId = 'approved'; ReaderViewId = 'reader'
+                Facts = @{
+                    enabled = $true; passwordNeverExpires = ($name -ceq 'no-policy')
+                    'resultant.lockoutThreshold' = 99; 'resultant.unlockMode' = 'Timed'
+                    'resultant.durationMinutes' = 1; 'resultant.resetWindowMinutes' = 1
+                }
+            }
+            if ($name -cne 'no-policy') {
+                $proof = @{
+                    CollectionId = $request.CollectionId; RequestId = $request.RequestId; SubjectId = "$name"
+                    Family = 'User'; EvidenceId = "input-$name"
+                    ForestId = 'forest'; DomainId = 'domain'; SourceId = 'dc1'; ScopeId = 'approved'; ReaderViewId = 'reader'
+                    ObservedFrom = $request.StartedAt; ObservedThrough = [DateTimeOffset]::UtcNow
+                    Eligible = $true; Visible = $true; CandidatesComplete = $true; MembershipComplete = $true
+                    DefaultProven = $false; Candidates = $sample.Candidates
+                }
+                foreach ($key in $sample.Changes.Keys) { $proof[$key] = $sample.Changes[$key] }
+                if ($sample.Omit) { $proof.Remove($sample.Omit) }
+                switch -CaseSensitive ($name) {
+                    'prior-cursor' { $proof.RequestId = $state.First }
+                    'prior-run' { $proof.CollectionId = $state.Prior }
+                    'stale' { $proof.ObservedFrom = $request.StartedAt.AddDays(-1) }
+                    'future' { $proof.ObservedThrough = $request.StartedAt.AddDays(1) }
+                    'inverted' { $proof.ObservedThrough = $request.StartedAt.AddTicks(-1) }
+                }
+                $row.Policy = $proof
+            }
+            $row
+        }
+        if ($cursor -ceq '') { return $request.ContinueWith(@($rows), 'mixed') }
+        if ($cursor -ceq 'mixed') {
+            foreach ($role in 'Dependency', 'Excluded') {
+                $extra = $rows[0].Clone()
+                $extra.Role = $role
+                $extra.SubjectId = $role
+                $extra.EvidenceId = "input-$role"
+                $extra.Policy = $rows[0].Policy.Clone()
+                $extra.Policy.SubjectId = $role
+                $extra.Policy.EvidenceId = $extra.EvidenceId
+                $rows += $extra
+            }
+            return $request.ContinueWith($rows, 'raw')
+        }
+        return $request.Complete(@($rows))
+    }.GetNewClosure()
+
+    foreach ($badAuthority in @(
+        @{ ForestId = 'forest'; DomainId = 'domain' }
+        @{ ForestId = 'forest'; DomainId = 'domain'; SourceId = 'dc1'; SubjectId = 'direct' }
+    )) {
+        $invalid = $profile.Clone()
+        $invalid.PolicyAuthority = $badAuthority
+        try { $null = (New-ADAnalyzer -CatalogProfile $invalid -PageSource $source).Assessment.Plan() }
+        catch {
+            if ($_.Exception.GetBaseException() -is [ArgumentException]) { continue }
+            throw
+        }
+        throw 'Accepted an incomplete or per-user authority.'
+    }
+    $owner = (New-ADAnalyzer -CatalogProfile $profile -PageSource $source).Assessment
+    $plan = $owner.Plan()
+    if ($requests.Count -or $lookups.Count -or ($plan.Families -join ',') -cne 'User' -or
+        ($plan.ActiveChecks -join ',') -cne ($ids -join ',')) { throw 'Policy planning changed scope or read data.' }
+    $profile.PolicyAuthority.SourceId = 'mutated'
+    $attempts.parameters.maximumAttempts = 3
+    $directResult = $owner.Scan($plan)
+    if ($requests.Count -ne 3) { throw 'Unexpected direct policy read count.' }
+    $sealed = $owner.Collect($plan)
+    if ($requests.Count -ne 6) { throw 'Unexpected split policy read count.' }
+    $constructed['Values']['resultant.lockoutThreshold'] = 1
+    $direct.Visible = $false
+    $split = $owner.Evaluate($plan, $sealed)
+    # Equal verdicts alone cannot establish that the intended policy won.
+    $winners = @{
+        constructed = @(1, 1, 'Constructed')
+        direct = @(2, 1, 'Direct')
+        reordered = @(2, 1, 'Direct')
+        group = @(4, 1, 'Group')
+        tied = @(2, 1, 'Direct')
+        default = @(5, 1, 'Default')
+        'distinct-version' = @(14, 2, 'Direct')
+    }
+    foreach ($result in $directResult, $split) {
+        $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+        if (-not [object]::ReferenceEquals($report.Evaluation, $result) -or
+            $result.Status -cne 'Limited' -or $result.PopulationCoverage -cne 'Limited' -or
+            $result.Evidence.PagesAttempted -ne 3 -or $result.Evidence.FamilyStatus['User'] -cne 'Terminal' -or
+            $result.Evidence.Observed -ne $cases.Count -or $result.Evidence.DuplicateObservations -ne 0 -or
+            $result.Evidence.Excluded -ne 1 -or $result.Evidence.Dependencies -ne 1 -or
+            $result.Decisions.Count -ne $expected.Count) { throw 'Policy resolution changed scope or coverage.' }
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($decision in $result.Decisions) {
+            $key = $decision.SubjectId + '/' + $decision.CheckId
+            if (-not $seen.Add($key) -or $decision.Family -cne 'User' -or $decision.CheckId -cne $decision.RuleId -or
+                $decision.Outcome -cne $expected[$key] -or
+                ($decision.Outcome -ceq 'Unknown' -and $null -ne $decision.EvidenceId) -or
+                ($decision.Outcome -cne 'Unknown' -and $decision.EvidenceId -cne ('input-' + $decision.SubjectId))) {
+                throw "Unexpected policy decision or evidence for $key ($($decision.Outcome))."
+            }
+            if ($decision.CheckId -ceq 'account.expiry.flag') {
+                if ($null -ne $decision.Policy) { throw 'Independent account evidence inherited policy provenance.' }
+            }
+            elseif ($winners.ContainsKey($decision.SubjectId)) {
+                $winner = $winners[$decision.SubjectId]
+                $reference = $decision.Policy
+                $expectedId = [guid]('00000000-0000-0000-0000-{0:D12}' -f $winner[0])
+                if ($null -eq $reference -or $reference.PolicyId -ne $expectedId -or
+                    $reference.Version -ne $winner[1] -or $reference.Basis -cne $winner[2] -or
+                    $reference.CollectionId -ne $result.Evidence.CollectionId -or
+                    $reference.ObservedThrough -lt $reference.ObservedFrom) {
+                    throw "Unexpected policy provenance for $key."
+                }
+            }
+        }
+    }
+    $projection = 'enabled,passwordNeverExpires,resultant.durationMinutes,resultant.lockoutThreshold,resultant.resetWindowMinutes,resultant.unlockMode'
+    $used = [Collections.Generic.HashSet[guid]]::new()
+    if ($requests.Count -ne 6 -or $lookups.Count -or $requests[0].CollectionId -eq $requests[3].CollectionId) {
+        throw 'Policy lookup, run reuse or evaluation read detected.'
+    }
+    foreach ($offset in 0, 3) {
+        for ($index = 0; $index -lt 3; $index++) {
+            $request = $requests[$offset + $index]
+            if ($request.Family -cne 'User' -or $request.ScopeId -cne 'approved' -or $request.ReaderViewId -cne 'reader' -or
+                [string]$request.ContinuationToken -cne @('', 'mixed', 'raw')[$index] -or
+                ($request.RequiredFacts -join ',') -cne $projection -or $request.StartedAt -isnot [DateTimeOffset] -or
+                $request.CollectionId -isnot [guid] -or $request.CollectionId -eq [guid]::Empty -or
+                $request.CollectionId -ne $requests[$offset].CollectionId -or $request.RequestId -isnot [guid] -or
+                $request.RequestId -eq [guid]::Empty -or -not $used.Add($request.RequestId)) {
+                throw 'Wrong policy request identity, cursor or projection.'
+            }
+        }
+    }
+    if ($cases.Count -ne 62 -or $expected.Count -ne 248) { throw 'Incomplete policy case table.' }
+    Write-Host "PASS CatalogPolicy $Loader 62 subjects, 248 decisions, 3 pages, no per-user lookups"
+} $lookup $Loader
+
+
 & {
     param($Lookup, $Loader)
 
@@ -1507,4 +1793,568 @@ foreach ($rule in $templates) {
     catch { $rejected = $true }
     if (-not $rejected) { throw 'The profile replaced an observation with policy.' }
     Write-Host "PASS catalog membership closure and protected observations via $Loader"
+} $lookup $Loader
+
+# One policy association per observed user supplies all three lockout checks.
+& {
+    param([hashtable]$Lookup, [string]$Loader)
+    Set-StrictMode -Version 3.0
+    $ErrorActionPreference = 'Stop'
+    $PSModuleAutoLoadingPreference = 'None'
+    $ambient = [Collections.Generic.List[string]]::new()
+    function Stop-CombinedEffect {
+        $ambient.Add($MyInvocation.InvocationName)
+        throw 'Unexpected acquisition in the combined policy fixture.'
+    }
+    foreach ($name in 'Get-ADUser', 'Get-ADComputer', 'Get-ADGroup', 'Get-ADGroupMember',
+        'Get-ADUserResultantPasswordPolicy', 'Get-ADDefaultDomainPasswordPolicy',
+        'Get-ADFineGrainedPasswordPolicy', 'Get-ADObject', 'Get-ADAnalyzerDirectoryCommand',
+        'Invoke-ADAnalyzerAuthorizedDirectoryRead', 'New-PSDrive', 'Resolve-Path', 'Invoke-WebRequest') {
+        Set-Alias -Name $name -Value Stop-CombinedEffect -Scope Local -Force
+    }
+    try { Get-ADUserResultantPasswordPolicy } catch { }
+    try { Resolve-Path 'fixture:guard' } catch { }
+    if (($ambient -join ',') -cne 'Get-ADUserResultantPasswordPolicy,Resolve-Path') {
+        throw 'The policy or path guard did not observe a caught attempt.'
+    }
+    $ambient.Clear()
+
+    $ids = @('account.expiry.flag', 'resultant.lockout.attempts', 'resultant.lockout.duration',
+        'resultant.lockout.reset', 'computer.disabled.flag')
+    $attempts = $Lookup[$ids[1]].Clone()
+    $attempts.parameters = @{ maximumAttempts = 5 }
+    $definition = @{
+        ProfileId = 'combined'
+        ScopeId = 'selected-domain'
+        ReaderViewId = 'approved-reader'
+        PolicyAuthority = @{ ForestId = 'forest'; DomainId = 'domain'; SourceId = 'dc1' }
+        Families = @('User', 'Computer', 'Group')
+        Rules = @($Lookup[$ids[0]], $attempts, $Lookup[$ids[2]], $Lookup[$ids[3]], $Lookup[$ids[4]])
+    }
+    $pages = @{
+        Reads = [Collections.Generic.List[object]]::new()
+        Intervals = @{}
+        MissingReset = $true
+        Reverse = $false
+        Extra = $false
+    }
+    $source = {
+        param($request)
+        $pages.Reads.Add($request)
+        $key = $request.Family + '/' + $request.ContinuationToken
+        $row = @{
+            Family = $request.Family
+            ScopeId = 'selected-domain'
+            ReaderViewId = 'approved-reader'
+            Qualified = $true
+        }
+        switch -CaseSensitive ($key) {
+            'Computer/' {
+                $row.SubjectId = 'c'
+                $row.EvidenceId = 'evidence-c'
+                $row.Facts = @{ enabled = $false }
+                return $request.Complete(@($row))
+            }
+            'Group/' {
+                $row.SubjectId = 'e'
+                $row.EvidenceId = 'evidence-e'
+                $row.Facts = @{}
+                $row.Role = 'Dependency'
+                return $request.Complete(@($row))
+            }
+            'User/' {
+                $subject = 'a'
+                if ($pages.Reverse) { $subject = 'b' }
+            }
+            'User/second' {
+                $subject = 'b'
+                if ($pages.Reverse) { $subject = 'a' }
+            }
+            'User/third' {
+                if (-not $pages.Extra) { throw 'Unexpected third user page.' }
+                $subject = 'f'
+            }
+            default { throw 'Unexpected page or targeted lookup.' }
+        }
+        $row.SubjectId = $subject
+        $row.EvidenceId = "evidence-$subject"
+        $row.Facts = @{ enabled = $true; passwordNeverExpires = ($subject -ceq 'b') }
+        $policy = @{
+            Kind = 'Direct'
+            PolicyId = [guid]'aaaaaaaa-0000-0000-0000-000000000001'
+            Version = 2
+            Precedence = 10
+            Visible = $true
+            Values = @{
+                'resultant.lockoutThreshold' = 2
+                'resultant.unlockMode' = 'Timed'
+                'resultant.durationMinutes' = 30
+                'resultant.resetWindowMinutes' = 30
+            }
+        }
+        if ($subject -ceq 'b') {
+            $policy.Kind = 'Default'
+            $policy.PolicyId = [guid]'bbbbbbbb-0000-0000-0000-000000000002'
+            $policy.Version = 7
+            $policy.Values['resultant.lockoutThreshold'] = 4
+            if ($pages.MissingReset) { $policy.Values.Remove('resultant.resetWindowMinutes') }
+        }
+        $row.Policy = @{
+            CollectionId = $request.CollectionId
+            RequestId = $request.RequestId
+            Family = 'User'
+            SubjectId = $subject
+            EvidenceId = "evidence-$subject"
+            ForestId = 'forest'
+            DomainId = 'domain'
+            SourceId = 'dc1'
+            ScopeId = 'selected-domain'
+            ReaderViewId = 'approved-reader'
+            ObservedFrom = $request.StartedAt
+            ObservedThrough = [DateTimeOffset]::UtcNow
+            Eligible = $true
+            Visible = $true
+            CandidatesComplete = $true
+            MembershipComplete = $true
+            DefaultProven = ($subject -ceq 'b')
+            Candidates = @($policy)
+        }
+        $pages.Intervals.Add($subject, @($row.Policy.ObservedFrom, $row.Policy.ObservedThrough))
+        if ($key -ceq 'User/') {
+            $excluded = @{
+                Family = 'User'
+                SubjectId = 'd'
+                EvidenceId = 'evidence-d'
+                ScopeId = 'selected-domain'
+                ReaderViewId = 'approved-reader'
+                Qualified = $true
+                Role = 'Excluded'
+                Facts = @{ enabled = $true; passwordNeverExpires = $true }
+            }
+            return $request.ContinueWith(@($row, $excluded), 'second')
+        }
+        if ($key -ceq 'User/second' -and $pages.Extra) {
+            return $request.ContinueWith(@($row), 'third')
+        }
+        return $request.Complete(@($row))
+    }.GetNewClosure()
+
+    $receipts = [Collections.Generic.HashSet[guid]]::new()
+    $fields = @{
+        User = 'enabled,passwordNeverExpires,resultant.durationMinutes,resultant.lockoutThreshold,resultant.resetWindowMinutes,resultant.unlockMode'
+        Computer = 'enabled'
+        Group = ''
+    }
+    function Assert-CombinedPolicy($Owner, $Plan, [hashtable]$Expected, [string]$Label) {
+        if (($Plan.ActiveChecks -join ',') -cne ($ids -join ',') -or
+            ($Plan.Families -join ',') -cne 'User,Computer,Group') {
+            throw "Changed configured checks or scope in $Label."
+        }
+        $trace = @('User/', 'User/second')
+        if ($pages.Extra) { $trace += 'User/third' }
+        $trace += @('Computer/', 'Group/')
+        foreach ($route in 'Scan', 'Split') {
+            if ($pages.Reads.Count -or $ambient.Count) { throw 'Unexpected acquisition before Scan or Collect.' }
+            if ($route -ceq 'Scan') {
+                $result = $Owner.Scan($Plan)
+            }
+            else {
+                $collection = $Owner.Collect($Plan)
+                if ($pages.Reads.Count -ne $trace.Count) { throw "Unexpected Collect count in $Label." }
+                $result = $Owner.Evaluate($Plan, $collection)
+                if (-not [object]::ReferenceEquals($result.Evidence, $collection)) {
+                    throw "Evaluate changed the admitted collection in $Label."
+                }
+            }
+            $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+            $evidence = $result.Evidence
+            $status = if ($Expected.Values -ccontains 'Unknown') { 'Limited' } else { 'Complete' }
+            if (-not [object]::ReferenceEquals($report.Evaluation, $result) -or
+                $result.Decisions.Count -ne $Expected.Count -or $result.Status -cne $status -or
+                $result.PopulationCoverage -cne 'Limited' -or $evidence.Excluded -ne 1 -or
+                $evidence.Dependencies -ne 1 -or $evidence.DuplicateObservations -ne 0 -or
+                $evidence.Observed -ne (3 + [int]$pages.Extra) -or $evidence.PagesAttempted -ne $trace.Count -or
+                $pages.Reads.Count -ne $trace.Count -or $ambient.Count -or
+                $evidence.CollectionId -eq [guid]::Empty -or -not $receipts.Add($evidence.CollectionId)) {
+                throw "Unexpected $route coverage, identity, calls or decision count in $Label."
+            }
+            for ($i = 0; $i -lt $trace.Count; $i++) {
+                $read = $pages.Reads[$i]
+                if (($read.Family + '/' + $read.ContinuationToken) -cne $trace[$i] -or
+                    $read.RequestId -eq [guid]::Empty -or -not $receipts.Add($read.RequestId) -or
+                    $read.CollectionId -ne $evidence.CollectionId -or $evidence.FamilyStatus[$read.Family] -cne 'Terminal' -or
+                    $read.ScopeId -cne 'selected-domain' -or $read.ReaderViewId -cne 'approved-reader' -or
+                    $read.PolicyAuthority.ForestId -cne 'forest' -or $read.PolicyAuthority.DomainId -cne 'domain' -or
+                    $read.PolicyAuthority.SourceId -cne 'dc1' -or
+                    ($read.RequiredFacts -join ',') -cne $fields[$read.Family]) {
+                    throw "Unexpected $route request $i in $Label."
+                }
+            }
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($decision in $result.Decisions) {
+                $key = $decision.SubjectId + '/' + $decision.CheckId
+                $family = if ($decision.SubjectId -ceq 'c') { 'Computer' } else { 'User' }
+                if (-not $seen.Add($key) -or $Expected.Keys -cnotcontains $key -or
+                    $decision.Outcome -cne $Expected[$key] -or $decision.Family -cne $family -or
+                    $decision.RuleId -cne $decision.CheckId -or $decision.DefinitionVersion -ne 1 -or
+                    ($decision.Outcome -ceq 'Unknown' -and $null -ne $decision.EvidenceId) -or
+                    ($decision.Outcome -cne 'Unknown' -and $decision.EvidenceId -cne ('evidence-' + $decision.SubjectId))) {
+                    throw "Unexpected $route decision for $key in $Label."
+                }
+                if ($decision.CheckId -cin 'account.expiry.flag', 'computer.disabled.flag') {
+                    if ($null -ne $decision.Policy) { throw 'Policy evidence leaked into an account flag.' }
+                    continue
+                }
+                $id = [guid]'aaaaaaaa-0000-0000-0000-000000000001'
+                $basis = 'Direct'
+                $version = 2
+                if ($decision.SubjectId -ceq 'b') {
+                    $id = [guid]'bbbbbbbb-0000-0000-0000-000000000002'
+                    $basis = 'Default'
+                    $version = 7
+                }
+                $interval = $pages.Intervals[$decision.SubjectId]
+                $reference = $decision.Policy
+                if ($null -eq $reference -or $reference.PolicyId -ne $id -or
+                    $reference.Basis -cne $basis -or $reference.Version -ne $version -or
+                    $reference.CollectionId -ne $evidence.CollectionId -or
+                    -not $reference.ObservedFrom.EqualsExact($interval[0]) -or
+                    -not $reference.ObservedThrough.EqualsExact($interval[1])) {
+                    throw "Wrong selected policy or interval for $key in $route, $Label."
+                }
+            }
+            $pages.Reads.Clear()
+            $pages.Intervals.Clear()
+        }
+    }
+
+    $expected = @{
+        'a/account.expiry.flag' = 'ScopedNonfinding'
+        'a/resultant.lockout.attempts' = 'ScopedNonfinding'
+        'a/resultant.lockout.duration' = 'ScopedNonfinding'
+        'a/resultant.lockout.reset' = 'ScopedNonfinding'
+        'b/account.expiry.flag' = 'Finding'
+        'b/resultant.lockout.attempts' = 'ScopedNonfinding'
+        'b/resultant.lockout.duration' = 'ScopedNonfinding'
+        'b/resultant.lockout.reset' = 'Unknown'
+        'c/computer.disabled.flag' = 'Observed'
+    }
+    $owner = (New-ADAnalyzer -CatalogProfile $definition -PageSource $source).Assessment
+    $plan = $owner.Plan()
+    Assert-CombinedPolicy $owner $plan $expected 'missing reset'
+    $pages.MissingReset = $false
+    $expected['b/resultant.lockout.reset'] = 'ScopedNonfinding'
+    Assert-CombinedPolicy $owner $plan $expected 'restored reset'
+    $attempts.parameters.maximumAttempts = 3
+    $strict = (New-ADAnalyzer -CatalogProfile $definition -PageSource $source).Assessment
+    $changed = $expected.Clone()
+    $changed['b/resultant.lockout.attempts'] = 'Finding'
+    Assert-CombinedPolicy $strict $strict.Plan() $changed 'stricter profile'
+    $pages.Reverse = $true
+    Assert-CombinedPolicy $strict $strict.Plan() $changed 'stricter profile reordered'
+    Assert-CombinedPolicy $owner $plan $expected 'original profile reordered'
+    $pages.Reverse = $false
+    $pages.Extra = $true
+    $extra = $expected.Clone()
+    foreach ($id in $ids[0..3]) { $extra.Add("f/$id", 'ScopedNonfinding') }
+    Assert-CombinedPolicy $owner $plan $extra 'new user'
+    $pages.Extra = $false
+    Assert-CombinedPolicy $owner $plan $expected 'removed user'
+    Write-Host "PASS CatalogCombined $Loader direct and default, 8 then 9 then 13 conclusive, Scan and split"
+} $lookup $Loader
+
+# Exercise the independent policy oracles through request-bound evidence.
+& {
+    param([hashtable]$Lookup, [string]$Loader, [string]$FixtureRoot)
+    Set-StrictMode -Version 3.0
+    $ErrorActionPreference = 'Stop'
+    $families = @{
+        User = @(
+            'resultant.length', 'resultant.complexity', 'resultant.history', 'resultant.age.minimum',
+            'resultant.age.maximum', 'resultant.reversible', 'resultant.lockout.attempts',
+            'resultant.lockout.duration', 'resultant.lockout.reset', 'playbook.password.policy.length',
+            'playbook.password.policy.history', 'playbook.password.policy.complexity',
+            'playbook.hygiene.lockout.threshold', 'playbook.hygiene.lockout.auto.unlock',
+            'playbook.attributes.reversible.storage.policy'
+        )
+        PrivilegedUser = @('playbook.tier.fgpp.identity', 'playbook.tier.fgpp.exact.property')
+        ServiceIdentity = @(
+            'playbook.service.credential.complexity.policy', 'playbook.service.credential.minimum.length',
+            'playbook.service.fine.grained.password.policy'
+        )
+    }
+    $selected = @{}
+    foreach ($family in $families.Keys) {
+        foreach ($id in $families[$family]) { $selected.Add($id, $family) }
+    }
+    $samples = @(
+        foreach ($file in Get-ChildItem -LiteralPath $FixtureRoot -Filter 'Oracle-*.psd1') {
+            foreach ($sample in (Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $file.FullName).Cases) {
+                if ($selected.ContainsKey($sample.id)) { $sample }
+            }
+        }
+    )
+    $PSModuleAutoLoadingPreference = 'None'
+    $ambient = [Collections.Generic.List[string]]::new()
+    function Stop-AuthorityEffect {
+        $ambient.Add($MyInvocation.InvocationName)
+        throw 'Unexpected policy acquisition.'
+    }
+    foreach ($command in 'Get-ADUserResultantPasswordPolicy', 'Get-ADDefaultDomainPasswordPolicy', 'Get-ADUser',
+        'Get-ADFineGrainedPasswordPolicy', 'Get-ADGroupMember', 'Get-ADObject', 'Get-ADAnalyzerDirectoryCommand',
+        'Invoke-ADAnalyzerAuthorizedDirectoryRead', 'New-PSDrive', 'Resolve-Path', 'Invoke-WebRequest') {
+        Set-Alias -Name $command -Value Stop-AuthorityEffect -Scope Local -Force
+    }
+    try { Get-ADUserResultantPasswordPolicy } catch { }
+    if (($ambient -join ',') -cne 'Get-ADUserResultantPasswordPolicy') { throw 'Unobserved lookup guard.' }
+    $ambient.Clear()
+
+    $trial = @{ Reads = 0 }
+    $source = {
+        param($request)
+        $trial.Reads++
+        $row = $trial.Row
+        if ($request.Family -cne $row.Family -or $null -ne $request.ContinuationToken -or
+            $request.ScopeId -cne 'scope' -or $request.ReaderViewId -cne 'reader' -or
+            ($trial.Property -and ($request.RequiredFacts -join ',') -cne 'resultant.minimumLengthCharacters')) {
+            throw 'Unexpected policy source projection.'
+        }
+        if ($null -ne $trial.Candidate) {
+            $row.Policy = @{
+                CollectionId = $request.CollectionId
+                RequestId = $request.RequestId
+                Family = $row.Family
+                SubjectId = $row.SubjectId
+                EvidenceId = $row.EvidenceId
+                ForestId = 'forest'
+                DomainId = 'domain'
+                SourceId = 'dc1'
+                ScopeId = 'scope'
+                ReaderViewId = 'reader'
+                ObservedFrom = $request.StartedAt
+                ObservedThrough = [DateTimeOffset]::UtcNow
+                Eligible = $true
+                Visible = $true
+                CandidatesComplete = $true
+                MembershipComplete = $true
+                DefaultProven = ($trial.Candidate.Kind -ceq 'Default')
+                Candidates = @($trial.Candidate)
+            }
+        }
+        return $request.Complete(@($row))
+    }.GetNewClosure()
+
+    function Assert-PolicyOracle($Owner, $Plan, [string]$Id, [string]$Expected) {
+        $trial.Reads = 0
+        $answer = $Owner.Scan($Plan)
+        $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($answer)
+        if ($trial.Reads -ne 1 -or $ambient.Count -or $answer.Evidence.PagesAttempted -ne 1 -or
+            $answer.Evidence.FamilyStatus[$trial.Row.Family] -cne 'Terminal' -or
+            $answer.PopulationCoverage -cne 'Limited' -or $report.Evaluation.Decisions.Count -ne 1) {
+            throw "Unexpected acquisition or decision count for $Id."
+        }
+        $decision = $report.Evaluation.Decisions[0]
+        if ($decision.RuleId -cne $Id -or $decision.CheckId -cne $Id -or $decision.Family -cne $trial.Row.Family -or
+            $decision.SubjectId -cne 'subject' -or $decision.Outcome -cne $Expected -or
+            ($Expected -ceq 'Unknown' -and $null -ne $decision.EvidenceId) -or
+            ($Expected -cne 'Unknown' -and $decision.EvidenceId -cne 'evidence')) {
+            throw "Unexpected $Id policy outcome. Expected $Expected and received $($decision.Outcome)."
+        }
+        if ($Expected -cin 'Finding', 'ScopedNonfinding') {
+            if ($null -eq $decision.Policy -or $decision.Policy.Basis -cne 'Constructed' -or
+                $decision.Policy.PolicyId -ne $trial.Candidate.PolicyId -or
+                $decision.Policy.CollectionId -ne $answer.Evidence.CollectionId) {
+                throw "Unbound policy outcome for $Id."
+            }
+        }
+        if ($trial.Property -and $decision.Dimensions['exactTierProperty'] -cne 'resultant.minimumLengthCharacters') {
+            throw 'Lost the selected policy property.'
+        }
+    }
+
+    # Give each opaque identity from the oracle one stable GUID, independent of the expected outcome.
+    $aliases = @{
+        'Policy-X' = 'AAAABBBB-0000-0000-0000-000000000001'
+        'Policy-X-Y' = 'AAAABBBB-0000-0000-0000-000000000002'
+        'Policy-Y' = 'CCCCDDDD-0000-0000-0000-000000000003'
+        'Policy-Y-Y' = 'CCCCDDDD-0000-0000-0000-000000000004'
+    }
+    $covered = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $defaults = 0
+    foreach ($sample in $samples) {
+        $id = $sample.id
+        $rule = $Lookup[$id].Clone()
+        $rule.parameters = $rule.parameters.Clone()
+        foreach ($name in $sample.Parameters.Keys) { $rule.parameters[$name] = $sample.Parameters[$name] }
+        $rule.bindings = $sample.Bindings.Clone()
+        $binding = $null
+        foreach ($name in 'requiredTierPolicyId', 'approvedServicePolicyId') {
+            if ($rule.bindings.ContainsKey($name)) {
+                $binding = $aliases[$rule.bindings[$name]]
+                $rule.bindings[$name] = $binding
+            }
+        }
+        $trial.Row = @{
+            Family = $selected[$id]
+            SubjectId = 'subject'
+            EvidenceId = 'evidence'
+            ScopeId = 'scope'
+            ReaderViewId = 'reader'
+            Qualified = $true
+            Facts = @{}
+        }
+        $trial.Property = $id -ceq 'playbook.tier.fgpp.exact.property'
+        $values = @{}
+        if ($trial.Property) {
+            $rule.parameters.exactTierProperty = 'resultant.minimumLengthCharacters'
+            $trial.Row.Dimensions = @{ exactTierProperty = 'resultant.minimumLengthCharacters' }
+            # Neither a generic scalar nor a matching raw value may replace the approved field.
+            $trial.Row.Facts['resultant.propertyValue'] = 14
+            $values['resultant.propertyValue'] = 14
+        }
+        foreach ($key in $sample.Facts.Keys) {
+            if ($key -ceq 'resultant.policyId') { continue }
+            if ($key -ceq 'resultant.propertyValue') {
+                $values['resultant.minimumLengthCharacters'] = $sample.Facts[$key]
+            }
+            elseif ($key.StartsWith('resultant.', [StringComparison]::Ordinal)) {
+                $values[$key] = $sample.Facts[$key]
+            }
+            else { $trial.Row.Facts[$key] = $sample.Facts[$key] }
+        }
+        $trial.Candidate = @{
+            Kind = 'Constructed'
+            PolicyId = [guid]'aaaaaaaa-0000-0000-0000-000000000005'
+            Version = 1
+            Precedence = 1
+            Visible = $true
+            Values = $values
+        }
+        if ($null -ne $binding) {
+            if ($sample.Facts.ContainsKey('resultant.policyId')) {
+                $trial.Candidate.PolicyId = [guid]$aliases[$sample.Facts['resultant.policyId']]
+            }
+            else { $trial.Candidate = $null }
+        }
+        $profile = @{
+            ProfileId = 'authority'
+            ScopeId = 'scope'
+            ReaderViewId = 'reader'
+            Families = @($selected[$id])
+            Rules = @($rule)
+            PolicyAuthority = @{ ForestId = 'forest'; DomainId = 'domain'; SourceId = 'dc1' }
+        }
+        $trial.Reads = 0
+        $owner = (New-ADAnalyzer -CatalogProfile $profile -PageSource $source).Assessment
+        $plan = $owner.Plan()
+        if ($trial.Reads -or $ambient.Count) { throw "Unexpected policy reads before $id." }
+        Assert-PolicyOracle $owner $plan $id $sample.Outcome
+        if (-not $covered.Add("$id/$($sample.Outcome)")) { throw "Repeated policy oracle for $id." }
+        if ($null -ne $binding -and $sample.Outcome -ceq 'ScopedNonfinding') {
+            # The default alone cannot prove a matching fine-grained policy, even at the same ID.
+            $trial.Candidate.Kind = 'Default'
+            $trial.Row.Facts['resultant.policyId'] = $binding.ToLowerInvariant()
+            Assert-PolicyOracle $owner $plan $id 'Unknown'
+            $defaults++
+        }
+    }
+    foreach ($id in $selected.Keys) {
+        foreach ($outcome in 'Finding', 'ScopedNonfinding', 'Unknown') {
+            if (-not $covered.Contains("$id/$outcome")) { throw "Missing $outcome policy control for $id." }
+        }
+    }
+    if ($selected.Count -ne 20 -or $covered.Count -ne 66 -or $defaults -ne 2) {
+        throw 'Incomplete authority-bound policy cases.'
+    }
+    Write-Host "PASS CatalogAuthority $Loader 20 rules, 66 oracle cases, 2 default controls"
+} $lookup $Loader (Join-Path $PSScriptRoot 'catalog')
+
+# Per-row references and distinct policy versions consume separate reservations.
+& {
+    param($Lookup, $Loader)
+    $profile = @{
+        ProfileId = 'policy-capacity'
+        ScopeId = 'approved'
+        ReaderViewId = 'reader'
+        PolicyAuthority = @{ ForestId = 'forest'; DomainId = 'domain'; SourceId = 'source' }
+        Families = @('User')
+        Rules = @($Lookup['resultant.lockout.attempts'])
+    }
+    $phase = @{ Versions = @(1, 1); Calls = 0 }
+    $pages = {
+        param($request)
+        $phase.Calls++
+        $index = if ($null -eq $request.ContinuationToken) { 0 } else { 1 }
+        if ($request.Family -cne 'User' -or $phase.Calls -ne ($index + 1) -or
+            ($index -and $request.ContinuationToken -cne 'last')) { throw 'Unexpected reservation request.' }
+        $row = @{
+            SubjectId = "user-$index"
+            EvidenceId = "evidence-$index"
+            ScopeId = 'approved'
+            Family = 'User'
+            ReaderViewId = 'reader'
+            Qualified = $true
+            Facts = @{}
+            Policy = @{
+                ForestId = 'forest'
+                DomainId = 'domain'
+                SourceId = 'source'
+                ScopeId = 'approved'
+                ReaderViewId = 'reader'
+                Family = 'User'
+                SubjectId = "user-$index"
+                EvidenceId = "evidence-$index"
+                CollectionId = $request.CollectionId
+                RequestId = $request.RequestId
+                ObservedFrom = $request.StartedAt
+                ObservedThrough = [DateTimeOffset]::UtcNow
+                Visible = $true
+                Eligible = $true
+                DefaultProven = $false
+                Candidates = @(
+                    @{
+                        Kind = 'Constructed'
+                        PolicyId = [guid]'16197132-77a3-4976-98df-f7c999ae266b'
+                        Version = $phase.Versions[$index]
+                        Visible = $true
+                        Precedence = 1
+                        Values = @{ 'resultant.lockoutThreshold' = 2 }
+                    }
+                )
+            }
+        }
+        if ($index -eq 0) { return $request.ContinueWith(@($row), 'last') }
+        return $request.Complete(@($row))
+    }.GetNewClosure()
+    function Read-PolicyPair {
+        $owner = (New-ADAnalyzer -CatalogProfile $profile -PageSource $pages).Assessment
+        $phase.Calls = 0
+        $plan = $owner.Plan()
+        $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($owner.Scan($plan))
+        if ($phase.Calls -ne 2 -or $report.Evaluation.Decisions[0].Outcome -cne 'ScopedNonfinding') {
+            throw 'Unexpected reservation read or missing first decision.'
+        }
+        $report.Evaluation
+    }
+    $common = Read-PolicyPair
+    $phase.Versions[1] = 2
+    $different = Read-PolicyPair
+    if ($common.Decisions.Count -ne 2 -or $different.Decisions.Count -ne 2 -or
+        $different.Evidence.EstimatedBytes -le $common.Evidence.EstimatedBytes) {
+        throw 'Missing admission charge for an independently versioned policy.'
+    }
+    $profile.MaximumRetainedBytes = [int]$common.Evidence.EstimatedBytes
+    $partial = Read-PolicyPair
+    if ($partial.Status -cne 'Limited' -or $partial.Evidence.FamilyStatus['User'] -cne 'AllocationBudgetExhausted' -or
+        $partial.Decisions.Count -ne 1 -or $partial.Decisions[0].SubjectId -cne 'user-0' -or
+        $partial.Evidence.EstimatedBytes -ge $profile.MaximumRetainedBytes) {
+        throw 'An over-budget policy version was admitted or erased the prior page.'
+    }
+    $phase.Versions[1] = 1
+    $exact = Read-PolicyPair
+    if ($exact.Decisions.Count -ne 2 -or $exact.Evidence.FamilyStatus['User'] -cne 'Terminal' -or
+        $exact.Evidence.EstimatedBytes -ne $profile.MaximumRetainedBytes) {
+        throw 'A repeated policy version could not use its reservation.'
+    }
+    Write-Host "PASS catalog policy version reservations via $Loader"
 } $lookup $Loader

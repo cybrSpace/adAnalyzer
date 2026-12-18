@@ -409,6 +409,16 @@ Each request accepts at most 256 rows. The Plan exposes the shared attempt and r
 
 Use `-PageCancellationToken` for cooperative cancellation. A synchronous reader must honor the token while it owns a call. This in-process interface does not start a managed worker, schedule a scan, retry a failed read, save state or authorize native access.
 
+#### Bind effective account policy to each page
+
+If the trusted reader supplies policy assignments, set `PolicyAuthority` on the catalog profile before creating the analyzer. Its three required identifiers are `ForestId`, `DomainId` and `SourceId`. Use the paged route. The operator chooses the profile once. The reader supplies the applicable evidence for each subject. Do not put a subject list or individual assignments in the profile.
+
+For each eligible row, the reader returns a `Policy` map with those identifiers, the request’s `CollectionId` and `RequestId`, the row’s `Family`, `SubjectId`, `EvidenceId`, `ScopeId` and `ReaderViewId`, and the observed interval in `ObservedFrom` and `ObservedThrough` as `DateTimeOffset` values inside the request. Explicitly attest `Visible`, `Eligible`, `CandidatesComplete`, `MembershipComplete` and `DefaultProven` as applicable. Each entry in `Candidates` supplies `Kind`, a nonempty GUID `PolicyId`, positive integer `Version` and `Precedence`, `Visible` and a `Values` map keyed by the requested normalized policy fields.
+
+Supply one qualified `Constructed` result or a complete set of candidates. Direct assignments take priority over group assignments. Group resolution and domain default require closed membership. Ties require a matching independent `TieWinner` GUID. A default requires explicit proof. For an exact tier property, bind `parameters.exactTierProperty` and the row dimension to the same normalized property name. Bind a required fine-grained policy ID as a GUID in hyphenated form.
+
+Inspect each decision’s `Policy` reference alongside its outcome. A missing, stale or incompatible association leaves dependent results unknown. Conflicting values from the same policy version invalidate the affected fields across pages. Raw account flags remain separate. The reader supplies this evidence as part of the authorized pages. No extra policy lookup occurs. These are normalized observations supplied by a trusted host. Native assignment, visibility and time qualification remain separate.
+
 ### Run a scan on the packaged worker
 
 In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:

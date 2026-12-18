@@ -158,12 +158,14 @@ namespace ADAnalyzer.Assessment
     {
         internal readonly string Id, CheckId, Family, Severity, Guidance, Kind;
         internal readonly bool Active;
+        internal bool UsesPolicy { get; private set; }
         internal readonly HashSet<string> Fields;
         internal readonly string[] Dimensions;
         private readonly Dictionary<string, object> parameters;
         private readonly Dictionary<string, object> bindings;
         private readonly RulePredicate applies, when;
         private readonly UserRightPolicy rights;
+        private string policyProperty;
         private readonly string countdown;
         private readonly int passwordAge;
         private readonly Dictionary<string, string[]> prohibitedRoles =
@@ -244,6 +246,8 @@ namespace ADAnalyzer.Assessment
                 throw CatalogInput.Invalid();
             foreach (var name in approved)
             {
+                if (ResultantPolicy.IsField(name))
+                    throw CatalogInput.Invalid();
                 bindings[name] = PolicyValue(name, CatalogInput.Require(bindings, name));
                 Fields.Remove(name);
             }
@@ -303,6 +307,7 @@ namespace ADAnalyzer.Assessment
                 if (!(maximum is int) || (int)maximum == 0 || (int)maximum > 65535)
                     throw CatalogInput.Invalid();
             }
+            UsesPolicy = applies.Fields.Any(ResultantPolicy.IsField) || when.Fields.Any(ResultantPolicy.IsField);
             Active = true;
         }
 
@@ -444,7 +449,7 @@ namespace ADAnalyzer.Assessment
                         throw CatalogInput.Invalid();
                     break;
                 case "approvedAction": case "approvedFilteringMode": case "approvedHostId": case "approvedMode":
-                case "approvedPrincipalId": case "approvedServicePolicyId": case "approvedTierOuId":
+                case "exactTierProperty": case "approvedPrincipalId": case "approvedServicePolicyId": case "approvedTierOuId":
                 case "expectedEndpointId": case "expectedEndpointRole": case "requiredGroupId": case "requiredRoleSid":
                 case "requiredRootPeer": case "requiredTierGroupSid": case "requiredTierPolicyId": case "approvedCadence":
                 case "approvedDirection": case "approvedTrustType": case "expectedBuiltInBehavior": case "expectedConsentBehavior":
@@ -467,6 +472,32 @@ namespace ADAnalyzer.Assessment
                 Array.IndexOf((string[])values, (string)selected) >= 0;
         }
 
+        internal void BindPolicy()
+        {
+            if (!UsesPolicy)
+                return;
+            foreach (var name in new[] { "requiredTierPolicyId", "approvedServicePolicyId" })
+            {
+                object value;
+                if (!bindings.TryGetValue(name, out value))
+                    continue;
+                Guid id;
+                if (!Guid.TryParseExact(value as string, "D", out id) || id == Guid.Empty)
+                    throw CatalogInput.Invalid();
+                bindings[name] = id.ToString("D");
+            }
+            // The dimension identifies the exact property. A generic propertyValue
+            // in a reply cannot stand in for that field.
+            if (Fields.Remove("resultant.propertyValue"))
+            {
+                policyProperty = CatalogInput.Name(CatalogInput.Require(parameters, "exactTierProperty"));
+                if (!Dimensions.Contains("exactTierProperty") ||
+                    !ResultantPolicy.Admitted(policyProperty, CatalogInput.Require(bindings, "approvedTierPropertyValue")))
+                    throw CatalogInput.Invalid();
+                Fields.Add(policyProperty);
+            }
+        }
+
         internal CatalogDecision Decide(CatalogRow row)
         {
             if (Dimensions.Any(name => !row.Dimensions.ContainsKey(name)))
@@ -482,6 +513,9 @@ namespace ADAnalyzer.Assessment
                 if (row.TryRead(key, out value))
                     facts.Add(key, value);
             }
+            object policyValue;
+            if (policyProperty != null && facts.TryGetValue(policyProperty, out policyValue))
+                facts.Add("resultant.propertyValue", policyValue);
             object elapsed;
             if (countdown != null && facts.TryGetValue("days.pwdLastSet", out elapsed))
             {
@@ -542,6 +576,8 @@ namespace ADAnalyzer.Assessment
             bool? applicable = applies.Test(facts, parameters);
             if (applicable == false)
                 return new CatalogDecision(this, row, "NotApplicable", "OutsideRuleScope");
+            if (UsesPolicy && row.RequiresPolicy && row.Policy == null)
+                return new CatalogDecision(this, row, "Unknown", "PolicyUnverified");
             if (!applicable.HasValue)
                 return new CatalogDecision(this, row, "Unknown", "ApplicabilityUnverified");
             bool? match = when.Test(facts, parameters);
@@ -637,13 +673,16 @@ namespace ADAnalyzer.Assessment
         public ReadOnlyCollection<string> DisabledChecks { get; private set; }
 
         public int PageSize { get { return 256; } }
+        public PolicyAuthority PolicyAuthority { get; private set; }
         public int MaximumPageAttempts { get; private set; }
         public int MaximumRetainedBytes { get; private set; }
         internal const int DefaultRetainedBytes = 512 * 1024 * 1024;
 
         internal CatalogPlan(string profile, string scope, string view, string[] families, object[] declarations,
-            int maximumPageAttempts = 8192, int maximumRetainedBytes = DefaultRetainedBytes)
+            int maximumPageAttempts = 8192, int maximumRetainedBytes = DefaultRetainedBytes,
+            PolicyAuthority policyAuthority = null)
         {
+            PolicyAuthority = policyAuthority;
             if (maximumRetainedBytes < 1 || maximumRetainedBytes > DefaultRetainedBytes)
                 throw CatalogInput.Invalid();
             MaximumRetainedBytes = maximumRetainedBytes;
@@ -681,6 +720,8 @@ namespace ADAnalyzer.Assessment
                 }
                 if (!Rules.ContainsKey(rule.Family))
                     throw CatalogInput.Invalid();
+                if (policyAuthority != null)
+                    rule.BindPolicy();
                 Rules[rule.Family].Add(rule);
                 active.Add(rule.CheckId);
             }
@@ -737,6 +778,8 @@ namespace ADAnalyzer.Assessment
     {
         internal readonly string Family, Subject, EvidenceId;
         internal readonly bool Qualified;
+        internal readonly bool RequiresPolicy;
+        internal readonly PolicyReference Policy;
         internal bool Conflict;
         // All rows in this family share one field index. A missing cell must
         // remain distinguishable from a qualified, explicitly null reading.
@@ -777,7 +820,7 @@ namespace ADAnalyzer.Assessment
             return false;
         }
 
-        internal CatalogRow(Dictionary<string, object> input, CatalogPlan plan)
+        internal CatalogRow(Dictionary<string, object> input, CatalogPlan plan, CatalogPageRequest request)
         {
             Family = CatalogInput.Name(CatalogInput.Require(input, "Family"));
             Subject = CatalogInput.Name(CatalogInput.Require(input, "SubjectId"), 256);
@@ -802,6 +845,19 @@ namespace ADAnalyzer.Assessment
             cells = new object[columns.Count];
             if (!Qualified)
                 return;
+            RequiresPolicy = plan.PolicyAuthority != null && plan.RequiredFacts(Family).Any(ResultantPolicy.IsField);
+            if (RequiresPolicy)
+            {
+                // Never use a caller's bare resultant scalars as a fallback for failed binding.
+                foreach (string key in plan.RequiredFacts(Family))
+                {
+                    if (ResultantPolicy.IsField(key))
+                        observed.Remove(key);
+                }
+                object rawPolicy;
+                if (input.TryGetValue("Policy", out rawPolicy))
+                    Policy = ResultantPolicy.Project(request, this, rawPolicy, observed);
+            }
             foreach (string key in plan.RequiredFacts(Family))
             {
                 object value, secret;
@@ -845,6 +901,8 @@ namespace ADAnalyzer.Assessment
                 rules * (Dimensions.Count == 0 ? 512L : 1536L + 4L * InstanceKey.Length + 128L * Dimensions.Count);
             // Charge a slot for every field, including missing fields. Names
             // and indexes belong to the plan, not to an individual observation.
+            if (Policy != null)
+                bytes += 256L;
             bytes += 32L + 16L * cells.Length;
             foreach (object cell in cells)
             {
@@ -863,10 +921,58 @@ namespace ADAnalyzer.Assessment
             return bytes;
         }
 
+        // Within one authority and collection, a policy version has one value per
+        // field. Revoke just the conflicting cells, including on earlier pages.
+        internal static void ReconcilePolicies(CatalogPlan plan, List<CatalogRow> rows,
+            CancellationToken cancellation, Dictionary<Tuple<Guid, int>, Dictionary<string, object>> versions)
+        {
+            var conflict = new object();
+            bool disputed = false;
+            foreach (var row in rows)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (row.Policy == null || row.Conflict)
+                    continue;
+                var key = Tuple.Create(row.Policy.PolicyId, row.Policy.Version);
+                var values = versions[key];
+                foreach (string name in plan.RequiredFacts(row.Family))
+                {
+                    object known, current;
+                    if (!ResultantPolicy.IsField(name) || !row.TryRead(name, out current))
+                        continue;
+                    if (values.TryGetValue(name, out known) && !Object.Equals(known, current))
+                    {
+                        values[name] = conflict;
+                        disputed = true;
+                    }
+                    else
+                        values[name] = current;
+                }
+            }
+            if (!disputed)
+                return;
+            foreach (var row in rows)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (row.Policy == null || row.Conflict)
+                    continue;
+                foreach (var field in versions[Tuple.Create(row.Policy.PolicyId, row.Policy.Version)])
+                {
+                    int index;
+                    if (Object.ReferenceEquals(field.Value, conflict) && row.columns.TryGetValue(field.Key, out index))
+                    {
+                        // Administrator-only unlock permits omitted minutes. A
+                        // disputed duration was observed and cannot mean omitted.
+                        row.cells[index] = field.Key == "resultant.durationMinutes" ? ExplicitNull : null;
+                    }
+                }
+            }
+        }
+
         internal bool SameAs(CatalogRow other)
         {
             if (Qualified != other.Qualified || EvidenceId != other.EvidenceId ||
-                !Object.ReferenceEquals(columns, other.columns))
+                !Object.ReferenceEquals(columns, other.columns) || !PolicyReference.Equivalent(Policy, other.Policy))
                 return false;
             for (int i = 0; i < cells.Length; i++)
             {
@@ -905,12 +1011,20 @@ namespace ADAnalyzer.Assessment
         public string ScopeId { get { return plan.ScopeId; } }
         public string ReaderViewId { get { return plan.ReaderViewId; } }
         public int PageSize { get { return plan.PageSize; } }
+        public PolicyAuthority PolicyAuthority { get { return plan.PolicyAuthority; } }
+        public Guid CollectionId { get; private set; }
+        public Guid RequestId { get; private set; }
+        public DateTimeOffset StartedAt { get; private set; }
         public string ContinuationToken { get; private set; }
         public ReadOnlyCollection<string> RequiredFacts { get { return plan.RequiredFacts(Family); } }
         public CancellationToken CancellationToken { get; private set; }
 
-        internal CatalogPageRequest(CatalogPlan plan, string family, string token, CancellationToken cancellation)
+        internal CatalogPageRequest(CatalogPlan plan, string family, string token, CancellationToken cancellation,
+            Guid collection)
         {
+            CollectionId = collection;
+            RequestId = Guid.NewGuid();
+            StartedAt = DateTimeOffset.UtcNow;
             this.plan = plan;
             Family = family;
             ContinuationToken = token;
@@ -955,7 +1069,7 @@ namespace ADAnalyzer.Assessment
                 if (more)
                     next = CatalogInput.Name(next, 1024);
                 // Freeze the entire page before handing control back to its supplier.
-                var copy = new CatalogEvidence(plan, rows, CancellationToken, Family);
+                var copy = new CatalogEvidence(plan, rows, CancellationToken, this);
                 return new CatalogPage(Stamp, copy, next, null);
             }
             catch (ArgumentException)
@@ -979,6 +1093,7 @@ namespace ADAnalyzer.Assessment
         public int DuplicateObservations { get; private set; }
         public int Observed { get { return Rows.Count; } }
 
+        public Guid CollectionId { get; private set; }
         public int PagesAttempted { get; private set; }
         public ReadOnlyDictionary<string, string> FamilyStatus { get; private set; }
 
@@ -987,19 +1102,25 @@ namespace ADAnalyzer.Assessment
         {
             Plan = plan;
             var seen = new Dictionary<string, CatalogRow>(StringComparer.Ordinal);
+            var policies = plan.PolicyAuthority == null ? null :
+                new Dictionary<Tuple<Guid, int>, Dictionary<string, object>>();
+            CollectionId = Guid.NewGuid();
             var status = new CatalogMap<string>();
             foreach (string family in plan.Families)
             {
                 cancellation.ThrowIfCancellationRequested();
                 // Reserve the first attempt of each remaining family.
                 int reserved = plan.Families.Count - status.Count - 1;
-                status.Add(family, ReadFamily(family, source, cancellation, seen, reserved));
+                status.Add(family, ReadFamily(family, source, cancellation, seen, reserved, policies));
             }
+            if (plan.PolicyAuthority != null)
+                CatalogRow.ReconcilePolicies(plan, Rows, cancellation, policies);
             FamilyStatus = status.Freeze();
         }
 
         private string ReadFamily(string family, Func<CatalogPageRequest, CatalogPage> source,
-            CancellationToken cancellation, Dictionary<string, CatalogRow> seen, int reserved)
+            CancellationToken cancellation, Dictionary<string, CatalogRow> seen, int reserved,
+            Dictionary<Tuple<Guid, int>, Dictionary<string, object>> policies)
         {
             var continuations = new HashSet<string>(StringComparer.Ordinal);
             string token = null;
@@ -1007,7 +1128,7 @@ namespace ADAnalyzer.Assessment
             while (PagesAttempted < Plan.MaximumPageAttempts - reserved)
             {
                 cancellation.ThrowIfCancellationRequested();
-                var request = new CatalogPageRequest(Plan, family, token, cancellation);
+                var request = new CatalogPageRequest(Plan, family, token, cancellation, CollectionId);
                 CatalogPage reply;
                 try
                 {
@@ -1042,13 +1163,29 @@ namespace ADAnalyzer.Assessment
                 if (reply.Next != null && emptyPages >= DomainBufferBudget.EmptyPageLimit)
                     return "EmptyPageLimitExceeded";
                 long required = 0;
+                var additions = policies == null ? null : new HashSet<Tuple<Guid, int>>();
                 foreach (CatalogRow row in page.Rows)
                 {
-                    if (!seen.ContainsKey(row.InstanceKey))
-                        required += row.Estimate(Plan.Rules[family].Count);
+                    if (seen.ContainsKey(row.InstanceKey))
+                        continue;
+                    required += row.Estimate(Plan.Rules[family].Count);
+                    if (row.Policy == null)
+                        continue;
+                    var key = Tuple.Create(row.Policy.PolicyId, row.Policy.Version);
+                    if (!policies.ContainsKey(key))
+                        additions.Add(key);
                 }
-                if (required > Plan.MaximumRetainedBytes - EstimatedBytes)
+                // Each row owns its reference. Only one reconciliation table is
+                // retained per distinct policy version over all admitted pages.
+                long reserve = additions == null ? 0L : 1280L * additions.Count;
+                if (required + reserve > Plan.MaximumRetainedBytes - EstimatedBytes)
                     return "AllocationBudgetExhausted";
+                if (reserve != 0)
+                {
+                    foreach (var key in additions)
+                        policies.Add(key, new Dictionary<string, object>(StringComparer.Ordinal));
+                    EstimatedBytes += reserve;
+                }
                 Excluded += page.Excluded;
                 Dependencies += page.Dependencies;
                 DuplicateObservations += page.DuplicateObservations;
@@ -1065,8 +1202,9 @@ namespace ADAnalyzer.Assessment
         }
 
         internal CatalogEvidence(CatalogPlan plan, object[] observations, CancellationToken cancellation,
-            string family = null)
+            CatalogPageRequest request = null)
         {
+            string family = request == null ? null : request.Family;
             Plan = plan;
             FamilyStatus = new CatalogMap<string>().Freeze();
             if (observations == null)
@@ -1075,12 +1213,13 @@ namespace ADAnalyzer.Assessment
             foreach (object observation in observations)
             {
                 cancellation.ThrowIfCancellationRequested();
-                var fields = CatalogInput.Map(observation, 9);
+                var fields = CatalogInput.Map(observation, 10);
                 foreach (string name in fields.Keys)
                 {
                     if (name != "Family" && name != "SubjectId" && name != "EvidenceId" &&
                         name != "ScopeId" && name != "ReaderViewId" && name != "Qualified" &&
-                        name != "Facts" && name != "Dimensions" && name != "Role")
+                        name != "Facts" && name != "Dimensions" && name != "Role" &&
+                        !(name == "Policy" && plan.PolicyAuthority != null && request != null))
                         throw CatalogInput.Invalid();
                 }
                 if (CatalogInput.Name(CatalogInput.Require(fields, "ScopeId")) != plan.ScopeId ||
@@ -1099,7 +1238,7 @@ namespace ADAnalyzer.Assessment
                         throw CatalogInput.Invalid();
                     continue;
                 }
-                Admit(new CatalogRow(fields, plan), seen);
+                Admit(new CatalogRow(fields, plan, request), seen);
             }
         }
 
@@ -1123,6 +1262,7 @@ namespace ADAnalyzer.Assessment
 
     public sealed class CatalogDecision
     {
+        public PolicyReference Policy { get; private set; }
         public string RuleId { get; private set; }
         public string CheckId { get; private set; }
         public int DefinitionVersion { get { return 1; } }
@@ -1138,6 +1278,8 @@ namespace ADAnalyzer.Assessment
 
         internal CatalogDecision(CatalogRule rule, CatalogRow row, string outcome, string reason)
         {
+            if (rule.UsesPolicy && !row.Conflict && reason != "ConflictingEvidence")
+                Policy = row.Policy;
             RuleId = rule.Id;
             CheckId = rule.CheckId;
             Family = row.Family;
@@ -1198,7 +1340,8 @@ namespace ADAnalyzer.Assessment
                         {
                             var first = decisions[prior];
                             if (first.Outcome != decision.Outcome || first.Reason != decision.Reason ||
-                                first.EvidenceId != decision.EvidenceId)
+                                first.EvidenceId != decision.EvidenceId ||
+                                !PolicyReference.Equivalent(first.Policy, decision.Policy))
                             {
                                 decisions[prior] = new CatalogDecision(rule, row, "Unknown", "ConflictingEvidence");
                                 Status = "Limited";
@@ -1232,19 +1375,26 @@ namespace ADAnalyzer.Assessment
         public CatalogAnalyzer(object definition, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation)
         {
-            var fields = CatalogInput.Map(definition, 7);
+            var fields = CatalogInput.Map(definition, 8);
             var allowed = new[] { "ProfileId", "ScopeId", "ReaderViewId", "Families", "Rules",
-                "MaximumPageAttempts", "MaximumRetainedBytes" };
+                "MaximumPageAttempts", "MaximumRetainedBytes", "PolicyAuthority" };
             if (fields.Keys.Any(key => !allowed.Contains(key, StringComparer.Ordinal)))
                 throw CatalogInput.Invalid();
             int attempts = Limit(fields, "MaximumPageAttempts", 8192);
             int bytes = Limit(fields, "MaximumRetainedBytes", CatalogPlan.DefaultRetainedBytes);
+            PolicyAuthority authority = null;
+            if (fields.ContainsKey("PolicyAuthority"))
+            {
+                if (source == null)
+                    throw CatalogInput.Invalid();
+                authority = new PolicyAuthority(fields["PolicyAuthority"]);
+            }
             Assessment = new CatalogProfile(
                 CatalogInput.Name(CatalogInput.Require(fields, "ProfileId")),
                 CatalogInput.Name(CatalogInput.Require(fields, "ScopeId")),
                 CatalogInput.Name(CatalogInput.Require(fields, "ReaderViewId")),
                 CatalogInput.Names(CatalogInput.Require(fields, "Families")),
-                CatalogInput.Require(fields, "Rules") as object[], source, cancellation, attempts, bytes);
+                CatalogInput.Require(fields, "Rules") as object[], source, cancellation, attempts, bytes, authority);
         }
 
         private static int Limit(Dictionary<string, object> fields, string key, int defaultValue)
@@ -1287,10 +1437,11 @@ namespace ADAnalyzer.Assessment
 
         internal CatalogProfile(string profileId, string scopeId, string readerViewId,
             string[] families, object[] definitions, Func<CatalogPageRequest, CatalogPage> source,
-            CancellationToken cancellation, int maximumPageAttempts, int maximumRetainedBytes)
+            CancellationToken cancellation, int maximumPageAttempts, int maximumRetainedBytes,
+            PolicyAuthority authority)
         {
             plan = new CatalogPlan(profileId, scopeId, readerViewId, families, definitions,
-                maximumPageAttempts, maximumRetainedBytes);
+                maximumPageAttempts, maximumRetainedBytes, authority);
             this.source = source;
             this.cancellation = cancellation;
         }
@@ -1326,7 +1477,7 @@ namespace ADAnalyzer.Assessment
 
         public CatalogEvidence Collect(CatalogPlan issued, object[] observations, CancellationToken cancellation)
         {
-            if (!Object.ReferenceEquals(plan, issued))
+            if (!Object.ReferenceEquals(plan, issued) || plan.PolicyAuthority != null)
                 throw CatalogInput.Invalid();
             cancellation.ThrowIfCancellationRequested();
             return new CatalogEvidence(issued, observations, cancellation);
