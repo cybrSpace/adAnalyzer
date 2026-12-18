@@ -437,6 +437,43 @@ Only reachable, unambiguous groups contribute to the distinct count. Conflicting
 
 A non-null primary link counts toward the edge limit even if it also appears in a range. When a request asks for both membership and policy, a group assignment or domain default requires both a complete membership graph and the policy reader’s `MembershipComplete` attestation. A qualified direct assignment or constructed result remains usable independently.
 
+#### Create an independent domain profile
+
+After loading the Class script or importing the packaged manifest, set `$PackageRoot` to the unpacked directory. This example uses one synthetic observation. Expect one finding and `Limited` population coverage.
+
+```powershell
+$catalogFile = Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1'
+$catalog = Import-PowerShellDataFile -LiteralPath $catalogFile
+$profile = New-ADAnalyzerDomainProfile -ProfileId 'contoso' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -Templates @(
+    $catalog.Rules | Where-Object id -CEQ 'account.expiry.flag'
+)
+$assessment = (New-ADAnalyzer -CatalogProfile $profile).Assessment
+$plan = $assessment.Plan()
+$observation = @{
+    Family = 'User'
+    SubjectId = 'employee-1'
+    EvidenceId = 'sample-1'
+    ScopeId = 'contoso.invalid'
+    ReaderViewId = 'audit'
+    Qualified = $true
+    Facts = @{
+        acctType = 'personal'
+        enabled = $true
+        passwordNeverExpires = $true
+    }
+}
+$result = $assessment.Scan($plan, @($observation))
+[ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+```
+
+Supply your selected templates once when creating the profile. The C# equivalent after type loading is `[ADAnalyzer.Assessment.DomainProfile]::Create($id, $scope, $view, $templates)`. The starter deep-copies the rules. Edit the returned definition for that domain, then pass it to `New-ADAnalyzer -CatalogProfile` for each assessment. Each analyzer freezes its own copy. Existing profiles keep their previous values. The profile has no subject roster. Use the paged reader above for discovery.
+
+New profiles start with a 15-character minimum, 24-password history, complexity, 1–90 days for password age and a check for never-expire exemptions. Lockout targets accept 1–6 attempts, a timed lockout of at least 30 minutes and a reset window of at least 30 minutes. Administrator-only unlock fails the timed requirement. Reliable inactivity is flagged from day 90 for enabled users and computers. Human administrators start with the human defaults. Manual service identities use 25 characters and a 365-day maximum. These are policy targets. Never supply a password.
+
+Supply verified classification in `acctType` (`personal` for humans), `manualServiceIdentity` or `managedServiceIdentity`. Missing or contradictory evidence cannot settle a class-dependent check. Bind `PolicyAuthority` and use the page contract above for effective settings. Inspect each decision's `SubjectId`, `Policy` and `EvidenceId`. A stored setting can fail while a user receives a stronger policy. The domain profile cannot establish effective policy from an unbound scalar.
+
+Keep approvals outside the profile. The trusted caller verifies the inventory independently before use. Set `DomainPolicy.DomainId` (initially the scope), `DomainPolicy.InventorySourceId` and positive integer `DomainPolicy.InventoryVersion`. Pass the separate map with `-ApprovedInventory`, or use `DomainProfile.WithInventory` as input to the C# catalog analyzer. The inventory must match `SourceId`, `Version`, `DomainId` and `ScopeId`, carry `Approved = $true`, an `ApprovalId` and a future `ExpiresUtc` as a DateTimeOffset. Its `Checks` map uses configured check IDs. Each entry supplies only the required external `Parameters` and `Bindings`, including approved identity and destination lists. A declaration or observed object cannot approve its own list. Missing, expired or mismatched approvals leave affected checks unknown. Inspect `Evaluation.BlockedChecks` on the report even when no subject was returned. Independent checks continue.
+
 ### Run a scan on the packaged worker
 
 In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:

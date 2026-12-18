@@ -12,6 +12,9 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'CatalogMembership.cs'
             Join-Path $PSScriptRoot 'CatalogPolicy.cs'
             Join-Path $PSScriptRoot 'CatalogProfile.cs'
+            Join-Path $PSScriptRoot 'DomainProfile.cs'
+            Join-Path $PSScriptRoot 'DomainDefaults.cs'
+            Join-Path $PSScriptRoot 'DomainInventory.cs'
             Join-Path $PSScriptRoot 'AssessmentOperations.cs'
             Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
             Join-Path $PSScriptRoot 'ArtifactSave.cs'
@@ -143,11 +146,28 @@ function Read-ADAnalyzerAssessmentProfileFile {
     Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath ('FileSystem::' + $fullPath) -ErrorAction Stop
 }
 
+function New-ADAnalyzerDomainProfile {
+    [CmdletBinding(PositionalBinding = $false)]
+    param(
+        [Parameter(Mandatory)][string]$ProfileId,
+        [Parameter(Mandatory)][string]$ScopeId,
+        [Parameter(Mandatory)][string]$ReaderViewId,
+        [Parameter(Mandatory)][object[]]$Templates
+    )
+
+    Initialize-ADAnalyzerAssessmentTypes
+    [ADAnalyzer.Assessment.DomainProfile]::Create($ProfileId, $ScopeId, $ReaderViewId, $Templates)
+}
+
 function New-ADAnalyzer {
     [CmdletBinding(DefaultParameterSetName = 'Dictionary', PositionalBinding = $false)]
     param(
         [Parameter(Mandatory, ParameterSetName = 'Catalog')]
         [object]$CatalogProfile,
+
+        [Parameter(ParameterSetName = 'Catalog')]
+        [ValidateNotNull()]
+        [object]$ApprovedInventory,
 
         [Parameter(ParameterSetName = 'Catalog')]
         [ValidateNotNull()]
@@ -176,6 +196,9 @@ function New-ADAnalyzer {
 
     if ($PSCmdlet.ParameterSetName -eq 'Catalog') {
         Initialize-ADAnalyzerAssessmentTypes
+        if ($PSBoundParameters.ContainsKey('ApprovedInventory')) {
+            $CatalogProfile = [ADAnalyzer.Assessment.DomainProfile]::WithInventory($CatalogProfile, $ApprovedInventory)
+        }
         if ($PSBoundParameters.ContainsKey('PageSource')) {
             $read = [Func[ADAnalyzer.Assessment.CatalogPageRequest, ADAnalyzer.Assessment.CatalogPage]]$PageSource
             return [ADAnalyzer.Assessment.CatalogAnalyzer]::new($CatalogProfile, $read, $PageCancellationToken)

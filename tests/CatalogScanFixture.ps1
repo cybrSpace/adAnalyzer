@@ -3262,3 +3262,504 @@ foreach ($rule in $templates) {
     }
     Write-Host "PASS CatalogStoredLockout $Loader 2 families, 40 settings, 80 decisions"
 } $lookup $Loader
+
+& {
+    param($Lookup, $Loader)
+
+    $calls = [Collections.Generic.List[string]]::new()
+    function Stop-DomainDefaultRead {
+        $calls.Add($MyInvocation.InvocationName)
+        throw 'Unexpected domain starter read.'
+    }
+    foreach ($command in 'Get-ADUser', 'Get-ADComputer', 'Get-ADObject', 'Get-ADRootDSE',
+        'Get-ADUserResultantPasswordPolicy', 'Get-ADDefaultDomainPasswordPolicy',
+        'Get-GPO', 'Resolve-DnsName', 'Invoke-ADAnalyzerAuthorizedDirectoryRead') {
+        Set-Alias -Name $command -Value Stop-DomainDefaultRead -Scope Local -Force
+    }
+
+    function Assert-StarterDecision([string[]]$Ids, [hashtable]$Facts, [string]$Expected) {
+        foreach ($id in $Ids) {
+            $template = $Lookup[$id]
+            $profile = [ADAnalyzer.Assessment.DomainProfile]::Create(
+                'test', 'example.invalid', 'reader', [object[]]@($template))
+            $observation = @{
+                Family = $template.family
+                SubjectId = 'subject'
+                EvidenceId = 'evidence'
+                ScopeId = 'example.invalid'
+                ReaderViewId = 'reader'
+                Qualified = $true
+                Facts = $Facts
+            }
+            if ($template.each) {
+                $observation.Dimensions = @{}
+                foreach ($position in $template.each) {
+                    $observation.Dimensions[$position] = 'one'
+                }
+            }
+            $profile.PolicyAuthority = @{
+                ForestId = 'forest'
+                DomainId = 'example.invalid'
+                SourceId = 'fixture'
+            }
+            $state = @{ Reads = 0 }
+            $provider = {
+                param($request)
+                $state.Reads++
+                if ($request.Family -cne $observation.Family -or $null -ne $request.ContinuationToken -or
+                    $request.RequiredFacts -ccontains 'domainCredentialClass') {
+                    throw 'Unexpected starter request.'
+                }
+                $issued = $observation.Clone()
+                $issued.Policy = @{
+                    ForestId = 'forest'
+                    DomainId = 'example.invalid'
+                    SourceId = 'fixture'
+                    ScopeId = $request.ScopeId
+                    ReaderViewId = $request.ReaderViewId
+                    CollectionId = $request.CollectionId
+                    RequestId = $request.RequestId
+                    Family = $request.Family
+                    SubjectId = $issued.SubjectId
+                    EvidenceId = $issued.EvidenceId
+                    Eligible = $true
+                    Visible = $true
+                    ObservedFrom = $request.StartedAt
+                    ObservedThrough = [DateTimeOffset]::UtcNow
+                    DefaultProven = $false
+                    Candidates = @(
+                        @{
+                            Kind = 'Constructed'
+                            PolicyId = [guid]'00000000-0000-0000-0000-000000000015'
+                            Version = 1
+                            Visible = $true
+                            Precedence = 1
+                            Values = $issued.Facts
+                        }
+                    )
+                }
+                return $request.Complete(@($issued))
+            }.GetNewClosure()
+            $factory = (New-ADAnalyzer -CatalogProfile $profile -PageSource $provider).Assessment
+            $plan = $factory.Plan()
+            if ($state.Reads -ne 0) { throw 'Starter planning performed acquisition.' }
+            $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($factory.Scan($plan))
+            $direct = [ADAnalyzer.Assessment.CatalogAnalyzer]::new(
+                $profile, $provider, [Threading.CancellationToken]::None).Assessment
+            $intent = $direct.Plan()
+            $capture = $direct.Collect($intent)
+            $replay = $direct.Evaluate($intent, $capture)
+            if ($state.Reads -ne 2 -or $calls.Count -or $report.Totals[$Expected] -ne 1) {
+                throw "Starter $id expected $Expected issued $($report.Evaluation.Decisions[0].Outcome) reason $($report.Evaluation.Decisions[0].Reason) for $($Facts['property.setting.value'])."
+            }
+            foreach ($actual in $report.Evaluation, $replay) {
+                $decision = $actual.Decisions[0]
+                if ($actual.Decisions.Count -ne 1 -or $decision.CheckId -cne $id -or
+                    $decision.SubjectId -cne 'subject' -or $decision.Outcome -cne $Expected -or
+                    ($Expected -ceq 'Unknown' -and ($null -ne $decision.EvidenceId -or $actual.Status -cne 'Limited')) -or
+                    ($Expected -cne 'Unknown' -and $decision.EvidenceId -cne 'evidence')) {
+                    throw "Domain starter $id returned $($decision.Outcome) instead of $Expected."
+                }
+            }
+        }
+    }
+
+    function Assert-StoredTarget($Setting, $Value, $Rule, $Outcome) {
+        $facts = @{
+            'ext.property.name' = 'Account'
+            'property.setting.name' = $Setting
+            'property.setting.value' = $Value
+            'property.setting.valid' = $true
+            'property.setting.secretPresent' = $null
+        }
+        Assert-StarterDecision @("policy.$Rule", "gpo.account.$Rule") $facts $Outcome
+    }
+    foreach ($n in 0, 1, 6, 7) {
+        $expected = if ($n -in 1, 6) { 'ScopedNonfinding' } else { 'Finding' }
+        Assert-StoredTarget 'LockoutBadCount' $n 'lockout.threshold' $expected
+        Assert-StarterDecision @('resultant.lockout.attempts', 'playbook.hygiene.lockout.threshold') @{
+            'resultant.lockoutThreshold' = $n
+        } $expected
+    }
+    $durationIds = @('resultant.lockout.duration', 'playbook.hygiene.lockout.auto.unlock')
+    foreach ($n in 29, 30, 31) {
+        $expected = if ($n -eq 29) { 'Finding' } else { 'ScopedNonfinding' }
+        Assert-StoredTarget 'LockoutDuration' $n 'lockout.duration' $expected
+        Assert-StoredTarget 'ResetLockoutCount' $n 'lockout.reset' $expected
+        Assert-StarterDecision $durationIds @{
+            'resultant.lockoutThreshold' = 6
+            'resultant.unlockMode' = 'Timed'
+            'resultant.durationMinutes' = $n
+        } $expected
+        Assert-StarterDecision 'resultant.lockout.reset' @{
+            'resultant.lockoutThreshold' = 6
+            'resultant.resetWindowMinutes' = $n
+        } $expected
+    }
+    Assert-StoredTarget 'LockoutDuration' ([int]-1) 'lockout.duration' 'Finding'
+    Assert-StarterDecision $durationIds @{
+        'resultant.lockoutThreshold' = 6
+        'resultant.unlockMode' = 'AdministratorOnly'
+    } 'Finding'
+    Assert-StarterDecision $durationIds @{
+        'resultant.lockoutThreshold' = 6
+        'resultant.unlockMode' = 'Timed'
+    } 'Unknown'
+
+    foreach ($n in 89, 90, 91) {
+        $expected = if ($n -eq 89) { 'ScopedNonfinding' } else { 'Finding' }
+        $activity = @{
+            enabled = $true
+            wellKnownSid = $false
+            'days.whenCreated' = 120
+            'days.lastlogon' = $n
+            'range.lastlogon' = 'known'
+            'days.pwdLastSet' = $n
+            'range.pwdLastSet' = 'known'
+            confirmedInactivityLowerBoundDays = $n
+            confirmedInactivityUpperBoundDays = $n
+        }
+        $inactivity = @('user.inactivity.logon', 'computer.inactivity.logon', 'computer.inactivity.password',
+            'playbook.hygiene.dormant.user', 'playbook.hygiene.dormant.computer')
+        Assert-StarterDecision $inactivity $activity $expected
+        $activity.enabled = $false
+        Assert-StarterDecision $inactivity $activity 'NotApplicable'
+    }
+    Assert-StarterDecision @('playbook.hygiene.dormant.user', 'playbook.hygiene.dormant.computer') @{
+        enabled = $true
+        confirmedInactivityLowerBoundDays = 89
+        confirmedInactivityUpperBoundDays = 90
+    } 'Unknown'
+
+    $lengthIds = @('resultant.length', 'playbook.password.policy.length')
+    foreach ($n in 14, 15) {
+        $expected = if ($n -eq 14) { 'Finding' } else { 'ScopedNonfinding' }
+        Assert-StoredTarget 'MinimumPasswordLength' $n 'password.minimum.length' $expected
+        Assert-StarterDecision $lengthIds @{
+            acctType = 'personal'
+            'resultant.minimumLengthCharacters' = $n
+        } $expected
+    }
+    foreach ($n in 23, 24) {
+        $expected = if ($n -eq 23) { 'Finding' } else { 'ScopedNonfinding' }
+        Assert-StoredTarget 'PasswordHistorySize' $n 'password.history' $expected
+        Assert-StarterDecision @('resultant.history', 'playbook.password.policy.history') @{
+            'resultant.historyCount' = $n
+        } $expected
+    }
+    $credentialIds = $lengthIds + @('resultant.age.maximum', 'playbook.hygiene.password.age')
+    $facts = @{
+        acctType = 'non-personal'
+        manualServiceIdentity = $true
+        'resultant.minimumLengthCharacters' = 25
+        'resultant.maximumAgeDays' = 365
+        passwordAgeDays = 365
+    }
+    Assert-StarterDecision $credentialIds $facts 'ScopedNonfinding'
+    $facts['resultant.minimumLengthCharacters'] = 24
+    $facts['resultant.maximumAgeDays'] = 366
+    $facts.passwordAgeDays = 366
+    Assert-StarterDecision $credentialIds $facts 'Finding'
+    $facts.managedServiceIdentity = $true
+    Assert-StarterDecision $credentialIds $facts 'Unknown'
+    $facts.Remove('manualServiceIdentity')
+    Assert-StarterDecision $credentialIds $facts 'NotApplicable'
+    $facts.Remove('managedServiceIdentity')
+    $facts.domainCredentialClass = 'Manual'
+    Assert-StarterDecision $credentialIds $facts 'Unknown'
+    Assert-StarterDecision @('account.expiry.flag', 'user.service.password.expiration.flag') @{
+        enabled = $true
+        manualServiceIdentity = $true
+        passwordNeverExpires = $true
+    } 'Finding'
+    if ($Lookup['resultant.length'].parameters.minimumCharacters -ne 12 -or
+        $Lookup['playbook.hygiene.lockout.threshold'].when.op -cne 'ne') {
+        throw 'A new domain profile changed a supplied template.'
+    }
+    Write-Host "PASS domain starter policy boundaries via $Loader"
+} $lookup $Loader
+
+# The same synthetic controller supports two independent checks. A rejected list
+# must never supply an answer or invalidate the controller's other evidence.
+& {
+    $pipeId = 'playbook.dc.anonymous.pipe.allowlist'
+    $rightId = 'playbook.dc.right.network.access'
+    $definition = New-ADAnalyzerDomainProfile -ProfileId 'inventory-check' -ScopeId 'example.invalid' `
+        -ReaderViewId 'reader' -Templates @($lookup[$pipeId], $lookup[$rightId])
+    $definition.DomainPolicy.InventorySourceId = 'approved-inventory'
+    $definition.DomainPolicy.InventoryVersion = 3
+    $sid = 'S-1-5-32-544'
+    $controller = @{
+        Family = 'DomainController'
+        SubjectId = 'synthetic-dc'
+        EvidenceId = 'dc-evidence'
+        ScopeId = 'example.invalid'
+        ReaderViewId = 'reader'
+        Qualified = $true
+        Facts = @{
+            configuredAnonymousPipeNames = @('SYNTHETIC')
+            configuredNetworkAccessSids = @($sid)
+        }
+    }
+    $profileInventory = @{
+        Approved = $true
+        ApprovalId = 'approval-1'
+        SourceId = 'approved-inventory'
+        Version = 3
+        DomainId = 'example.invalid'
+        ScopeId = 'example.invalid'
+        ExpiresUtc = [DateTimeOffset]::UtcNow.AddHours(1)
+        Checks = @{
+            $pipeId = @{ Parameters = @{ approvedPipeNames = @('SYNTHETIC') } }
+            $rightId = @{ Parameters = @{ approvedSids = @($sid) } }
+        }
+    }
+    $reads = @{ Calls = 0 }
+    $source = {
+        param($request)
+        $reads.Calls++
+        if ($request.Family -cne 'DomainController' -or $request.ContinuationToken) {
+            throw 'Unsupported inventory fixture request.'
+        }
+        $request.Complete(@($controller))
+    }.GetNewClosure()
+    $owner = (New-ADAnalyzer -CatalogProfile $definition -ApprovedInventory $profileInventory -PageSource $source).Assessment
+    $intent = $owner.Plan()
+    if ($reads.Calls) { throw 'Inventory planning read the provider.' }
+    $profileInventory.Checks[$pipeId].Parameters.approvedPipeNames[0] = 'CHANGED'
+    $first = $owner.Scan($intent)
+    if ($reads.Calls -ne 1 -or $first.Status -cne 'Complete' -or $first.Decisions.Count -ne 2 -or
+        $first.Decisions[0].Outcome -cne 'ScopedNonfinding' -or $first.Decisions[1].Outcome -cne 'ScopedNonfinding') {
+        throw 'The approved inventory was not frozen for the assessed domain.'
+    }
+    $direct = [ADAnalyzer.Assessment.CatalogAnalyzer]::new(
+        [ADAnalyzer.Assessment.DomainProfile]::WithInventory($definition, $profileInventory)).Assessment
+    $second = $direct.Scan($direct.Plan(), @($controller))
+    if ($second.Decisions[0].Outcome -cne 'Finding' -or $second.Decisions[1].Outcome -cne 'ScopedNonfinding') {
+        throw 'A separate direct owner failed to admit its own inventory.'
+    }
+
+    $profileInventory.Checks[$pipeId].Parameters.approvedPipeNames = @('SYNTHETIC')
+    # A supplied example and a stripped needsBinding field do not grant approval.
+    $definition.Rules[1].needsBinding = @()
+    $definition.Rules[1].parameters.approvedSids = @($sid)
+    $cases = @(
+        @{ Reason = 'InventoryMissing' }
+        @{ Reason = 'InventoryExpired'; Key = 'ExpiresUtc'; Value = [DateTimeOffset]::UtcNow.AddMinutes(-1) }
+        @{ Reason = 'InventoryUnapproved'; Key = 'Approved'; Value = $false }
+        @{ Reason = 'InventoryScopeMismatch'; Key = 'ScopeId'; Value = 'other-scope' }
+        @{ Reason = 'InventoryDomainMismatch'; Key = 'DomainId'; Value = 'other.invalid' }
+        @{ Reason = 'InventorySourceMismatch'; Key = 'SourceId'; Value = 'other-source' }
+        @{ Reason = 'InventoryVersionMismatch'; Key = 'Version'; Value = 4 }
+        @{ Reason = 'InventoryInvalid'; Key = 'Version'; Value = '3' }
+        @{ Reason = 'InventoryCheckMissing'; Local = $true }
+        @{ Reason = 'InventoryCheckInvalid'; Local = $true; Parameters = @{ approvedSids = @('invalid-sid') } }
+        @{ Reason = 'InventoryCheckInvalid'; Local = $true; Parameters = @{ approvedSids = $sid } }
+        @{ Reason = 'InventoryCheckInvalid'; Local = $true; Parameters = @{ approvedSids = @($sid); unexpected = 1 } }
+    )
+    foreach ($case in $cases) {
+        $inputParameters = @{ CatalogProfile = $definition }
+        if ($case.Local) {
+            $inv = $profileInventory.Clone()
+            $inv.Checks = @{ $pipeId = $profileInventory.Checks[$pipeId] }
+            if ($case.Parameters) {
+                $inv.Checks[$rightId] = @{ Parameters = $case.Parameters }
+            }
+            $inputParameters.ApprovedInventory = $inv
+        }
+        elseif ($case.Key) {
+            $inv = $profileInventory.Clone()
+            $inv[$case.Key] = $case.Value
+            $inputParameters.ApprovedInventory = $inv
+        }
+        $owner = (New-ADAnalyzer @inputParameters).Assessment
+        $scan = $owner.Scan($owner.Plan(), @($controller))
+        $summary = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($scan)
+        if ($summary.Evaluation.Status -cne 'Limited' -or $scan.Decisions.Count -ne 2 -or
+            $scan.Decisions[1].Reason -cne $case.Reason -or $scan.Decisions[1].Outcome -cne 'Unknown' -or
+            $null -ne $scan.Decisions[1].EvidenceId -or $scan.BlockedChecks[$rightId] -cne $case.Reason -or
+            ($case.Local -and $scan.Decisions[0].Outcome -cne 'ScopedNonfinding') -or
+            (-not $case.Local -and $scan.Decisions[0].Outcome -cne 'Unknown')) {
+            throw "Inventory isolation failed for $($case.Reason)."
+        }
+    }
+}
+Write-Host "PASS domain inventory admission and check isolation via $Loader"
+
+& {
+    param($Templates, $Lookup, $Loader)
+
+    $first = New-ADAnalyzerDomainProfile -ProfileId 'one' -ScopeId 'one.invalid' -ReaderViewId 'reader' -Templates $Templates
+    $second = New-ADAnalyzerDomainProfile -ProfileId 'two' -ScopeId 'two.invalid' -ReaderViewId 'reader' -Templates $Templates
+    $owner = (New-ADAnalyzer -CatalogProfile $first).Assessment
+    $plan = $owner.Plan()
+    if ($plan.DomainId -cne 'one.invalid' -or $plan.ActiveChecks.Count -ne 264 -or
+        $plan.DisabledChecks.Count -ne 4 -or $plan.Families.Count -ne 52) {
+        throw 'Domain starter changed template eligibility.'
+    }
+    $target = $first.Rules | Where-Object id -CEQ 'resultant.length'
+    $other = $second.Rules | Where-Object id -CEQ 'resultant.length'
+    $target.parameters.minimumCharacters = 99
+    $target.when.any[0].all[1].op = 'gt'
+    if ($other.parameters.minimumCharacters -ne 15 -or $other.when.any[0].all[1].op -cne 'lt' -or
+        $Lookup['resultant.length'].parameters.minimumCharacters -ne 12) {
+        throw 'Mutable profile contents escaped the domain.'
+    }
+
+    $domain = New-ADAnalyzerDomainProfile -ProfileId 'policies' -ScopeId 'one.invalid' -ReaderViewId 'reader' -Templates @(
+        $Lookup['resultant.length']
+        $Lookup['policy.password.minimum.length']
+    )
+    $user = @{
+        Family = 'User'
+        SubjectId = 'standard'
+        EvidenceId = 'user-read'
+        ScopeId = 'one.invalid'
+        ReaderViewId = 'reader'
+        Qualified = $true
+        Facts = @{ acctType = 'personal'; 'resultant.minimumLengthCharacters' = 24 }
+    }
+    $plain = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($domain).Assessment
+    $flat = $plain.Scan($plain.Plan(), @($user))
+    if ($flat.Decisions[0].Reason -cne 'PolicyAuthorityMissing' -or $flat.Status -cne 'Limited') {
+        throw 'An unbound policy scalar was credited.'
+    }
+    $domain.PolicyAuthority = @{ DomainId = 'one.invalid'; ForestId = 'forest'; SourceId = 'source' }
+    $trace = [Collections.Generic.List[string]]::new()
+    $reader = {
+        param($request)
+        $trace.Add($request.Family)
+        if ($request.Family -ceq 'StoredAccountPolicySetting') {
+            $setting = $user.Clone()
+            $setting.Family = $request.Family
+            $setting.SubjectId = 'stored'
+            $setting.EvidenceId = 'setting-read'
+            $setting.Dimensions = @{ policyIdentity = 'policy'; settingPosition = 'length' }
+            $setting.Facts = @{
+                'ext.property.name' = 'Account'
+                'property.setting.valid' = $true
+                'property.setting.secretPresent' = $null
+                'property.setting.name' = 'MinimumPasswordLength'
+                'property.setting.value' = 12
+            }
+            return $request.Complete(@($setting))
+        }
+        if ($request.Family -cne 'User') { throw 'Unexpected family.' }
+        $items = foreach ($n in 1, 2, 3) {
+            $row = $user.Clone()
+            $row.SubjectId = "account-$n"
+            $row.EvidenceId = "read-$n"
+            $row.Policy = @{
+                Family = 'User'
+                SubjectId = $row.SubjectId
+                EvidenceId = $row.EvidenceId
+                CollectionId = $request.CollectionId
+                RequestId = $request.RequestId
+                ScopeId = $request.ScopeId
+                ReaderViewId = $request.ReaderViewId
+                ForestId = 'forest'
+                DomainId = 'one.invalid'
+                SourceId = 'source'
+                ObservedFrom = $request.StartedAt
+                ObservedThrough = [DateTimeOffset]::UtcNow
+                DefaultProven = $false
+                Visible = $n -ne 3
+                Eligible = $true
+                Candidates = @(
+                    @{
+                        Kind = 'Constructed'
+                        PolicyId = [guid]("00000000-0000-0000-0000-00000000000$n")
+                        Version = 1
+                        Precedence = 1
+                        Visible = $true
+                        Values = @{ 'resultant.minimumLengthCharacters' = 18 - (3 * $n) }
+                    }
+                )
+            }
+            $row
+        }
+        return $request.Complete($items)
+    }.GetNewClosure()
+    $owner = (New-ADAnalyzer -CatalogProfile $domain -PageSource $reader).Assessment
+    $plan = $owner.Plan()
+    if ($trace.Count) { throw 'Domain Plan performed a read.' }
+    $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($owner.Scan($plan))
+    $decisions = $report.Evaluation.Decisions
+    if (($trace -join ',') -cne 'User,StoredAccountPolicySetting' -or
+        ($decisions.Outcome -join ',') -cne 'ScopedNonfinding,Finding,Unknown,Finding' -or
+        $decisions[1].SubjectId -cne 'account-2' -or $decisions[1].Policy.CollectionId -ne $report.Evaluation.Evidence.CollectionId -or
+        $decisions[2].Reason -cne 'PolicyUnverified' -or $null -ne $decisions[2].EvidenceId -or
+        $decisions[3].SubjectId -cne 'stored' -or $null -ne $decisions[3].Policy) {
+        throw 'Stored, effective and unqualified assignment evidence were conflated.'
+    }
+
+    $domain.DomainPolicy.DomainId = 'other.invalid'
+    $refused = $false
+    try { $null = New-ADAnalyzer -CatalogProfile $domain -PageSource $reader }
+    catch { $refused = $_.Exception.Message -match 'unbound catalog' }
+    if (!$refused -or $trace.Count -ne 2) { throw 'Domain mismatch was admitted.' }
+    Write-Host "PASS separate domain profiles and effective assignments via $Loader"
+} $templates $lookup $Loader
+
+& {
+    $groupCheck = 'group.privileged.foreign.member'
+    $userCheck = 'user.personal.privileged.membership'
+    $p = New-ADAnalyzerDomainProfile -ProfileId 'sid' -ScopeId 'example.invalid' -ReaderViewId 'reader' -Templates @(
+        $lookup[$groupCheck]
+        $lookup[$userCheck]
+    )
+    $p.DomainPolicy.InventorySourceId = 'source'
+    $p.DomainPolicy.InventoryVersion = 1
+    $inventory = @{
+        Approved = $true
+        ApprovalId = 'privilege'
+        SourceId = 'source'
+        DomainId = 'example.invalid'
+        ScopeId = 'example.invalid'
+        Version = 1
+        ExpiresUtc = [DateTimeOffset]::UtcNow.AddHours(1)
+        Checks = @{
+            $groupCheck = @{ Parameters = @{ 'Policy.PrivilegedSids' = @('S-1-5-32-544') } }
+            $userCheck = @{ Parameters = @{ 'Policy.PrivilegedSids' = @('S-1-5-32-544') } }
+        }
+    }
+    $api = (New-ADAnalyzer -CatalogProfile $p -ApprovedInventory $inventory).Assessment
+    $rows = foreach ($sid in 'S-1-5-32-544', 'S-1-5-32-545', 'invalid', '') {
+        $facts = @{ privilegedGroup = $sid -ne 'S-1-5-32-544'; 'foreignSecurityPrincipalMembers.count' = 1 }
+        if ($sid) { $facts.groupSid = $sid }
+        @{
+            Family = 'Group'
+            SubjectId = "group-$sid"
+            EvidenceId = "sid-$sid"
+            ScopeId = 'example.invalid'
+            ReaderViewId = 'reader'
+            Qualified = $true
+            Facts = $facts
+        }
+    }
+    $rows += @{
+        Family = 'User'
+        SubjectId = 'personal'
+        EvidenceId = 'membership'
+        ScopeId = 'example.invalid'
+        ReaderViewId = 'reader'
+        Qualified = $true
+        Facts = @{ enabled = $true; acctType = 'personal'; 'privilegedGroup.count' = 20; privilegeResolution = 'Complete' }
+    }
+    $result = $api.Scan($api.Plan(), $rows)
+    if (($result.Decisions.Outcome -join ',') -cne 'Finding,NotApplicable,Unknown,Unknown,Unknown' -or
+        $result.BlockedChecks[$userCheck] -cne 'MembershipAuthorityMissing') {
+        throw 'Unbound privilege claims were credited.'
+    }
+
+    $p = New-ADAnalyzerDomainProfile -ProfileId 'age' -ScopeId 'example.invalid' -ReaderViewId 'reader' -Templates @(
+        $lookup['resultant.age.minimum']
+        $lookup['resultant.age.maximum']
+    )
+    $p.Rules[0].parameters.minimumDays = 91
+    $rejected = $false
+    try { $null = (New-ADAnalyzer -CatalogProfile $p).Assessment.Plan() }
+    catch { $rejected = $_.Exception.Message -match 'unbound catalog' }
+    if (!$rejected) { throw 'Missing authority hid conflicting age bounds.' }
+    Write-Host "PASS domain privilege authority and conflicting age bounds via $Loader"
+}

@@ -196,7 +196,15 @@ namespace ADAnalyzer.Assessment
         private readonly Dictionary<string, string[]> prohibitedRoles =
             new Dictionary<string, string[]>(StringComparer.Ordinal);
 
-        internal CatalogRule(object input)
+        private readonly bool projectCredential;
+        private readonly HashSet<string> privilegedSids;
+        private readonly bool inclusiveInactivity;
+
+        internal readonly string BlockReason;
+        internal readonly bool NeedsApproval;
+
+        internal CatalogRule(object input, bool domainProfile = false, DomainInventory inventory = null,
+            bool requirePolicyIds = false, bool hasMembership = false)
         {
             var rule = CatalogInput.Map(input, 24);
             foreach (var name in rule.Keys)
@@ -237,6 +245,20 @@ namespace ADAnalyzer.Assessment
                 StringComparer.OrdinalIgnoreCase.Equals(Id, "playbook.dc.spooler.stopped.runtime"))
                 throw CatalogInput.Invalid();
 
+            if (inventory != null)
+            {
+                var declaration = (Hashtable)input;
+                NeedsApproval = DomainInventory.DependsOnInventory(declaration);
+                BlockReason = inventory.Bind(declaration, requirePolicyIds);
+                if (BlockReason != null)
+                {
+                    // Preserve the requested check and an explicit gap without collecting its fields.
+                    Active = true;
+                    Fields.Clear();
+                    return;
+                }
+                rule = CatalogInput.Map(declaration, 24);
+            }
             parameters = CatalogInput.Map(CatalogInput.Require(rule, "parameters"), 64);
             foreach (string key in parameters.Keys.ToArray())
             {
@@ -256,7 +278,7 @@ namespace ADAnalyzer.Assessment
                     parameters.Remove(key);
                 }
                 else
-                    parameters[key] = PolicyValue(key, parameters[key]);
+                    parameters[key] = PolicyValue(Id, key, parameters[key]);
             }
             bindings = rule.ContainsKey("bindings") ? CatalogInput.Map(rule["bindings"], 64)
                 : new Dictionary<string, object>(StringComparer.Ordinal);
@@ -268,7 +290,7 @@ namespace ADAnalyzer.Assessment
             {
                 if (ResultantPolicy.IsField(name))
                     throw CatalogInput.Invalid();
-                bindings[name] = PolicyValue(name, CatalogInput.Require(bindings, name));
+                bindings[name] = PolicyValue(Id, name, CatalogInput.Require(bindings, name));
                 Fields.Remove(name);
             }
             foreach (string key in CatalogInput.Names(CatalogInput.Require(rule, "needsBinding")))
@@ -281,6 +303,32 @@ namespace ADAnalyzer.Assessment
                 if (predicate.Parameters.Any(key => !parameters.ContainsKey(key)) ||
                     predicate.Fields.Any(key => !Fields.Contains(key) && !bindings.ContainsKey(key)))
                     throw CatalogInput.Invalid();
+            }
+            if (domainProfile)
+            {
+                // A role flag or a precomputed count is not bound to this domain's approved SID set.
+                if (Id == "group.privileged.foreign.member")
+                {
+                    privilegedSids = new HashSet<string>((string[])parameters["Policy.PrivilegedSids"],
+                        StringComparer.OrdinalIgnoreCase);
+                    Fields.Remove("privilegedGroup");
+                    Fields.Add("groupSid");
+                }
+                if (Family == "User" && !hasMembership && Fields.Contains("privilegedGroup.count"))
+                    BlockReason = "MembershipAuthorityMissing";
+                if (Family == "User" && Fields.Remove(DomainDefaults.CredentialField))
+                {
+                    projectCredential = true;
+                    Fields.Add("acctType");
+                    Fields.Add("manualServiceIdentity");
+                    Fields.Add("managedServiceIdentity");
+                }
+                if (Id == "playbook.hygiene.dormant.user" || Id == "playbook.hygiene.dormant.computer")
+                {
+                    object op;
+                    inclusiveInactivity = !(rule["when"] is bool) &&
+                        CatalogInput.Map(rule["when"], 3).TryGetValue("op", out op) && "gte".Equals(op);
+                }
             }
             if (Fields.Remove("personalRemainingDays"))
                 countdown = "personalRemainingDays";
@@ -328,6 +376,8 @@ namespace ADAnalyzer.Assessment
                     throw CatalogInput.Invalid();
             }
             UsesPolicy = applies.Fields.Any(ResultantPolicy.IsField) || when.Fields.Any(ResultantPolicy.IsField);
+            if (domainProfile && UsesPolicy && !requirePolicyIds)
+                BlockReason = "PolicyAuthorityMissing";
             // Count the frozen product without materializing its combinations.
             // Dimensions not selected by this check must come from the observation.
             long expected = 1;
@@ -418,7 +468,7 @@ namespace ADAnalyzer.Assessment
         }
 
         // Compare only active targets within one family. An omitted target adds no constraint.
-        internal static void ValidateResultantBounds(IEnumerable<CatalogRule> rules)
+        internal static void ValidateResultantBounds(IEnumerable<CatalogRule> rules, bool domainProfile)
         {
             int minimumAge = 0, maximumAge = Int32.MaxValue;
             int reset = 0, duration = Int32.MaxValue;
@@ -444,7 +494,9 @@ namespace ADAnalyzer.Assessment
                         break;
                 }
             }
-            if (minimumAge > maximumAge || reset > duration)
+            // Both domain targets are minima. A longer reset minimum can still be met
+            // by a longer lockout. Keep the original catalog validation unchanged.
+            if (minimumAge > maximumAge || (!domainProfile && reset > duration))
                 throw CatalogInput.Invalid();
         }
 
@@ -517,7 +569,7 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private object PolicyValue(string key, object raw)
+        internal static object PolicyValue(string id, string key, object raw)
         {
             object value = CatalogInput.CopyValue(raw);
             if (key.EndsWith("Utc", StringComparison.Ordinal))
@@ -539,7 +591,7 @@ namespace ADAnalyzer.Assessment
                         throw CatalogInput.Invalid();
                     return value is string ? CatalogInput.Name(value) : value;
                 case "expected":
-                    if (Id.EndsWith("enabled", StringComparison.Ordinal) ? !(value is bool) : !(value is string[]))
+                    if (id.EndsWith("enabled", StringComparison.Ordinal) ? !(value is bool) : !(value is string[]))
                         throw CatalogInput.Invalid();
                     break;
                 case "Policy.PrivilegedSids": case "Policy.AllowedAnonymousPipes":
@@ -628,6 +680,14 @@ namespace ADAnalyzer.Assessment
                 if (row.TryRead(key, out value))
                     facts.Add(key, value);
             }
+            if (privilegedSids != null)
+            {
+                object sid;
+                if (facts.TryGetValue("groupSid", out sid) && UserRightPolicy.ValidSid(sid as string))
+                    facts.Add("privilegedGroup", privilegedSids.Contains((string)sid));
+            }
+            if (projectCredential)
+                facts.Add(DomainDefaults.CredentialField, DomainDefaults.CredentialClass(facts));
             // A domain default cannot satisfy a required fine-grained assignment.
             if (row.Policy != null && row.Policy.Basis == "Default")
             {
@@ -788,7 +848,8 @@ namespace ADAnalyzer.Assessment
                 return false;
             if (!facts.TryGetValue(upper, out hi))
                 return match;
-            return hi is int && (int)hi >= (int)lo && (match || (int)hi <= (int)threshold);
+            return hi is int && (int)hi >= (int)lo &&
+                (match || (inclusiveInactivity ? (int)hi < (int)threshold : (int)hi <= (int)threshold));
         }
     }
 
@@ -864,10 +925,15 @@ namespace ADAnalyzer.Assessment
         public int MaximumRetainedBytes { get; private set; }
         internal const int DefaultRetainedBytes = 512 * 1024 * 1024;
 
+        internal readonly DomainPolicy Domain;
+        public string DomainId { get { return Domain == null ? null : Domain.DomainId; } }
+
         internal CatalogPlan(string profile, string scope, string view, string[] families, object[] declarations,
             int maximumPageAttempts = 8192, int maximumRetainedBytes = DefaultRetainedBytes,
-            PolicyAuthority policyAuthority = null, PolicyAuthority membershipAuthority = null)
+            PolicyAuthority policyAuthority = null, PolicyAuthority membershipAuthority = null,
+            DomainPolicy domain = null)
         {
+            Domain = domain;
             PolicyAuthority = policyAuthority;
             MembershipAuthority = membershipAuthority;
             if (membershipAuthority != null)
@@ -905,7 +971,8 @@ namespace ADAnalyzer.Assessment
             var disabled = new List<string>();
             foreach (object item in declarations)
             {
-                var rule = new CatalogRule(item);
+                var rule = new CatalogRule(item, domain != null,
+                    domain == null ? null : domain.Inventory, policyAuthority != null, Membership != null);
                 if (!ids.Add(rule.CheckId))
                     throw CatalogInput.Invalid();
                 if (!rule.Active)
@@ -922,11 +989,14 @@ namespace ADAnalyzer.Assessment
                 Rules[rule.Family].Add(rule);
                 active.Add(rule.CheckId);
             }
+            if (domain != null)
+                domain.Inventory.ReleaseInputs();
             ActiveChecks = Plan.Freeze(active);
             DisabledChecks = Plan.Freeze(disabled);
             foreach (var family in Rules)
             {
-                CatalogRule.ValidateResultantBounds(family.Value);
+                CatalogRule.ValidateResultantBounds(family.Value.Where(r =>
+                    r.BlockReason == null || r.BlockReason == "PolicyAuthorityMissing"), domain != null);
                 DimensionChecks.Add(family.Key, family.Value.Count(item => item.ExpectedPositions != 0));
                 var fields = new SortedSet<string>(StringComparer.Ordinal);
                 foreach (var rule in family.Value)
@@ -1603,12 +1673,30 @@ namespace ADAnalyzer.Assessment
         // A supplied batch cannot assert directory closure or absence of an unseen object.
         public string PopulationCoverage { get { return "Limited"; } }
 
+        public ReadOnlyDictionary<string, string> BlockedChecks { get; private set; }
+
         internal CatalogResult(CatalogEvidence evidence, CancellationToken cancellation)
         {
             Plan = evidence.Plan;
             Evidence = evidence;
             Status = Plan.ActiveChecks.Count == 0 ? "InventoryOnly" : evidence.Observed == 0 ? "Limited" : "Complete";
             var seen = new HashSet<string>(StringComparer.Ordinal);
+            var blocked = new CatalogMap<string>();
+            if (Plan.Domain != null)
+            {
+                // One time boundary for the evaluation, including replay of an earlier collection.
+                bool expired = DateTimeOffset.UtcNow >= Plan.Domain.Inventory.ExpiresUtc;
+                foreach (CatalogRule rule in Plan.Rules.Values.SelectMany(list => list))
+                {
+                    if (rule.BlockReason != null)
+                        blocked.Add(rule.CheckId, rule.BlockReason);
+                    else if (expired && rule.NeedsApproval)
+                        blocked.Add(rule.CheckId, "InventoryExpired");
+                }
+                if (blocked.Count != 0)
+                    Status = "Limited";
+            }
+            BlockedChecks = blocked.Freeze();
             var projectedSubjects = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
             int capacity = 0;
             foreach (var row in evidence.Rows)
@@ -1649,7 +1737,10 @@ namespace ADAnalyzer.Assessment
                     foreach (var rule in Plan.Rules[row.Family])
                     {
                         cancellation.ThrowIfCancellationRequested();
-                        var decision = rule.Decide(row, facts);
+                        string block;
+                        var decision = blocked.Count != 0 && blocked.TryGetValue(rule.CheckId, out block)
+                            ? new CatalogDecision(rule, row, "Unknown", block)
+                            : rule.Decide(row, facts);
                         if (projected)
                         {
                             string key = rule.CheckId + "\0" + row.Subject + "\0" +
@@ -1697,9 +1788,11 @@ namespace ADAnalyzer.Assessment
         public CatalogAnalyzer(object definition, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation)
         {
-            var fields = CatalogInput.Map(definition, 9);
+            var wrapped = definition as System.Management.Automation.PSObject;
+            var inputs = (wrapped == null ? definition : wrapped.ImmediateBaseObject) as DomainProfile.Inputs;
+            var fields = CatalogInput.Map(inputs == null ? definition : inputs.Definition, 10);
             var allowed = new[] { "ProfileId", "ScopeId", "ReaderViewId", "Families", "Rules",
-                "MaximumPageAttempts", "MaximumRetainedBytes", "PolicyAuthority", "MembershipAuthority" };
+                "MaximumPageAttempts", "MaximumRetainedBytes", "PolicyAuthority", "MembershipAuthority", "DomainPolicy" };
             if (fields.Keys.Any(key => !allowed.Contains(key, StringComparer.Ordinal)))
                 throw CatalogInput.Invalid();
             int attempts = Limit(fields, "MaximumPageAttempts", 8192);
@@ -1721,12 +1814,23 @@ namespace ADAnalyzer.Assessment
                     throw CatalogInput.Invalid();
                 membership = new PolicyAuthority(fields["MembershipAuthority"]);
             }
+            string scope = CatalogInput.Name(CatalogInput.Require(fields, "ScopeId"));
+            var declarations = CatalogInput.Require(fields, "Rules") as object[];
+            DomainPolicy domain = null;
+            if (fields.ContainsKey("DomainPolicy"))
+            {
+                domain = new DomainPolicy(fields["DomainPolicy"], inputs == null ? null : inputs.Inventory,
+                    scope, authority, membership);
+                declarations = DomainProfile.CopyRules(declarations);
+            }
+            else if (inputs != null)
+                throw CatalogInput.Invalid();
+
             Assessment = new CatalogProfile(
-                CatalogInput.Name(CatalogInput.Require(fields, "ProfileId")),
-                CatalogInput.Name(CatalogInput.Require(fields, "ScopeId")),
+                CatalogInput.Name(CatalogInput.Require(fields, "ProfileId")), scope,
                 CatalogInput.Name(CatalogInput.Require(fields, "ReaderViewId")),
                 CatalogInput.Names(CatalogInput.Require(fields, "Families")),
-                CatalogInput.Require(fields, "Rules") as object[], source, cancellation, attempts, bytes, authority, membership);
+                declarations, source, cancellation, attempts, bytes, authority, membership, domain);
         }
 
         private static int Limit(Dictionary<string, object> fields, string key, int defaultValue)
@@ -1770,10 +1874,10 @@ namespace ADAnalyzer.Assessment
         internal CatalogProfile(string profileId, string scopeId, string readerViewId,
             string[] families, object[] definitions, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation, int maximumPageAttempts, int maximumRetainedBytes,
-            PolicyAuthority authority, PolicyAuthority membership)
+            PolicyAuthority authority, PolicyAuthority membership, DomainPolicy domain = null)
         {
             plan = new CatalogPlan(profileId, scopeId, readerViewId, families, definitions,
-                maximumPageAttempts, maximumRetainedBytes, authority, membership);
+                maximumPageAttempts, maximumRetainedBytes, authority, membership, domain);
             this.source = source;
             this.cancellation = cancellation;
         }
