@@ -4701,6 +4701,10 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
     $operator.Facts.groupSid = 'S-1-5-32-548'
     $operator.Facts['orgUnit.L0'] = 'BUILTIN'
     $operator.Facts['foreignSecurityPrincipalMembers.count'] = 1
+    $repeated = $operator.Clone()
+    $repeated.Facts = $operator.Facts.Clone()
+    $repeated.Facts.sid = 'S-1-5-32-548'
+    $repeated.Facts.groupSid = 's-1-5-32-548'
     $hidden = New-GroupSample 'unknown'
     $hidden.Facts.Remove('members.count')
     $hidden.Facts.managerId = 'other'
@@ -4732,7 +4736,7 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
         if ($request.Family -cne 'Group') { return $request.Complete(@()) }
         if ($null -eq $request.ContinuationToken) { return $request.ContinueWith(@($team, $operator), 'next') }
         if ($request.ContinuationToken -cne 'next') { throw 'Unexpected group continuation.' }
-        return $request.Complete(@($team, $hidden, $clash, $invalid, $contradiction))
+        return $request.Complete(@($team, $repeated, $hidden, $clash, $invalid, $contradiction))
     }.GetNewClosure()
     $api = (New-ADAnalyzer -CatalogProfile $profile -ApprovedInventory $inventory -PageSource $read).Assessment
     $plan = $api.Plan()
@@ -4741,7 +4745,7 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
     $scanned = $report.Evaluation
     $replay = $api.Evaluate($plan, $scanned.Evidence)
     $split = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($replay)
-    if ($trace.Count -ne 53 -or $scanned.Evidence.DuplicateObservations -ne 1 -or
+    if ($trace.Count -ne 53 -or $scanned.Evidence.DuplicateObservations -ne 2 -or
         $scanned.Evidence.FamilyStatus['Group'] -cne 'Terminal' -or $scanned.Status -cne 'Limited') {
         throw 'Unexpected group acquisition, replay or coverage.'
     }
@@ -4780,5 +4784,22 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
         $operator.Facts.sid -cne 's-1-5-32-548' -or $operator.Facts['orgUnit.L0'] -cne 'BUILTIN') {
         throw 'Group input mutation, replay, exclusion or evidence loss.'
     }
+    # The foreign-member check can be the only consumer of group identity.
+    $profile.Rules = @($profile.Rules | Where-Object id -CEQ 'group.privileged.foreign.member')
+    $single = (New-ADAnalyzer -CatalogProfile $profile -ApprovedInventory $inventory).Assessment
+    $intent = $single.Plan()
+    $same = $single.Scan($intent, @($repeated, $operator))
+    $replaced = $repeated.Clone()
+    $replaced.Facts = $repeated.Facts.Clone()
+    $replaced.Facts.groupSid = 'S-1-5-32-545'
+    $different = $single.Scan($intent, @($operator, $replaced))
+    if ($intent.RequiredFacts('Group') -ccontains 'sid' -or $repeated.Facts.groupSid -cne 's-1-5-32-548' -or
+        $same.Decisions.Count -ne 1 -or $same.Decisions[0].Outcome -cne 'Finding' -or
+        $same.Decisions[0].EvidenceId -cne 'group-operators' -or $different.Decisions.Count -ne 1 -or
+        $different.Decisions[0].Outcome -cne 'Unknown' -or $different.Decisions[0].Reason -cne 'ConflictingIdentity' -or
+        $null -ne $different.Decisions[0].EvidenceId) {
+        throw 'Group SID replay lost a finding or accepted a different identity.'
+    }
+    Write-Host "PASS group SID replay via $Loader"
     Write-Host "PASS group findings and membership evidence via $Loader"
 }

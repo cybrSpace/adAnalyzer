@@ -1264,21 +1264,31 @@ namespace ADAnalyzer.Assessment
                 ((foreign is int && (int)foreign > 0) || (foreign is long && (long)foreign > 0)))
                 cells[columns["members.count"]] = null;
 
-            // Both selectors describe this group's SID. Never borrow a missing selector.
-            object raw, other;
-            if (!TryRead("sid", out raw))
-                return;
-            string sid = raw as string;
-            if (!UserRightPolicy.ValidSid(sid))
-                cells[columns["sid"]] = null;
-            else if (TryRead("groupSid", out other) && UserRightPolicy.ValidSid(other as string) &&
-                !String.Equals(sid, (string)other, StringComparison.OrdinalIgnoreCase))
+            // Normalize each requested selector independently, including single-check plans.
+            string sid = NormalizeGroupSid("sid");
+            string groupSid = NormalizeGroupSid("groupSid");
+            if (sid != null && groupSid != null && sid != groupSid)
             {
                 cells[columns["sid"]] = null;
                 cells[columns["groupSid"]] = null;
             }
-            else
-                cells[columns["sid"]] = sid.ToUpperInvariant();
+        }
+
+        private string NormalizeGroupSid(string name)
+        {
+            object value;
+            if (!TryRead(name, out value))
+                return null;
+
+            string sid = value as string;
+            if (!UserRightPolicy.ValidSid(sid))
+            {
+                cells[columns[name]] = null;
+                return null;
+            }
+            sid = sid.ToUpperInvariant();
+            cells[columns[name]] = sid;
+            return sid;
         }
 
         internal long Estimate(CatalogPlan plan)
