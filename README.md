@@ -419,6 +419,16 @@ Supply one qualified `Constructed` result or a complete set of candidates. Direc
 
 Inspect each decision’s `Policy` reference alongside its outcome. A missing, stale or incompatible association leaves dependent results unknown. Conflicting values from the same policy version invalidate the affected fields across admitted pages, even on repeated rows and losing candidates. A disputed rank makes a selection that depends on that ranking uncertain. A proven domain default with a distinct identity cannot satisfy a required fine-grained assignment. Its settings cannot stand in for the missing fine-grained policy’s properties. Raw account flags remain separate. The reader supplies this evidence as part of the authorized pages. No extra policy lookup occurs. These are normalized observations supplied by a trusted host. Native assignment, visibility and time qualification remain separate.
 
+#### Assess membership from authorized dependencies
+
+Set `MembershipAuthority` to the same three source identifiers when the page reader supplies membership links. For privileged membership checks, set the same nonempty effective `Policy.PrivilegedSids` list on every enabled privilege rule. Include the approved built-in and domain identities where applicable. A threshold alone does not require a privileged set.
+
+The `Membership` map uses the same request, subject, reader, time and visibility checks as policy evidence. Supply `PrimaryComplete`, `PrimaryId` (a GUID or explicit null), direct `Ranges` and dependency `Nodes`. Each group supplies `Id`, `Sid`, `Visible` and parent `Ranges`. Each range supplies `Start`, `Ids` and `Terminal`. A terminal empty range explicitly closes an empty list. The bounds are 4,096 groups, 8,192 ranges and 16,384 edges per observation.
+
+Only reachable, unambiguous groups contribute to the distinct count. Conflicting group identifiers across admitted pages invalidate dependent paths. The primary link counts toward the edge budget. Known positive membership can survive an unreadable branch. A negative requires closure. When the request includes both the graph and policy assignments, an incomplete graph also blocks group and default resolution. Dependency groups do not automatically become assessed subjects. Missing proof never triggers another lookup.
+
+A non-null primary link counts toward the edge limit even if it also appears in a range. When a request asks for both membership and policy, a group assignment or domain default requires both a complete membership graph and the policy reader’s `MembershipComplete` attestation. A qualified direct assignment or constructed result remains usable independently.
+
 ### Run a scan on the packaged worker
 
 In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:

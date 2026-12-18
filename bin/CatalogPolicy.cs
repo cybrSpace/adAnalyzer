@@ -179,7 +179,8 @@ namespace ADAnalyzer.Assessment
     {
         // A missing assignment is not proof of default applicability. An incomplete
         // membership graph cannot displace a complete direct assignment.
-        private static PolicyCandidate Select(Dictionary<string, object> evidence, List<PolicyCandidate> candidates)
+        private static PolicyCandidate Select(Dictionary<string, object> evidence, List<PolicyCandidate> candidates,
+            bool membershipSatisfied)
         {
             var input = CatalogInput.Require(evidence, "Candidates") as object[];
             if (input == null || input.Length == 0 || input.Length > 256)
@@ -203,7 +204,7 @@ namespace ADAnalyzer.Assessment
             var eligible = candidates.Where(item => item.Kind == "Direct").ToList();
             if (eligible.Count == 0)
             {
-                if (!true.Equals(CatalogInput.Require(evidence, "MembershipComplete")))
+                if (!membershipSatisfied || !true.Equals(CatalogInput.Require(evidence, "MembershipComplete")))
                     return null;
                 eligible = candidates.Where(item => item.Kind == "Group").ToList();
             }
@@ -224,7 +225,7 @@ namespace ADAnalyzer.Assessment
         }
 
         internal static PolicyReference Project(CatalogPageRequest request, CatalogRow row, object input,
-            Dictionary<string, object> facts, PolicyVersions versions)
+            Dictionary<string, object> facts, PolicyVersions versions, bool membershipSatisfied)
         {
             if (request == null || input == null)
                 return null;
@@ -234,7 +235,7 @@ namespace ADAnalyzer.Assessment
                 if (!request.PolicyAuthority.Matches(fields, request, row))
                     return null;
                 var candidates = new List<PolicyCandidate>();
-                var selected = Select(fields, candidates);
+                var selected = Select(fields, candidates, membershipSatisfied);
                 if (selected == null)
                     return null;
                 // Even losing candidates may contradict another subject's winner.

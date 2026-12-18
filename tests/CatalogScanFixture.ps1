@@ -2475,3 +2475,507 @@ foreach ($rule in $templates) {
     }
     Write-Host "PASS CatalogPolicyDisputes $Loader 2 page orders, 36 decisions, replay, candidate rank and tier default"
 } $lookup $Loader
+
+# Only the synthetic page source supplies evidence. The dependencies are outside the assessed catalog.
+& {
+    param([hashtable]$Lookup, [string]$Loader)
+    Set-StrictMode -Version 3.0
+    $ErrorActionPreference = 'Stop'
+    $PSModuleAutoLoadingPreference = 'None'
+    $attempts = [Collections.Generic.List[string]]::new()
+    function Stop-MembershipProbe {
+        $attempts.Add($MyInvocation.InvocationName)
+        throw 'Unexpected membership acquisition.'
+    }
+    foreach ($command in 'Get-ADUser', 'Get-ADGroup', 'Get-ADObject', 'Get-ADGroupMember',
+        'Get-ADPrincipalGroupMembership', 'Get-ADAnalyzerDirectoryCommand', 'Invoke-ADAnalyzerAuthorizedDirectoryRead',
+        'Resolve-DnsName', 'New-PSDrive', 'Invoke-WebRequest') {
+        Set-Alias -Name $command -Value Stop-MembershipProbe -Scope Local -Force
+    }
+    try { Get-ADGroupMember } catch { }
+    if (($attempts -join ',') -cne 'Get-ADGroupMember') { throw 'Membership guard failed.' }
+    $attempts.Clear()
+
+    $checks = @(
+        'account.expiry.flag'
+        'playbook.hygiene.membership.threshold'
+        'user.personal.privileged.membership'
+        'user.service.privileged.membership'
+        'user.admincount.without.privileged.membership'
+        'computer.disabled.flag'
+    )
+    function New-LinkId([int]$Number) {
+        [guid]('00000000-0000-0000-0000-{0:D12}' -f $Number)
+    }
+    function New-Range([object[]]$Ids, [int]$Start = 0, [bool]$Terminal = $true) {
+        @{ Start = $Start; Ids = $Ids; Terminal = $Terminal }
+    }
+    function New-GroupNode([int]$Number, [object[]]$Parents = @()) {
+        @{
+            Id = New-LinkId $Number
+            Sid = 'S-1-5-21-111-222-333-' + (10000 + $Number)
+            Visible = $true
+            Ranges = @(New-Range $Parents)
+        }
+    }
+    $target = New-GroupNode 2001
+    $ordinary = New-GroupNode 2002
+    $other = New-GroupNode 2003
+    $hidden = @{ Id = New-LinkId 2004; Visible = $false }
+    $missing = New-LinkId 2005
+    $middle = New-GroupNode 2006 @($target.Id)
+    $shared = New-GroupNode 2007 @($middle.Id, $target.Id)
+    $openNode = New-GroupNode 2008
+    $openNode.Ranges = @(New-Range @($ordinary.Id) 0 $false)
+
+    function New-LinkProfile([string]$Sid) {
+        $definitions = foreach ($id in $checks) {
+            $rule = $Lookup[$id].Clone()
+            if ($id.EndsWith('privileged.membership')) {
+                $rule.parameters = @{ 'Policy.PrivilegedSids' = @($Sid) }
+            }
+            $rule
+        }
+        @{
+            ProfileId = 'membership'; ScopeId = 'approved'; ReaderViewId = 'reader'
+            Families = @('User', 'Computer'); Rules = $definitions
+            MembershipAuthority = @{ ForestId = 'forest'; DomainId = 'domain'; SourceId = 'dc1' }
+        }
+    }
+    # Independent answers for the threshold, personal or service review, and adminCount.
+    $no = 'ScopedNonfinding|ScopedNonfinding|NotApplicable|Finding'
+    $yes = 'ScopedNonfinding|Finding|NotApplicable|ScopedNonfinding'
+    $gap = 'Unknown|Unknown|NotApplicable|Unknown'
+    $known = 'Unknown|Finding|NotApplicable|ScopedNonfinding'
+    $cases = [ordered]@{}
+    function Add-LinkCase([string]$Name, [string]$Answers, [object[]]$Direct = @(),
+        [object[]]$Nodes = @(), [hashtable]$Change = @{}, [string]$Omit = '') {
+        $graph = @{ PrimaryComplete = $true; PrimaryId = $null; Ranges = @(New-Range $Direct); Nodes = $Nodes }
+        foreach ($field in $Change.Keys) { $graph[$field] = $Change[$field] }
+        $cases.Add($Name, @{ Answers = $Answers; Graph = $graph; Omit = $Omit })
+    }
+    Add-LinkCase primary $yes @() @($target) @{ PrimaryId = $target.Id }
+    Add-LinkCase direct $yes @($target.Id) @($target)
+    Add-LinkCase service 'ScopedNonfinding|NotApplicable|Review|ScopedNonfinding' @($target.Id) @($target)
+    Add-LinkCase nested $yes @($middle.Id) @($target, $middle)
+    Add-LinkCase diamond $yes @($shared.Id, $middle.Id) @($shared, $middle, $target)
+    Add-LinkCase unreachable $no @($ordinary.Id) @($target, $ordinary, $hidden)
+    Add-LinkCase closed $no
+    Add-LinkCase visible-and-hidden $known @($target.Id, $hidden.Id) @($target, $hidden)
+    Add-LinkCase unresolved $gap @($missing)
+    Add-LinkCase denied $gap @($hidden.Id) @($hidden)
+    Add-LinkCase unfinished-primary $gap @() @() @{ PrimaryComplete = $false }
+    Add-LinkCase nested-gap $gap @($openNode.Id) @($openNode, $ordinary)
+    Add-LinkCase missing-range $gap @() @() @{ Ranges = @() }
+    Add-LinkCase interrupted $gap @() @($ordinary) @{ Ranges = @(New-Range @($ordinary.Id) 0 $false) }
+    foreach ($start in 0, 2) {
+        Add-LinkCase "bad-offset-$start" $gap @() @($ordinary, $target) @{
+            Ranges = @((New-Range @($ordinary.Id) 0 $false), (New-Range @($target.Id) $start))
+        }
+    }
+    Add-LinkCase after-terminal $gap @() @($target) @{ Ranges = @((New-Range @()), (New-Range @($target.Id))) }
+    Add-LinkCase empty-continuation $gap @() @($target) @{
+        Ranges = @((New-Range @() 0 $false), (New-Range @($target.Id)))
+    }
+    $clash = $ordinary.Clone()
+    $clash.Id = $target.Id
+    Add-LinkCase duplicate-id $gap @($target.Id) @($target, $clash)
+    $clash = $ordinary.Clone()
+    $clash.Sid = $target.Sid
+    Add-LinkCase duplicate-sid $gap @($target.Id) @($clash, $target)
+
+    # Exactly 1,000 distinct groups by construction. The terminal edge closes a cycle.
+    # The primary repeats a direct edge and the second range repeats the first ID.
+    $ring = @(
+        for ($i = 1; $i -le 1000; $i++) {
+            New-GroupNode $i @((New-LinkId (1 + ($i % 1000))))
+        }
+    )
+    $roots = @((New-Range @($ring[0].Id, $ring[999].Id) 0 $false), (New-Range @($ring[0].Id) 2))
+    Add-LinkCase thousand $no @() $ring @{ PrimaryId = $ring[0].Id; Ranges = $roots }
+    Add-LinkCase thousand-partial $gap @($ring[0].Id, $missing) $ring
+    Add-LinkCase thousand-one 'Finding|Unknown|NotApplicable|Unknown' @($ring[0].Id, $other.Id, $missing) ($ring + @($other))
+
+    foreach ($field in 'RequestId', 'CollectionId', 'SubjectId', 'EvidenceId', 'ReaderViewId', 'SourceId',
+        'ForestId', 'DomainId', 'ScopeId', 'Family', 'ObservedFrom', 'ObservedThrough', 'Visible', 'Eligible') {
+        Add-LinkCase "missing-$field" $gap @($target.Id) @($target) @{} $field
+    }
+    Add-LinkCase missing-primary $gap @() @() @{} 'PrimaryId'
+    Add-LinkCase invisible $gap @($target.Id) @($target) @{ Visible = $false }
+    Add-LinkCase ineligible $gap @($target.Id) @($target) @{ Eligible = $false }
+    foreach ($field in 'SubjectId', 'EvidenceId', 'ReaderViewId', 'SourceId', 'ScopeId', 'ForestId', 'DomainId') {
+        Add-LinkCase "wrong-$field" $gap @($target.Id) @($target) @{ $field = 'other' }
+    }
+    foreach ($name in 'spoofed', 'other-request', 'other-collection', 'stale', 'future', 'reversed') {
+        Add-LinkCase $name $gap @($target.Id) @($target)
+    }
+    $tooMany = @(for ($i = 1; $i -le 4097; $i++) { @{ Id = New-LinkId $i; Visible = $false } })
+    Add-LinkCase too-many-nodes $gap @() $tooMany
+    $edges = [object[]]::new(16385)
+    for ($i = 0; $i -lt $edges.Length; $i++) { $edges[$i] = $ordinary.Id }
+    Add-LinkCase too-many-edges $gap $edges @($ordinary)
+    $ranges = @(for ($i = 0; $i -lt 8193; $i++) { New-Range @($ordinary.Id) $i ($i -eq 8192) })
+    Add-LinkCase too-many-ranges $gap @() @($ordinary) @{ Ranges = $ranges }
+
+    $requests = [Collections.Generic.List[object]]::new()
+    $source = {
+        param($request)
+        $requests.Add($request)
+        $cursor = [string]$request.ContinuationToken
+        if ($request.Family -ceq 'Computer') {
+            if ($null -ne $request.MembershipAuthority -or $cursor) { throw 'Unexpected computer dependency.' }
+            return $request.Complete(@(@{
+                Family = 'Computer'; SubjectId = 'peer'; EvidenceId = 'input-peer'; Qualified = $true
+                ScopeId = 'approved'; ReaderViewId = 'reader'; Facts = @{ enabled = $false }
+            }))
+        }
+        if ($request.Family -cne 'User' -or $request.MembershipAuthority.SourceId -cne 'dc1') {
+            throw 'Unexpected dependency source.'
+        }
+        if ($cursor -ceq '') { $names = @('primary', 'direct', 'nested') }
+        elseif ($cursor -ceq 'remaining') { $names = @($cases.Keys | Where-Object { $_ -cnotin 'primary', 'direct', 'nested' }) }
+        else { throw 'Unexpected continuation.' }
+        $rows = foreach ($name in $names) {
+            $item = $cases[$name]
+            $class = if ($name -ceq 'service') { 'non-personal' } else { 'personal' }
+            $row = @{
+                Family = 'User'; SubjectId = "$name"; EvidenceId = "input-$name"; Qualified = $true
+                ScopeId = 'approved'; ReaderViewId = 'reader'
+                Facts = @{
+                    enabled = $true; acctType = $class; passwordNeverExpires = ($name -ceq 'spoofed')
+                    wellKnownSid = $false; adminCount = 1
+                    'privilegedGroup.count' = 99; privilegeResolution = 'Complete'
+                    distinctQualifyingGroupLowerBound = 9999; membershipComplete = $true
+                }
+            }
+            if ($name -cne 'spoofed') {
+                $graph = @{
+                    CollectionId = $request.CollectionId; RequestId = $request.RequestId; Family = 'User'
+                    SubjectId = "$name"; EvidenceId = "input-$name"; SourceId = 'dc1'; DomainId = 'domain'
+                    ForestId = 'forest'; ScopeId = 'approved'; ReaderViewId = 'reader'
+                    ObservedFrom = $request.StartedAt; ObservedThrough = [DateTimeOffset]::UtcNow
+                    Visible = $true; Eligible = $true
+                }
+                foreach ($key in $item.Graph.Keys) { $graph[$key] = $item.Graph[$key] }
+                if ($item.Omit) { $graph.Remove($item.Omit) }
+                switch -CaseSensitive ($name) {
+                    'other-request' { $graph.RequestId = $requests[$requests.Count - 2].RequestId }
+                    'other-collection' { $graph.CollectionId = [guid]::Empty }
+                    'stale' { $graph.ObservedFrom = $request.StartedAt.AddDays(-1) }
+                    'future' { $graph.ObservedThrough = $request.StartedAt.AddDays(1) }
+                    'reversed' { $graph.ObservedThrough = $request.StartedAt.AddTicks(-1) }
+                }
+                $row.Membership = $graph
+            }
+            $row
+        }
+        if ($cursor -ceq '') { return $request.ContinueWith($rows, 'remaining') }
+        return $request.Complete($rows)
+    }.GetNewClosure()
+
+    if ($cases.Count -ne 56) { throw 'Incomplete membership matrix.' }
+    foreach ($case in 'empty', 'mismatch', 'invalid', 'different-authority') {
+        $invalid = New-LinkProfile $target.Sid
+        switch ($case) {
+            'empty' { $invalid.Rules[2].parameters['Policy.PrivilegedSids'] = @() }
+            'mismatch' { $invalid.Rules[2].parameters['Policy.PrivilegedSids'] = @($ordinary.Sid) }
+            'invalid' { $invalid.Rules[2].parameters['Policy.PrivilegedSids'] = @('invalid') }
+            'different-authority' { $invalid.PolicyAuthority = @{ ForestId = 'forest'; DomainId = 'domain'; SourceId = 'dc2' } }
+        }
+        try { $null = (New-ADAnalyzer -CatalogProfile $invalid -PageSource $source).Assessment.Plan() }
+        catch {
+            if ($_.Exception.GetBaseException() -is [ArgumentException]) { continue }
+            throw
+        }
+        throw "Unexpected approval for $case."
+    }
+
+    function Assert-LinkResult($Result, [hashtable]$Changes) {
+        $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($Result)
+        $evidence = $report.Evaluation.Evidence
+        if (-not [object]::ReferenceEquals($report.Evaluation, $Result) -or $Result.Status -cne 'Limited' -or
+            $Result.PopulationCoverage -cne 'Limited' -or $evidence.FamilyStatus.Count -ne 2 -or
+            $evidence.FamilyStatus['User'] -cne 'Terminal' -or $evidence.FamilyStatus['Computer'] -cne 'Terminal' -or
+            $evidence.PagesAttempted -ne 3 -or $evidence.Observed -ne 57 -or $evidence.DuplicateObservations -or
+            $Result.Decisions.Count -ne 281) { throw 'Membership changed acquired population, coverage or calls.' }
+        $expected = @{ 'peer/computer.disabled.flag' = 'Observed' }
+        foreach ($name in $cases.Keys) {
+            $answers = if ($Changes.ContainsKey($name)) { $Changes[$name] } else { $cases[$name].Answers }
+            $expiry = if ($name -ceq 'spoofed') { 'Finding' } else { 'ScopedNonfinding' }
+            $outcomes = @($expiry) + $answers.Split('|')
+            for ($i = 0; $i -lt 5; $i++) { $expected.Add("$name/$($checks[$i])", $outcomes[$i]) }
+        }
+        foreach ($decision in $report.Evaluation.Decisions) {
+            $key = $decision.SubjectId + '/' + $decision.CheckId
+            if (-not $expected.ContainsKey($key) -or $decision.Outcome -cne $expected[$key] -or
+                $decision.RuleId -cne $decision.CheckId -or $decision.Family -cnotin 'User', 'Computer' -or
+                ($decision.Outcome -ceq 'Unknown' -and $null -ne $decision.EvidenceId) -or
+                ($decision.Outcome -cne 'Unknown' -and $decision.EvidenceId -cne ('input-' + $decision.SubjectId))) {
+                throw "Unexpected membership decision for $key ($($decision.Outcome), expected $($expected[$key]))."
+            }
+            $expected.Remove($key)
+        }
+        if ($expected.Count) { throw 'A subject or outcome was lost.' }
+        $text = Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $report -Depth 10 -Compress
+        if ($text -match 'S-1-5-21-|00000000-0000-0000-0000-00000000|PrimaryId|privilegedGroup.count":') {
+            throw 'Leaked membership dependency evidence.'
+        }
+    }
+
+    $profile = New-LinkProfile $target.Sid
+    $owner = (New-ADAnalyzer -CatalogProfile $profile -PageSource $source).Assessment
+    $plan = $owner.Plan()
+    if ($requests.Count -or $attempts.Count -or ($plan.Families -join ',') -cne 'User,Computer' -or
+        ($plan.ActiveChecks -join ',') -cne ($checks -join ',')) { throw 'Membership planning changed scope or called a provider.' }
+    foreach ($index in 2, 3, 4) { $profile.Rules[$index].parameters['Policy.PrivilegedSids'][0] = $ordinary.Sid }
+    $profile.MembershipAuthority.SourceId = 'dc2'
+    try {
+        $null = $owner.Scan($plan, [object[]]@())
+        throw 'Membership required a request-bound page.'
+    }
+    catch {
+        if ($_.Exception.GetBaseException() -isnot [ArgumentException]) { throw }
+    }
+    $first = $owner.Scan($plan)
+    Assert-LinkResult $first @{}
+    $sealed = $owner.Collect($plan)
+    if ($requests.Count -ne 6) { throw 'Unexpected scan or collection requests.' }
+    # Removing the parent edge affects only nested. The other path still reaches the target.
+    $middle.Ranges = @(New-Range @())
+    Assert-LinkResult ($owner.Evaluate($plan, $sealed)) @{}
+    Assert-LinkResult $first @{}
+    if ($requests.Count -ne 6) { throw 'A passive report or evaluation reread membership.' }
+    Assert-LinkResult ($owner.Scan($plan)) @{ nested = $no }
+
+    $alternate = New-LinkProfile $ordinary.Sid
+    $next = (New-ADAnalyzer -CatalogProfile $alternate -PageSource $source).Assessment
+    $changed = @{
+        primary = $no; direct = $no; nested = $no; diamond = $no; unreachable = $yes
+        service = 'ScopedNonfinding|NotApplicable|NotObserved|Finding'
+        'visible-and-hidden' = $gap
+        'nested-gap' = $known
+        interrupted = $known
+        'bad-offset-0' = $known
+        'bad-offset-2' = $known
+    }
+    Assert-LinkResult ($next.Scan($next.Plan())) $changed
+    if ($requests.Count -ne 12 -or $attempts.Count) { throw 'Unexpected membership provider, dependency or fallback call.' }
+    $operations = [Collections.Generic.HashSet[guid]]::new()
+    $pages = [Collections.Generic.HashSet[guid]]::new()
+    foreach ($start in 0, 3, 6, 9) {
+        $operation = $requests[$start].CollectionId
+        if ($operation -eq [guid]::Empty -or -not $operations.Add($operation)) { throw 'Reused membership operation.' }
+        for ($i = 0; $i -lt 3; $i++) {
+            $request = $requests[$start + $i]
+            if ($request.Family -cne @('User', 'User', 'Computer')[$i] -or
+                [string]$request.ContinuationToken -cne @('', 'remaining', '')[$i] -or
+                $request.ScopeId -cne 'approved' -or $request.ReaderViewId -cne 'reader' -or
+                $request.CollectionId -ne $operation -or $request.RequestId -eq [guid]::Empty -or
+                -not $pages.Add($request.RequestId)) { throw 'Wrong mixed family or replayed request.' }
+        }
+    }
+    Write-Host "PASS CatalogMembership $Loader 56 users and one computer, 281 decisions, dependency isolation"
+
+    # Reuse the guarded synthetic reader contract with both authorities active.
+    foreach ($command in 'Get-ADUserResultantPasswordPolicy', 'Get-ADFineGrainedPasswordPolicy',
+        'Get-ADDefaultDomainPasswordPolicy') {
+        Set-Alias -Name $command -Value Stop-MembershipProbe -Scope Local -Force
+    }
+    $threshold = $Lookup['playbook.hygiene.membership.threshold'].Clone()
+    $threshold.parameters = @{ maximumGroups = 1 }
+    $lockout = $Lookup['resultant.lockout.attempts'].Clone()
+    $lockout.parameters = @{ maximumAttempts = 5 }
+    $authority = @{ ForestId = 'forest'; DomainId = 'domain'; SourceId = 'dc1' }
+    $jointProfile = @{
+        ProfileId = 'membership-policy'; ScopeId = 'approved'; ReaderViewId = 'reader'; Families = @('User')
+        Rules = @($threshold, $lockout); MembershipAuthority = $authority; PolicyAuthority = $authority
+    }
+    $joint = [ordered]@{}
+    function Add-JointCase([string]$Name, [string]$Kind, $Graph, [string]$CountOutcome,
+        [string]$PolicyOutcome, [bool]$Attested = $true) {
+        $joint.Add($Name, @{
+            Kind = $Kind; Graph = $Graph; Attested = $Attested; PolicyId = New-LinkId (3000 + $joint.Count)
+            CountOutcome = $CountOutcome; PolicyOutcome = $PolicyOutcome
+        })
+    }
+    $closed = @{ PrimaryComplete = $true; PrimaryId = $ordinary.Id; Nodes = @($ordinary); Ranges = @(New-Range @()) }
+    $atLimit = $closed.Clone()
+    $atLimit.Ranges = @(New-Range (@($ordinary.Id) * 16383))
+    $overLimit = $closed.Clone()
+    $overLimit.Ranges = @(New-Range (@($ordinary.Id) * 16384))
+    $unresolved = $closed.Clone()
+    $unresolved.Ranges = @(New-Range @($missing))
+    Add-JointCase at-limit Group $atLimit ScopedNonfinding Finding
+    Add-JointCase over-limit Default $overLimit Unknown Unknown
+    Add-JointCase closed-default Default $closed ScopedNonfinding Finding
+    Add-JointCase unattested Group $closed ScopedNonfinding Unknown $false
+    Add-JointCase unresolved-group Group $unresolved Unknown Unknown
+    Add-JointCase unresolved-default Default $unresolved Unknown Unknown
+    Add-JointCase unresolved-direct Direct $unresolved Unknown Finding
+    Add-JointCase unresolved-constructed Constructed $unresolved Unknown Finding
+    Add-JointCase missing-group Group $null Unknown Unknown
+    Add-JointCase missing-default Default $null Unknown Unknown
+
+    $reads = [Collections.Generic.List[guid]]::new()
+    $jointSource = {
+        param($request)
+        $reads.Add($request.CollectionId)
+        if ($request.Family -cne 'User' -or $request.ContinuationToken -or
+            $request.MembershipAuthority.SourceId -cne 'dc1' -or $request.PolicyAuthority.SourceId -cne 'dc1') {
+            throw 'Unexpected membership and policy request.'
+        }
+        $rows = foreach ($name in $joint.Keys) {
+            $item = $joint[$name]
+            $binding = @{
+                CollectionId = $request.CollectionId; RequestId = $request.RequestId; Family = 'User'
+                SubjectId = $name; EvidenceId = "input-$name"; ScopeId = 'approved'; ReaderViewId = 'reader'
+                ForestId = 'forest'; DomainId = 'domain'; SourceId = 'dc1'; Eligible = $true; Visible = $true
+                ObservedFrom = $request.StartedAt; ObservedThrough = [DateTimeOffset]::UtcNow
+            }
+            $candidate = @{
+                Kind = $item.Kind; PolicyId = $item.PolicyId; Version = 1; Precedence = 1; Visible = $true
+                Values = @{ 'resultant.lockoutThreshold' = 7 }
+            }
+            $row = @{
+                Family = 'User'; SubjectId = $name; EvidenceId = "input-$name"; Qualified = $true
+                ScopeId = 'approved'; ReaderViewId = 'reader'
+                Facts = @{ 'resultant.lockoutThreshold' = 4; membershipComplete = $true; distinctQualifyingGroupLowerBound = 0 }
+                Policy = $binding + @{
+                    Candidates = @($candidate); CandidatesComplete = $true; MembershipComplete = $item.Attested
+                    DefaultProven = ($item.Kind -ceq 'Default')
+                }
+            }
+            if ($null -ne $item.Graph) { $row.Membership = $binding + $item.Graph }
+            $row
+        }
+        return $request.Complete($rows)
+    }.GetNewClosure()
+
+    function Assert-JointDecisions($Result) {
+        $seen = @{}
+        if ($Result.Evidence.PagesAttempted -ne 1 -or $Result.Evidence.FamilyStatus['User'] -cne 'Terminal' -or
+            $Result.Evidence.Observed -ne 10 -or $Result.Decisions.Count -ne 20) { throw 'Unexpected joint coverage.' }
+        foreach ($decision in $Result.Decisions) {
+            $name = $decision.SubjectId
+            $case = $joint[$name]
+            $seen.Add("$name/$($decision.CheckId)", $true)
+            if ($decision.CheckId -ceq $threshold.id) { $expected = $case.CountOutcome }
+            elseif ($decision.CheckId -ceq $lockout.id) { $expected = $case.PolicyOutcome }
+            else { throw 'Unexpected joint check.' }
+            if ($decision.Outcome -cne $expected -or
+                ($expected -ceq 'Unknown' -and $null -ne $decision.EvidenceId) -or
+                ($expected -cne 'Unknown' -and $decision.EvidenceId -cne "input-$name")) {
+                throw "Incorrect joint decision for $name/$($decision.CheckId)."
+            }
+            if ($expected -ceq 'Finding') {
+                if ($decision.Policy.Basis -cne $case.Kind -or $decision.Policy.PolicyId -ne $case.PolicyId) {
+                    throw "Wrong policy for $name."
+                }
+            }
+            elseif ($null -ne $decision.Policy) { throw "Unexpected policy for $name." }
+        }
+    }
+    $jointOwner = (New-ADAnalyzer -CatalogProfile $jointProfile -PageSource $jointSource).Assessment
+    $jointPlan = $jointOwner.Plan()
+    if ($reads.Count -or $attempts.Count) { throw 'Unexpected joint planning read.' }
+    Assert-JointDecisions ($jointOwner.Scan($jointPlan))
+    $jointEvidence = $jointOwner.Collect($jointPlan)
+    Assert-JointDecisions ($jointOwner.Evaluate($jointPlan, $jointEvidence))
+    if ($reads.Count -ne 2 -or $reads[0] -eq $reads[1] -or $attempts.Count) { throw 'Unexpected joint reader call.' }
+    Write-Host "PASS CatalogMembershipPolicy $Loader 10 users, 20 decisions, primary edge limit and policy closure"
+
+    # Reconcile visible aliases across admitted pages without letting a disputed
+    # branch mask a separately qualified path or a raw account decision.
+    $nodeA = New-GroupNode 4001
+    $alias = $nodeA.Clone()
+    $alias.Sid = 'S-1-5-21-111-222-333-14400'
+    $nodeB = New-GroupNode 4002
+    $collision = New-GroupNode 4003
+    $collision.Sid = $nodeB.Sid
+    $incomplete = New-GroupNode 4004
+    $incomplete.Ranges[0].Remove('Terminal')
+    $bridge = New-GroupNode 4001 @($target.Id)
+    $profile = New-LinkProfile $target.Sid
+    $profile.Families = @('User')
+    $profile.Rules = @($profile.Rules[0], $profile.Rules[2], $lockout)
+    $profile.PolicyAuthority = $authority
+    $left = [ordered]@{
+        a = @($nodeA)
+        b = @($nodeB)
+        replay = @($nodeA)
+        survivor = @($nodeA, $target)
+        partial = @($incomplete, $target)
+        isolated = @($ordinary)
+        inherited = @($bridge)
+    }
+    $right = [ordered]@{ c = @($alias); d = @($collision); replay = @($alias) }
+    foreach ($reverse in $false, $true) {
+        $pageLog = [Collections.Generic.List[guid]]::new()
+        $read = {
+            param($request)
+            $pageLog.Add($request.RequestId)
+            $last = $null -ne $request.ContinuationToken
+            $batch = if ($last -eq $reverse) { $left } else { $right }
+            $rows = foreach ($name in $batch.Keys) {
+                $proof = @{
+                    Family = 'User'; SubjectId = $name; EvidenceId = "source-$name"
+                    CollectionId = $request.CollectionId; RequestId = $request.RequestId
+                    ScopeId = 'approved'; SourceId = 'dc1'; DomainId = 'domain'
+                    ForestId = 'forest'; ReaderViewId = 'reader'; Eligible = $true; Visible = $true
+                    ObservedFrom = $request.StartedAt; ObservedThrough = [DateTimeOffset]::UtcNow
+                }
+                $links = $proof.Clone()
+                $links.PrimaryComplete = $true
+                $links.PrimaryId = $null
+                $links.Nodes = $batch[$name]
+                $links.Ranges = @(@{ Start = 0; Ids = @($links.Nodes | ForEach-Object { $_.Id }); Terminal = $true })
+                if ($name -ceq 'inherited') { $links.Nodes += $target }
+                $policy = $proof.Clone()
+                $policy.DefaultProven = $true
+                $policy.CandidatesComplete = $true
+                $policy.MembershipComplete = $true
+                $policy.Candidates = @(@{
+                    Kind = 'Default'; PolicyId = [guid]'00000000-0000-0000-0000-000000009900'
+                    Precedence = 1; Version = 1; Visible = $true
+                    Values = @{ 'resultant.lockoutThreshold' = 4 }
+                })
+                @{
+                    Family = 'User'; SubjectId = $name; EvidenceId = "source-$name"; Qualified = $true
+                    ScopeId = 'approved'; ReaderViewId = 'reader'; Membership = $links; Policy = $policy
+                    Facts = @{ enabled = $true; acctType = 'personal'; passwordNeverExpires = $true }
+                }
+            }
+            if (!$last) { return $request.ContinueWith(@($rows), 'again') }
+            return $request.Complete(@($rows))
+        }.GetNewClosure()
+        $assessment = (New-ADAnalyzer -CatalogProfile $profile -PageSource $read).Assessment
+        $intent = $assessment.Plan()
+        if ($pageLog.Count) { throw 'Membership planning read from a provider.' }
+        $observations = $assessment.Collect($intent)
+        $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($assessment.Evaluate($intent, $observations))
+        if ($pageLog.Count -ne 2 -or $attempts.Count -or $observations.DuplicateObservations -ne 1 -or
+            $observations.FamilyStatus['User'] -cne 'Terminal' -or $report.Evaluation.Decisions.Count -ne 27) {
+            throw 'Unexpected cross-page membership coverage.'
+        }
+        $answers = @{}
+        foreach ($user in 'a', 'b', 'replay', 'survivor', 'partial', 'isolated', 'inherited', 'c', 'd') {
+            $answers.Add("$user/account.expiry.flag", 'Finding')
+            $answers.Add("$user/user.personal.privileged.membership", 'Unknown')
+            $answers.Add("$user/resultant.lockout.attempts", 'Unknown')
+        }
+        $answers['survivor/user.personal.privileged.membership'] = 'Finding'
+        $answers['partial/user.personal.privileged.membership'] = 'Finding'
+        $answers['isolated/user.personal.privileged.membership'] = 'ScopedNonfinding'
+        $answers['isolated/resultant.lockout.attempts'] = 'ScopedNonfinding'
+        foreach ($decision in $report.Evaluation.Decisions) {
+            $key = $decision.SubjectId + '/' + $decision.CheckId
+            if ($decision.Outcome -cne $answers[$key] -or
+                ($decision.Outcome -ceq 'Unknown' -and ($null -ne $decision.EvidenceId -or $null -ne $decision.Policy))) {
+                throw "Unexpected cross-page result for $key in reverse order $reverse ($($decision.Outcome))."
+            }
+            $answers.Remove($key)
+        }
+        if ($answers.Count) { throw 'Missing membership outcomes.' }
+    }
+    Write-Host "PASS CatalogGroupIdentity $Loader 2 page orders, 54 decisions, alias and path isolation"
+} $lookup $Loader
