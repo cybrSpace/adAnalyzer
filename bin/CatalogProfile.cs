@@ -1939,9 +1939,24 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    public sealed class CatalogObjectFindings
+    {
+        public string Family { get; private set; }
+        public string SubjectId { get; private set; }
+        public ReadOnlyCollection<CatalogDecision> Findings { get; private set; }
+
+        internal CatalogObjectFindings(CatalogDecision first, Plan.IntentItems<CatalogDecision> items)
+        {
+            Family = first.Family;
+            SubjectId = first.SubjectId;
+            Findings = items.AsReadOnly();
+        }
+    }
+
     public sealed class CatalogReport
     {
         public CatalogResult Evaluation { get; private set; }
+        public ReadOnlyCollection<CatalogObjectFindings> FindingsByObject { get; private set; }
         public ReadOnlyDictionary<string, int> Totals { get; private set; }
 
         internal CatalogReport(CatalogResult result)
@@ -1950,12 +1965,28 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentNullException("result");
             Evaluation = result;
             var totals = new CatalogMap<int>();
+            var groups = new Plan.IntentItems<CatalogObjectFindings>(0);
+            var byObject = new Dictionary<Tuple<string, string>, Plan.IntentItems<CatalogDecision>>();
             foreach (var decision in result.Decisions)
             {
                 int count;
                 totals.TryGetValue(decision.Outcome, out count);
                 totals[decision.Outcome] = count + 1;
+                if (decision.Outcome != "Finding")
+                    continue;
+
+                // Group only final decisions. A later page can invalidate an earlier observation.
+                var key = Tuple.Create(decision.Family, decision.SubjectId);
+                Plan.IntentItems<CatalogDecision> findings;
+                if (!byObject.TryGetValue(key, out findings))
+                {
+                    findings = new Plan.IntentItems<CatalogDecision>(1);
+                    byObject.Add(key, findings);
+                    groups.Add(new CatalogObjectFindings(decision, findings));
+                }
+                findings.Add(decision);
             }
+            FindingsByObject = groups.AsReadOnly();
             Totals = totals.Freeze();
         }
     }
@@ -1983,6 +2014,11 @@ namespace ADAnalyzer.Assessment
                 throw CatalogInput.Invalid();
             cancellation.ThrowIfCancellationRequested();
             return new CatalogEvidence(issued, source, cancellation);
+        }
+
+        public CatalogReport ScanReport()
+        {
+            return Reports.ForCatalogScan(Scan(Plan()));
         }
 
         public CatalogResult Scan(CatalogPlan issued)

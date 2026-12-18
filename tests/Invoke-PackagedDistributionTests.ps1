@@ -614,6 +614,7 @@ try {
                 "PASS domain role selection and pre-read conflict detection via $case"
                 "PASS domain lifecycle and managed identity evidence via $case"
                 "PASS domain exception scope and retained findings via $case"
+                "PASS default catalog scan and findings by object via $case"
                 "PASS domain privilege authority and conflicting age bounds via $case"
                 "PASS CatalogPolicy $case 62 subjects, 248 decisions, 3 pages, no per-user lookups"
                 "PASS catalog policy version reservations via $case"

@@ -154,11 +154,31 @@ function New-ADAnalyzerDomainProfile {
         [Parameter(Mandatory)][string]$ProfileId,
         [Parameter(Mandatory)][string]$ScopeId,
         [Parameter(Mandatory)][string]$ReaderViewId,
-        [Parameter(Mandatory)][object[]]$Templates,
+        [ValidateNotNullOrEmpty()][object[]]$Templates,
         [object]$ManagedRotationDays
     )
 
     Initialize-ADAnalyzerAssessmentTypes
+    if (-not $PSBoundParameters.ContainsKey('Templates')) {
+        # Use only the packaged parts. A missing part must not silently narrow the scan.
+        $root = [IO.Path]::Combine([IO.Path]::GetDirectoryName($PSScriptRoot), 'profiles')
+        $catalogs = [ordered]@{ ADEnvironment = 7; HardeningPlaybook = 9; ResultantPolicy = 1 }
+        $Templates = @(
+            foreach ($name in $catalogs.Keys) {
+                for ($index = 1; $index -le $catalogs[$name]; $index++) {
+                    $file = 'Catalog-{0}-{1:00}.psd1' -f $name, $index
+                    $part = Read-ADAnalyzerAssessmentProfileFile -Path ([IO.Path]::Combine($root, $file))
+                    if ($part.FormatVersion -ne 1 -or -not $part.Rules) {
+                        throw "Invalid packaged catalog part: $file"
+                    }
+                    $part.Rules
+                }
+            }
+        )
+        if ($Templates.Count -ne 268) {
+            throw 'Incomplete packaged rule catalog.'
+        }
+    }
     if ($PSBoundParameters.ContainsKey('ManagedRotationDays')) {
         if ($ManagedRotationDays -isnot [int] -or $ManagedRotationDays -le 0) {
             throw 'ManagedRotationDays requires a positive integer.'

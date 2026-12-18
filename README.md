@@ -2,6 +2,24 @@
 
 AD Analyzer collects and evaluates Active Directory, Group Policy, and Windows host evidence. Start with the smallest scope that can answer your question. Keep the result together with its source, observation time, and coverage.
 
+## Scan all object classes and review findings by object
+
+Create one profile per domain. Each scan asks your authorized page reader for every object class in that profile and runs every applicable enabled rule on the objects it returns. You don't need to select individual objects or checks.
+
+After loading the package, use your approved normalized reader (`$readPage`). The reader is supplied by the host. This example makes no implicit connection to Active Directory.
+
+```powershell
+$profile = New-ADAnalyzerDomainProfile -ProfileId 'baseline' -ScopeId 'example.invalid' -ReaderViewId 'unit'
+$assessment = (New-ADAnalyzer -CatalogProfile $profile -PageSource $readPage).Assessment
+$report = $assessment.ScanReport()
+$report.Evaluation | Format-List Status, PopulationCoverage
+$report.FindingsByObject | Format-Table Family, SubjectId, @{Name='Checks'; Expression={ $_.Findings.CheckId -join ', ' }} -Wrap
+```
+
+Each group keeps the original findings, including severity, guidance and evidence IDs, in `Findings`. Only objects with findings appear here. For the overall counts, inspect `$report.Totals`. Check `Evaluation.Decisions` for unknowns and `Evaluation.BlockedChecks` for missing approvals. An empty list cannot establish compliance when coverage is limited.
+
+The default profile includes all 52 packaged families and 264 enabled checks. Three checks remain held and the backup role requires explicit selection. Supply the domain's managed rotation interval to add managed-account checks. Use a [custom profile](#create-an-independent-domain-profile) for a narrower scope. The [reader example](#read-the-selected-families-in-pages) shows how to return pages. Existing readers and explicit templates keep their scope.
+
 ## Tactical Hardening Playbook
 
 1. **Start with an offline report or an inert Plan.** If you already have an independently approved artifact, use [recorded reporting](#view-an-approved-recorded-report). Otherwise [plan one account check](#plan-a-bounded-account-assessment) with an approved source, reader view, and OU. Inspect the planned rule, request, and scope before supplying a credential.
@@ -363,7 +381,7 @@ $report.Evaluation.PopulationCoverage
 
 Expect a password-expiry finding and incomplete policy evidence. The example supplies neither resultant policy nor a computer observation. `PopulationCoverage` stays `Limited` because supplied rows alone cannot prove discovery. A scoped nonfinding applies only to the specific rule, subject and observed dimensions. Reporting uses the issued result. To inspect the phases separately, call `$assessment.Collect($plan, $rows)` followed by `$assessment.Evaluate($plan, $evidence)` on the same owner.
 
-The files under `profiles/Catalog-*.psd1` contain 86 legacy templates, 171 playbook templates and 11 worked policy templates. They overlap and include diagnostics and review observations. Select the approved templates, assign unique configured check IDs, set the policy parameters and supply any required profile bindings before planning. The examples are not policy recommendations. A selected rule with unresolved bindings stops planning. The three held templates stay disabled. The separate backup role requires explicit selection. The evidence importer must establish source, subject, field visibility, observation interval and applicable policy before marking an observation qualified. Supply stable setting or assignment positions in `Dimensions` for rules that declare `each`. Missing evidence stays unknown. Never include credentials or secret values.
+The files under `profiles/Catalog-*.psd1` contain 86 legacy templates, 171 playbook templates and 11 worked policy templates. They overlap and include diagnostics and review observations. For a custom selection, use unique configured check IDs and supply the approved parameters and bindings before planning. The examples are not policy recommendations. A selected rule with unresolved bindings stops planning. The three held templates stay disabled. The separate backup role requires explicit selection. The evidence importer must establish source, subject, field visibility, observation interval and applicable policy before marking an observation qualified. Supply stable setting or assignment positions in `Dimensions` for rules that declare `each`. Missing evidence stays unknown. Never include credentials or secret values.
 
 This input route accepts normalized observations in memory. It performs no directory or file discovery, publication, remediation or automatic recheck. The separate bounded Domain route accepts only the supported account-control templates with their reviewed descriptors and its existing family, check and page limits. It refuses unsupported selections before acquisition. Other catalog rules require a qualified source of the corresponding facts. A successful example does not qualify a native provider or establish effective policy.
 
@@ -466,7 +484,7 @@ $result = $assessment.Scan($plan, @($observation))
 [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
 ```
 
-Supply your selected templates once when creating the profile. The C# equivalent after type loading is `[ADAnalyzer.Assessment.DomainProfile]::Create($id, $scope, $view, $templates)`. The starter deep-copies the rules. Edit the returned definition for that domain, then pass it to `New-ADAnalyzer -CatalogProfile` for each assessment. Each analyzer freezes its own copy. Existing profiles keep their previous values. The profile has no subject roster. Use the paged reader above for discovery.
+Omit `-Templates` to load the packaged catalog, or supply your approved selection once. The C# equivalent after type loading is `[ADAnalyzer.Assessment.DomainProfile]::Create($id, $scope, $view, $templates)`. The starter deep-copies the rules. Edit the returned definition for that domain, then pass it to `New-ADAnalyzer -CatalogProfile` for each assessment. Each analyzer freezes its own copy. Existing profiles keep their previous values. The profile has no subject roster. Use the paged reader above for discovery.
 
 New profiles start with a 15-character minimum, 24-password history, complexity, 1–90 days for password age and a check for never-expire exemptions. Lockout targets accept 1–6 attempts, a timed lockout of at least 30 minutes and a reset window of at least 30 minutes. Administrator-only unlock fails the timed requirement. Reliable inactivity is flagged from day 90 for enabled users and computers. Human administrators start with the human defaults. Manual service identities use 25 characters and a 365-day maximum. These are policy targets. Never supply a password.
 

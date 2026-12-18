@@ -1186,6 +1186,7 @@ foreach ($rule in $templates) {
                 $rows[255].SubjectId -cne 'batch-255' -or $rows[256].Outcome -cne 'Unknown' -or
                 $rows[257].EvidenceId -cne 'final-input' -or $rows[257].Outcome -cne 'ScopedNonfinding' -or
                 $rows[257].Guidance -cne $single.Rules[0].guidance -or $rows[257].Severity -cne $single.Rules[0].severity -or
+                $summary.FindingsByObject.Count -ne 255 -or $summary.FindingsByObject[0].SubjectId -cne 'batch-1' -or
                 $summary.Totals['Finding'] -ne 255 -or $summary.Totals['Unknown'] -ne 2) {
                 throw 'A batch changed result order, metadata, conflict handling, scratch isolation or replay.'
             }
@@ -1403,7 +1404,7 @@ foreach ($rule in $templates) {
             }
         }
     }
-    if ($published.Totals['ScopedNonfinding'] -ne 1 -or $dimensions.Count -ne 2) {
+    if ($published.FindingsByObject.Count -ne 0 -or $published.Totals['ScopedNonfinding'] -ne 1 -or $dimensions.Count -ne 2) {
         throw 'Observation scope or outcome totals changed.'
     }
     "PASS sealed catalog dimensions, totals and provenance via $Loader"
@@ -4573,9 +4574,82 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
         }
         if ($items.Count -and ($items[0].ApprovalId -cne 'approval' -or $items[0].Owner -cne 'platform' -or
             $items[0].ExpiresUtc -ne $expiry -or $items[0].Reason -cne $entry.Reason -or
+            ![object]::ReferenceEquals($items[0].Finding, $report.FindingsByObject[0].Findings[0]) -or
             ![object]::ReferenceEquals($items[0].Finding, $result.Decisions[0]))) {
             throw 'Lost exact approval or evidence identity.'
         }
     }
     Write-Host "PASS domain exception scope and retained findings via $Loader"
+}
+
+& {
+    # Two families deliberately use the same subject label.
+    $profile = New-ADAnalyzerDomainProfile -ProfileId 'all' -ScopeId 'example.invalid' -ReaderViewId 'unit'
+    $trace = [Collections.Generic.List[string]]::new()
+    $read = {
+        param($request)
+        $trace.Add($request.Family)
+        if ($request.ScopeId -cne 'example.invalid' -or $request.ReaderViewId -cne 'unit' -or
+            $null -ne $request.ContinuationToken) {
+            throw 'Unexpected scope or page.'
+        }
+        if ($request.Family -cnotin 'User', 'Computer') {
+            return $request.Complete(@())
+        }
+        $facts = @{
+            enabled = $true
+            'days.whenCreated' = 180
+            'days.lastlogon' = 100
+            'range.lastlogon' = 'known'
+        }
+        if ($request.Family -ceq 'User') {
+            $facts.wellKnownSid = $false
+            $facts.acctType = 'personal'
+            $facts.passwordNeverExpires = $true
+        }
+        $row = @{
+            Family = $request.Family
+            SubjectId = 'common'
+            EvidenceId = 'observed-' + $request.Family
+            Qualified = $true
+            ScopeId = 'example.invalid'
+            ReaderViewId = 'unit'
+            Facts = $facts
+        }
+        return $request.Complete(@($row))
+    }.GetNewClosure()
+    $api = (New-ADAnalyzer -CatalogProfile $profile -PageSource $read).Assessment
+    $plan = $api.Plan()
+    if ($trace.Count -or $plan.Families.Count -ne 52 -or $plan.ActiveChecks.Count -ne 264 -or
+        $plan.DisabledChecks.Count -ne 4 -or ($profile.Rules.id -join ',') -cne ($templates.id -join ',')) {
+        throw 'Packaged defaults changed catalog membership, order or admission.'
+    }
+    $report = $api.ScanReport()
+    $objects = $report.FindingsByObject
+    if (($trace -join ',') -cne ($plan.Families -join ',') -or $report.Evaluation.Status -cne 'Limited' -or
+        $report.Evaluation.Decisions.Count -ne 63 -or $report.Totals['Finding'] -ne 4 -or
+        $report.Totals['Unknown'] -ne 48 -or $objects.Count -ne 2 -or
+        $objects[0].Family -cne 'User' -or $objects[1].Family -cne 'Computer' -or
+        ($objects[0].Findings.CheckId -join ',') -cne 'user.inactivity.logon,user.personal.password.expiration.flag,account.expiry.flag' -or
+        $objects[1].Findings.Count -ne 1 -or $objects[1].Findings[0].CheckId -cne 'computer.inactivity.logon') {
+        throw 'The full scan lost or combined object findings, or hid an evidence gap.'
+    }
+    $issued = @($report.Evaluation.Decisions | Where-Object Outcome -CEQ 'Finding')
+    $index = 0
+    foreach ($group in $objects) {
+        foreach ($finding in $group.Findings) {
+            if ($group.SubjectId -cne 'common' -or $finding.EvidenceId -cne ('observed-' + $group.Family) -or
+                -not [object]::ReferenceEquals($finding, $issued[$index])) {
+                throw 'The report replaced an issued finding or its evidence.'
+            }
+            $index++
+        }
+    }
+    foreach ($list in @($objects, $objects[0].Findings)) {
+        if (-not [Collections.IList].GetProperty('IsReadOnly').GetValue($list) -or
+            [Collections.ICollection].GetProperty('SyncRoot').GetValue($list) -is [Collections.IList]) {
+            throw 'The report exposed a mutable finding list.'
+        }
+    }
+    Write-Host "PASS default catalog scan and findings by object via $Loader"
 }
