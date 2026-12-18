@@ -24,9 +24,8 @@ namespace ADAnalyzer.Assessment
 
         internal string ObjectFamily { get { return Rule != null && Rule.TargetsComputer ? "Computers" : "Users"; } }
 
-        internal DomainCheck(object definition, bool explicitFamilies)
+        internal DomainCheck(Hashtable fields, bool explicitFamilies)
         {
-            var fields = AssessmentInput.CaptureNativeMap(definition, 3, "domain check");
             CheckId = Profile.TakeText(fields, "CheckId");
             if (CheckId.Length > 128)
                 throw new ArgumentException("The Domain check ID exceeds its bound.", "Checks");
@@ -38,20 +37,22 @@ namespace ADAnalyzer.Assessment
                 if (text == null || text.Length != 36 || !Guid.TryParseExact(text, "D", out target) || target == Guid.Empty)
                     throw new ArgumentException("The membership check requires a nonempty GroupGuid.", "Checks");
                 groupGuid = target;
-                return;
+                fields.Remove("GroupGuid");
             }
-            Rule = AccountRule.Select(ruleId);
-
-            if (!Rule.IsPasswordNeverExpires && Rule.RuleId != "ACCOUNT.PASSWORD_NOT_REQUIRED" &&
-                !(explicitFamilies && (Rule.TargetsComputer || Rule.ReadsPasswordLastSet)))
-                throw new ArgumentException("The Domain profile selects an unsupported check.", "Checks");
-
-            if (fields.ContainsKey("AllowPasswordNeverExpires"))
+            else
             {
-                if (!Rule.IsPasswordNeverExpires || !(fields["AllowPasswordNeverExpires"] is bool))
-                    throw new ArgumentException("AllowPasswordNeverExpires requires a Boolean and the Password never expires check.");
-                AllowPasswordNeverExpires = (bool)fields["AllowPasswordNeverExpires"];
-                fields.Remove("AllowPasswordNeverExpires");
+                Rule = AccountRule.Select(ruleId);
+                if (!Rule.IsPasswordNeverExpires && Rule.RuleId != "ACCOUNT.PASSWORD_NOT_REQUIRED" &&
+                    !(explicitFamilies && (Rule.TargetsComputer || Rule.ReadsPasswordLastSet)))
+                    throw new ArgumentException("The Domain profile selects an unsupported check.", "Checks");
+
+                if (fields.ContainsKey("AllowPasswordNeverExpires"))
+                {
+                    if (!Rule.IsPasswordNeverExpires || !(fields["AllowPasswordNeverExpires"] is bool))
+                        throw new ArgumentException("AllowPasswordNeverExpires requires a Boolean and the Password never expires check.");
+                    AllowPasswordNeverExpires = (bool)fields["AllowPasswordNeverExpires"];
+                    fields.Remove("AllowPasswordNeverExpires");
+                }
             }
             if (fields.Count != 0)
                 throw new ArgumentException("The Domain check contains unsupported fields.", "Checks");
@@ -61,6 +62,98 @@ namespace ADAnalyzer.Assessment
         {
             return CheckId == other.CheckId && Rule == other.Rule && groupGuid == other.groupGuid &&
                 AllowPasswordNeverExpires == other.AllowPasswordNeverExpires;
+        }
+    }
+
+    // Declarations survive approval and rebinding. Only enabled checks drive reads and evaluation.
+    public sealed class RuleDefinition
+    {
+        internal DomainCheck Check { get; private set; }
+        public string CheckId { get { return Check.CheckId; } }
+        public string RuleId { get { return Check.RuleId; } }
+        public int DefinitionVersion { get; private set; }
+        public bool Enabled { get; private set; }
+        public string Family { get { return Check.ObjectFamily; } }
+        public string AppliesTo { get; private set; }
+        public string Operator { get; private set; }
+        public object Expected { get; private set; }
+        public string Unit { get; private set; }
+        public string Severity { get; private set; }
+        public string Guidance { get; private set; }
+
+        internal RuleDefinition(object definition, bool explicitFamilies)
+        {
+            var fields = AssessmentInput.CaptureNativeMap(definition, 11, "domain check");
+            DefinitionVersion = fields.ContainsKey("DefinitionVersion")
+                ? DomainSettings.TakeLimit(fields, "DefinitionVersion", 1)
+                : 0;
+            Enabled = true;
+            Severity = "Review";
+            Guidance = "Review the observation with its owner.";
+            if (DefinitionVersion == 0)
+            {
+                if (fields.Count > 3)
+                    throw new ArgumentException("The domain check has too many fields.", "definition");
+                Check = new DomainCheck(fields, explicitFamilies);
+                DescribeCheck();
+                return;
+            }
+
+            if (!explicitFamilies || !(fields["Enabled"] is bool))
+                throw new ArgumentException("Versioned checks require explicit families and a Boolean Enabled.", "Checks");
+            Enabled = (bool)fields["Enabled"];
+            fields.Remove("Enabled");
+            string family = Profile.TakeText(fields, "Family");
+            string applies = Profile.TakeText(fields, "AppliesTo");
+            string comparison = Profile.TakeText(fields, "Operator");
+            string unit = Profile.TakeText(fields, "Unit");
+            Severity = Profile.TakeText(fields, "Severity");
+            Guidance = Profile.TakeText(fields, "Guidance");
+            if (Guidance.Length > 512 || (Severity != "Review" && Severity != "Low" &&
+                Severity != "Medium" && Severity != "High" && Severity != "Critical"))
+                throw new ArgumentException("Invalid check severity or guidance.", "Checks");
+
+            object expected = fields["Expected"];
+            fields.Remove("Expected");
+            if (fields.Count != 2 || !fields.ContainsKey("RuleId") || !fields.ContainsKey("CheckId"))
+                throw new ArgumentException("Invalid versioned Domain check fields.", "Checks");
+
+            // Translate only the parameters supported by the selected typed evaluator.
+            string ruleId = fields["RuleId"] as string;
+            if (ruleId == "ACCOUNT.PASSWORD_NEVER_EXPIRES")
+                fields.Add("AllowPasswordNeverExpires", expected);
+            if (ruleId == "ACCOUNT.PROHIBITED_GROUP_MEMBERSHIP")
+                fields.Add("GroupGuid", expected);
+            Check = new DomainCheck(fields, true);
+            DescribeCheck();
+            if (family != Family || applies != AppliesTo || comparison != Operator || unit != Unit ||
+                (!Check.GetGroupGuid().HasValue && !Expected.Equals(expected)))
+                throw new ArgumentException("The definition is incompatible with the selected rule.", "Checks");
+        }
+
+        private void DescribeCheck()
+        {
+            Guid? group = Check.GetGroupGuid();
+            if (group.HasValue)
+            {
+                AppliesTo = "All";
+                Operator = "Contains";
+                Unit = "Guid";
+                Expected = group.Value;
+                return;
+            }
+            AppliesTo = Check.Rule.AppliesTo(false) ? "All" : "Enabled";
+            Unit = "Boolean";
+            Operator = Check.Rule.IsPasswordNeverExpires ? "Allow" : "Equals";
+            Expected = Check.Rule.IsPasswordNeverExpires
+                ? Check.AllowPasswordNeverExpires
+                : !Check.Rule.TargetsComputer;
+        }
+
+        internal bool Matches(RuleDefinition other)
+        {
+            return DefinitionVersion == other.DefinitionVersion && Enabled == other.Enabled &&
+                Check.Matches(other.Check) && Severity == other.Severity && Guidance == other.Guidance;
         }
     }
 
@@ -101,6 +194,13 @@ namespace ADAnalyzer.Assessment
         private const int ExpandedRowLimit = 100000;
 
         public ReadOnlyCollection<DomainCheck> Checks { get; private set; }
+        private readonly ReadOnlyCollection<RuleDefinition> declarations;
+
+        public ReadOnlyCollection<RuleDefinition> GetDeclaredChecks()
+        {
+            return declarations;
+        }
+
         public int PageSize { get; private set; }
         public int MaximumPages { get; private set; }
         internal int MaximumRows { get; private set; }
@@ -155,19 +255,28 @@ namespace ADAnalyzer.Assessment
             if (ExplicitFamilies != null && ((!inventoryOnly && definitions.Length < 1) || definitions.Length > 3))
                 throw new ArgumentException("Select one to three checks for the requested object families.", "Checks");
 
+            var declared = new List<RuleDefinition>(definitions.Length);
             var checks = new List<DomainCheck>(definitions.Length);
             var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var checkedFamilies = new HashSet<string>(StringComparer.Ordinal);
             foreach (object definition in definitions)
             {
-                var check = new DomainCheck(definition, ExplicitFamilies != null);
+                var declaration = new RuleDefinition(definition, ExplicitFamilies != null);
+                if (declared.Count != 0 && declared[0].DefinitionVersion != declaration.DefinitionVersion)
+                    throw new ArgumentException("Use one check definition format per Domain profile.", "Checks");
+                declared.Add(declaration);
+                var check = declaration.Check;
+                if (!ids.Add(check.CheckId))
+                    throw new ArgumentException("The Domain checks require unique IDs and distinct effective configurations.", "Checks");
+                if (!declaration.Enabled)
+                    continue;
                 if (check.GetGroupGuid().HasValue)
                 {
                     if (!IncludesGroups)
                         throw new ArgumentException("Membership requires the Users and Groups families.", "ObjectFamilies");
                     ReadsMembership = true;
                 }
-                if (!ids.Add(check.CheckId) || checks.Exists(existing =>
+                if (checks.Exists(existing =>
                     existing.Rule == check.Rule && existing.GetGroupGuid() == check.GetGroupGuid() &&
                     existing.AllowPasswordNeverExpires == check.AllowPasswordNeverExpires))
                     throw new ArgumentException("The Domain checks require unique IDs and distinct effective configurations.", "Checks");
@@ -187,6 +296,7 @@ namespace ADAnalyzer.Assessment
                 fields.Remove("SearchScope");
                 OneLevel = true;
             }
+            declarations = Plan.Freeze(declared);
             Checks = Plan.Freeze(checks);
             fields.Remove("Checks");
         }
@@ -230,15 +340,15 @@ namespace ADAnalyzer.Assessment
         internal bool Matches(DomainSettings candidate)
         {
             if (candidate == null || OneLevel != candidate.OneLevel || PageSize != candidate.PageSize || MaximumPages != candidate.MaximumPages ||
-                MaximumRows != candidate.MaximumRows || Checks.Count != candidate.Checks.Count ||
+                MaximumRows != candidate.MaximumRows || declarations.Count != candidate.declarations.Count ||
                 (limits == null ? candidate.limits != null : !limits.Matches(candidate.limits)) ||
                 (ExplicitFamilies == null) != (candidate.ExplicitFamilies == null))
                 return false;
             if (ExplicitFamilies != null && !System.Linq.Enumerable.SequenceEqual(ExplicitFamilies, candidate.ExplicitFamilies))
                 return false;
-            for (int index = 0; index < Checks.Count; index++)
+            for (int index = 0; index < declarations.Count; index++)
             {
-                if (!Checks[index].Matches(candidate.Checks[index]))
+                if (!declarations[index].Matches(candidate.declarations[index]))
                     return false;
             }
             return true;

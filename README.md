@@ -212,6 +212,41 @@ $domainPlan.UserRequest
 
 An explicit `ObjectFamilies` array can select `Users`, `Computers`, `Groups`, and `GPOs` in the desired collection order. Select at least one supported check for each selected account family. Users support the two checks shown above. An explicit Users selection also supports `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING`. Only that check adds `pwdLastSet` to the user request. Missing or invalid values leave its decision Unknown without invalidating sibling checks. Computers support `COMPUTER.DISABLED_STATE`. By default Groups and GPOs provide inventory only. A plan that selects only inventory families uses `Checks = @()`. For example, set `ObjectFamilies = @("GPOs")` for a GPO inventory. `$domainPlan.GetDomainRequests()` shows the ordered directory requests. Each family uses its own continuation and evidence. A short or empty page can have a successor. Inspect `$scan.GetDomainEvaluation().Collection.GetFamilyEvidence()` for the admitted observations, terminal replies, and limitations for each family. The packaged typed paths exercise these selections with synthetic replies. The Windows coordinator binds the original ordered family selection and every request when it replays an ordinary or scheduled scan. For example, use one approved profile for interactive Users and Groups and another for scheduled Computers and GPOs. Each scan covers its own approved families and reader observation. Native Domain paging and SYSVOL acquisition require separate qualification.
 
+**Declare policy in the profile.** For a versioned profile, use the same format for every entry in `Checks`. Start with the Domain example above. This copy keeps the original shorthand profile available for the examples below. The operator chooses the approved profile and scope once. Scan applies each enabled check to every applicable account it discovers, including later pages.
+
+```powershell
+$review = $domainProfile.Clone()
+$review.Checks = @(
+    @{
+        CheckId           = 'account.expiry.flag'
+        RuleId            = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+        DefinitionVersion = 1
+        Enabled           = $true
+        Family            = 'Users'
+        AppliesTo         = 'Enabled'
+        Operator          = 'Allow'
+        Expected          = $false
+        Unit              = 'Boolean'
+        Severity          = 'Review'
+        Guidance          = 'Review the account state with its owner. No automatic changes.'
+    }
+)
+$reviewPlan = (New-ADAnalyzer -DirectoryProfile $review).Assessment.Plan()
+$reviewPlan.GetDomainSettings().GetDeclaredChecks()
+```
+
+A set flag on an enabled user produces a finding under this rule. Setting `Expected` to `$true` allows that flag. Neither choice changes the account. The declared list includes disabled checks. Only enabled entries contribute evidence requests and decisions. Approval covers the full ordered declaration. Existing shorthand appears as version 0 with its effective values. Use one to three entries with explicit families and an active rule for each selected account family.
+
+| Rule | Family | AppliesTo | Operator | Unit | Expected |
+|---|---|---|---|---|---|
+| `ACCOUNT.PASSWORD_NEVER_EXPIRES` | Users | Enabled | Allow | Boolean | `$false` or `$true` |
+| `ACCOUNT.PASSWORD_NOT_REQUIRED` | Users | Enabled | Equals | Boolean | `$true` for the flag |
+| `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING` | Users | Enabled | Equals | Boolean | `$true` for pending |
+| `COMPUTER.DISABLED_STATE` | Computers | All | Equals | Boolean | `$false` for Enabled |
+| `ACCOUNT.PROHIBITED_GROUP_MEMBERSHIP` | Users with Groups selected | All | Contains | Guid | Group GUID in dashed text form |
+
+Use Review, Low, Medium, High or Critical for severity and up to 512 characters of non-sensitive guidance. A malformed or unsupported declaration fails before collection. A profile grants no directory access or remediation authority. Stored account flags and effective password policy require separate evidence.
+
 **Automatic paging.** Omit both `MaximumPages` and `MaximumRows`. No population estimate or count query is needed. The default `PageSize` is 128 and you can select a smaller positive size. `UsesAutomaticPaging()` returns true and both total limits read as zero to indicate omission. Supplying zero explicitly is invalid. A scan stops a family after 32 consecutive empty nonterminal replies or when a whole page would exceed the shared 512 MiB estimated evidence budget. The estimate charges for retained text, continuations, batches, rows and decision storage. Actual process memory varies. Automatic paging also refuses an account page before parsing if a distinguished name or category exceeds 4,096 characters or an account has more than 16 classes. Check `GetFamilyEvidence()` for `PageFieldLimitExceeded`, `PageProgressUnavailable` or `EvidenceBudgetExhausted`. Prior accepted batches remain available with Limited coverage. Completion describes the observed pages and reader view. A changing directory can prevent a point-in-time population claim.
 
 **Explicit limits.** To require a fixed ceiling, supply `PageSize` and `MaximumPages` (up to 32). With `MaximumRows` supplied, the page ceiling can be up to 1,024. The row ceiling is 100,000 for a single family. Multiple explicit families can request more within their page envelope. The collector reserves one initial page request per remaining family. A page exceeding the remaining row budget is refused as a whole. These limits stay bound to the approved Plan and scheduled occurrence.

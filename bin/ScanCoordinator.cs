@@ -921,6 +921,30 @@ namespace ADAnalyzer.Assessment
                                 writer.Write(check.ObjectFamily);
                         }
 
+                        var declared = domain.GetDeclaredChecks();
+                        if (declared.Count != 0 && declared[0].DefinitionVersion != 0)
+                        {
+                            writer.Write("ADAnalyzer.DomainDefinitions.v1");
+                            writer.Write(declared.Count);
+                            foreach (var definition in declared)
+                            {
+                                writer.Write(definition.DefinitionVersion);
+                                writer.Write(definition.CheckId);
+                                writer.Write(definition.RuleId);
+                                writer.Write(definition.Enabled);
+                                writer.Write(definition.Family);
+                                writer.Write(definition.AppliesTo);
+                                writer.Write(definition.Operator);
+                                writer.Write(definition.Unit);
+                                if (definition.Expected is Guid)
+                                    writer.Write(((Guid)definition.Expected).ToByteArray());
+                                else
+                                    writer.Write((bool)definition.Expected);
+                                writer.Write(definition.Severity);
+                                writer.Write(definition.Guidance);
+                            }
+                        }
+
                         // Leave the exact pre-limits fingerprint unchanged for existing approvals.
                         var limits = domain.GetLimits();
                         if (limits != null)
