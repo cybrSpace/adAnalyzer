@@ -608,6 +608,7 @@ try {
                 "PASS catalog dimension and policy isolation via $case"
                 "PASS CatalogPolicy $case 62 subjects, 248 decisions, 3 pages, no per-user lookups"
                 "PASS catalog policy version reservations via $case"
+                "PASS CatalogStoredLockout $case 2 families, 40 settings, 80 decisions"
                 "PASS CatalogPolicyDisputes $case 2 page orders, 36 decisions, replay, candidate rank and tier default"
                 "PASS CatalogAuthority $case 20 rules, 66 oracle cases, 2 default controls"
                 "PASS CatalogGroupIdentity $case 2 page orders, 54 decisions, alias and path isolation"

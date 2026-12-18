@@ -2979,3 +2979,94 @@ foreach ($rule in $templates) {
     }
     Write-Host "PASS CatalogGroupIdentity $Loader 2 page orders, 54 decisions, alias and path isolation"
 } $lookup $Loader
+
+# A signed duration sentinel must never validate a stored attempt count.
+& {
+    param($Lookup, $Loader)
+    Set-StrictMode -Version 3.0
+    $samples = [ordered]@{
+        negative = -1; negativeLong = -1L; fraction = [decimal]7.5; text = '7'; boolean = $true
+        missing = $null; nullValue = $null; overflow = 65537; large = [long]::MaxValue
+        zero = 0; zeroLong = 0L; limit = 6; limitLong = 6L; high = 7; highLong = 7L; upper = 65536
+        invalid = -1; protected = -1; uncertain = -1; duration = -1
+    }
+    $expected = @{}
+    $batches = @{}
+    $definition = @{
+        ProfileId = 'stored-lockout'; ScopeId = 'approved'; ReaderViewId = 'reader'
+        Families = @('StoredAccountPolicySetting', 'GroupPolicySetting')
+        Rules = @($Lookup['policy.lockout.threshold'], $Lookup['policy.lockout.duration'],
+            $Lookup['gpo.account.lockout.threshold'], $Lookup['gpo.account.lockout.duration'])
+    }
+    foreach ($family in $definition.Families) {
+        $prefix = if ($family -ceq 'GroupPolicySetting') { 'gpo.account' } else { 'policy' }
+        $batches[$family] = @(
+            foreach ($name in $samples.Keys) {
+                $dimensions = @{ policyIdentity = "policy-$family"; settingPosition = $name }
+                if ($family -ceq 'GroupPolicySetting') { $dimensions.configuration = 'Computer' }
+                $facts = @{
+                    'ext.property.name' = 'Account'; 'property.setting.name' = 'LockoutBadCount'
+                    'property.setting.value' = $samples[$name]; 'property.setting.valid' = $true
+                    'property.setting.secretPresent' = $null
+                }
+                if ($name -ceq 'duration') { $facts['property.setting.name'] = 'LockoutDuration' }
+                if ($name -ceq 'invalid') { $facts['property.setting.valid'] = $false }
+                if ($name -ceq 'protected') { $facts['property.setting.secretPresent'] = $true }
+                if ($name -ceq 'uncertain') { $facts.Remove('property.setting.secretPresent') }
+                if ($name -ceq 'missing') { $facts.Remove('property.setting.value') }
+                $threshold = if ($name -cin 'zero', 'zeroLong', 'high', 'highLong', 'upper') { 'Finding' }
+                    elseif ($name -cin 'limit', 'limitLong') { 'ScopedNonfinding' }
+                    elseif ($name -cin 'duration', 'invalid', 'protected') { 'NotApplicable' }
+                    else { 'Unknown' }
+                $duration = if ($name -ceq 'duration') { 'ScopedNonfinding' } else { 'NotApplicable' }
+                $expected.Add("$prefix.lockout.threshold/$name", $threshold)
+                $expected.Add("$prefix.lockout.duration/$name", $duration)
+                @{
+                    Family = $family; SubjectId = "policy-$family"; EvidenceId = "$family-$name"
+                    ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true
+                    Dimensions = $dimensions; Facts = $facts
+                }
+            }
+        )
+    }
+    $source = {
+        param($request)
+        return $request.Complete($batches[$request.Family])
+    }.GetNewClosure()
+    $owner = (New-ADAnalyzer -CatalogProfile $definition -PageSource $source).Assessment
+    $plan = $owner.Plan()
+    $result = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($owner.Scan($plan)).Evaluation
+    if ($result.Status -cne 'Limited' -or $result.Evidence.PagesAttempted -ne 2 -or
+        $result.Evidence.Observed -ne 40 -or $result.Decisions.Count -ne 80) {
+        throw 'Unexpected stored lockout coverage.'
+    }
+    foreach ($decision in $result.Decisions) {
+        $name = $decision.Dimensions['settingPosition']
+        $key = $decision.CheckId + '/' + $name
+        if (!$expected.ContainsKey($key) -or $decision.Outcome -cne $expected[$key] -or
+            ($decision.Outcome -ceq 'Unknown' -and $null -ne $decision.EvidenceId) -or
+            ($decision.Outcome -cne 'Unknown' -and $decision.EvidenceId -cne ($decision.Family + '-' + $name))) {
+            throw "Unexpected stored lockout result for $key ($($decision.Outcome))."
+        }
+        $expected.Remove($key)
+    }
+    if ($expected.Count) { throw 'Missing stored lockout results.' }
+    # An explicit zero target suppresses the threshold comparison, not the duration rule.
+    $definition.Rules = @(
+        foreach ($row in $definition.Rules) {
+            $copy = $row.Clone()
+            if ($copy.id.EndsWith('.threshold')) {
+                $copy.parameters = @{ 'Policy.LockoutThreshold' = 0 }
+            }
+            $copy
+        }
+    )
+    $off = (New-ADAnalyzer -CatalogProfile $definition -PageSource $source).Assessment
+    $suppressed = $off.Scan($off.Plan())
+    if ($suppressed.Plan.DisabledChecks.Count -ne 2 -or $suppressed.Decisions.Count -ne 40 -or
+        $suppressed.Evidence.PagesAttempted -ne 2 -or
+        ($suppressed.Plan.ActiveChecks -join ',') -cne 'policy.lockout.duration,gpo.account.lockout.duration') {
+        throw 'A zero target must suppress only the stored threshold rules.'
+    }
+    Write-Host "PASS CatalogStoredLockout $Loader 2 families, 40 settings, 80 decisions"
+} $lookup $Loader

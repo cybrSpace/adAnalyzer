@@ -595,6 +595,18 @@ namespace ADAnalyzer.Assessment
                 return new CatalogDecision(this, row, "Unknown", "PolicyUnverified");
             if (!applicable.HasValue)
                 return new CatalogDecision(this, row, "Unknown", "ApplicabilityUnverified");
+            if (Id == "policy.lockout.threshold" || Id == "gpo.account.lockout.threshold")
+            {
+                // Match the stored LockoutBadCount range in ADAnalyzerGpoPolicyEvaluator.EvaluateAccount.
+                // Normalize only this rule's copy for the typed zero comparison.
+                object raw;
+                if (!facts.TryGetValue("property.setting.value", out raw) || !(raw is int || raw is long))
+                    return new CatalogDecision(this, row, "Unknown", "InsufficientEvidence");
+                long count = raw is int ? (int)raw : (long)raw;
+                if (count < 0 || count > 65536)
+                    return new CatalogDecision(this, row, "Unknown", "InsufficientEvidence");
+                facts["property.setting.value"] = (int)count;
+            }
             bool? match = when.Test(facts, parameters);
             if (!match.HasValue || !Sufficient(facts, match.Value))
                 return new CatalogDecision(this, row, "Unknown", "InsufficientEvidence");
