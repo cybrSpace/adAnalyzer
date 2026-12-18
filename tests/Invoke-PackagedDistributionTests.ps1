@@ -596,6 +596,24 @@ try {
                 }
             }
 
+            $catalogFixture = Join-Path $PSScriptRoot 'CatalogScanFixture.ps1'
+            $catalogOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $catalogFixture -PackageRoot $package -Loader $case)
+            $catalogExit = $LASTEXITCODE
+            $catalogOutput | Write-Host
+            if ($catalogExit -ne 0) {
+                throw ('The packaged catalog assessment failed via ' + $case)
+            }
+            foreach ($marker in @(
+                "PASS packaged catalog 909 decisions via $case"
+                "PASS catalog dimension and policy isolation via $case"
+                "PASS CatalogResultantProof $case 11 definitions, 9 example decisions, 13 isolated omissions"
+                "PASS CatalogControls $case 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
+            )) {
+                if (@($catalogOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw ('Missing or duplicate catalog receipt: ' + $marker)
+                }
+            }
+
             $domainArguments = @(
                 '-NoLogo'
                 '-NoProfile'
@@ -615,6 +633,8 @@ try {
             $domainMarkers = @(
                 "PASS packaged Domain shared decisions and structured report via $case"
                 "PASS packaged Domain declared policy and disabled checks via $case"
+                "PASS packaged Domain catalog definitions via $case"
+                "PASS packaged Domain catalog family coverage via $case"
                 "PASS packaged Domain configured settings and dependent facts via $case"
                 "PASS packaged Domain standalone Collect and Evaluate via $case"
                 "PASS packaged Domain retained accepted reader and terminal metadata via $case"
@@ -635,6 +655,7 @@ try {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
                 $domainMarkers += 'PASS packaged Domain configured worker frozen settings and refused rebind'
                 $domainMarkers += 'PASS packaged Domain declared worker and coordinator intent'
+                $domainMarkers += 'PASS packaged Domain catalog worker rebind'
                 $domainMarkers += 'PASS packaged Domain worker stopped at its admitted attempt budget'
                 $domainMarkers += 'PASS packaged Domain cancellation retained the last admitted send'
                 $domainMarkers += 'PASS packaged Domain worker preserves the approved membership target'

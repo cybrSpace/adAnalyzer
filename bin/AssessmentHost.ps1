@@ -8,6 +8,8 @@ function Initialize-ADAnalyzerAssessmentTypes {
         LiteralPath = @(
             Join-Path $PSScriptRoot 'AssessmentModel.cs'
             Join-Path $PSScriptRoot 'DomainAssessment.cs'
+            Join-Path $PSScriptRoot 'RulePredicate.cs'
+            Join-Path $PSScriptRoot 'CatalogProfile.cs'
             Join-Path $PSScriptRoot 'AssessmentOperations.cs'
             Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
             Join-Path $PSScriptRoot 'ArtifactSave.cs'
@@ -142,6 +144,9 @@ function Read-ADAnalyzerAssessmentProfileFile {
 function New-ADAnalyzer {
     [CmdletBinding(DefaultParameterSetName = 'Dictionary', PositionalBinding = $false)]
     param(
+        [Parameter(Mandatory, ParameterSetName = 'Catalog')]
+        [object]$CatalogProfile,
+
         [Parameter(Mandatory, ParameterSetName = 'Dictionary', Position = 0)]
         [System.Collections.IDictionary]$DirectoryProfile,
 
@@ -160,6 +165,10 @@ function New-ADAnalyzer {
         [object]$DirectoryReadApproval
     )
 
+    if ($PSCmdlet.ParameterSetName -eq 'Catalog') {
+        Initialize-ADAnalyzerAssessmentTypes
+        return [ADAnalyzer.Assessment.CatalogAnalyzer]::new($CatalogProfile)
+    }
     if ($PSCmdlet.ParameterSetName -eq 'Worker') {
         if (-not $UseScanWorker -or -not $PSBoundParameters.ContainsKey('WorkerProfile')) {
             throw 'The packaged scan worker requires -UseScanWorker and -WorkerProfile.'

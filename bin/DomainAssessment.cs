@@ -3,7 +3,10 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
+using System.IO;
 using System.Management.Automation;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace ADAnalyzer.Assessment
 {
@@ -11,9 +14,11 @@ namespace ADAnalyzer.Assessment
     {
         public string CheckId { get; private set; }
         private const string ProhibitedMembership = "ACCOUNT.PROHIBITED_GROUP_MEMBERSHIP";
-        public string RuleId { get { return groupGuid.HasValue ? ProhibitedMembership : Rule.RuleId; } }
+        public string RuleId { get { return Catalog != null ? Catalog.Definition.Id :
+            groupGuid.HasValue ? ProhibitedMembership : Rule.RuleId; } }
         public bool AllowPasswordNeverExpires { get; private set; }
         internal AccountRule Rule { get; private set; }
+        internal readonly DomainCatalogBinding Catalog;
 
         private readonly Guid? groupGuid;
 
@@ -23,6 +28,14 @@ namespace ADAnalyzer.Assessment
         }
 
         internal string ObjectFamily { get { return Rule != null && Rule.TargetsComputer ? "Computers" : "Users"; } }
+
+        internal DomainCheck(DomainCatalogBinding catalog)
+        {
+            Catalog = catalog;
+            CheckId = catalog.Definition.CheckId;
+            Rule = catalog.Projection;
+            AllowPasswordNeverExpires = catalog.AllowExpiry;
+        }
 
         internal DomainCheck(Hashtable fields, bool explicitFamilies)
         {
@@ -61,7 +74,168 @@ namespace ADAnalyzer.Assessment
         internal bool Matches(DomainCheck other)
         {
             return CheckId == other.CheckId && Rule == other.Rule && groupGuid == other.groupGuid &&
+                (Catalog == null ? other.Catalog == null :
+                    other.Catalog != null && Catalog.Descriptor == other.Catalog.Descriptor) &&
                 AllowPasswordNeverExpires == other.AllowPasswordNeverExpires;
+        }
+    }
+
+    // Bind only the reviewed account-control descriptors from the packaged catalog.
+    // AccountRule supplies the bit projection. CatalogRule owns every comparison.
+    internal sealed class DomainCatalogBinding
+    {
+        internal readonly CatalogRule Definition;
+        internal readonly AccountRule Projection;
+        internal readonly bool AllowExpiry;
+        internal readonly string Descriptor;
+
+        internal DomainCatalogBinding(Hashtable input)
+        {
+            var header = CatalogInput.Map(input, 24);
+            string id = CatalogInput.Name(CatalogInput.Require(header, "id"));
+            string check = CatalogInput.Name(CatalogInput.Require(header, "configuredCheckId"));
+            object enabled = CatalogInput.Require(header, "enabled");
+            if (!(enabled is bool)) throw CatalogInput.Invalid();
+
+            // SHA-256 of the typed template, with the configurable values restored to
+            // the published defaults. Changes to a predicate require a reviewed new pin.
+            switch (id)
+            {
+                case "account.expiry.flag":
+                    Descriptor = "f5b95bc75638d83f44c855308cff4db1a2151985039397594976549a9c9511b0";
+                    Projection = AccountRule.PasswordNeverExpires;
+                    break;
+                case "computer.disabled.flag":
+                    Descriptor = "658f4744bbfb4019cabd6a6849819bbb85f9899da1ee4d21541314e2182d4f96";
+                    Projection = AccountRule.Select("COMPUTER.DISABLED_STATE");
+                    break;
+                case "playbook.hygiene.disabled.computer":
+                    Descriptor = "3d7a67f13fd63fe0621c3554e3c2ce26c78ef37cb53258292da32b101926f648";
+                    Projection = AccountRule.Select("COMPUTER.DISABLED_STATE");
+                    break;
+                case "playbook.hygiene.disabled.user":
+                    Descriptor = "2283b2d74a1c7f21ed01d95ad6802fad4b94f7ee23ea45de26ae6735c955c620";
+                    Projection = AccountRule.Select("ACCOUNT.DISABLED_STATE");
+                    break;
+                case "playbook.attributes.password.not.required":
+                    Descriptor = "5a3599e98b53d13d7022e7e820eee3c0998275f8a27eb32d0dea1b3a4bbc054b";
+                    Projection = AccountRule.Select("ACCOUNT.PASSWORD_NOT_REQUIRED");
+                    break;
+                default: throw CatalogInput.Invalid();
+            }
+
+            // input is the private map captured by RuleDefinition. Snapshot all nested
+            // values in the same traversal that verifies them. Never reread caller data.
+            input["configuredCheckId"] = id;
+            input["enabled"] = true;
+            if (Projection.IsPasswordNeverExpires)
+            {
+                var parameters = CatalogInput.Map(CatalogInput.Require(header, "parameters"), 1);
+                object allowance = CatalogInput.Require(parameters, "allowNeverExpires");
+                if (!(allowance is bool)) throw CatalogInput.Invalid();
+                AllowExpiry = (bool)allowance;
+                input["parameters"] = new Hashtable { { "allowNeverExpires", false } };
+            }
+            Hashtable verified;
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream))
+            using (var sha = SHA256.Create())
+            {
+                int remaining = 128;
+                verified = (Hashtable)Snapshot(input, writer, 0, ref remaining);
+                writer.Flush();
+                string digest = BitConverter.ToString(sha.ComputeHash(stream.ToArray())).Replace("-", "").ToLowerInvariant();
+                if (digest != Descriptor) throw CatalogInput.Invalid();
+            }
+            verified["configuredCheckId"] = check;
+            verified["enabled"] = enabled;
+            if (Projection.IsPasswordNeverExpires)
+                ((Hashtable)verified["parameters"])["allowNeverExpires"] = AllowExpiry;
+            Definition = new CatalogRule(verified);
+        }
+
+        // Type tags distinguish maps, arrays and scalar types. Counts and UTF-8 byte
+        // lengths are little-endian Int32. Map keys are ordinal, arrays remain ordered.
+        private static object Snapshot(object value, BinaryWriter writer, int depth, ref int remaining)
+        {
+            if (depth > 8 || --remaining < 0) throw CatalogInput.Invalid();
+            if (value is string)
+            {
+                if (((string)value).Length > 1024) throw CatalogInput.Invalid();
+                byte[] text = new UTF8Encoding(false, true).GetBytes((string)value);
+                writer.Write((byte)'s');
+                writer.Write(text.Length);
+                writer.Write(text);
+                return value;
+            }
+            if (value is bool)
+            {
+                writer.Write((byte)'b');
+                writer.Write((bool)value);
+                return value;
+            }
+            if (value is int)
+            {
+                writer.Write((byte)'i');
+                writer.Write((int)value);
+                return value;
+            }
+            var list = value as object[];
+            if (list != null)
+            {
+                if (list.Length > 16) throw CatalogInput.Invalid();
+                writer.Write((byte)'a');
+                writer.Write(list.Length);
+                var items = new object[list.Length];
+                for (int i = 0; i < list.Length; i++)
+                    items[i] = Snapshot(list[i], writer, depth + 1, ref remaining);
+                return items;
+            }
+            var map = CatalogInput.Map(value, 24);
+            writer.Write((byte)'m');
+            writer.Write(map.Count);
+            var copy = new Hashtable(StringComparer.Ordinal);
+            foreach (string key in new SortedSet<string>(map.Keys, StringComparer.Ordinal))
+            {
+                Snapshot(key, writer, depth + 1, ref remaining);
+                copy.Add(key, Snapshot(map[key], writer, depth + 1, ref remaining));
+            }
+            return copy;
+        }
+
+        internal AccountResult Decide(DomainAccountRow row, Guid collectionId, bool familyComplete)
+        {
+            Guid? subject = row.ObjectGuid;
+            if (!subject.HasValue) return new AccountResult("Unknown", "SubjectIdentityUnverified");
+            if (!row.ReaderViewVerified) return new AccountResult("Unknown", "ReaderViewUnverified", subject);
+            if (!row.Account.UserAccountControl.HasValue)
+                return new AccountResult("Unknown", row.Account.HasAccountControl ?
+                    "UserAccountControlInvalid" : "UserAccountControlMissing", subject);
+
+            uint control = row.Account.UserAccountControl.Value;
+            var facts = new Dictionary<string, object>(StringComparer.Ordinal);
+            bool? enabled = null, expiresFlag = null;
+            if (Definition.Fields.Contains("enabled"))
+            {
+                enabled = (control & AccountRule.AccountDisabled) == 0;
+                facts.Add("enabled", enabled.Value);
+            }
+            if (Projection.IsPasswordNeverExpires)
+            {
+                expiresFlag = Projection.IsSet(control);
+                facts.Add("passwordNeverExpires", expiresFlag.Value);
+            }
+            else if (Definition.Fields.Contains("passwordNotRequired"))
+                facts.Add("passwordNotRequired", Projection.IsSet(control));
+            var observation = new CatalogRow(Definition.Family, subject.Value, collectionId, facts);
+            var result = Definition.Decide(observation);
+            // Subtree catalog checks have no independent OneLevel subject receipt.
+            // Preserve positive user evidence, but require closure of the relevant
+            // family for negative conclusions and computer state observations.
+            if (!familyComplete && (result.Outcome == "ScopedNonfinding" || result.Outcome == "NotObserved" ||
+                (Projection.TargetsComputer && result.Outcome == "Observed")))
+                return new AccountResult("Unknown", "PageIncomplete", subject, enabled, expiresFlag);
+            return new AccountResult(result.Outcome, result.Reason, subject, enabled, expiresFlag);
         }
     }
 
@@ -83,7 +257,26 @@ namespace ADAnalyzer.Assessment
 
         internal RuleDefinition(object definition, bool explicitFamilies)
         {
-            var fields = AssessmentInput.CaptureNativeMap(definition, 11, "domain check");
+            var fields = AssessmentInput.CaptureNativeMap(definition, 24, "domain check");
+            if (fields.ContainsKey("catalog"))
+            {
+                if (!explicitFamilies)
+                    throw CatalogInput.Invalid();
+                var catalog = new DomainCatalogBinding(fields);
+                Check = new DomainCheck(catalog);
+                DefinitionVersion = 1;
+                Enabled = catalog.Definition.Active;
+                Severity = catalog.Definition.Severity;
+                Guidance = catalog.Definition.Guidance;
+                Unit = "Boolean";
+                AppliesTo = Check.Rule.IsPasswordNeverExpires ? "Enabled" : "All";
+                Operator = Check.Rule.IsPasswordNeverExpires ? "Allow" : "Equals";
+                Expected = Check.Rule.IsPasswordNeverExpires ? Check.AllowPasswordNeverExpires :
+                    catalog.Definition.Kind == "decision";
+                return;
+            }
+            if (fields.Count > 11)
+                throw new ArgumentException("The domain check has too many fields.", "definition");
             DefinitionVersion = fields.ContainsKey("DefinitionVersion")
                 ? DomainSettings.TakeLimit(fields, "DefinitionVersion", 1)
                 : 0;
@@ -262,8 +455,11 @@ namespace ADAnalyzer.Assessment
             foreach (object definition in definitions)
             {
                 var declaration = new RuleDefinition(definition, ExplicitFamilies != null);
-                if (declared.Count != 0 && declared[0].DefinitionVersion != declaration.DefinitionVersion)
+                if (declared.Count != 0 && (declared[0].DefinitionVersion != declaration.DefinitionVersion ||
+                    (declared[0].Check.Catalog == null) != (declaration.Check.Catalog == null)))
                     throw new ArgumentException("Use one check definition format per Domain profile.", "Checks");
+                if (declaration.Check.Catalog != null && (IncludesGroups || IncludesGpos || fields.Contains("SearchScope")))
+                    throw new ArgumentException("Domain catalog checks require subtree Users or Computers.", "Checks");
                 declared.Add(declaration);
                 var check = declaration.Check;
                 if (!ids.Add(check.CheckId))
@@ -1717,6 +1913,8 @@ namespace ADAnalyzer.Assessment
                     AccountResult decision;
                     if (subject.HasValue && duplicates.Contains(subject.Value))
                         decision = new AccountResult("Unknown", "SubjectIdentityAmbiguous", subject);
+                    else if (check.Catalog != null)
+                        decision = check.Catalog.Decide(item, collection.CollectionId, family.Coverage == "Complete");
                     else if (target.HasValue)
                         decision = membership.Decide(subject.Value, item.Membership, item.Account.PrimaryGroupId,
                             family.Coverage == "Complete");

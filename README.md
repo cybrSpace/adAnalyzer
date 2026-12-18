@@ -326,6 +326,47 @@ $report.GetGuidance() | Format-List CheckId, RowOrdinal, ObjectGuid, Reason, Nex
 
 A collection-wide entry leaves `CheckId` and `RowOrdinal` empty. Later entries describe Unknown decisions in configured check and observed row order. The evaluation issues this guidance. The report displays it and leaves follow-up to the operator.
 
+### Evaluate a catalog of supplied observations
+
+Use the packaged factory after loading the module or the Class script as shown above. Set `$PackageRoot` to the unpacked package directory. The following example uses only synthetic evidence. Each enabled rule in the selected profile runs for each supplied object of its family. You do not need to select a rule or target again for each account.
+
+```powershell
+$part = Import-PowerShellDataFile -LiteralPath (
+    Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1'
+)
+$profile = @{
+    ProfileId = 'example-v1'
+    ScopeId = 'example.invalid'
+    ReaderViewId = 'reviewed'
+    Families = @('User', 'Computer')
+    Rules = $part.Rules
+}
+$assessment = (New-ADAnalyzer -CatalogProfile $profile).Assessment
+$plan = $assessment.Plan()
+$observation = @{
+    Family = 'User'
+    SubjectId = 'example-user'
+    EvidenceId = 'example-observation'
+    ScopeId = 'example.invalid'
+    ReaderViewId = 'reviewed'
+    Qualified = $true
+    Facts = @{
+        enabled = $true
+        passwordNeverExpires = $true
+    }
+}
+$result = $assessment.Scan($plan, @($observation))
+$report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+$report.Totals
+$report.Evaluation.PopulationCoverage
+```
+
+Expect a password-expiry finding and incomplete policy evidence. The example supplies neither resultant policy nor a computer observation. `PopulationCoverage` stays `Limited` because supplied rows alone cannot prove discovery. A scoped nonfinding applies only to the specific rule, subject and observed dimensions. Reporting uses the issued result. To inspect the phases separately, call `$assessment.Collect($plan, $rows)` followed by `$assessment.Evaluate($plan, $evidence)` on the same owner.
+
+The files under `profiles/Catalog-*.psd1` contain 86 legacy templates, 171 playbook templates and 11 worked policy templates. They overlap and include diagnostics and review observations. Select the approved templates, assign unique configured check IDs, set the policy parameters and supply any required profile bindings before planning. The examples are not policy recommendations. A selected rule with unresolved bindings stops planning. The three held templates stay disabled. The separate backup role requires explicit selection. The evidence importer must establish source, subject, field visibility, observation interval and applicable policy before marking an observation qualified. Supply stable setting or assignment positions in `Dimensions` for rules that declare `each`. Missing evidence stays unknown. Never include credentials or secret values.
+
+This input route accepts normalized observations in memory. It performs no directory or file discovery, publication, remediation or automatic recheck. The separate bounded Domain route accepts only the supported account-control templates with their reviewed descriptors and its existing family, check and page limits. It refuses unsupported selections before acquisition. Other catalog rules require a qualified source of the corresponding facts. A successful example does not qualify a native provider or establish effective policy.
+
 ### Run a scan on the packaged worker
 
 In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:

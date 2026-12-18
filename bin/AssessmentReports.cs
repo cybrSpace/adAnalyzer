@@ -4,6 +4,11 @@ namespace ADAnalyzer.Assessment
 {
     public static class Reports
     {
+        public static CatalogReport ForCatalogScan(CatalogResult result)
+        {
+            return new CatalogReport(result);
+        }
+
         public static DomainReport ForDomainScan(ScanResult scan)
         {
             if (scan == null || scan.Domain == null)

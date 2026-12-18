@@ -924,10 +924,13 @@ namespace ADAnalyzer.Assessment
                         var declared = domain.GetDeclaredChecks();
                         if (declared.Count != 0 && declared[0].DefinitionVersion != 0)
                         {
-                            writer.Write("ADAnalyzer.DomainDefinitions.v1");
+                            writer.Write(declared[0].Check.Catalog == null ? "ADAnalyzer.DomainDefinitions.v1" :
+                                "ADAnalyzer.DomainCatalogDefinitions.v1");
                             writer.Write(declared.Count);
                             foreach (var definition in declared)
                             {
+                                if (definition.Check.Catalog != null)
+                                    writer.Write(definition.Check.Catalog.Descriptor);
                                 writer.Write(definition.DefinitionVersion);
                                 writer.Write(definition.CheckId);
                                 writer.Write(definition.RuleId);
