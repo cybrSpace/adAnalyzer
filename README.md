@@ -367,6 +367,48 @@ The files under `profiles/Catalog-*.psd1` contain 86 legacy templates, 171 playb
 
 This input route accepts normalized observations in memory. It performs no directory or file discovery, publication, remediation or automatic recheck. The separate bounded Domain route accepts only the supported account-control templates with their reviewed descriptors and its existing family, check and page limits. It refuses unsupported selections before acquisition. Other catalog rules require a qualified source of the corresponding facts. A successful example does not qualify a native provider or establish effective policy.
 
+#### Read the selected families in pages
+
+A trusted host can supply a normalized page reader separately from the data profile. Bind it once when creating the analyzer. The example below reuses the synthetic profile and observation above. The reader supplies a second user on a later page. Neither the profile nor the Plan contains an account list.
+
+```powershell
+$readPage = {
+    param($request)
+    if ($request.Family -ceq 'Computer') {
+        return $request.Complete(@())
+    }
+    if ($request.Family -cne 'User') {
+        return $request.Denied()
+    }
+    if ($null -eq $request.ContinuationToken) {
+        return $request.ContinueWith(@($observation), 'second')
+    }
+    if ($request.ContinuationToken -cne 'second') {
+        throw 'Unexpected continuation.'
+    }
+    $peer = $observation.Clone()
+    $peer.SubjectId = 'example-peer'
+    $peer.EvidenceId = 'peer-observation'
+    $peer.Facts = @{
+        enabled = $true
+        passwordNeverExpires = $false
+    }
+    return $request.Complete(@($peer))
+}.GetNewClosure()
+$paged = (New-ADAnalyzer -CatalogProfile $profile -PageSource $readPage).Assessment
+$intent = $paged.Plan()
+$scan = $paged.Scan($intent)
+$summary = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($scan)
+$summary.Totals
+$summary.Evaluation.Evidence.FamilyStatus
+```
+
+Expect three page calls and 20 user decisions, including one expiry finding and one explicit clear. The other 18 lack policy evidence. The split route uses `$paged.Collect($intent)` and `$paged.Evaluate($intent, $evidence)`. Only collection calls the reader. Every fresh scan starts at the first page. Never execute code from a profile. Use an independently authorized reader that honors the request scope, reader view, family, required facts and cancellation token.
+
+Each request accepts at most 256 rows. The Plan exposes the shared attempt and retained-data limits. The defaults are 8,192 attempts and 512 MiB of estimated retained data. Set smaller positive integer values in `MaximumPageAttempts` and `MaximumRetainedBytes` as needed, allowing at least one attempt per family. A rejected page contributes no new rows. Inspect `FamilyStatus` for denials, incomplete continuations or exhausted budgets. Earlier admissible observations remain available. A terminal page alone cannot establish complete population visibility. `Evaluation.Status` describes evaluation of admitted data. Check `PopulationCoverage` separately.
+
+Use `-PageCancellationToken` for cooperative cancellation. A synchronous reader must honor the token while it owns a call. This in-process interface does not start a managed worker, schedule a scan, retry a failed read, save state or authorize native access.
+
 ### Run a scan on the packaged worker
 
 In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:

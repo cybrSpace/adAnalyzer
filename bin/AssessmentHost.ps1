@@ -147,6 +147,13 @@ function New-ADAnalyzer {
         [Parameter(Mandatory, ParameterSetName = 'Catalog')]
         [object]$CatalogProfile,
 
+        [Parameter(ParameterSetName = 'Catalog')]
+        [ValidateNotNull()]
+        [scriptblock]$PageSource,
+
+        [Parameter(ParameterSetName = 'Catalog')]
+        [Threading.CancellationToken]$PageCancellationToken = [Threading.CancellationToken]::None,
+
         [Parameter(Mandatory, ParameterSetName = 'Dictionary', Position = 0)]
         [System.Collections.IDictionary]$DirectoryProfile,
 
@@ -167,6 +174,13 @@ function New-ADAnalyzer {
 
     if ($PSCmdlet.ParameterSetName -eq 'Catalog') {
         Initialize-ADAnalyzerAssessmentTypes
+        if ($PSBoundParameters.ContainsKey('PageSource')) {
+            $read = [Func[ADAnalyzer.Assessment.CatalogPageRequest, ADAnalyzer.Assessment.CatalogPage]]$PageSource
+            return [ADAnalyzer.Assessment.CatalogAnalyzer]::new($CatalogProfile, $read, $PageCancellationToken)
+        }
+        if ($PSBoundParameters.ContainsKey('PageCancellationToken')) {
+            throw 'PageCancellationToken requires an explicit PageSource.'
+        }
         return [ADAnalyzer.Assessment.CatalogAnalyzer]::new($CatalogProfile)
     }
     if ($PSCmdlet.ParameterSetName -eq 'Worker') {

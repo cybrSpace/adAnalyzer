@@ -610,6 +610,11 @@ try {
                 "PASS catalog right and protocol selectors via $case"
                 "PASS profile-derived expiration and unclassified accounts via $case"
                 "PASS catalog membership closure and protected observations via $case"
+                "PASS catalog observed identities, omission and substitution via $case"
+                "PASS catalog paged oracle via $case 909 decisions, 909 page reads"
+                "PASS catalog page budgets and cancellation via $case"
+                "PASS catalog paged profile $case 8 then 9 conclusive, 13 after discovery"
+                "PASS CatalogPages $case 52 families, 264 active checks, split collection and rejected page controls"
                 "PASS CatalogResultantProof $case 11 definitions, 9 example decisions, 13 isolated omissions"
                 "PASS CatalogControls $case 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
             )) {

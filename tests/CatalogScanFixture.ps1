@@ -57,6 +57,17 @@ $index = @{}
 $exampleById = @{}
 $errorsFound = 0
 $count = 0
+# Replay the independent expectations through ordinary paged Scan as well.
+$oracle = @{ Calls = 0 }
+$oracleSource = {
+    param($request)
+    $oracle.Calls++
+    if ($null -ne $request.ContinuationToken -or $request.Family -cne $oracle.Row.Family -or
+        $request.ScopeId -cne 'approved' -or $request.ReaderViewId -cne 'reader') {
+        throw 'Unexpected fixture request.'
+    }
+    return $request.Complete(@($oracle.Row))
+}.GetNewClosure()
 foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'catalog') -Filter '*.psd1' | Sort-Object Name)) {
     $cases = (Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $file.FullName).Cases
     foreach ($case in $cases) {
@@ -141,6 +152,23 @@ foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'catalog'
                 $actual.Decisions[0].RuleId -cne $case.id -or $actual.Decisions[0].CheckId -cne $rule.configuredCheckId) {
                 throw ('Unexpected outcome ' + $actual.Decisions[0].Outcome)
             }
+            $oracle.Row = $row
+            $paged = (New-ADAnalyzer -CatalogProfile $selection -PageSource $oracleSource).Assessment
+            $intent = $paged.Plan()
+            if ($oracle.Calls -ne ($count - 1)) { throw 'Plan performed a page read.' }
+            $issued = $paged.Scan($intent)
+            $summary = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($issued)
+            if ($oracle.Calls -ne $count -or $issued.Evidence.PagesAttempted -ne 1 -or
+                $issued.Evidence.FamilyStatus[$rule.family] -cne 'Terminal' -or
+                $summary.Totals[$expectedOutcome] -ne 1 -or $issued.Decisions.Count -ne 1 -or
+                $issued.Decisions[0].SubjectId -cne $row.SubjectId -or
+                $issued.Decisions[0].RuleId -cne $case.id -or
+                $issued.Decisions[0].CheckId -cne $rule.configuredCheckId -or
+                $issued.Decisions[0].Outcome -cne $expectedOutcome -or
+                $issued.Decisions[0].EvidenceId -cne $actual.Decisions[0].EvidenceId -or
+                $issued.Decisions[0].Reason -cne $actual.Decisions[0].Reason) {
+                throw 'Paged result does not match the expected case.'
+            }
             $index.Add(($case.id + '/' + $case.Outcome), $true)
         }
         catch {
@@ -150,6 +178,8 @@ foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'catalog'
     }
 }
 if ($count -ne 909 -or $errorsFound) { throw "Failed $errorsFound of $count cases." }
+if ($oracle.Calls -ne 909) { throw 'Incomplete page replay.' }
+Write-Host "PASS catalog paged oracle via $Loader 909 decisions, 909 page reads"
 foreach ($rule in $templates) {
     if ($rule.held) { continue }
     foreach ($expected in 'Finding', 'ScopedNonfinding', 'Unknown') {
@@ -358,6 +388,75 @@ foreach ($rule in $templates) {
     foreach ($id in $five[0..3]) { $extra.Add("f/$id", 'ScopedNonfinding') }
     Assert-CatalogRoutes $catalog $plan ($rows + @($f)) $extra 'four new decisions'
     Assert-CatalogRoutes $catalog $plan $rows $expected 'removed subject disappears'
+
+    # One unchanged profile discovers the next page. Approved policy values remain
+    # separate from independently supplied normalized observations for each user.
+    $pageProfile = @{
+        ProfileId = 'test-v1'
+        ScopeId = 'test-domain'
+        ReaderViewId = 'reader-view'
+        Families = @('User', 'Computer', 'Group')
+        Rules = $rules
+    }
+    $pageState = @{
+        Reads = [Collections.Generic.List[string]]::new()
+        Reversed = $false
+        NewPage = $false
+    }
+    $pageProvider = {
+        param($request)
+        $key = $request.Family + '/' + $request.ContinuationToken
+        $pageState.Reads.Add($key)
+        switch -CaseSensitive ($key) {
+            'User/' {
+                if ($pageState.Reversed) { return $request.ContinueWith(@($b, $d), '2') }
+                return $request.ContinueWith(@($a, $d), '2')
+            }
+            'User/2' {
+                if ($pageState.Reversed) { return $request.Complete(@($a)) }
+                if ($pageState.NewPage) { return $request.ContinueWith(@($b), '3') }
+                return $request.Complete(@($b))
+            }
+            'User/3' { return $request.Complete(@($f)) }
+            'Computer/' { return $request.Complete(@($c)) }
+            'Group/' { return $request.Complete(@($e)) }
+            default { throw 'Unexpected dispatch.' }
+        }
+    }.GetNewClosure()
+
+    function Assert-PagedExample($Owner, $Intent, [hashtable]$Outcomes, [string]$Label) {
+        if ($pageState.Reads.Count) { throw 'Dispatched before Scan.' }
+        $answer = $Owner.Scan($Intent)
+        $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($answer)
+        Assert-CatalogDecisions $report.Evaluation $Outcomes $Label
+        $trace = if ($pageState.NewPage) { 'User/|User/2|User/3|Computer/|Group/' }
+                 else { 'User/|User/2|Computer/|Group/' }
+        if (($pageState.Reads -join '|') -cne $trace -or $answer.Evidence.Dependencies -ne 1 -or
+            $answer.Evidence.Excluded -ne 1 -or $answer.PopulationCoverage -cne 'Limited') {
+            throw "$Label changed scope or claimed population closure."
+        }
+        $pageState.Reads.Clear()
+    }
+    $rules[1].parameters.maximumAttempts = 5
+    $automatic = (New-ADAnalyzer -CatalogProfile $pageProfile -PageSource $pageProvider).Assessment
+    $issued = $automatic.Plan()
+    $b.Facts.Remove('resultant.resetWindowMinutes')
+    $missing = $expected.Clone()
+    $missing['b/resultant.lockout.reset'] = 'Unknown'
+    Assert-PagedExample $automatic $issued $missing 'paged reset missing'
+    $b.Facts['resultant.resetWindowMinutes'] = 30
+    Assert-PagedExample $automatic $issued $expected 'paged reset restored'
+    $pageState.Reversed = $true
+    Assert-PagedExample $automatic $issued $expected 'paged regrouping'
+    $pageState.Reversed = $false
+    $rules[1].parameters.maximumAttempts = 3
+    $tighter = (New-ADAnalyzer -CatalogProfile $pageProfile -PageSource $pageProvider).Assessment
+    Assert-PagedExample $tighter $tighter.Plan() $changed 'paged updated threshold'
+    $pageState.NewPage = $true
+    Assert-PagedExample $automatic $issued $extra 'paged addition with frozen maximum'
+    $pageState.NewPage = $false
+    Assert-PagedExample $automatic $issued $expected 'paged removal'
+    Write-Host "PASS catalog paged profile $Loader 8 then 9 conclusive, 13 after discovery"
 
     # Exercise the original eleven definitions. Each omission has an independently declared impact.
     $all = [ADAnalyzer.Assessment.CatalogProfile]::new(
@@ -690,6 +789,359 @@ foreach ($rule in $templates) {
     }
     Assert-Combined @('User', 'Computer') 63
     Assert-Combined ([string[]]@($dimensions.Keys)) 264
+    # The same 52 enrolled families must be requested, including inventory-only families.
+    $pageFamilies = [string[]]@($dimensions.Keys)
+    [array]::Sort($pageFamilies, [StringComparer]::Ordinal)
+    $pageDefinition = @{
+        ProfileId = 'paged'
+        ScopeId = 'approved'
+        ReaderViewId = 'reader'
+        Families = $pageFamilies
+        Rules = $declarations
+    }
+    $pageTrace = [Collections.Generic.List[object]]::new()
+    $pageInputs = @{}
+    foreach ($family in $pageFamilies) {
+        $pageInputs[$family] = @{
+            Family = $family; SubjectId = "sample-$family"; EvidenceId = "input-$family"
+            ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true
+            Dimensions = $dimensions[$family]; Facts = @{}
+        }
+    }
+    $everyFamily = {
+        param($request)
+        $pageTrace.Add($request)
+        return $request.Complete(@($pageInputs[$request.Family]))
+    }.GetNewClosure()
+    $paged = (New-ADAnalyzer -CatalogProfile $pageDefinition -PageSource $everyFamily).Assessment
+    $intent = $paged.Plan()
+    if ($intent.PageSize -ne 256 -or $intent.MaximumPageAttempts -ne 8192) {
+        throw 'Page size or maximum attempts changed.'
+    }
+    Assert-CatalogRefusal { $paged.Scan($combined) } 'another page owner'
+    Assert-CatalogRefusal { $paged.Collect($combined) } 'another page collection owner'
+    if ($pageTrace.Count) { throw 'Planning or rejected plans dispatched a page request.' }
+    $referenceRows = foreach ($family in $pageFamilies) { $pageInputs[$family] }
+    $reference = $paged.Scan($intent, [object[]]$referenceRows)
+    if ($pageTrace.Count) { throw 'A supplied array unexpectedly invoked the page source.' }
+    $allPages = $paged.Scan($intent)
+    if ($pageTrace.Count -ne 52 -or $allPages.Evidence.PagesAttempted -ne 52 -or
+        $allPages.Evidence.Observed -ne 52 -or $allPages.Decisions.Count -ne 264 -or
+        $reference.Decisions.Count -ne 264 -or $allPages.Status -cne 'Limited' -or
+        $allPages.PopulationCoverage -cne 'Limited') {
+        throw 'The enrolled families and enabled checks were not all covered by supplied pages.'
+    }
+    for ($i = 0; $i -lt $pageFamilies.Count; $i++) {
+        $family = $pageFamilies[$i]
+        $request = $pageTrace[$i]
+        if ($request.Family -cne $family -or $request.ScopeId -cne 'approved' -or
+            $request.ReaderViewId -cne 'reader' -or $request.PageSize -ne 256 -or
+            $null -ne $request.ContinuationToken -or $allPages.Evidence.FamilyStatus[$family] -cne 'Terminal' -or
+            ($request.RequiredFacts -join ',') -cne ($intent.RequiredFacts($family) -join ',')) {
+            throw "Incorrect page request or terminal status for $family."
+        }
+    }
+    for ($i = 0; $i -lt 264; $i++) {
+        $actual = $allPages.Decisions[$i]
+        $expected = $reference.Decisions[$i]
+        foreach ($field in 'RuleId', 'CheckId', 'Family', 'SubjectId', 'EvidenceId', 'Outcome', 'Reason') {
+            if ($actual.$field -cne $expected.$field) { throw "Paged decision $i changed $field." }
+        }
+        if ($actual.Dimensions.Count -ne $expected.Dimensions.Count) { throw 'Paged decision lost dimensions.' }
+        foreach ($key in $expected.Dimensions.Keys) {
+            if ($actual.Dimensions[$key] -cne $expected.Dimensions[$key]) { throw 'Paged dimension changed.' }
+        }
+    }
+
+    # A short page and an empty page both have successors. A duplicate crosses pages.
+    $disabledPageCheck = $source['playbook.attributes.password.not.required'].Clone()
+    $disabledPageCheck.enabled = $false
+    $pair = @{
+        ProfileId = 'pair'; ScopeId = 'approved'; ReaderViewId = 'reader'; Families = @('User', 'Computer')
+        Rules = @($source['account.expiry.flag'], $disabledPageCheck, $source['computer.disabled.flag'])
+    }
+    $firstUser = @{
+        Family = 'User'; SubjectId = 'first'; EvidenceId = 'first-input'
+        ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true
+        Facts = @{enabled = $true; passwordNeverExpires = $true}
+    }
+    $lastUser = $firstUser.Clone()
+    $lastUser.SubjectId = 'last'
+    $lastUser.EvidenceId = 'last-input'
+    $lastUser.Qualified = $false
+    $machine = $firstUser.Clone()
+    $machine.Family = 'Computer'
+    $machine.SubjectId = 'machine'
+    $machine.EvidenceId = 'machine-input'
+    $machine.Facts = @{enabled = $false}
+    $trace = [Collections.Generic.List[string]]::new()
+    $severalPages = {
+        param($request)
+        $key = $request.Family + '/' + $request.ContinuationToken
+        $trace.Add($key + '/' + ($request.RequiredFacts -join ','))
+        if ($key -ceq 'User/') { return $request.ContinueWith(@($firstUser), 'a') }
+        if ($key -ceq 'User/a') { return $request.ContinueWith(@(), 'b') }
+        if ($key -ceq 'User/b') {
+            return $request.Complete(@(
+                $firstUser
+                $lastUser
+                @{Family = 'User'; ScopeId = 'approved'; ReaderViewId = 'reader'; Role = 'Dependency'}
+                @{Family = 'User'; ScopeId = 'approved'; ReaderViewId = 'reader'; Role = 'Excluded'}
+            ))
+        }
+        if ($key -ceq 'Computer/') { return $request.Complete(@($machine)) }
+        throw 'Unexpected request.'
+    }.GetNewClosure()
+    $owner = (New-ADAnalyzer -CatalogProfile $pair -PageSource $severalPages).Assessment
+    $issuedPair = $owner.Plan()
+    if ($trace.Count) { throw 'Pair planning performed a read.' }
+    $expectedTrace = 'User//enabled,passwordNeverExpires|User/a/enabled,passwordNeverExpires|User/b/enabled,passwordNeverExpires|Computer//enabled'
+    $direct = $owner.Scan($issuedPair)
+    if (($trace -join '|') -cne $expectedTrace) { throw 'The direct route changed the cursor or fact projection.' }
+    $trace.Clear()
+    $sealedPages = $owner.Collect($issuedPair)
+    $firstUser.Facts.passwordNeverExpires = $false
+    $split = $owner.Evaluate($issuedPair, $sealedPages)
+    $firstUser.Facts.passwordNeverExpires = $true
+    foreach ($result in $direct, $split) {
+        $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+        if (-not [object]::ReferenceEquals($report.Evaluation, $result) -or
+            $result.Evidence.PagesAttempted -ne 4 -or $result.Evidence.Observed -ne 3 -or
+            $result.Evidence.Dependencies -ne 1 -or $result.Evidence.Excluded -ne 1 -or
+            $result.Evidence.DuplicateObservations -ne 1 -or $result.Evidence.FamilyStatus['User'] -cne 'Terminal' -or
+            $result.Evidence.FamilyStatus['Computer'] -cne 'Terminal' -or
+            ($result.Decisions.SubjectId -join ',') -cne 'first,last,machine' -or
+            ($result.Decisions.Outcome -join ',') -cne 'Finding,Unknown,Observed' -or
+            $result.Decisions[1].Reason -cne 'UnqualifiedEvidence' -or $null -ne $result.Decisions[1].EvidenceId -or
+            $result.Status -cne 'Limited' -or $result.PopulationCoverage -cne 'Limited') {
+            throw 'The page split changed evidence, decisions, visibility or report identity.'
+        }
+    }
+    if (($trace -join '|') -cne $expectedTrace) { throw 'Split collection, evaluation or reporting made unexpected reads.' }
+
+    # The first page is sufficient for a finding. Never complete the run using just that prefix.
+    $single = $pair.Clone()
+    $single.Families = @('User')
+    $single.Rules = @($source['account.expiry.flag'])
+    $laterUser = $firstUser.Clone()
+    $laterUser.SubjectId = 'later'
+    $laterUser.EvidenceId = 'later-input'
+    # The independent roster is an oracle only. A supplied terminal page is
+    # never proof that the selected reader saw the complete population.
+    $expectedRoster = @('first', 'later')
+    $swapUser = $laterUser.Clone()
+    $swapUser.SubjectId = 'substitute'
+    $swapUser.EvidenceId = 'substitute-input'
+    $clearUser = $firstUser.Clone()
+    $clearUser.Facts = @{ enabled = $true; passwordNeverExpires = $false }
+    $exercise = @{ Mode = 'both'; Attempts = 0 }
+    $population = {
+        param($request)
+        $exercise.Attempts++
+        if ($request.Family -cne 'User' -or $request.ScopeId -cne 'approved' -or
+            $request.ReaderViewId -cne 'reader' -or ($request.RequiredFacts -join ',') -cne 'enabled,passwordNeverExpires') {
+            throw 'Changed population scope, view or field selection.'
+        }
+        if ($null -eq $request.ContinuationToken) { return $request.ContinueWith(@($clearUser), 'continue') }
+        if ($request.ContinuationToken -cne 'continue') { throw 'Unexpected continuation.' }
+        switch ($exercise.Mode) {
+            'both' { return $request.Complete(@($laterUser)) }
+            'omit' { return $request.Complete(@()) }
+            'substitute' { return $request.Complete(@($swapUser)) }
+            'deny' { return $request.Denied() }
+            default { throw 'Unexpected case.' }
+        }
+    }.GetNewClosure()
+    $rosterOwner = (New-ADAnalyzer -CatalogProfile $single -PageSource $population).Assessment
+    $fixedPlan = $rosterOwner.Plan()
+    if ($exercise.Attempts) { throw 'Population planning acquired evidence.' }
+    foreach ($mode in 'both', 'omit', 'substitute', 'deny', 'both') {
+        $exercise.Mode = $mode
+        $exercise.Attempts = 0
+        $issued = $rosterOwner.Scan($fixedPlan)
+        $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($issued)
+        $observed = $report.Evaluation.Decisions
+        $expectedSubjects = switch ($mode) {
+            'both' { $expectedRoster -join ',' }
+            'substitute' { 'first,substitute' }
+            default { 'first' }
+        }
+        $expectedStatus = if ($mode -ceq 'deny') { 'Denied' } else { 'Terminal' }
+        if ($exercise.Attempts -ne 2 -or $issued.Evidence.PagesAttempted -ne 2 -or
+            $issued.Evidence.FamilyStatus['User'] -cne $expectedStatus -or $issued.PopulationCoverage -cne 'Limited' -or
+            ($observed.SubjectId -join ',') -cne $expectedSubjects -or
+            $observed[0].Outcome -cne 'ScopedNonfinding' -or $observed[0].EvidenceId -cne 'first-input' -or
+            ($observed.Count -eq 2 -and ($observed[1].Outcome -cne 'Finding' -or
+                $observed[1].EvidenceId -cne ($observed[1].SubjectId + '-input')))) {
+            throw "Unqualified population closure or invented catalog data in $mode."
+        }
+    }
+    Write-Host "PASS catalog observed identities, omission and substitution via $Loader"
+
+    foreach ($fault in 'Denied', 'Family', 'ScopeId', 'ReaderViewId', 'MissingRoleFamily', 'WrongRoleFamily', 'Replay', 'RepeatedContinuation') {
+        $state = @{Calls = 0; First = $null}
+        $badRow = $laterUser.Clone()
+        if ($fault -ceq 'Family') { $badRow.Family = 'Computer' }
+        if ($fault -ceq 'MissingRoleFamily') {
+            $badRow = @{ScopeId = 'approved'; ReaderViewId = 'reader'; Role = 'Excluded'}
+        }
+        if ($fault -ceq 'WrongRoleFamily') {
+            $badRow = @{Family = 'Computer'; ScopeId = 'approved'; ReaderViewId = 'reader'; Role = 'Dependency'}
+        }
+        if ($fault -cin @('ScopeId', 'ReaderViewId')) { $badRow[$fault] = 'outside' }
+        $faultReader = {
+            param($request)
+            $state.Calls++
+            if ($state.Calls -eq 1) {
+                $state.First = $request.ContinueWith(@($firstUser), 'next')
+                return $state.First
+            }
+            if ($state.Calls -ne 2 -or $request.ContinuationToken -cne 'next') { throw 'Unexpected retry.' }
+            if ($fault -ceq 'Denied') { return $request.Denied() }
+            if ($fault -ceq 'Replay') { return $state.First }
+            if ($fault -ceq 'RepeatedContinuation') { return $request.ContinueWith(@($laterUser), 'next') }
+            return $request.Complete(@($laterUser, $badRow))
+        }.GetNewClosure()
+        $faultOwner = (New-ADAnalyzer -CatalogProfile $single -PageSource $faultReader).Assessment
+        $partial = $faultOwner.Scan($faultOwner.Plan())
+        $expectedFailure = if ($fault -cin @('Denied', 'RepeatedContinuation')) { $fault } else { 'InvalidPage' }
+        if ($state.Calls -ne 2 -or $partial.Evidence.PagesAttempted -ne 2 -or
+            $partial.Evidence.FamilyStatus['User'] -cne $expectedFailure -or
+            $partial.Evidence.Observed -ne 1 -or $partial.Evidence.DuplicateObservations -ne 0 -or
+            $partial.Evidence.Dependencies -ne 0 -or $partial.Evidence.Excluded -ne 0 -or
+            $partial.Decisions.Count -ne 1 -or $partial.Decisions[0].SubjectId -cne 'first' -or
+            $partial.Decisions[0].Outcome -cne 'Finding' -or $partial.Status -cne 'Limited' -or
+            $partial.PopulationCoverage -cne 'Limited') {
+            throw "Invalid partial admission, dispatch count or coverage for $fault."
+        }
+    }
+    $trace.Clear()
+    $limitedProfile = $single.Clone()
+    foreach ($invalidLimit in 0, -1, 8193, '2', $true, 1.5) {
+        $limitedProfile.MaximumPageAttempts = $invalidLimit
+        Assert-CatalogRefusal {
+            New-ADAnalyzer -CatalogProfile $limitedProfile -PageSource $severalPages
+        } 'invalid page budget'
+    }
+    $limitedProfile.MaximumPageAttempts = 1
+    $bounded = (New-ADAnalyzer -CatalogProfile $limitedProfile -PageSource $severalPages).Assessment
+    $boundedPlan = $bounded.Plan()
+    $limitedProfile.MaximumPageAttempts = 8192
+    $prefix = $bounded.Scan($boundedPlan)
+    if ($boundedPlan.MaximumPageAttempts -ne 1 -or $trace.Count -ne 1 -or $prefix.Evidence.PagesAttempted -ne 1 -or
+        $prefix.Evidence.FamilyStatus['User'] -ceq 'Terminal' -or $prefix.Status -cne 'Limited' -or
+        $prefix.PopulationCoverage -cne 'Limited' -or $prefix.Decisions.Count -ne 1 -or
+        $prefix.Decisions[0].Outcome -cne 'Finding') {
+        throw 'Budget rejection or exhaustion changed the admitted prefix or allowed extra dispatch.'
+    }
+    $inventoryOnly = $single.Clone()
+    $inactiveComputer = $source['computer.disabled.flag'].Clone()
+    $inactiveComputer.enabled = $false
+    $inventoryOnly.Rules = @($disabledPageCheck, $inactiveComputer)
+    $pageTrace.Clear()
+    $inventory = (New-ADAnalyzer -CatalogProfile $inventoryOnly -PageSource $everyFamily).Assessment
+    $inventoryResult = $inventory.Scan($inventory.Plan())
+    if ($pageTrace.Count -ne 1 -or $pageTrace[0].Family -cne 'User' -or $pageTrace[0].RequiredFacts.Count -ne 0 -or
+        $inventoryResult.Status -cne 'InventoryOnly' -or $inventoryResult.PopulationCoverage -cne 'Limited' -or
+        $inventoryResult.Decisions.Count -ne 0 -or $inventoryResult.Evidence.Observed -ne 1 -or
+        $inventoryResult.Evidence.FamilyStatus['User'] -cne 'Terminal') {
+        throw 'A disabled definition introduced a projection, enrolled an extra family or changed inventory.'
+    }
+    $cancelPages = [Threading.CancellationTokenSource]::new()
+    try {
+        $trace.Clear()
+        $beforeRead = (New-ADAnalyzer -CatalogProfile $pair -PageSource $severalPages -PageCancellationToken $cancelPages.Token).Assessment
+        $cancelIntent = $beforeRead.Plan()
+        $cancelPages.Cancel()
+        Assert-CatalogRefusal { $beforeRead.Scan($cancelIntent) } 'cancelled paged Scan' ([OperationCanceledException])
+        Assert-CatalogRefusal { $beforeRead.Collect($cancelIntent) } 'cancelled paged Collect' ([OperationCanceledException])
+        if ($trace.Count) { throw 'Cancellation allowed a page dispatch.' }
+    }
+    finally { $cancelPages.Dispose() }
+    $record = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($partial)
+    foreach ($map in @($partial.Evidence.FamilyStatus, $partial.Decisions[0].Dimensions, $record.Totals)) {
+        foreach ($collection in @($map, $map.PSBase.Keys, $map.PSBase.Values)) {
+            $sync = [Collections.ICollection].GetProperty('SyncRoot').GetValue($collection)
+            if ($sync -is [Collections.IDictionary] -and -not $sync.PSBase.IsReadOnly) {
+                throw 'A public synchronization handle exposed an editable catalog map.'
+            }
+        }
+    }
+    if ($faultOwner.Evaluate($faultOwner.Plan(), $partial.Evidence).Status -cne 'Limited') {
+        throw 'Split evaluation lost a collection refusal.'
+    }
+    # The same resource limit must not conceal a replay or a contradictory observation.
+    $repeat = $firstUser.Clone()
+    $repeat.Facts = $firstUser.Facts.Clone()
+    $replayInputs = @{ Next = $repeat }
+    $two = {
+        param($request)
+        if ($null -eq $request.ContinuationToken) { return $request.ContinueWith(@($firstUser), 'last') }
+        return $request.Complete(@($replayInputs.Next))
+    }.GetNewClosure()
+    $samples = (New-ADAnalyzer -CatalogProfile $single).Assessment
+    $oneRow = $samples.Collect($samples.Plan(), @($firstUser))
+    $small = $single.Clone()
+    $small.MaximumRetainedBytes = [int]$oneRow.EstimatedBytes
+    $fixed = (New-ADAnalyzer -CatalogProfile $small -PageSource $two).Assessment
+    $fixedPlan = $fixed.Plan()
+    $repeated = $fixed.Scan($fixedPlan)
+    if ($repeated.Evidence.FamilyStatus['User'] -cne 'Terminal' -or
+        $repeated.Evidence.EstimatedBytes -ne $small.MaximumRetainedBytes -or
+        $repeated.Evidence.DuplicateObservations -ne 1 -or $repeated.Decisions.Count -ne 1) {
+        throw 'A replay consumed retained capacity.'
+    }
+    $repeat.Facts.passwordNeverExpires = $false
+    $conflicting = $fixed.Scan($fixedPlan)
+    if ($conflicting.Decisions[0].Reason -cne 'ConflictingIdentity' -or
+        $conflicting.Decisions[0].Outcome -cne 'Unknown' -or $conflicting.Decisions[0].EvidenceId) {
+        throw 'A repeated identity with conflicting facts remained decisive.'
+    }
+    $replayInputs.Next = $laterUser
+    $exhausted = $fixed.Scan($fixedPlan)
+    if ($exhausted.Evidence.FamilyStatus['User'] -cne 'AllocationBudgetExhausted' -or
+        $exhausted.Decisions.Count -ne 1 -or $exhausted.Status -cne 'Limited') {
+        throw 'The admitted prefix changed after allocation refusal.'
+    }
+    $independentTrace = [Collections.Generic.List[string]]::new()
+    $empty = {
+        param($request)
+        $independentTrace.Add($request.Family)
+        if ($request.Family -ceq 'Computer') { return $request.Complete(@($machine)) }
+        return $request.ContinueWith(@(), [string]$independentTrace.Count)
+    }.GetNewClosure()
+    $separate = (New-ADAnalyzer -CatalogProfile $pair -PageSource $empty).Assessment
+    $noProgress = $separate.Scan($separate.Plan())
+    if ($independentTrace.Count -ne 33 -or $noProgress.Evidence.FamilyStatus['User'] -cne 'EmptyPageLimitExceeded' -or
+        $noProgress.Evidence.FamilyStatus['Computer'] -cne 'Terminal' -or $noProgress.Decisions.Count -ne 1 -or
+        $noProgress.Decisions[0].SubjectId -cne 'machine' -or $noProgress.Status -cne 'Limited') {
+        throw 'An empty continuation stream starved a later family.'
+    }
+    $splitBudget = $pair.Clone()
+    $splitBudget.MaximumPageAttempts = 2
+    $independentTrace.Clear()
+    $reserve = (New-ADAnalyzer -CatalogProfile $splitBudget -PageSource $empty).Assessment
+    $reserved = $reserve.Scan($reserve.Plan())
+    if (($independentTrace -join '/') -cne 'User/Computer' -or
+        $reserved.Evidence.FamilyStatus['User'] -cne 'PageAttemptLimitExceeded' -or
+        $reserved.Evidence.FamilyStatus['Computer'] -cne 'Terminal') { throw 'Did not reserve family admission.' }
+    $abortPages = [Threading.CancellationTokenSource]::new()
+    try {
+        $abortTrace = [Collections.Generic.List[string]]::new()
+        $aborting = {
+            param($request)
+            $abortTrace.Add($request.Family)
+            $page = $request.ContinueWith(@($firstUser), 'second')
+            $abortPages.Cancel()
+            return $page
+        }.GetNewClosure()
+        $stopOwner = (New-ADAnalyzer -CatalogProfile $pair -PageSource $aborting -PageCancellationToken $abortPages.Token).Assessment
+        Assert-CatalogRefusal { $stopOwner.Scan($stopOwner.Plan()) } 'cancelled during first page' ([OperationCanceledException])
+        if (($abortTrace -join ',') -cne 'User') { throw 'A continuation escaped cancellation.' }
+    }
+    finally { $abortPages.Dispose() }
+    Write-Host "PASS catalog page budgets and cancellation via $Loader"
+    Write-Host "PASS CatalogPages $Loader 52 families, 264 active checks, split collection and rejected page controls"
     Write-Host "PASS CatalogControls $Loader 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
 } $templates $exampleById $Loader
 & {
