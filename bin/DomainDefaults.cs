@@ -64,6 +64,14 @@ namespace ADAnalyzer.Assessment
 
             switch (CatalogInput.Name(rule["id"]))
             {
+                case DomainEvidence.Lifecycle:
+                    rule["kind"] = "decision";
+                    rule["severity"] = "Review";
+                    rule["guidance"] = "Verify the exact build against the approved catalog and review any active extension.";
+                    rule["facts"] = new[] { "enabled", "domainLifecycleSupported" };
+                    rule["when"] = Test("domainLifecycleSupported", "eq", false);
+                    targets["catalogVersion"] = 1;
+                    break;
                 case "policy.password.minimum.length":
                 case "gpo.account.password.minimum.length":
                     targets["Policy.MinimumPasswordLength"] = 15;

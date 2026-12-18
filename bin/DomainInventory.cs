@@ -17,6 +17,8 @@ namespace ADAnalyzer.Assessment
         private bool pinned;
         private string failure;
 
+        internal string PinnedSource { get { return Reason == null ? source : null; } }
+        internal int? PinnedVersion { get { return Reason == null ? (int?)version : null; } }
         internal DateTimeOffset ExpiresUtc { get; private set; }
         internal string Reason { get { return failure ?? (pinned ? null : "InventorySourceUnpinned"); } }
 
@@ -29,14 +31,14 @@ namespace ADAnalyzer.Assessment
             }
             try
             {
-                fields = CatalogInput.Map(raw, 11);
+                fields = CatalogInput.Map(raw, 12);
                 foreach (var key in fields.Keys)
                 {
                     switch (key)
                     {
                         case "SourceId": case "Version": case "DomainId": case "ScopeId":
                         case "Approved": case "ApprovalId": case "ExpiresUtc": case "Checks":
-                        case "Roles": case "Lifecycle": case "ManagedAccounts":
+                        case "Roles": case "Lifecycle": case "ManagedAccounts": case "Exceptions":
                             break;
                         default: throw CatalogInput.Invalid();
                     }
@@ -111,7 +113,7 @@ namespace ADAnalyzer.Assessment
         internal object Section(string name)
         {
             object raw;
-            return Reason == null && (name == "Lifecycle" || name == "ManagedAccounts") &&
+            return Reason == null && (name == "Lifecycle" || name == "ManagedAccounts" || name == "Exceptions") &&
                 fields.TryGetValue(name, out raw) ? raw : null;
         }
 

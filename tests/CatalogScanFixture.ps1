@@ -4202,3 +4202,380 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
     if ($reads.Count -ne 3 -or $attempts.Count -ne 0) { throw 'Unexpected role acquisition.' }
     Write-Host "PASS domain role selection and pre-read conflict detection via $Loader"
 } $lookup $Loader
+
+& {
+    param($Lookup, $Loader)
+
+    $ambient = [Collections.Generic.List[string]]::new()
+    function Stop-DomainEvidenceRead {
+        $ambient.Add($MyInvocation.InvocationName)
+        throw 'Unexpected domain inventory acquisition.'
+    }
+    foreach ($name in 'Invoke-ADAnalyzerAuthorizedDirectoryRead', 'Get-ADUser', 'Get-ADComputer',
+        'Get-ADObject', 'Get-ADRootDSE', 'Get-ADServiceAccount', 'Get-ADPrincipalGroupMembership',
+        'Get-CimInstance', 'Invoke-WebRequest', 'Invoke-RestMethod', 'Resolve-DnsName') {
+        Set-Alias -Name $name -Value Stop-DomainEvidenceRead -Scope Local -Force
+    }
+    $selection = @{
+        ProfileId = 'domain-evidence'
+        ScopeId = 'test.invalid'
+        ReaderViewId = 'reader'
+        Templates = @($Lookup['computer.os.lifecycle'])
+    }
+    $definition = New-ADAnalyzerDomainProfile @selection -ManagedRotationDays 30
+    if ($definition.Rules.Count -ne 3 -or $Lookup['computer.os.lifecycle'].kind -cne 'evidenceGap') {
+        throw 'Starter changed the legacy inventory or omitted the managed checks.'
+    }
+    $definition.DomainPolicy.InventorySourceId = 'independent'
+    $definition.DomainPolicy.InventoryVersion = 3
+    foreach ($value in 0, '30') {
+        $rejected = $false
+        try {
+            $null = New-ADAnalyzerDomainProfile @selection -ManagedRotationDays $value
+        }
+        catch {
+            $rejected = $true
+        }
+        if (!$rejected) { throw 'Invalid rotation policy was accepted.' }
+    }
+
+    $now = [DateTimeOffset]::UtcNow
+    $approved = 'S-1-5-32-544'
+    $other = 'S-1-5-32-545'
+    $release = @{
+        EntryId = 'current'
+        ProductId = 'synthetic'
+        Edition = 'workstation'
+        Build = '200'
+        StartUtc = $now.AddYears(-2)
+        EndUtc = $now.AddYears(1)
+    }
+    $old = $release.Clone()
+    $old.EntryId = 'old'
+    $old.Build = '100'
+    $old.EndUtc = $now.AddYears(-1)
+    $extension = @{
+        DomainId = 'test.invalid'
+        ScopeId = 'test.invalid'
+        CatalogVersion = 1
+        EntryId = 'old'
+        CheckId = 'computer.os.lifecycle'
+        SubjectId = 'extended'
+        Owner = 'platform-owner'
+        Reason = 'migration'
+        ApprovalId = 'review-1'
+        Approved = $true
+        ExpiresUtc = $now.AddDays(1)
+    }
+    $expired = $extension.Clone()
+    $expired.SubjectId = 'expired'
+    $expired.ExpiresUtc = $now.AddDays(-1)
+    $inventory = @{
+        SourceId = 'independent'
+        ApprovalId = 'inventory-1'
+        Approved = $true
+        DomainId = 'test.invalid'
+        ScopeId = 'test.invalid'
+        Version = 3
+        ExpiresUtc = $now.AddDays(7)
+        Lifecycle = @{
+            CatalogVersion = 1
+            Entries = @($release, $old)
+            Extensions = @($extension, $expired)
+        }
+        ManagedAccounts = @{
+            allowed = @($approved)
+            denied = @($approved)
+            partial = @($approved)
+            malformed = @($approved)
+            invalidApproval = 'not-a-list'
+        }
+    }
+    $samples = @{
+        Computer = @(
+            foreach ($id in 'ok', 'extended', 'expired', 'unlisted', 'different-edition', 'missing', 'disabled') {
+                $facts = @{
+                    enabled = $true
+                    'operatingSystem.empty' = $false
+                    'operatingSystem.productId' = 'synthetic'
+                    'operatingSystem.edition' = 'workstation'
+                    'operatingSystem.build' = '200'
+                    domainLifecycleSupported = $true
+                }
+                if ($id -in 'extended', 'expired') { $facts['operatingSystem.build'] = '100' }
+                if ($id -eq 'unlisted') { $facts['operatingSystem.build'] = '199' }
+                if ($id -eq 'different-edition') { $facts['operatingSystem.edition'] = 'server' }
+                if ($id -eq 'missing') { $facts.Remove('operatingSystem.productId') }
+                if ($id -eq 'disabled') { $facts.enabled = $false }
+                @{
+                    Family = 'Computer'
+                    ScopeId = 'test.invalid'
+                    ReaderViewId = 'reader'
+                    Qualified = $true
+                    SubjectId = $id
+                    EvidenceId = 'os-' + $id
+                    Facts = $facts
+                }
+            }
+        )
+        User = @(
+            foreach ($id in 'allowed', 'denied', 'partial', 'malformed', 'unapproved', 'invalidApproval', 'human', 'conflict') {
+                $facts = @{
+                    acctType = 'non-personal'
+                    managedServiceIdentity = $true
+                    manualServiceIdentity = $false
+                    managedRotationDays = 30
+                    managedReaderSids = @($approved)
+                    managedReadersComplete = $true
+                    domainReadersApproved = $true
+                }
+                if ($id -eq 'denied') {
+                    $facts.managedRotationDays = 31
+                    $facts.managedReaderSids = @($approved, $other)
+                }
+                if ($id -eq 'partial') { $facts.managedReadersComplete = $false }
+                if ($id -eq 'malformed') {
+                    $facts.managedReaderSids = @('not-a-sid')
+                    $facts.managedRotationDays = '30'
+                }
+                if ($id -eq 'human') {
+                    $facts.acctType = 'personal'
+                    $facts.managedServiceIdentity = $false
+                }
+                if ($id -eq 'conflict') { $facts.manualServiceIdentity = $true }
+                @{
+                    Family = 'User'
+                    ScopeId = 'test.invalid'
+                    ReaderViewId = 'reader'
+                    Qualified = $true
+                    SubjectId = $id
+                    EvidenceId = 'identity-' + $id
+                    Facts = $facts
+                }
+            }
+        )
+    }
+    $calls = [Collections.Generic.List[string]]::new()
+    $source = {
+        param($request)
+        $calls.Add($request.Family)
+        if ($request.ContinuationToken -or $request.Family -cnotin 'Computer', 'User' -or
+            $request.RequiredFacts -ccontains 'domainReadersApproved' -or
+            $request.RequiredFacts -ccontains 'domainLifecycleSupported' -or
+            $request.RequiredFacts -ccontains 'domainCredentialClass') {
+            throw 'The inventory route requested a synthetic decision from its provider.'
+        }
+        $request.Complete($samples[$request.Family])
+    }.GetNewClosure()
+    $analyzer = (New-ADAnalyzer -CatalogProfile $definition -ApprovedInventory $inventory -PageSource $source).Assessment
+    $plan = $analyzer.Plan()
+    if ($calls.Count -or $ambient.Count) { throw 'Inventory planning performed a read.' }
+
+    $inventory.ManagedAccounts.allowed[0] = $other
+    $release.EndUtc = $now.AddYears(-1)
+    $extension.Owner = 'changed'
+    $definition.Rules[1].parameters.requiredRotationDays = 32
+    $result = $analyzer.Scan($plan)
+    $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+    $replay = $analyzer.Evaluate($plan, $result.Evidence)
+    $expected = @(
+        'ScopedNonfinding', 'Finding', 'Finding', 'Unknown', 'Unknown', 'Unknown', 'NotApplicable',
+        'ScopedNonfinding', 'ScopedNonfinding',
+        'Finding', 'Finding',
+        'ScopedNonfinding', 'Unknown',
+        'Unknown', 'Unknown',
+        'ScopedNonfinding', 'Unknown',
+        'ScopedNonfinding', 'Unknown',
+        'NotApplicable', 'NotApplicable',
+        'Unknown', 'Unknown'
+    )
+    if (($calls -join ',') -cne 'Computer,User' -or $ambient.Count -or
+        $report.Totals['Finding'] -ne 4 -or $result.Status -cne 'Limited' -or
+        ($result.Decisions.Outcome -join ',') -cne ($expected -join ',') -or
+        ($replay.Decisions.Outcome -join ',') -cne ($expected -join ',') -or
+        ($result.Decisions.Reason -join ',') -cne ($replay.Decisions.Reason -join ',')) {
+        throw 'Wrong lifecycle, managed rotation, reader coverage or replay result.'
+    }
+    foreach ($decision in $report.Evaluation.Decisions) {
+        if (($decision.Outcome -ceq 'Unknown') -ne ($null -eq $decision.EvidenceId)) {
+            throw 'Decisive evidence was fabricated or lost.'
+        }
+    }
+
+    foreach ($evaluation in $result, $replay) {
+        $items = $evaluation.ActiveExceptions
+        if ($evaluation.Plan.LifecycleVersion -ne 1 -or $evaluation.Plan.InventorySourceId -cne 'independent' -or
+            $evaluation.Plan.InventoryVersion -ne 3 -or $items.Count -ne 1 -or
+            $items[0].LifecycleEntryId -cne 'old' -or $items[0].ApprovalId -cne 'review-1' -or
+            $items[0].Owner -cne 'platform-owner' -or $items[0].Reason -cne 'migration' -or
+            $items[0].ExpiresUtc -ne $extension.ExpiresUtc -or
+            ![object]::ReferenceEquals($items[0].Finding, $evaluation.Decisions[1])) {
+            throw 'Lifecycle exception was lost, changed or applied beyond its scope.'
+        }
+    }
+
+    $longSubject = 'a' * 129
+    $approvalList = $inventory.Clone()
+    $approvalList.ManagedAccounts = @{ $longSubject = @($approved) }
+    $longRow = $samples.User[0].Clone()
+    $longRow.SubjectId = $longSubject
+    $longRow.Facts = $longRow.Facts.Clone()
+    $longRow.Facts['role.name'] = 'DB-synthetic'
+    $definition.DomainPolicy.Roles = @(
+        @{
+            Id = 'database'
+            Family = 'User'
+            Selector = @{ NamePrefix = 'DB-' }
+            Overrides = @(@{ CheckId = 'account.managed.rotation'; Parameter = 'requiredRotationDays'; Value = 30 })
+        }
+    )
+    $direct = (New-ADAnalyzer -CatalogProfile $definition -ApprovedInventory $approvalList).Assessment
+    $actual = $direct.Scan($direct.Plan(), @($longRow))
+    if (($actual.Decisions.Outcome -join ',') -cne 'ScopedNonfinding,ScopedNonfinding') {
+        throw 'Managed role or long approved subject was lost.'
+    }
+    $definition.DomainPolicy.Remove('Roles')
+    $impostor = $definition.Clone()
+    $impostor.Rules = @($definition.Rules[0])
+    $impostor.Remove('DomainPolicy')
+    $refused = $false
+    try { $null = (New-ADAnalyzer -CatalogProfile $impostor).Assessment.Plan() }
+    catch { $refused = $_.Exception.Message -match 'unbound catalog' }
+    if (!$refused) { throw 'The mapped lifecycle rule bypassed the domain evidence boundary.' }
+
+    $impostor = $definition.Clone()
+    $impostor.Rules = @($definition.Rules[2].Clone())
+    $impostor.Rules[0].when = $false
+    $refused = $false
+    try { $null = (New-ADAnalyzer -CatalogProfile $impostor -ApprovedInventory $approvalList).Assessment.Plan() }
+    catch { $refused = $_.Exception.Message -match 'unbound catalog' }
+    if (!$refused) { throw 'A constant replaced the managed reader decision.' }
+
+    # Two projected positions disagree on the unsupported build. The support
+    # extension qualifies only one, so neither order may annotate the result.
+    $otherOld = $old.Clone()
+    $otherOld.Build = '101'
+    $otherOld.EntryId = 'other'
+    $approvalList.Lifecycle = $inventory.Lifecycle.Clone()
+    $approvalList.Lifecycle.Entries = @($old, $otherOld)
+    $a = $samples.Computer[1].Clone()
+    $b = $a.Clone()
+    $a.Dimensions = @{ position = 'one' }
+    $b.Dimensions = @{ position = 'two' }
+    $b.Facts = $b.Facts.Clone()
+    $b.Facts['operatingSystem.build'] = '101'
+    $direct = (New-ADAnalyzer -CatalogProfile $definition -ApprovedInventory $approvalList).Assessment
+    $pair = @($a, $b)
+    foreach ($order in 1, 2) {
+        $conflict = $direct.Scan($direct.Plan(), $pair)
+        if ($conflict.ActiveExceptions.Count -or $conflict.Decisions.Count -ne 1 -or
+            $conflict.Decisions[0].Outcome -cne 'Finding') {
+            throw 'An extension survived conflicting build identity.'
+        }
+        [array]::Reverse($pair)
+    }
+
+    $directRules = @($Lookup['computer.os.lifecycle']) +
+        [ADAnalyzer.Assessment.DomainProfile]::ManagedAccountChecks(30)
+    $copy = [ADAnalyzer.Assessment.DomainProfile]::Create(
+        'direct', 'test.invalid', 'reader', [object[]]$directRules)
+    $copy.DomainPolicy.InventorySourceId = 'independent'
+    $copy.DomainPolicy.InventoryVersion = 3
+    $inventory.Lifecycle.CatalogVersion = 2
+    $inventory.ManagedAccounts = @{}
+    $direct = [ADAnalyzer.Assessment.CatalogAnalyzer]::new(
+        [ADAnalyzer.Assessment.DomainProfile]::WithInventory($copy, $inventory)).Assessment
+    $outcome = $direct.Scan($direct.Plan(), @($samples.Computer[0], $samples.User[0]))
+    if ($outcome.BlockedChecks['computer.os.lifecycle'] -cne 'LifecycleVersionMismatch' -or
+        ($outcome.Decisions.Outcome -join ',') -cne 'Unknown,ScopedNonfinding,Unknown' -or
+        $outcome.Decisions[2].Reason -cne 'ReaderApprovalUnverified' -or $ambient.Count) {
+        throw 'Mismatched lifecycle and missing reader approvals must remain isolated.'
+    }
+    $inventory.Lifecycle.CatalogVersion = 1
+    $inventory.Lifecycle.Entries = @($release, $release)
+    $invalid = (New-ADAnalyzer -CatalogProfile $copy -ApprovedInventory $inventory).Assessment
+    $outcome = $invalid.Scan($invalid.Plan(), @($samples.Computer[0], $samples.User[0]))
+    if ($outcome.BlockedChecks['computer.os.lifecycle'] -cne 'LifecycleCatalogInvalid' -or $ambient.Count) {
+        throw 'Ambiguous lifecycle mapping must never establish support.'
+    }
+    Write-Host "PASS domain lifecycle and managed identity evidence via $Loader"
+} $lookup $Loader
+
+& {
+    $check = 'account.expiry.flag'
+    $p = New-ADAnalyzerDomainProfile -ProfileId 'exceptions' -ReaderViewId 'test' -ScopeId 'domain.invalid' -Templates @(
+        $lookup[$check]
+    )
+    $p.DomainPolicy.InventorySourceId = 'approved'
+    $p.DomainPolicy.InventoryVersion = 12
+    $expiry = [DateTimeOffset]::UtcNow.AddDays(1)
+    $entry = @{
+        ScopeId = 'domain.invalid'
+        DomainId = 'domain.invalid'
+        Family = 'User'
+        CheckId = $check
+        RuleId = $check
+        DefinitionVersion = 1
+        SubjectId = 'subject'
+        Approved = $true
+        ApprovalId = 'approval'
+        Owner = 'platform'
+        Reason = 'Temporary rotation window'
+        ExpiresUtc = $expiry
+    }
+    $approved = @{
+        SourceId = 'approved'
+        ScopeId = $entry.ScopeId
+        DomainId = $entry.DomainId
+        Version = 12
+        ApprovalId = 'list'
+        Approved = $true
+        ExpiresUtc = $expiry.AddDays(1)
+    }
+    $observations = foreach ($key in 'subject', 'peer') {
+        @{
+            ScopeId = 'domain.invalid'
+            ReaderViewId = 'test'
+            Family = 'User'
+            SubjectId = $key
+            EvidenceId = "read-$key"
+            Qualified = $true
+            Facts = @{ enabled = $true; acctType = 'personal'; passwordNeverExpires = $true }
+        }
+    }
+    foreach ($case in 'exact', 'expired', 'unapproved', 'other-domain', 'other-rule', 'other-scope',
+        'no-owner', 'no-reason', 'no-expiry', 'no-approval', 'positions', 'duplicate', 'rebound-rule', 'stale-definition') {
+        $copy = $entry.Clone()
+        $approved.Exceptions = @($copy)
+        switch ($case) {
+            'expired' { $copy.ExpiresUtc = $expiry.AddDays(-2) }
+            'unapproved' { $copy.Approved = $false }
+            'other-domain' { $copy.DomainId = 'elsewhere.invalid' }
+            'other-rule' { $copy.CheckId = 'account.disabled' }
+            'other-scope' { $copy.ScopeId = 'elsewhere.invalid' }
+            'no-owner' { $copy.Remove('Owner') }
+            'no-reason' { $copy.Reason = ' ' }
+            'no-expiry' { $copy.Remove('ExpiresUtc') }
+            'no-approval' { $copy.Remove('ApprovalId') }
+            'positions' { $copy.Dimensions = @{ setting = 'unrelated' } }
+            'duplicate' { $approved.Exceptions += $entry }
+            'rebound-rule' { $copy.RuleId = 'account.disabled' }
+            'stale-definition' { $copy.DefinitionVersion = 2 }
+        }
+        $assessment = (New-ADAnalyzer -CatalogProfile $p -ApprovedInventory $approved).Assessment
+        $plan = $assessment.Plan()
+        $copy.Owner = 'changed'
+        $result = $assessment.Scan($plan, $observations)
+        $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+        $items = $report.Evaluation.ActiveExceptions
+        if ($report.Totals['Finding'] -ne 2 -or $items.Count -ne [int]($case -ceq 'exact')) {
+            throw "An exception changed a finding or exceeded its scope in $case."
+        }
+        if ($items.Count -and ($items[0].ApprovalId -cne 'approval' -or $items[0].Owner -cne 'platform' -or
+            $items[0].ExpiresUtc -ne $expiry -or $items[0].Reason -cne $entry.Reason -or
+            ![object]::ReferenceEquals($items[0].Finding, $result.Decisions[0]))) {
+            throw 'Lost exact approval or evidence identity.'
+        }
+    }
+    Write-Host "PASS domain exception scope and retained findings via $Loader"
+}

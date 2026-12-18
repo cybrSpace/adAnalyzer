@@ -30,7 +30,7 @@ namespace ADAnalyzer.Assessment
             return text;
         }
 
-        internal static Dictionary<string, object> Map(object value, int limit)
+        internal static Dictionary<string, object> Map(object value, int limit, int keyLength = 128)
         {
             if (value != null && value.GetType() == typeof(System.Management.Automation.PSObject))
                 value = ((System.Management.Automation.PSObject)value).ImmediateBaseObject;
@@ -43,7 +43,7 @@ namespace ADAnalyzer.Assessment
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (DictionaryEntry item in data)
             {
-                var key = Name(item.Key);
+                var key = Name(item.Key, keyLength);
                 if (!seen.Add(key) || result.Count >= limit)
                     throw Invalid();
                 result.Add(key, item.Value);
@@ -200,6 +200,18 @@ namespace ADAnalyzer.Assessment
         private readonly HashSet<string> privilegedSids;
         private readonly bool inclusiveInactivity;
 
+        private readonly DomainEvidence reference;
+        internal int? LifecycleVersion
+        {
+            get { return Id == DomainEvidence.Lifecycle && reference != null && BlockReason == null
+                ? reference.CatalogVersion : null; }
+        }
+
+        internal ExceptionApproval SupportExtension(CatalogRow row, DateTimeOffset at)
+        {
+            return LifecycleVersion.HasValue ? reference.Extension(CheckId, row, at) : null;
+        }
+
         internal readonly string BlockReason;
         internal readonly bool NeedsApproval;
         internal DomainRoles RoleOverrides;
@@ -213,7 +225,7 @@ namespace ADAnalyzer.Assessment
         }
 
         internal CatalogRule(object input, bool domainProfile = false, DomainInventory inventory = null,
-            bool requirePolicyIds = false, bool hasMembership = false)
+            bool requirePolicyIds = false, bool hasMembership = false, DomainEvidence evidence = null)
         {
             var rule = CatalogInput.Map(input, 24);
             foreach (var name in rule.Keys)
@@ -230,9 +242,16 @@ namespace ADAnalyzer.Assessment
                 }
             }
             string source = CatalogInput.Name(CatalogInput.Require(rule, "catalog"));
-            if (source != "ADEnvironment" && source != "HardeningPlaybook" && source != "ResultantPolicy")
-                throw CatalogInput.Invalid();
             Labels = new CatalogLabels(rule);
+            if (Id == DomainEvidence.Lifecycle && Kind == "decision" && !domainProfile)
+                throw CatalogInput.Invalid();
+            if (source == "Domain" || DomainEvidence.IsManaged(Id))
+            {
+                if (!domainProfile || source != "Domain" || !DomainEvidence.IsManaged(Id))
+                    throw CatalogInput.Invalid();
+            }
+            else if (source != "ADEnvironment" && source != "HardeningPlaybook" && source != "ResultantPolicy")
+                throw CatalogInput.Invalid();
             if (!Int32.Equals(1, CatalogInput.Require(rule, "definitionVersion")) ||
                 !(CatalogInput.Require(rule, "enabled") is bool))
                 throw CatalogInput.Invalid();
@@ -325,6 +344,14 @@ namespace ADAnalyzer.Assessment
                 }
                 if (Family == "User" && !hasMembership && Fields.Contains("privilegedGroup.count"))
                     BlockReason = "MembershipAuthorityMissing";
+                // Legacy lifecycle declarations retain their original evidence-gap semantics.
+                if (DomainEvidence.IsManaged(Id) || (Id == DomainEvidence.Lifecycle && Kind == "decision"))
+                {
+                    DomainEvidence.ValidateDefinition(Id, rule);
+                    reference = evidence;
+                    NeedsApproval = Id != DomainEvidence.Rotation;
+                    BlockReason = reference.Bind(this, parameters, inventory);
+                }
                 if (Family == "User" && Fields.Remove(DomainDefaults.CredentialField))
                 {
                     projectCredential = true;
@@ -674,8 +701,10 @@ namespace ADAnalyzer.Assessment
         }
 
         internal CatalogDecision Decide(CatalogRow row, Dictionary<string, object> scratch = null,
-            bool ignoreRoles = false)
+            bool ignoreRoles = false, DateTimeOffset at = default(DateTimeOffset), string blocked = null)
         {
+            if (blocked != null && reference == null)
+                return new CatalogDecision(this, row, "Unknown", blocked);
             if (Dimensions.Any(name => !row.Dimensions.ContainsKey(name)))
                 return new CatalogDecision(this, row, "Unknown", "MissingDimension");
             if (!row.Qualified || row.Conflict)
@@ -775,6 +804,12 @@ namespace ADAnalyzer.Assessment
                 return new CatalogDecision(this, row, "Unknown", "PolicyUnverified");
             if (!applicable.HasValue)
                 return new CatalogDecision(this, row, "Unknown", "ApplicabilityUnverified");
+            if (reference != null)
+            {
+                string issue = blocked ?? reference.Project(Id, row, facts, at);
+                if (issue != null)
+                    return new CatalogDecision(this, row, "Unknown", issue);
+            }
             if (Id == "policy.lockout.threshold" || Id == "gpo.account.lockout.threshold")
             {
                 // Match the stored LockoutBadCount range in ADAnalyzerGpoPolicyEvaluator.EvaluateAccount.
@@ -941,6 +976,9 @@ namespace ADAnalyzer.Assessment
 
         internal readonly DomainPolicy Domain;
         public string DomainId { get { return Domain == null ? null : Domain.DomainId; } }
+        public string InventorySourceId { get { return Domain == null ? null : Domain.Inventory.PinnedSource; } }
+        public int? InventoryVersion { get { return Domain == null ? null : Domain.Inventory.PinnedVersion; } }
+        public int? LifecycleVersion { get; private set; }
 
         internal CatalogPlan(string profile, string scope, string view, string[] families, object[] declarations,
             int maximumPageAttempts = 8192, int maximumRetainedBytes = DefaultRetainedBytes,
@@ -983,10 +1021,11 @@ namespace ADAnalyzer.Assessment
             var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var active = new List<string>();
             var disabled = new List<string>();
+            var evidence = domain == null ? null : new DomainEvidence(domain.DomainId, ScopeId);
             foreach (object item in declarations)
             {
                 var rule = new CatalogRule(item, domain != null,
-                    domain == null ? null : domain.Inventory, policyAuthority != null, Membership != null);
+                    domain == null ? null : domain.Inventory, policyAuthority != null, Membership != null, evidence);
                 if (!ids.Add(rule.CheckId))
                     throw CatalogInput.Invalid();
                 if (!rule.Active)
@@ -1000,13 +1039,15 @@ namespace ADAnalyzer.Assessment
                     rule.BindPolicy();
                 if (Membership != null)
                     rule.BindMembership(Membership);
+                if (rule.LifecycleVersion.HasValue)
+                    LifecycleVersion = rule.LifecycleVersion;
                 Rules[rule.Family].Add(rule);
                 active.Add(rule.CheckId);
             }
             if (domain != null)
             {
                 DomainRoles.Bind(domain.Roles, declarations, Rules.Values.SelectMany(items => items),
-                    domain.Inventory, policyAuthority != null, Membership != null);
+                    domain.Inventory, policyAuthority != null, Membership != null, evidence);
                 domain.Roles = null;
                 domain.Inventory.ReleaseInputs();
             }
@@ -1698,6 +1739,7 @@ namespace ADAnalyzer.Assessment
         public CatalogPlan Plan { get; private set; }
         public CatalogEvidence Evidence { get; private set; }
         public ReadOnlyCollection<CatalogDecision> Decisions { get; private set; }
+        public ReadOnlyCollection<CatalogException> ActiveExceptions { get; private set; }
         public ReadOnlyCollection<CatalogDimensionGap> DimensionGaps { get; private set; }
         public string Status { get; private set; }
         // A supplied batch cannot assert directory closure or absence of an unseen object.
@@ -1712,10 +1754,12 @@ namespace ADAnalyzer.Assessment
             Status = Plan.ActiveChecks.Count == 0 ? "InventoryOnly" : evidence.Observed == 0 ? "Limited" : "Complete";
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var blocked = new CatalogMap<string>();
+            var at = default(DateTimeOffset);
             if (Plan.Domain != null)
             {
                 // One time boundary for the evaluation, including replay of an earlier collection.
-                bool expired = DateTimeOffset.UtcNow >= Plan.Domain.Inventory.ExpiresUtc;
+                at = DateTimeOffset.UtcNow;
+                bool expired = at >= Plan.Domain.Inventory.ExpiresUtc;
                 foreach (CatalogRule rule in Plan.Rules.Values.SelectMany(list => list))
                 {
                     if (rule.BlockReason != null)
@@ -1749,6 +1793,7 @@ namespace ADAnalyzer.Assessment
             }
 
             var decisions = new Plan.IntentItems<CatalogDecision>(capacity);
+            var annotations = new Dictionary<int, CatalogException>();
             var contexts = new Dictionary<string, CatalogDimensionGap>(StringComparer.Ordinal);
             var coverage = new List<CatalogDimensionGap>();
             var positions = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -1770,10 +1815,10 @@ namespace ADAnalyzer.Assessment
                     foreach (var rule in Plan.Rules[row.Family])
                     {
                         cancellation.ThrowIfCancellationRequested();
-                        string block;
-                        var decision = blocked.Count != 0 && blocked.TryGetValue(rule.CheckId, out block)
-                            ? new CatalogDecision(rule, row, "Unknown", block)
-                            : rule.Decide(row, facts);
+                        string block = null;
+                        if (blocked.Count != 0)
+                            blocked.TryGetValue(rule.CheckId, out block);
+                        var decision = rule.Decide(row, facts, false, at, block);
                         if (projected)
                         {
                             string key = rule.CheckId + "\0" + row.Subject + "\0" +
@@ -1781,6 +1826,10 @@ namespace ADAnalyzer.Assessment
                             int prior;
                             if (positions.TryGetValue(key, out prior))
                             {
+                                // A matching verdict can describe two different unsupported builds.
+                                if (rule.Id == DomainEvidence.Lifecycle && annotations.ContainsKey(prior) &&
+                                    rule.SupportExtension(row, at) == null)
+                                    annotations.Remove(prior);
                                 var first = decisions[prior];
                                 if (first.Outcome != decision.Outcome || first.Reason != decision.Reason ||
                                     first.EvidenceId != decision.EvidenceId ||
@@ -1797,6 +1846,15 @@ namespace ADAnalyzer.Assessment
                             rule.RecordPosition(decision, contexts, coverage);
                         if (decision.Outcome == "Unknown" || decision.Outcome == "Diagnostic")
                             Status = "Limited";
+                        if (Plan.Domain != null && decision.Outcome == "Finding" && at < Plan.Domain.Inventory.ExpiresUtc)
+                        {
+                            // OS exceptions also require the exact catalog entry and version.
+                            var approval = rule.Id == DomainEvidence.Lifecycle
+                                ? rule.SupportExtension(row, at) : Plan.Domain.Exceptions.Match(decision, at);
+                            if (approval != null)
+                                annotations.Add(decisions.Count,
+                                    new CatalogException(decision, approval, Plan.Domain.Inventory.ExpiresUtc));
+                        }
                         decisions.Add(decision);
                     }
                 }
@@ -1806,6 +1864,10 @@ namespace ADAnalyzer.Assessment
                 Plan.Rules.Any(pair => pair.Value.Count != 0 && !seen.Contains(pair.Key)))
                 Status = "Limited";
             Decisions = decisions.AsReadOnly();
+            // A later position can replace an earlier finding with a conflict.
+            ActiveExceptions = ADAnalyzer.Assessment.Plan.Freeze(annotations.Where(pair =>
+                Object.ReferenceEquals(Decisions[pair.Key], pair.Value.Finding)).OrderBy(pair => pair.Key)
+                .Select(pair => pair.Value));
         }
     }
 

@@ -307,7 +307,7 @@ namespace ADAnalyzer.Assessment
         }
 
         internal static void Bind(object[] roles, object[] declarations, IEnumerable<CatalogRule> active,
-            DomainInventory inventory, bool requirePolicyIds, bool requireGraph)
+            DomainInventory inventory, bool requirePolicyIds, bool requireGraph, DomainEvidence evidence)
         {
             var rules = active.ToDictionary(rule => rule.CheckId, StringComparer.Ordinal);
             var sources = declarations.Select(item => CatalogInput.Map(item, 24))
@@ -349,7 +349,8 @@ namespace ADAnalyzer.Assessment
                         string key = Required(change, "Parameter");
                         object value = CatalogInput.Require(change, "Value");
                         object original = CatalogInput.Require(parameters, key);
-                        if (value.GetType() != original.GetType() || !(value is int || value is bool) ||
+                        if (rule.Id == DomainEvidence.Lifecycle || rule.Id == DomainEvidence.Readers ||
+                            value.GetType() != original.GetType() || !(value is int || value is bool) ||
                             (value is int && (int)value < 0) || DomainInventory.IsExternal(rule.Id, key) ||
                             key.StartsWith("approved", StringComparison.OrdinalIgnoreCase) ||
                             rule.Dimensions.Contains(key))
@@ -363,7 +364,7 @@ namespace ADAnalyzer.Assessment
                             parameters[key] = value;
                             var variant = new Hashtable(source, StringComparer.Ordinal);
                             variant["parameters"] = new Hashtable(parameters, StringComparer.Ordinal);
-                            target.Rule = new CatalogRule(variant, true, null, requirePolicyIds);
+                            target.Rule = new CatalogRule(variant, true, null, requirePolicyIds, requireGraph, evidence);
                             if (requirePolicyIds)
                                 target.Rule.BindPolicy();
                             CatalogRule.ValidateResultantBounds(new[] { target.Rule }, true);

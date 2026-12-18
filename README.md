@@ -511,6 +511,51 @@ For `@{ Ou = $true }` or `@{ Group = $true }`, map the role ID to the correspond
 
 Overrides apply to editable comparison targets, with a numeric bound or Boolean requirement. To require membership use `@{ CheckId = 'support.member'; Membership = 'Require'; Target = 'SupportGroup' }` and map `SupportGroup` to a group GUID in the same inventory. Use `Prohibit` for the inverse. All compatible matches apply. A 12- and a 14-character minimum together require at least 14. Contradictory requirements that could overlap reject the definition before acquisition, including opposing membership duties pointing to the same group. Correct the profile and create a new analyzer.
 
+#### Managed credentials, OS support and exceptions
+
+The domain chooses the managed rotation interval. To add both managed checks, supply the required number of days to the domain profile constructor. This synthetic example uses 30 days. In C#, append the declarations from `DomainProfile.ManagedAccountChecks(30)` before calling `Create`.
+
+```powershell
+$computerCatalog = Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment-04.psd1')
+$managed = New-ADAnalyzerDomainProfile -ProfileId 'services' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -ManagedRotationDays 30 -Templates @(
+    $computerCatalog.Rules | Where-Object id -CEQ 'computer.os.lifecycle'
+)
+$managed.DomainPolicy.InventorySourceId = 'domain-approvals'
+$managed.DomainPolicy.InventoryVersion = 1
+$inventory = @{
+    Approved = $true
+    ApprovalId = 'fixture-approval'
+    SourceId = 'domain-approvals'
+    DomainId = 'contoso.invalid'
+    ScopeId = 'contoso.invalid'
+    Version = 1
+    ExpiresUtc = [DateTimeOffset]::UtcNow.AddDays(1)
+    ManagedAccounts = @{ 'svc-1' = @('S-1-5-32-544') }
+}
+$api = (New-ADAnalyzer -CatalogProfile $managed -ApprovedInventory $inventory).Assessment
+$sample = @{
+    Family = 'User'
+    ScopeId = 'contoso.invalid'
+    ReaderViewId = 'audit'
+    SubjectId = 'svc-1'
+    EvidenceId = 'fixture-1'
+    Qualified = $true
+    Facts = @{
+        managedServiceIdentity = $true
+        managedRotationDays = 30
+        managedReaderSids = @('S-1-5-32-544')
+        managedReadersComplete = $true
+    }
+}
+$api.Scan($api.Plan(), @($sample)).Decisions
+```
+
+The sample returns two scoped nonfindings. The computer lifecycle check remains blocked because the sample supplies no lifecycle catalog. The reader supplies the effective reader SIDs and evidence of complete visibility. A partial set or missing account approval cannot establish conformance. The interval checks configuration only. Never collect managed passwords.
+
+For enabled computers, supply `operatingSystem.empty`, `operatingSystem.productId`, `operatingSystem.edition` and `operatingSystem.build`. Set the rule's `catalogVersion` to the approved version. The inventory's `Lifecycle` map contains `CatalogVersion` and `Entries` with unique `EntryId`, exact `ProductId`, `Edition`, `Build`, inclusive `StartUtc` and exclusive `EndUtc`. An unlisted build remains unknown. A confirmed end of support produces a finding.
+
+Inspect `Evaluation.ActiveExceptions` alongside the original findings. An item links to the exact issued `Finding`. The approved inventory's optional `Exceptions` entries require `RuleId`, `DefinitionVersion`, configured `CheckId`, `Family`, `SubjectId`, matching `DomainId` and `ScopeId`, `Owner`, `Reason`, `Approved = $true`, `ApprovalId` and `ExpiresUtc`. Include the exact `Dimensions` map for a projected setting. For OS support use `Lifecycle.Extensions` with `CatalogVersion` and `EntryId` in place of rule ID, definition version, family and dimensions. Use DateTimeOffset values for time boundaries. Approvals expire no later than the inventory itself. Missing or ambiguous approvals never suppress findings. Keep owner and reason text appropriate for the report audience.
+
 ### Run a scan on the packaged worker
 
 In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:

@@ -41,6 +41,46 @@ namespace ADAnalyzer.Assessment
             };
         }
 
+        // A caller must explicitly select these rules and supply the domain's interval.
+        public static object[] ManagedAccountChecks(int rotationDays)
+        {
+            if (rotationDays <= 0)
+                throw CatalogInput.Invalid();
+            return new object[]
+            {
+                Managed(DomainEvidence.Rotation, "managedRotationDays", "ne",
+                    new Hashtable { { "parameter", "requiredRotationDays" } },
+                    new Hashtable { { "requiredRotationDays", rotationDays } },
+                    "Verify the configured rotation interval for this managed identity."),
+                Managed(DomainEvidence.Readers, "domainReadersApproved", "eq", false, new Hashtable(),
+                    "Review the principals authorized to retrieve this managed password.")
+            };
+        }
+
+        private static Hashtable Managed(string id, string fact, string op, object value,
+            Hashtable targets, string guidance)
+        {
+            return new Hashtable(StringComparer.Ordinal)
+            {
+                { "catalog", "Domain" },
+                { "id", id },
+                { "configuredCheckId", id },
+                { "family", "User" },
+                { "kind", "decision" },
+                { "enabled", true },
+                { "severity", "Review" },
+                { "guidance", guidance },
+                { "definitionVersion", 1 },
+                { "parameters", targets },
+                { "needsBinding", new string[0] },
+                { "facts", new[] { DomainDefaults.CredentialField, fact } },
+                { "applies", new Hashtable {
+                    { "field", DomainDefaults.CredentialField }, { "op", "eq" }, { "value", "Managed" }
+                } },
+                { "when", new Hashtable { { "field", fact }, { "op", op }, { "value", value } } }
+            };
+        }
+
         // The inventory is an independent host input. It is never serialized into
         // the profile or learned from the population being assessed.
         internal sealed class Inputs
@@ -103,6 +143,7 @@ namespace ADAnalyzer.Assessment
     internal sealed class DomainPolicy
     {
         internal readonly DomainInventory Inventory;
+        internal readonly DomainExceptions Exceptions;
         internal readonly string DomainId;
         internal object[] Roles;
 
@@ -133,6 +174,7 @@ namespace ADAnalyzer.Assessment
                     throw CatalogInput.Invalid();
                 Inventory.RequireSource(CatalogInput.Name(CatalogInput.Require(fields, "InventorySourceId")), (int)version);
             }
+            Exceptions = new DomainExceptions(Inventory.Section("Exceptions"), DomainId, scope);
         }
     }
 }

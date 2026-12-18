@@ -15,6 +15,7 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'DomainProfile.cs'
             Join-Path $PSScriptRoot 'DomainDefaults.cs'
             Join-Path $PSScriptRoot 'DomainInventory.cs'
+            Join-Path $PSScriptRoot 'DomainEvidence.cs'
             Join-Path $PSScriptRoot 'DomainRoles.cs'
             Join-Path $PSScriptRoot 'AssessmentOperations.cs'
             Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
@@ -153,10 +154,17 @@ function New-ADAnalyzerDomainProfile {
         [Parameter(Mandatory)][string]$ProfileId,
         [Parameter(Mandatory)][string]$ScopeId,
         [Parameter(Mandatory)][string]$ReaderViewId,
-        [Parameter(Mandatory)][object[]]$Templates
+        [Parameter(Mandatory)][object[]]$Templates,
+        [object]$ManagedRotationDays
     )
 
     Initialize-ADAnalyzerAssessmentTypes
+    if ($PSBoundParameters.ContainsKey('ManagedRotationDays')) {
+        if ($ManagedRotationDays -isnot [int] -or $ManagedRotationDays -le 0) {
+            throw 'ManagedRotationDays requires a positive integer.'
+        }
+        $Templates = $Templates + [ADAnalyzer.Assessment.DomainProfile]::ManagedAccountChecks($ManagedRotationDays)
+    }
     [ADAnalyzer.Assessment.DomainProfile]::Create($ProfileId, $ScopeId, $ReaderViewId, $Templates)
 }
 
