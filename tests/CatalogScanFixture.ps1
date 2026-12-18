@@ -1103,6 +1103,96 @@ foreach ($rule in $templates) {
         $exhausted.Decisions.Count -ne 1 -or $exhausted.Status -cne 'Limited') {
         throw 'The admitted prefix changed after allocation refusal.'
     }
+    # Use fixed headroom for the arithmetic controls. The production collection
+    # below samples the actual runtime and enforces the caller's smaller limit.
+    $memory = [ADAnalyzer.Assessment.CatalogPlan].Assembly.GetType('ADAnalyzer.Assessment.CatalogMemory', $true)
+    $allowance = $memory.GetMethod('Allowance', [Reflection.BindingFlags]'NonPublic, Static')
+    foreach ($sample in @(
+        @{ Available = -1L; Expected = 0 }
+        @{ Available = 0L; Expected = 0 }
+        @{ Available = 1073741824L; Expected = 268435456 }
+        @{ Available = 4294967296L; Expected = 1073741824 }
+        @{ Available = 17179869184L; Expected = [int]::MaxValue }
+    )) {
+        $actual = $allowance.Invoke($null, [object[]]@([int]::MaxValue, $sample.Available))
+        if ($actual -isnot [int] -or $actual -ne $sample.Expected) {
+            throw 'The collection allowance did not follow available memory.'
+        }
+    }
+    if ($fixedPlan.MaximumRetainedBytes -ne $small.MaximumRetainedBytes -or
+        $exhausted.Evidence.RetainedByteLimit -ne $small.MaximumRetainedBytes -or
+        $exhausted.Evidence.EstimatedBytes -ne $small.MaximumRetainedBytes) {
+        throw 'An explicit memory ceiling was exceeded or rounded.'
+    }
+
+    # The same subject spans two evaluation batches. An extra position on
+    # either occurrence must not prevent a conflicting projection from surfacing.
+    $batch = @{
+        First = [object[]]::new(256)
+        Second = [object[]]::new(3)
+        Calls = 0
+    }
+    for ($i = 1; $i -lt 256; $i++) {
+        $item = $firstUser.Clone()
+        $item.SubjectId = "batch-$i"
+        $item.EvidenceId = "evidence-$i"
+        $batch.First[$i] = $item
+    }
+    $batch.Second[1] = $laterUser.Clone()
+    $batch.Second[1].Facts = @{ enabled = $true }
+    $batch.Second[2] = $firstUser.Clone()
+    $batch.Second[2].SubjectId = 'final'
+    $batch.Second[2].EvidenceId = 'final-input'
+    $batch.Second[2].Facts = @{ enabled = $true; passwordNeverExpires = $false }
+    $batches = {
+        param($request)
+        $batch.Calls++
+        if ($request.Family -cne 'User') { throw 'Unexpected batch family.' }
+        if ($null -eq $request.ContinuationToken) {
+            $batch.Collection = $request.CollectionId
+            return $request.ContinueWith($batch.First, 'tail')
+        }
+        if ($request.ContinuationToken -cne 'tail' -or $request.CollectionId -ne $batch.Collection) {
+            throw 'Batch boundary restarted collection.'
+        }
+        return $request.Complete($batch.Second)
+    }.GetNewClosure()
+    $multi = (New-ADAnalyzer -CatalogProfile $single -PageSource $batches).Assessment
+    $multiPlan = $multi.Plan()
+    if ($batch.Calls -or $multiPlan.MaximumRetainedBytes -ne [int]::MaxValue) {
+        throw 'Plan dispatched a request or retained a fixed default for paged reads.'
+    }
+    foreach ($firstHasPosition in $true, $false) {
+        $batch.Calls = 0
+        $batch.First[0] = $firstUser.Clone()
+        $batch.Second[0] = $clearUser.Clone()
+        if ($firstHasPosition) {
+            $batch.First[0].Dimensions = @{ position = 'one' }
+        }
+        else {
+            $batch.Second[0].Dimensions = @{ position = 'one' }
+        }
+        $issued = $multi.Scan($multiPlan)
+        $again = $multi.Evaluate($multiPlan, $issued.Evidence)
+        foreach ($view in $issued, $again) {
+            $summary = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($view)
+            $rows = $view.Decisions
+            $sync = [Collections.ICollection].GetProperty('SyncRoot').GetValue($rows)
+            if ($sync -is [Collections.IList] -or $batch.Calls -ne 2 -or
+                $view.Evidence.CollectionId -ne $batch.Collection -or $view.Evidence.Observed -ne 259 -or
+                $view.Evidence.EstimatedBytes -gt $view.Evidence.RetainedByteLimit -or
+                $view.Evidence.FamilyStatus['User'] -cne 'Terminal' -or $view.Status -cne 'Limited' -or
+                $rows.Count -ne 258 -or $rows[0].Reason -cne 'ConflictingEvidence' -or $rows[0].EvidenceId -or
+                $rows[255].SubjectId -cne 'batch-255' -or $rows[256].Outcome -cne 'Unknown' -or
+                $rows[257].EvidenceId -cne 'final-input' -or $rows[257].Outcome -cne 'ScopedNonfinding' -or
+                $rows[257].Guidance -cne $single.Rules[0].guidance -or $rows[257].Severity -cne $single.Rules[0].severity -or
+                $summary.Totals['Finding'] -ne 255 -or $summary.Totals['Unknown'] -ne 2) {
+                throw 'A batch changed result order, metadata, conflict handling, scratch isolation or replay.'
+            }
+        }
+    }
+    Write-Host "PASS catalog adaptive memory and cross-batch replay via $Loader"
+
     $independentTrace = [Collections.Generic.List[string]]::new()
     $empty = {
         param($request)

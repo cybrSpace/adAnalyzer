@@ -5,6 +5,7 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 
@@ -154,9 +155,32 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    internal sealed class CatalogRule
+    // One display record per configured check. Detached decisions need no
+    // reference to the rule's bindings, input facts or evaluation buffers.
+    internal sealed class CatalogLabels
     {
         internal readonly string Id, CheckId, Family, Severity, Guidance, Kind;
+
+        internal CatalogLabels(Dictionary<string, object> rule)
+        {
+            Id = CatalogInput.Name(CatalogInput.Require(rule, "id"));
+            CheckId = CatalogInput.Name(CatalogInput.Require(rule, "configuredCheckId"));
+            Family = CatalogInput.Name(CatalogInput.Require(rule, "family"));
+            Kind = CatalogInput.Name(CatalogInput.Require(rule, "kind"));
+            Severity = CatalogInput.Name(CatalogInput.Require(rule, "severity"));
+            Guidance = CatalogInput.Name(CatalogInput.Require(rule, "guidance"), 1024);
+        }
+    }
+
+    internal sealed class CatalogRule
+    {
+        internal readonly CatalogLabels Labels;
+        internal string Id { get { return Labels.Id; } }
+        internal string CheckId { get { return Labels.CheckId; } }
+        internal string Family { get { return Labels.Family; } }
+        internal string Kind { get { return Labels.Kind; } }
+        internal string Severity { get { return Labels.Severity; } }
+        internal string Guidance { get { return Labels.Guidance; } }
         internal readonly bool Active;
         internal bool UsesPolicy { get; private set; }
         internal readonly HashSet<string> Fields;
@@ -191,12 +215,7 @@ namespace ADAnalyzer.Assessment
             string source = CatalogInput.Name(CatalogInput.Require(rule, "catalog"));
             if (source != "ADEnvironment" && source != "HardeningPlaybook" && source != "ResultantPolicy")
                 throw CatalogInput.Invalid();
-            Id = CatalogInput.Name(CatalogInput.Require(rule, "id"));
-            CheckId = CatalogInput.Name(CatalogInput.Require(rule, "configuredCheckId"));
-            Family = CatalogInput.Name(CatalogInput.Require(rule, "family"));
-            Kind = CatalogInput.Name(CatalogInput.Require(rule, "kind"));
-            Severity = CatalogInput.Name(CatalogInput.Require(rule, "severity"));
-            Guidance = CatalogInput.Name(CatalogInput.Require(rule, "guidance"), 1024);
+            Labels = new CatalogLabels(rule);
             if (!Int32.Equals(1, CatalogInput.Require(rule, "definitionVersion")) ||
                 !(CatalogInput.Require(rule, "enabled") is bool))
                 throw CatalogInput.Invalid();
@@ -591,7 +610,7 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal CatalogDecision Decide(CatalogRow row)
+        internal CatalogDecision Decide(CatalogRow row, Dictionary<string, object> scratch = null)
         {
             if (Dimensions.Any(name => !row.Dimensions.ContainsKey(name)))
                 return new CatalogDecision(this, row, "Unknown", "MissingDimension");
@@ -599,7 +618,10 @@ namespace ADAnalyzer.Assessment
                 return new CatalogDecision(this, row, "Unknown", row.Conflict ? "ConflictingIdentity" : "UnqualifiedEvidence");
 
             // Do not expose another rule's inputs or allow observed facts to overwrite approved policy.
-            var facts = new Dictionary<string, object>(bindings, StringComparer.Ordinal);
+            var facts = scratch ?? new Dictionary<string, object>(StringComparer.Ordinal);
+            facts.Clear();
+            foreach (var binding in bindings)
+                facts.Add(binding.Key, binding.Value);
             foreach (string key in Fields)
             {
                 object value;
@@ -770,6 +792,56 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // Keep the runtime probe out of the profile, the provider and the page loop.
+    internal static class CatalogMemory
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MemoryStatus
+        {
+            internal uint Length, Load;
+            internal ulong TotalPhysical, AvailablePhysical, TotalCommit, AvailableCommit;
+            internal ulong TotalVirtual, AvailableVirtual, ExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+
+        internal static int ForCollection(int ceiling)
+        {
+            if (!Environment.Is64BitProcess)
+                return Math.Min(ceiling, CatalogPlan.DefaultRetainedBytes);
+
+            long available = Int64.MaxValue;
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+            {
+                var status = new MemoryStatus();
+                status.Length = (uint)Marshal.SizeOf(typeof(MemoryStatus));
+                if (!GlobalMemoryStatusEx(ref status))
+                    return Math.Min(ceiling, CatalogPlan.DefaultRetainedBytes);
+                available = (long)Math.Min(status.AvailablePhysical, status.AvailableCommit);
+            }
+
+            // Windows PowerShell's .NET Framework has no GetGCMemoryInfo.
+            var method = typeof(GC).GetMethod("GetGCMemoryInfo", Type.EmptyTypes);
+            if (method != null)
+            {
+                var info = method.Invoke(null, null);
+                long limit = (long)info.GetType().GetProperty("TotalAvailableMemoryBytes").GetValue(info, null);
+                if (limit > 0)
+                    available = Math.Min(available, limit - GC.GetTotalMemory(false));
+            }
+            if (available == Int64.MaxValue)
+                return Math.Min(ceiling, CatalogPlan.DefaultRetainedBytes);
+            return Allowance(ceiling, available);
+        }
+
+        internal static int Allowance(int ceiling, long available)
+        {
+            // Leave room for the host, transient page work and other processes.
+            return (int)Math.Min(ceiling, Math.Max(0L, available) / 4);
+        }
+    }
+
     public sealed class CatalogPlan
     {
         internal readonly Dictionary<string, int> DimensionChecks = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -806,7 +878,7 @@ namespace ADAnalyzer.Assessment
                     throw CatalogInput.Invalid();
                 Membership = new CatalogMembership();
             }
-            if (maximumRetainedBytes < 1 || maximumRetainedBytes > DefaultRetainedBytes)
+            if (maximumRetainedBytes < 1)
                 throw CatalogInput.Invalid();
             MaximumRetainedBytes = maximumRetainedBytes;
             if (maximumPageAttempts < 1 || maximumPageAttempts > 8192)
@@ -1034,8 +1106,11 @@ namespace ADAnalyzer.Assessment
         {
             // Charge for retained projections, identities and output before admitting a row.
             int rules = plan.Rules[Family].Count;
-            long bytes = 2048L + 4L * InstanceKey.Length + 512L * Dimensions.Count +
-                rules * (Dimensions.Count == 0 ? 512L : 1536L + 4L * InstanceKey.Length + 128L * Dimensions.Count);
+            // Reserve 128 bytes per flat result for its object header, seven
+            // references, list slot and alignment. Charge projected maps separately.
+            long decisionBytes = Dimensions.Count == 0 ? 128L :
+                1536L + 4L * InstanceKey.Length + 128L * Dimensions.Count;
+            long bytes = 2048L + 4L * InstanceKey.Length + 512L * Dimensions.Count + rules * decisionBytes;
             // At most one new context and index entry per selected check and
             // admitted row, even if every configured position is missing.
             bytes += plan.DimensionChecks[Family] * (1536L + 4L * InstanceKey.Length + 128L * Dimensions.Count);
@@ -1172,6 +1247,7 @@ namespace ADAnalyzer.Assessment
     public sealed class CatalogPageRequest
     {
         internal readonly object Stamp = new object();
+        internal readonly int RetainedByteLimit;
         private readonly CatalogPlan plan;
         private int consumed;
 
@@ -1189,8 +1265,9 @@ namespace ADAnalyzer.Assessment
         public CancellationToken CancellationToken { get; private set; }
 
         internal CatalogPageRequest(CatalogPlan plan, string family, string token, CancellationToken cancellation,
-            Guid collection)
+            Guid collection, int retainedByteLimit)
         {
+            RetainedByteLimit = retainedByteLimit;
             CollectionId = collection;
             RequestId = Guid.NewGuid();
             StartedAt = DateTimeOffset.UtcNow;
@@ -1262,6 +1339,7 @@ namespace ADAnalyzer.Assessment
         internal readonly List<CatalogRow> Rows = new List<CatalogRow>();
         public int Excluded { get; private set; }
         public long EstimatedBytes { get; private set; }
+        public int RetainedByteLimit { get; private set; }
         public int Dependencies { get; private set; }
         public int DuplicateObservations { get; private set; }
         public int Observed { get { return Rows.Count; } }
@@ -1274,7 +1352,7 @@ namespace ADAnalyzer.Assessment
             CancellationToken cancellation)
         {
             Plan = plan;
-            var seen = new Dictionary<string, CatalogRow>(StringComparer.Ordinal);
+            RetainedByteLimit = CatalogMemory.ForCollection(plan.MaximumRetainedBytes);
             var policies = plan.PolicyAuthority == null ? null : new PolicyVersions();
             var groups = plan.Membership == null ? null : new CatalogMembership.Bindings();
             CollectionId = Guid.NewGuid();
@@ -1284,7 +1362,8 @@ namespace ADAnalyzer.Assessment
                 cancellation.ThrowIfCancellationRequested();
                 // Reserve the first attempt of each remaining family.
                 int reserved = plan.Families.Count - status.Count - 1;
-                status.Add(family, ReadFamily(family, source, cancellation, seen, reserved, policies, groups));
+                status.Add(family, RetainedByteLimit == 0 ? "AllocationBudgetExhausted" :
+                    ReadFamily(family, source, cancellation, reserved, policies, groups));
             }
             if (policies != null || groups != null)
             {
@@ -1301,16 +1380,18 @@ namespace ADAnalyzer.Assessment
         }
 
         private string ReadFamily(string family, Func<CatalogPageRequest, CatalogPage> source,
-            CancellationToken cancellation, Dictionary<string, CatalogRow> seen, int reserved,
-            PolicyVersions policies, CatalogMembership.Bindings groups)
+            CancellationToken cancellation, int reserved, PolicyVersions policies, CatalogMembership.Bindings groups)
         {
+            // A validated page cannot contain another family. Only the authority
+            // tables and accepted observations have to survive the family boundary.
+            var seen = new Dictionary<string, CatalogRow>(StringComparer.Ordinal);
             var continuations = new HashSet<string>(StringComparer.Ordinal);
             string token = null;
             int emptyPages = 0;
             while (PagesAttempted < Plan.MaximumPageAttempts - reserved)
             {
                 cancellation.ThrowIfCancellationRequested();
-                var request = new CatalogPageRequest(Plan, family, token, cancellation, CollectionId);
+                var request = new CatalogPageRequest(Plan, family, token, cancellation, CollectionId, RetainedByteLimit);
                 CatalogPage reply;
                 try
                 {
@@ -1351,7 +1432,7 @@ namespace ADAnalyzer.Assessment
                 long reserve = policies == null ? 0L : policies.Reservation(page.pagePolicies);
                 if (groups != null)
                     reserve += groups.Reservation(page.pageGroups);
-                if (required + reserve > Plan.MaximumRetainedBytes - EstimatedBytes)
+                if (required + reserve > RetainedByteLimit - EstimatedBytes)
                     return "AllocationBudgetExhausted";
                 if (policies != null)
                     policies.Admit(page.pagePolicies);
@@ -1377,6 +1458,9 @@ namespace ADAnalyzer.Assessment
             CatalogPageRequest request = null)
         {
             string family = request == null ? null : request.Family;
+            RetainedByteLimit = request == null
+                ? Math.Min(plan.MaximumRetainedBytes, CatalogPlan.DefaultRetainedBytes)
+                : request.RetainedByteLimit;
             if (plan.PolicyAuthority != null)
                 pagePolicies = new PolicyVersions();
             if (plan.Membership != null)
@@ -1433,7 +1517,7 @@ namespace ADAnalyzer.Assessment
                 return;
             }
             EstimatedBytes += row.Estimate(Plan);
-            if (EstimatedBytes > Plan.MaximumRetainedBytes)
+            if (EstimatedBytes > RetainedByteLimit)
                 throw new InvalidOperationException("The catalog input exceeds the bounded evidence and decision budget.");
             seen.Add(row.InstanceKey, row);
             Rows.Add(row);
@@ -1442,27 +1526,26 @@ namespace ADAnalyzer.Assessment
 
     public sealed class CatalogDecision
     {
+        private readonly CatalogLabels labels;
         public PolicyReference Policy { get; private set; }
-        public string RuleId { get; private set; }
-        public string CheckId { get; private set; }
+        public string RuleId { get { return labels.Id; } }
+        public string CheckId { get { return labels.CheckId; } }
         public int DefinitionVersion { get { return 1; } }
-        public string Family { get; private set; }
+        public string Family { get { return labels.Family; } }
         public string SubjectId { get; private set; }
         public ReadOnlyDictionary<string, string> Dimensions { get; private set; }
         public string EvidenceId { get; private set; }
         public string Outcome { get; private set; }
         public string Reason { get; private set; }
-        public string Kind { get; private set; }
-        public string Severity { get; private set; }
-        public string Guidance { get; private set; }
+        public string Kind { get { return labels.Kind; } }
+        public string Severity { get { return labels.Severity; } }
+        public string Guidance { get { return labels.Guidance; } }
 
         internal CatalogDecision(CatalogRule rule, CatalogRow row, string outcome, string reason)
         {
             if (rule.UsesPolicy && !row.Conflict && reason != "ConflictingEvidence")
                 Policy = row.Policy;
-            RuleId = rule.Id;
-            CheckId = rule.CheckId;
-            Family = row.Family;
+            labels = rule.Labels;
             SubjectId = row.Subject;
             if (row.Dimensions.Count == 0)
                 Dimensions = row.Dimensions;
@@ -1480,9 +1563,6 @@ namespace ADAnalyzer.Assessment
             EvidenceId = outcome == "Unknown" ? null : row.EvidenceId;
             Outcome = outcome;
             Reason = reason;
-            Kind = rule.Kind;
-            Severity = rule.Severity;
-            Guidance = rule.Guidance;
         }
     }
 
@@ -1528,51 +1608,80 @@ namespace ADAnalyzer.Assessment
             Plan = evidence.Plan;
             Evidence = evidence;
             Status = Plan.ActiveChecks.Count == 0 ? "InventoryOnly" : evidence.Observed == 0 ? "Limited" : "Complete";
-            var decisions = new List<CatalogDecision>();
-            var contexts = new Dictionary<string, CatalogDimensionGap>(StringComparer.Ordinal);
-            var coverage = new List<CatalogDimensionGap>();
-            // A subject may have several setting observations. Only the rule's declared
-            // axes distinguish its decisions. A conflict cannot be resolved by row order.
-            var positions = new Dictionary<string, int>(StringComparer.Ordinal);
-            bool projected = evidence.Rows.Any(item => item.Dimensions.Count != 0);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var projectedSubjects = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+            int capacity = 0;
             foreach (var row in evidence.Rows)
             {
-                foreach (var rule in Plan.Rules[row.Family])
+                cancellation.ThrowIfCancellationRequested();
+                seen.Add(row.Family);
+                capacity = checked(capacity + Plan.Rules[row.Family].Count);
+                if (row.Dimensions.Count == 0)
+                    continue;
+                HashSet<string> subjects;
+                if (!projectedSubjects.TryGetValue(row.Family, out subjects))
                 {
+                    subjects = new HashSet<string>(StringComparer.Ordinal);
+                    projectedSubjects.Add(row.Family, subjects);
+                }
+                subjects.Add(row.Subject);
+            }
+
+            var decisions = new Plan.IntentItems<CatalogDecision>(capacity);
+            var contexts = new Dictionary<string, CatalogDimensionGap>(StringComparer.Ordinal);
+            var coverage = new List<CatalogDimensionGap>();
+            var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+            // Evaluate sealed evidence only. Late policy or identity conflicts can
+            // change an earlier page. No fact buffer escapes its batch.
+            for (int start = 0; start < evidence.Observed; start += Plan.PageSize)
+            {
+                var facts = new Dictionary<string, object>(StringComparer.Ordinal);
+                int end = Math.Min(start + Plan.PageSize, evidence.Observed);
+                for (int i = start; i < end; i++)
+                {
+                    var row = evidence.Rows[i];
                     cancellation.ThrowIfCancellationRequested();
-                    var decision = rule.Decide(row);
-                    if (projected)
+                    // Include a plain row when another position for this same
+                    // subject projects to the same check, in either arrival order.
+                    HashSet<string> subjects;
+                    bool projected = projectedSubjects.TryGetValue(row.Family, out subjects) &&
+                        subjects.Contains(row.Subject);
+                    foreach (var rule in Plan.Rules[row.Family])
                     {
-                        string key = rule.CheckId + "\0" + row.Subject + "\0" +
-                            String.Join("\0", decision.Dimensions.Select(d => d.Key + "\0" + d.Value));
-                        int prior;
-                        if (positions.TryGetValue(key, out prior))
+                        cancellation.ThrowIfCancellationRequested();
+                        var decision = rule.Decide(row, facts);
+                        if (projected)
                         {
-                            var first = decisions[prior];
-                            if (first.Outcome != decision.Outcome || first.Reason != decision.Reason ||
-                                first.EvidenceId != decision.EvidenceId ||
-                                !PolicyReference.Equivalent(first.Policy, decision.Policy))
+                            string key = rule.CheckId + "\0" + row.Subject + "\0" +
+                                String.Join("\0", decision.Dimensions.Select(d => d.Key + "\0" + d.Value));
+                            int prior;
+                            if (positions.TryGetValue(key, out prior))
                             {
-                                decisions[prior] = new CatalogDecision(rule, row, "Unknown", "ConflictingEvidence");
-                                Status = "Limited";
+                                var first = decisions[prior];
+                                if (first.Outcome != decision.Outcome || first.Reason != decision.Reason ||
+                                    first.EvidenceId != decision.EvidenceId ||
+                                    !PolicyReference.Equivalent(first.Policy, decision.Policy))
+                                {
+                                    decisions[prior] = new CatalogDecision(rule, row, "Unknown", "ConflictingEvidence");
+                                    Status = "Limited";
+                                }
+                                continue;
                             }
-                            continue;
+                            positions.Add(key, decisions.Count);
                         }
-                        positions.Add(key, decisions.Count);
+                        if (rule.ExpectedPositions != 0)
+                            rule.RecordPosition(decision, contexts, coverage);
+                        if (decision.Outcome == "Unknown" || decision.Outcome == "Diagnostic")
+                            Status = "Limited";
+                        decisions.Add(decision);
                     }
-                    if (rule.ExpectedPositions != 0)
-                        rule.RecordPosition(decision, contexts, coverage);
-                    if (decision.Outcome == "Unknown" || decision.Outcome == "Diagnostic")
-                        Status = "Limited";
-                    decisions.Add(decision);
                 }
             }
-            var seen = new HashSet<string>(evidence.Rows.Select(row => row.Family), StringComparer.Ordinal);
             DimensionGaps = ADAnalyzer.Assessment.Plan.Freeze(coverage.Where(item => item.MissingPositions > 0));
             if (DimensionGaps.Count != 0 || evidence.FamilyStatus.Values.Any(status => status != "Terminal") ||
                 Plan.Rules.Any(pair => pair.Value.Count != 0 && !seen.Contains(pair.Key)))
                 Status = "Limited";
-            Decisions = ADAnalyzer.Assessment.Plan.Freeze(decisions);
+            Decisions = decisions.AsReadOnly();
         }
     }
 
@@ -1594,7 +1703,10 @@ namespace ADAnalyzer.Assessment
             if (fields.Keys.Any(key => !allowed.Contains(key, StringComparer.Ordinal)))
                 throw CatalogInput.Invalid();
             int attempts = Limit(fields, "MaximumPageAttempts", 8192);
-            int bytes = Limit(fields, "MaximumRetainedBytes", CatalogPlan.DefaultRetainedBytes);
+            int bytes = Limit(fields, "MaximumRetainedBytes",
+                source == null ? CatalogPlan.DefaultRetainedBytes : Int32.MaxValue);
+            if (source == null && bytes > CatalogPlan.DefaultRetainedBytes)
+                throw CatalogInput.Invalid();
             PolicyAuthority authority = null;
             if (fields.ContainsKey("PolicyAuthority"))
             {

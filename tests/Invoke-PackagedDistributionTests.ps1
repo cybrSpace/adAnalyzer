@@ -607,6 +607,7 @@ try {
                 "PASS packaged catalog 909 decisions via $case"
                 "PASS catalog dimension and policy isolation via $case"
                 "PASS catalog configured dimension gaps via $case"
+                "PASS catalog adaptive memory and cross-batch replay via $case"
                 "PASS CatalogPolicy $case 62 subjects, 248 decisions, 3 pages, no per-user lookups"
                 "PASS catalog policy version reservations via $case"
                 "PASS CatalogStoredLockout $case 2 families, 40 settings, 80 decisions"
