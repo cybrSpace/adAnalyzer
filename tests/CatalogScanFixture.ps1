@@ -94,6 +94,10 @@ foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'catalog'
             if ($rule.parameters[$key] -is [array] -and $rule.parameters[$key].Count -gt 0) {
                 $row.Dimensions[$key] = $rule.parameters[$key][0]
             }
+            if ($rule.parameters[$key] -is [string]) { $row.Dimensions[$key] = $rule.parameters[$key] }
+            if ($key -ceq 'dialect' -and $case.Facts.applicableDialect) { $row.Dimensions[$key] = $case.Facts.applicableDialect }
+            if ($case.Facts[$key] -is [string]) { $row.Dimensions[$key] = $case.Facts[$key] }
+            if ($case.Bindings[$key] -is [string]) { $row.Dimensions[$key] = $case.Bindings[$key] }
             if ($key -ceq 'forbiddenRolesByTier') { $row.Dimensions[$key] = 'T0/Workstation' }
             if ($key -ceq 'uacControl') { $row.Dimensions[$key] = 'ConsentPromptBehaviorAdmin' }
             if ($key -ceq 'disallowedVariants' -and $case.Facts.selectedVariant) {
@@ -741,10 +745,33 @@ foreach ($rule in $templates) {
     $joined = $owner.Scan($plan, @($first, $other))
     if ($joined.Decisions.Count -ne 1 -or $joined.Decisions[0].Dimensions.Count -ne 0 -or
         $joined.Decisions[0].Outcome -cne 'ScopedNonfinding') { throw 'Duplicated a subject rule.' }
+    $other.EvidenceId = 'different'
+    foreach ($order in 'forward', 'reverse') {
+        $pair = if ($order -ceq 'forward') { @($first, $other) } else { @($other, $first) }
+        $disputed = $owner.Scan($plan, $pair)
+        if ($disputed.Decisions.Count -ne 1 -or $disputed.Decisions[0].Reason -cne 'ConflictingEvidence' -or
+            $disputed.Decisions[0].EvidenceId) { throw 'Selected the first receipt without an unambiguous binding.' }
+    }
+    $other.EvidenceId = $first.EvidenceId
     $other.Facts.passwordNeverExpires = $true
     $conflict = $owner.Scan($plan, @($other, $first))
     if ($conflict.Decisions.Count -ne 1 -or $conflict.Decisions[0].Reason -cne 'ConflictingEvidence' -or
         $conflict.Status -cne 'Limited') { throw 'A contradictory projection was accepted.' }
+
+    $published = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($joined)
+    $dimensions = $result.Decisions[0].Dimensions
+    foreach ($map in @($published.Totals, $joined.Decisions[0].Dimensions, $dimensions)) {
+        foreach ($collection in @($map, $map.PSBase.Keys, $map.PSBase.Values)) {
+            $sync = [Collections.ICollection].GetProperty('SyncRoot').GetValue($collection)
+            if ($sync -is [Collections.IDictionary] -and -not $sync.PSBase.IsReadOnly) {
+                throw 'A synchronization handle exposed an editable catalog map.'
+            }
+        }
+    }
+    if ($published.Totals['ScopedNonfinding'] -ne 1 -or $dimensions.Count -ne 2) {
+        throw 'Observation scope or outcome totals changed.'
+    }
+    "PASS sealed catalog dimensions, totals and provenance via $Loader"
 
     $tier = $Lookup['playbook.tier.boundary'].Clone()
     $tier.parameters = $tier.parameters.Clone()
@@ -773,4 +800,259 @@ foreach ($rule in $templates) {
         throw 'A qualified dependent setting was lost.'
     }
     "PASS catalog dimension and policy isolation via $Loader"
+} $lookup $Loader
+
+& {
+    param($Lookup, $Loader)
+
+    $changes = $Lookup['playbook.attributes.repl.changes'].Clone()
+    $all = $Lookup['playbook.attributes.repl.changes.all'].Clone()
+    foreach ($rule in @($changes, $all)) {
+        $rule.parameters = $rule.parameters.Clone()
+        $rule.parameters.authorizedSids = @('S-1-5-21-101-102-103-1101')
+    }
+    $definition = @{
+        ProfileId = 'selector-review'
+        ScopeId = 'test.invalid'
+        ReaderViewId = 'reviewed'
+        Families = @('NamingContextAuthorization', 'DomainController', 'ServiceEndpoint')
+        Rules = @(
+            $changes
+            $all
+            $Lookup['playbook.dc.ntlm.refuse.lm.and.ntlmv1']
+            $Lookup['playbook.legacy.tls10.11']
+        )
+    }
+    $assessment = (New-ADAnalyzer -CatalogProfile $definition).Assessment
+    $plan = $assessment.Plan()
+    $principal = 'S-1-5-21-101-102-103-1102'
+    $rows = @(
+        foreach ($right in 'Replicating Directory Changes', 'Replicating Directory Changes All') {
+            @{
+                Family = 'NamingContextAuthorization'
+                SubjectId = 'scope-one'
+                EvidenceId = $right
+                ScopeId = 'test.invalid'
+                ReaderViewId = 'reviewed'
+                Qualified = $true
+                Dimensions = @{
+                    right = $right
+                    principal = $principal
+                    namingContext = 'scope-one'
+                }
+                Facts = @{
+                    principalSid = $principal
+                    effectiveRightGranted = ($right -ceq 'Replicating Directory Changes')
+                }
+            }
+        }
+        @{
+            Family = 'DomainController'
+            SubjectId = 'controller'
+            EvidenceId = 'controller-proof'
+            ScopeId = 'test.invalid'
+            ReaderViewId = 'reviewed'
+            Qualified = $true
+            Dimensions = @{ protocol = 'LM' }
+            Facts = @{
+                protocol = 'LM'
+                effectiveServerAcceptedProtocols = @('LM')
+            }
+        }
+        @{
+            Family = 'ServiceEndpoint'
+            SubjectId = 'service'
+            EvidenceId = 'service-proof'
+            ScopeId = 'test.invalid'
+            ReaderViewId = 'reviewed'
+            Qualified = $true
+            Dimensions = @{
+                disallowedVariants = 'TLS1.0'
+                role = 'server'
+                observationWindow = 'sample-window'
+            }
+            Facts = @{
+                selectedVariant = 'TLS1.0'
+                observedProtocols = @('TLS1.1')
+            }
+        }
+    )
+
+    $aligned = $assessment.Scan($plan, $rows).Decisions
+    $sequence = 'Finding,NotApplicable,NotApplicable,ScopedNonfinding,Finding,ScopedNonfinding'
+    if ($aligned.Count -ne 6 -or ($aligned.Outcome -join ',') -cne $sequence -or
+        $aligned[0].CheckId -cne 'playbook.attributes.repl.changes' -or
+        $aligned[0].Dimensions['right'] -cne 'Replicating Directory Changes' -or
+        $aligned[3].CheckId -cne 'playbook.attributes.repl.changes.all' -or
+        $aligned[3].Dimensions['right'] -cne 'Replicating Directory Changes All' -or
+        $aligned[4].EvidenceId -cne 'controller-proof' -or $aligned[5].EvidenceId -cne 'service-proof') {
+        throw 'The assessment crossed right assignments or lost a matched protocol selector.'
+    }
+
+    # Both values are approved, but each disagrees with its reported position.
+    $rows[2].Facts.protocol = 'NTLMv1'
+    $rows[3].Facts.selectedVariant = 'TLS1.1'
+    $mismatch = $assessment.Scan($plan, $rows)
+    $expected = 'Finding,NotApplicable,NotApplicable,ScopedNonfinding,Unknown,Unknown'
+    if ($mismatch.Status -cne 'Limited' -or ($mismatch.Decisions.Outcome -join ',') -cne $expected -or
+        $null -ne $mismatch.Decisions[4].EvidenceId -or $null -ne $mismatch.Decisions[5].EvidenceId -or
+        $mismatch.Decisions[4].Dimensions['protocol'] -cne 'LM' -or
+        $mismatch.Decisions[5].Dimensions['disallowedVariants'] -cne 'TLS1.0') {
+        throw 'A contradictory selector qualified a decision at a different position.'
+    }
+    Write-Host "PASS catalog right and protocol selectors via $Loader"
+} $lookup $Loader
+
+& {
+    param($Lookup, $Loader)
+    Set-StrictMode -Version 3.0
+    $PSModuleAutoLoadingPreference = 'None'
+
+    # Both frozen profiles see the very same rows, including stale provider countdowns.
+    function New-AgeObservation($Subject, $Class, $Elapsed) {
+        $facts = @{
+            enabled = $true
+            acctType = $Class
+            personalRemainingDays = 1
+            serviceRemainingDays = 30
+        }
+        if ($null -ne $Elapsed) { $facts['days.pwdLastSet'] = $Elapsed }
+        @{
+            ScopeId = 'example.invalid'
+            ReaderViewId = 'reviewed'
+            Family = 'User'
+            SubjectId = $Subject
+            EvidenceId = "age-$Subject"
+            Qualified = $true
+            Facts = $facts
+        }
+    }
+    $rows = @(
+        New-AgeObservation 'personal' 'personal' 89
+        New-AgeObservation 'service' 'non-personal' 335
+        New-AgeObservation 'no-class' 'unknown' 89
+        New-AgeObservation 'no-time' 'personal' $null
+    )
+    $ids = @(
+        'user.personal.expiration.remaining.1'
+        'user.personal.expiration.remaining.2'
+        'user.personal.expiration.remaining.7'
+        'user.personal.expiration.remaining.21'
+        'user.service.expiration.remaining.1.30'
+        'user.service.expiration.remaining.31.60'
+        'user.service.expiration.remaining.61.90'
+    )
+    $rules = foreach ($id in $ids) {
+        $copy = $Lookup[$id].Clone()
+        $copy.parameters = $copy.parameters.Clone()
+        $copy
+    }
+    $profile = @{
+        ProfileId = 'expiry'
+        ScopeId = 'example.invalid'
+        ReaderViewId = 'reviewed'
+        Families = @('User')
+        Rules = $rules
+    }
+    foreach ($route in 'Direct', 'Factory') {
+        foreach ($change in 0, 1) {
+            foreach ($rule in $rules) {
+                if ($rule.id.StartsWith('user.personal.')) {
+                    $rule.parameters['Policy.UserPasswordAgeDays'] = 90 + $change
+                }
+                else {
+                    $rule.parameters['Policy.ServicePasswordAgeDays'] = 365 + $change
+                }
+            }
+            $owner = if ($route -ceq 'Direct') {
+                [ADAnalyzer.Assessment.CatalogProfile]::new('expiry', 'example.invalid', 'reviewed', @('User'), $rules)
+            }
+            else {
+                (New-ADAnalyzer -CatalogProfile $profile).Assessment
+            }
+            $plan = $owner.Plan()
+            $fields = $plan.RequiredFacts('User')
+            if ($fields -cnotcontains 'days.pwdLastSet' -or $fields -ccontains 'personalRemainingDays' -or
+                $fields -ccontains 'serviceRemainingDays') { throw 'Countdown must be derived, never requested.' }
+            $result = $owner.Scan($plan, $rows)
+            $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+            $expected = @{}
+            foreach ($id in $ids) {
+                $personal = $id.StartsWith('user.personal.')
+                $expected["personal/$id"] = if ($personal) { 'ScopedNonfinding' } else { 'NotApplicable' }
+                $expected["service/$id"] = if ($personal) { 'NotApplicable' } else { 'ScopedNonfinding' }
+                $expected["no-class/$id"] = 'Unknown'
+                $expected["no-time/$id"] = if ($personal) { 'Unknown' } else { 'NotApplicable' }
+            }
+            # 89 elapsed leaves 1 or 2 days. 335 elapsed leaves 30 or 31 days.
+            $expected['personal/' + $ids[$change]] = 'Finding'
+            $expected['service/' + $ids[4 + $change]] = 'Finding'
+            foreach ($decision in $report.Evaluation.Decisions) {
+                $key = $decision.SubjectId + '/' + $decision.CheckId
+                if (-not $expected.ContainsKey($key) -or $decision.Outcome -cne $expected[$key] -or
+                    ($decision.Outcome -ceq 'Unknown' -and $null -ne $decision.EvidenceId)) {
+                    throw "Unexpected expiry result on $route for $key with change $change."
+                }
+                $expected.Remove($key)
+            }
+            if ($expected.Count -or $report.Totals['Finding'] -ne 2 -or $report.Totals['Unknown'] -ne 11) {
+                throw "Missing expiry coverage on $route."
+            }
+        }
+    }
+    "PASS profile-derived expiration and unclassified accounts via $Loader"
+} $lookup $Loader
+
+& {
+    param($Lookup, $Loader)
+    $profile = @{
+        ProfileId = 'membership'
+        ScopeId = 'example.invalid'
+        ReaderViewId = 'reviewed'
+        Families = @('User')
+        Rules = @($Lookup['user.personal.privileged.membership'], $Lookup['user.service.privileged.membership'])
+    }
+    $owner = (New-ADAnalyzer -CatalogProfile $profile).Assessment
+    $plan = $owner.Plan()
+    $rows = foreach ($kind in 'personal', 'non-personal') {
+        foreach ($sample in 'missing', 'partial', 'found', 'closed') {
+            $facts = @{
+                enabled = $true
+                acctType = $kind
+                'privilegedGroup.count' = [int]($sample -eq 'found')
+            }
+            if ($sample -ne 'missing') {
+                $facts.privilegeResolution = if ($sample -eq 'closed') { 'Complete' } else { 'Incomplete' }
+            }
+            @{
+                Family = 'User'
+                SubjectId = "$kind-$sample"
+                EvidenceId = "observed-$kind-$sample"
+                ScopeId = 'example.invalid'
+                ReaderViewId = 'reviewed'
+                Qualified = $true
+                Facts = $facts
+            }
+        }
+    }
+    $decisions = $owner.Scan($plan, $rows).Decisions
+    if ($decisions.Count -ne 16) { throw 'Missing membership results.' }
+    foreach ($decision in $decisions) {
+        $personal = $decision.SubjectId.StartsWith('personal-')
+        $correct = if ($personal -ne $decision.CheckId.StartsWith('user.personal.')) { 'NotApplicable' }
+            elseif ($decision.SubjectId.EndsWith('-found')) { if ($personal) { 'Finding' } else { 'Review' } }
+            elseif ($decision.SubjectId.EndsWith('-closed')) { if ($personal) { 'ScopedNonfinding' } else { 'NotObserved' } }
+            else { 'Unknown' }
+        if ($decision.Outcome -cne $correct) { throw "Membership evidence mismatch for $($decision.SubjectId)." }
+    }
+    $spoof = $Lookup['group.empty'].Clone()
+    $spoof.profileBindings = @('members.count')
+    $spoof.bindings = @{ 'members.count' = 1 }
+    $profile.Families = @('Group')
+    $profile.Rules = @($spoof)
+    $rejected = $false
+    try { $null = (New-ADAnalyzer -CatalogProfile $profile).Assessment.Plan() }
+    catch { $rejected = $true }
+    if (-not $rejected) { throw 'The profile replaced an observation with policy.' }
+    Write-Host "PASS catalog membership closure and protected observations via $Loader"
 } $lookup $Loader

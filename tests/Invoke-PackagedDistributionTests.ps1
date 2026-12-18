@@ -606,6 +606,10 @@ try {
             foreach ($marker in @(
                 "PASS packaged catalog 909 decisions via $case"
                 "PASS catalog dimension and policy isolation via $case"
+                "PASS sealed catalog dimensions, totals and provenance via $case"
+                "PASS catalog right and protocol selectors via $case"
+                "PASS profile-derived expiration and unclassified accounts via $case"
+                "PASS catalog membership closure and protected observations via $case"
                 "PASS CatalogResultantProof $case 11 definitions, 9 example decisions, 13 isolated omissions"
                 "PASS CatalogControls $case 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
             )) {

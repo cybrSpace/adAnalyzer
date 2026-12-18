@@ -25,11 +25,11 @@
     @{'id'='user.delegation.unconstrained'; 'Facts'=@{'enabled'=$true; 'wellKnownSid'=$false; 'days.whenChanged'=30}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='Unknown'}
     @{'id'='user.delegation.unconstrained'; 'Facts'=@{'enabled'=$false; 'wellKnownSid'=$false; 'days.whenChanged'=30; 'userAccountControl.flags'=@('TRUSTED_FOR_DELEGATION')}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='NotApplicable'}
     @{'id'='user.personal.privileged.membership'; 'Facts'=@{'enabled'=$true; 'acctType'='personal'; 'privilegedGroup.count'=1}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='Finding'}
-    @{'id'='user.personal.privileged.membership'; 'Facts'=@{'enabled'=$true; 'acctType'='personal'; 'privilegedGroup.count'=0}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='ScopedNonfinding'}
+    @{'id'='user.personal.privileged.membership'; 'Facts'=@{'enabled'=$true; 'acctType'='personal'; 'privilegedGroup.count'=0; 'privilegeResolution'='Complete'}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='ScopedNonfinding'}
     @{'id'='user.personal.privileged.membership'; 'Facts'=@{'enabled'=$true; 'acctType'='personal'}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='Unknown'}
     @{'id'='user.personal.privileged.membership'; 'Facts'=@{'enabled'=$true; 'acctType'='non-personal'; 'privilegedGroup.count'=0}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='NotApplicable'}
     @{'id'='user.service.privileged.membership'; 'Facts'=@{'enabled'=$true; 'acctType'='non-personal'; 'privilegedGroup.count'=1}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='Finding'}
-    @{'id'='user.service.privileged.membership'; 'Facts'=@{'enabled'=$true; 'acctType'='non-personal'; 'privilegedGroup.count'=0}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='ScopedNonfinding'}
+    @{'id'='user.service.privileged.membership'; 'Facts'=@{'enabled'=$true; 'acctType'='non-personal'; 'privilegedGroup.count'=0; 'privilegeResolution'='Complete'}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='ScopedNonfinding'}
     @{'id'='user.service.privileged.membership'; 'Facts'=@{'enabled'=$true; 'acctType'='non-personal'}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='Unknown'}
     @{'id'='user.service.privileged.membership'; 'Facts'=@{'enabled'=$true; 'acctType'='personal'; 'privilegedGroup.count'=0}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='NotApplicable'}
     @{'id'='user.admincount.without.privileged.membership'; 'Facts'=@{'enabled'=$true; 'wellKnownSid'=$false; 'days.whenChanged'=30; 'adminCount'=1; 'privilegeResolution'='Complete'; 'privilegedGroup.count'=0}; 'Parameters'=@{}; 'Bindings'=@{}; 'Outcome'='Finding'}

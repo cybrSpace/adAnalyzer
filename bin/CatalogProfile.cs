@@ -162,6 +162,8 @@ namespace ADAnalyzer.Assessment
         private readonly Dictionary<string, object> bindings;
         private readonly RulePredicate applies, when;
         private readonly UserRightPolicy rights;
+        private readonly string countdown;
+        private readonly int passwordAge;
         private readonly Dictionary<string, string[]> prohibitedRoles =
             new Dictionary<string, string[]>(StringComparer.Ordinal);
 
@@ -236,7 +238,7 @@ namespace ADAnalyzer.Assessment
                 : new Dictionary<string, object>(StringComparer.Ordinal);
             var approved = rule.ContainsKey("profileBindings")
                 ? CatalogInput.Names(rule["profileBindings"]) : new string[0];
-            if (bindings.Count != approved.Length)
+            if (bindings.Count != approved.Length || !AcceptsBindings(approved))
                 throw CatalogInput.Invalid();
             foreach (var name in approved)
             {
@@ -253,6 +255,20 @@ namespace ADAnalyzer.Assessment
                 if (predicate.Parameters.Any(key => !parameters.ContainsKey(key)) ||
                     predicate.Fields.Any(key => !Fields.Contains(key) && !bindings.ContainsKey(key)))
                     throw CatalogInput.Invalid();
+            }
+            if (Fields.Remove("personalRemainingDays"))
+                countdown = "personalRemainingDays";
+            if (Fields.Remove("serviceRemainingDays"))
+            {
+                if (countdown != null)
+                    throw CatalogInput.Invalid();
+                countdown = "serviceRemainingDays";
+            }
+            if (countdown != null)
+            {
+                var key = countdown == "personalRemainingDays" ? "Policy.UserPasswordAgeDays" : "Policy.ServicePasswordAgeDays";
+                passwordAge = (int)CatalogInput.Require(parameters, key);
+                Fields.Add("days.pwdLastSet");
             }
             if (Id.StartsWith("gpo.right.", StringComparison.Ordinal))
             {
@@ -325,6 +341,67 @@ namespace ADAnalyzer.Assessment
             if (bindings.TryGetValue(start, out from) && bindings.TryGetValue(end, out through) &&
                 (DateTimeOffset)from > (DateTimeOffset)through)
                 throw CatalogInput.Invalid();
+        }
+
+        // Only these reviewed policy inputs can replace a projected field. The
+        // operator still supplies the values. Everything else is observation-only.
+        private bool AcceptsBindings(string[] names)
+        {
+            switch (Id)
+            {
+                case "playbook.gpo.local.users.groups":
+                    return names.Length == 3 && names.Contains("approvedAction") &&
+                        names.Contains("approvedMembers") &&
+                        names.Contains("approvedRemovals");
+                case "playbook.attributes.formerly.protected.user.residual.access":
+                    return names.Length == 1 && names.Contains("approvedGrantSet");
+                case "playbook.attributes.sid.history.approval":
+                    return names.Length == 1 && names.Contains("approvedHistorySidsForSubject");
+                case "playbook.service.fine.grained.password.policy":
+                    return names.Length == 1 && names.Contains("approvedServicePolicyId");
+                case "playbook.dc.patch.lifecycle.state":
+                    return names.Length == 2 && names.Contains("approvedSupportLastUtc") &&
+                        names.Contains("approvedSupportStartUtc");
+                case "playbook.tier.ou.placement":
+                    return names.Length == 1 && names.Contains("approvedTierOuId");
+                case "playbook.tier.fgpp.exact.property":
+                    return names.Length == 1 && names.Contains("approvedTierPropertyValue");
+                case "playbook.backup.proof.freshness":
+                case "playbook.dsrm.rotation":
+                    return names.Length == 2 && names.Contains("approvedWindowEndUtc") &&
+                        names.Contains("approvedWindowStartUtc");
+                case "playbook.service.principal.name.owner":
+                    return names.Length == 1 && names.Contains("authorizedServiceAccountIds");
+                case "playbook.hygiene.terminated.ad.account":
+                    return names.Length == 1 && names.Contains("disableDueUtc");
+                case "playbook.dns.aging.and.scavenging.record":
+                    return names.Length == 1 && names.Contains("eligibleAgeLimitSeconds");
+                case "playbook.dc.pki.certificate.binding":
+                    return names.Length == 2 && names.Contains("expectedEndpointId") &&
+                        names.Contains("expectedEndpointRole");
+                case "playbook.gpo.restricted.groups.memberof":
+                case "playbook.gpo.restricted.groups.members":
+                    return names.Length == 1 && names.Contains("expectedSidsForOperation");
+                case "playbook.gpo.user.rights":
+                    return names.Length == 1 && names.Contains("expectedSidsForRight");
+                case "playbook.tier.gpo.deployment.configured":
+                case "playbook.tier.gpo.deployment.effective":
+                    return names.Length == 1 && names.Contains("requiredGroupId");
+                case "playbook.tier.gpo.rights":
+                    return names.Length == 1 && names.Contains("requiredTierGroupSid");
+                case "playbook.tier.fgpp.identity":
+                    return names.Length == 1 && names.Contains("requiredTierPolicyId");
+                case "playbook.gpo.uac.settings":
+                    return names.Length == 1 && names.Contains("requiredUacValue");
+                case "playbook.dc.installed.update.deadline":
+                    return names.Length == 1 && names.Contains("requiredUpdateDeadlineUtc");
+                case "playbook.backup.identity.rights":
+                    return names.Length == 1 && names.Contains("requiredWorkloadRights");
+                case "playbook.dc.pending.reboot":
+                    return names.Length == 1 && names.Contains("restartDeadlineUtc");
+                default:
+                    return names.Length == 0;
+            }
         }
 
         private object PolicyValue(string key, object raw)
@@ -403,9 +480,30 @@ namespace ADAnalyzer.Assessment
                 if (row.Facts.TryGetValue(key, out value))
                     facts.Add(key, value);
             }
+            object elapsed;
+            if (countdown != null && facts.TryGetValue("days.pwdLastSet", out elapsed))
+            {
+                if (elapsed is int && (int)elapsed >= 0)
+                    facts.Add(countdown, passwordAge - (int)elapsed);
+                else if (elapsed is long && (long)elapsed >= 0)
+                    facts.Add(countdown, passwordAge - (long)elapsed);
+            }
             foreach (var dimension in Dimensions)
             {
                 object choices;
+                if (parameters.TryGetValue(dimension, out choices) && choices is string &&
+                    !choices.Equals(row.Dimensions[dimension]))
+                {
+                    // A different label alone cannot establish a qualified observation.
+                    if (facts.Count == 0)
+                        return new CatalogDecision(this, row, "Unknown", "UnverifiedSelection");
+                    return new CatalogDecision(this, row, "NotApplicable", "OutsideRuleScope");
+                }
+                string selector = dimension == "disallowedVariants" ? "selectedVariant" :
+                    dimension == "dialect" ? "applicableDialect" : dimension;
+                object observed;
+                if (facts.TryGetValue(selector, out observed) && !row.Dimensions[dimension].Equals(observed))
+                    return new CatalogDecision(this, row, "Unknown", "ConflictingSelection");
                 if (parameters.TryGetValue(dimension, out choices) && choices is string[] &&
                     !((string[])choices).Contains(row.Dimensions[dimension], StringComparer.Ordinal))
                     return new CatalogDecision(this, row, "Unknown", "UnapprovedDimension");
@@ -472,8 +570,10 @@ namespace ADAnalyzer.Assessment
                 case "playbook.hygiene.lockout.auto.unlock":
                     if (!facts.TryGetValue("resultant.unlockMode", out value))
                         return false;
-                    return value as string == "AdministratorOnly" || (value as string == "Timed" &&
-                        facts.TryGetValue("resultant.durationMinutes", out value) && value is int && (int)value > 0);
+                    if (value as string == "AdministratorOnly")
+                        return !facts.TryGetValue("resultant.durationMinutes", out value) || Int32.Equals(0, value);
+                    return value as string == "Timed" && facts.TryGetValue("resultant.durationMinutes", out value) &&
+                        value is int && (int)value > 0;
                 case "playbook.backup.proof.freshness":
                 case "playbook.dsrm.rotation":
                     string eventName = Id == "playbook.backup.proof.freshness"
@@ -484,6 +584,9 @@ namespace ADAnalyzer.Assessment
                         (DateTimeOffset)value <= (DateTimeOffset)end;
                 case "playbook.hygiene.membership.threshold":
                     return match || (facts.TryGetValue("membershipComplete", out value) && true.Equals(value));
+                case "user.personal.privileged.membership":
+                case "user.service.privileged.membership":
+                    return match || (facts.TryGetValue("privilegeResolution", out value) && value as string == "Complete");
                 case "user.admincount.without.privileged.membership":
                     return (facts.TryGetValue("privilegeResolution", out value) && value as string == "Complete") ||
                         (facts.TryGetValue("privilegedGroup.count", out value) && value is int && (int)value > 0);
@@ -585,6 +688,21 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // ReadOnlyDictionary can expose its backing map via ICollection.SyncRoot,
+    // including on Keys and Values. Keep the synchronization object separate.
+    internal sealed class CatalogMap<T> : Dictionary<string, T>, ICollection
+    {
+        private readonly object gate = new object();
+        object ICollection.SyncRoot { get { return gate; } }
+
+        internal CatalogMap() : base(StringComparer.Ordinal) { }
+
+        internal ReadOnlyDictionary<string, T> Freeze()
+        {
+            return new ReadOnlyDictionary<string, T>(this);
+        }
+    }
+
     internal sealed class CatalogRow
     {
         internal readonly string Family, Subject, EvidenceId;
@@ -595,7 +713,7 @@ namespace ADAnalyzer.Assessment
         internal string InstanceKey { get; private set; }
 
         private static readonly ReadOnlyDictionary<string, string> NoDimensions =
-            new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(StringComparer.Ordinal));
+            new CatalogMap<string>().Freeze();
 
         // The Domain collector already qualified this family and subject. Project only
         // the current descriptor's authorized facts from its immutable account row.
@@ -654,6 +772,8 @@ namespace ADAnalyzer.Assessment
                     // Do not let one malformed fact erase usable sibling evidence.
                     continue;
                 }
+                if (key == "acctType" && !Object.Equals(value, "personal") && !Object.Equals(value, "non-personal"))
+                    continue;
                 // Invalid counts cannot prove absence. Preserve signed stored policy sentinels.
                 if ((key.EndsWith(".count", StringComparison.Ordinal) || key.EndsWith("Count", StringComparison.Ordinal) ||
                     key.EndsWith("CountInWindow", StringComparison.Ordinal) || key == "distinctTierAssignmentsToOu" ||
@@ -787,9 +907,19 @@ namespace ADAnalyzer.Assessment
             CheckId = rule.CheckId;
             Family = row.Family;
             SubjectId = row.Subject;
-            Dimensions = row.Dimensions.Count == 0 ? row.Dimensions :
-                new ReadOnlyDictionary<string, string>(rule.Dimensions.Where(row.Dimensions.ContainsKey)
-                    .ToDictionary(key => key, key => row.Dimensions[key], StringComparer.Ordinal));
+            if (row.Dimensions.Count == 0)
+                Dimensions = row.Dimensions;
+            else
+            {
+                var selected = new CatalogMap<string>();
+                foreach (string name in rule.Dimensions)
+                {
+                    string value;
+                    if (row.Dimensions.TryGetValue(name, out value))
+                        selected.Add(name, value);
+                }
+                Dimensions = selected.Freeze();
+            }
             EvidenceId = outcome == "Unknown" ? null : row.EvidenceId;
             Outcome = outcome;
             Reason = reason;
@@ -832,7 +962,8 @@ namespace ADAnalyzer.Assessment
                         if (positions.TryGetValue(key, out prior))
                         {
                             var first = decisions[prior];
-                            if (first.Outcome != decision.Outcome || first.Reason != decision.Reason)
+                            if (first.Outcome != decision.Outcome || first.Reason != decision.Reason ||
+                                first.EvidenceId != decision.EvidenceId)
                             {
                                 decisions[prior] = new CatalogDecision(rule, row, "Unknown", "ConflictingEvidence");
                                 Status = "Limited";
@@ -879,14 +1010,14 @@ namespace ADAnalyzer.Assessment
             if (result == null)
                 throw new ArgumentNullException("result");
             Evaluation = result;
-            var totals = new Dictionary<string, int>(StringComparer.Ordinal);
+            var totals = new CatalogMap<int>();
             foreach (var decision in result.Decisions)
             {
                 int count;
                 totals.TryGetValue(decision.Outcome, out count);
                 totals[decision.Outcome] = count + 1;
             }
-            Totals = new ReadOnlyDictionary<string, int>(totals);
+            Totals = totals.Freeze();
         }
     }
 

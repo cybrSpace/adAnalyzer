@@ -245,7 +245,7 @@
             'severity' = 'Defect'
             'kind' = 'decision'
             'guidance' = 'Review source identity and the relevant account facts with the identity owner.'
-            'facts' = @('acctType', 'enabled', 'privilegedGroup.count')
+            'facts' = @('acctType', 'enabled', 'privilegeResolution', 'privilegedGroup.count')
             'needsBinding' = @()
             'definitionVersion' = 1
             'enabled' = $true
@@ -281,7 +281,7 @@
             'severity' = 'Validate'
             'kind' = 'review'
             'guidance' = 'Review source identity and the relevant account facts with the identity owner.'
-            'facts' = @('acctType', 'enabled', 'privilegedGroup.count')
+            'facts' = @('acctType', 'enabled', 'privilegeResolution', 'privilegedGroup.count')
             'needsBinding' = @()
             'definitionVersion' = 1
             'enabled' = $true
