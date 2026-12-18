@@ -4435,6 +4435,35 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
     if (($actual.Decisions.Outcome -join ',') -cne 'ScopedNonfinding,ScopedNonfinding') {
         throw 'Managed role or long approved subject was lost.'
     }
+
+    # Expire this disposable plan's approved OU mapping between Scan and replay.
+    # Leave the sealed account evidence and independent password check unchanged.
+    $ou = '00000000-0000-0000-0000-000000000703'
+    $definition.DomainPolicy.Roles[0].Selector = @{ Ou = $true }
+    $approvalList.Roles = @{ database = @{ Ou = $ou } }
+    $longRow.Facts['role.ouId'] = $ou
+    $longRow.Facts.passwordNotRequired = $true
+    $roleProfile = $definition.Clone()
+    $roleProfile.Rules = @($definition.Rules[1], $Lookup['playbook.attributes.password.not.required'])
+    $direct = (New-ADAnalyzer -CatalogProfile $roleProfile -ApprovedInventory $approvalList).Assessment
+    $intent = $direct.Plan()
+    $fresh = $direct.Scan($intent, @($longRow))
+    if ($fresh.BlockedChecks.Count -or ($fresh.Decisions.Outcome -join ',') -cne 'ScopedNonfinding,Finding') {
+        throw 'The approved OU did not select the managed rotation target.'
+    }
+    $flags = [Reflection.BindingFlags]'NonPublic, Instance'
+    $domain = $intent.GetType().GetField('Domain', $flags).GetValue($intent)
+    $pin = $domain.GetType().GetField('Inventory', $flags).GetValue($domain)
+    $setExpiry = $pin.GetType().GetProperty('ExpiresUtc', $flags).GetSetMethod($true)
+    $null = $setExpiry.Invoke($pin, [object[]]@([DateTimeOffset]::MinValue))
+    $stale = $direct.Evaluate($intent, $fresh.Evidence)
+    if ($stale.BlockedChecks['account.managed.rotation'] -cne 'InventoryExpired' -or
+        ($stale.Decisions.Outcome -join ',') -cne 'Unknown,Finding' -or
+        $stale.Decisions[0].Reason -cne 'InventoryExpired' -or $null -ne $stale.Decisions[0].EvidenceId -or
+        $stale.Decisions[1].EvidenceId -cne $longRow.EvidenceId) {
+        throw 'Expired role approval settled rotation or damaged the independent check.'
+    }
+    $approvalList.Remove('Roles')
     $definition.DomainPolicy.Remove('Roles')
     $impostor = $definition.Clone()
     $impostor.Rules = @($definition.Rules[0])
@@ -4475,6 +4504,30 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
         }
         [array]::Reverse($pair)
     }
+
+    # Both builds have valid but different approvals. Only matching entries can
+    # annotate the one finding shared by the two projected positions.
+    $otherApproval = $extension.Clone()
+    $otherApproval.EntryId = 'other'
+    $otherApproval.ApprovalId = 'review-2'
+    $approvalList.Lifecycle.Extensions = @($extension, $otherApproval)
+    $direct = (New-ADAnalyzer -CatalogProfile $definition -ApprovedInventory $approvalList).Assessment
+    $same = $a.Clone()
+    $same.Dimensions = $b.Dimensions
+    $agreed = $direct.Scan($direct.Plan(), @($a, $same))
+    if ($agreed.ActiveExceptions.Count -ne 1 -or $agreed.ActiveExceptions[0].ApprovalId -cne 'review-1') {
+        throw 'Matching projected builds lost their shared extension.'
+    }
+    foreach ($order in 1, 2) {
+        $conflict = $direct.Scan($direct.Plan(), $pair)
+        if ($conflict.ActiveExceptions.Count -or $conflict.Decisions.Count -ne 1 -or
+            $conflict.Decisions[0].Outcome -cne 'Finding') {
+            throw 'Different approved builds must retain the finding without choosing either extension.'
+        }
+        [array]::Reverse($pair)
+    }
+
+    Write-Host "PASS current inventory and unambiguous approvals via $Loader"
 
     $directRules = @($Lookup['computer.os.lifecycle']) +
         [ADAnalyzer.Assessment.DomainProfile]::ManagedAccountChecks(30)

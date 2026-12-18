@@ -613,6 +613,7 @@ try {
                 "PASS separate domain profiles and effective assignments via $case"
                 "PASS domain role selection and pre-read conflict detection via $case"
                 "PASS domain lifecycle and managed identity evidence via $case"
+                "PASS current inventory and unambiguous approvals via $case"
                 "PASS domain exception scope and retained findings via $case"
                 "PASS default catalog scan and findings by object via $case"
                 "PASS group SID replay via $case"

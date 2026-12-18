@@ -729,7 +729,8 @@ namespace ADAnalyzer.Assessment
             }
             if (projectCredential)
                 facts.Add(DomainDefaults.CredentialField, DomainDefaults.CredentialClass(facts));
-            if (RoleOverrides != null && !ignoreRoles)
+            // A role must not re-enter evaluation without the inventory block.
+            if (RoleOverrides != null && !ignoreRoles && blocked == null)
                 return RoleOverrides.Decide(row, facts);
             // A domain default cannot satisfy a required fine-grained assignment.
             if (row.Policy != null && row.Policy.Basis == "Default")
@@ -1880,9 +1881,13 @@ namespace ADAnalyzer.Assessment
                             if (positions.TryGetValue(key, out prior))
                             {
                                 // A matching verdict can describe two different unsupported builds.
-                                if (rule.Id == DomainEvidence.Lifecycle && annotations.ContainsKey(prior) &&
-                                    rule.SupportExtension(row, at) == null)
-                                    annotations.Remove(prior);
+                                CatalogException extension;
+                                if (rule.Id == DomainEvidence.Lifecycle && annotations.TryGetValue(prior, out extension))
+                                {
+                                    var current = rule.SupportExtension(row, at);
+                                    if (current == null || current.EntryId != extension.LifecycleEntryId)
+                                        annotations.Remove(prior);
+                                }
                                 var first = decisions[prior];
                                 if (first.Outcome != decision.Outcome || first.Reason != decision.Reason ||
                                     first.EvidenceId != decision.EvidenceId ||
