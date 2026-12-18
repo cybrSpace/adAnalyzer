@@ -245,11 +245,12 @@ namespace ADAnalyzer.Assessment
         internal ReadOnlyCollection<DirectoryRequest> DomainRequests { get; private set; }
 
         // ReadOnlyCollection normally exposes the mutable backing list via ICollection.SyncRoot.
-        private sealed class IntentItems<T> : List<T>, ICollection
+        internal sealed class IntentItems<T> : List<T>, ICollection
         {
             private readonly object sync = new object();
 
             internal IntentItems(IEnumerable<T> items) : base(items) { }
+            internal IntentItems(int capacity) : base(capacity) { }
 
             object ICollection.SyncRoot { get { return sync; } }
         }

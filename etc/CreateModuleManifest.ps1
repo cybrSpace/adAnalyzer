@@ -13,7 +13,7 @@ $manifest = @{
         'Get-ADEnvironment', 'Set-ADEnvironment', 'Get-ADAnalyzerGpo', 'Get-ADAnalyzerGpoReport', 'Read-ADAnalyzerGpo',
         'Get-ADAnalyzerDefaultProfile', 'Import-ADAnalyzerProfile', 'Get-ADAnalyzerPrerequisite',
         'Get-ADAnalyzerAssessment', 'Invoke-ADAnalyzerAssessment', 'Import-ADAnalyzerBaseline',
-        'New-ADAnalyzer', 'New-ADAnalyzerAccountReadPair',
+        'New-ADAnalyzer', 'New-ADAnalyzerDomainProfile', 'New-ADAnalyzerAccountReadPair',
         'Test-ADAnalyzerGpoPolicy', 'Test-ADAnalyzerDirectoryPolicy', 'Resolve-ADAnalyzerRegistryPolicy',
         'Test-ADAnalyzerHostPolicy', 'Get-ADAnalyzerAuditPolicy', 'Get-ADAnalyzerTlsCertificate',
         'Export-ADAnalyzerAssessment', 'Compare-ADAnalyzerAssessment',

@@ -158,6 +158,77 @@ function New-ConfiguredDomainProfile([int]$PageSize = 1) {
     $profile
 }
 
+function New-CatalogDomainProfile([string]$ThirdCheck, [bool]$AllowExpiry = $false) {
+    $profile = New-DomainFixtureProfile
+    $profile.ObjectFamilies = @('Users')
+    $profile.Checks = @(
+        $domainCatalog['account.expiry.flag'].Clone()
+        $domainCatalog['playbook.attributes.password.not.required'].Clone()
+        if ($ThirdCheck) {
+            $domainCatalog[$ThirdCheck].Clone()
+        }
+    )
+    $profile.Checks[0].configuredCheckId = 'catalog-expiry'
+    $profile.Checks[0].parameters = @{ allowNeverExpires = $AllowExpiry }
+    if ($ThirdCheck -and $ThirdCheck -cne 'playbook.hygiene.disabled.user') {
+        $profile.ObjectFamilies += 'Computers'
+        $profile.PageSize = 2
+    }
+    $profile
+}
+
+function Assert-CatalogDomainUsers($Scan, [string]$Scenario) {
+    $firstId = [guid]'7625a91e-510d-4083-813b-210dfa6eda0c'
+    $secondId = [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77'
+    $password = 'playbook.attributes.password.not.required'
+    $status = if ($Scenario -ceq 'MissingAttribute') { 'Limited' } else { 'Complete' }
+    $count = if ($Scenario -ceq 'CatalogDisabledUser') { 3 } else { 2 }
+    Assert-DomainCollection $Scan $status 2 2 2 'Complete' $count
+    Assert-DomainBatches $Scan @(1, 1)
+    foreach ($check in $Scan.GetDomainEvaluation().Checks) {
+        Assert-DomainFixture ($check.Results.Count -eq 2) 'Incomplete catalog subject pairs.'
+    }
+    Assert-DomainDecision $Scan 'catalog-expiry' $firstId 'Finding' 'ConditionMet'
+    Assert-DomainDecision $Scan $password $firstId 'ScopedNonfinding' 'ConditionNotMet'
+    if ($Scenario -ceq 'MissingAttribute') {
+        Assert-DomainDecision $Scan 'catalog-expiry' $secondId 'Unknown' 'UserAccountControlMissing'
+        Assert-DomainDecision $Scan $password $secondId 'Unknown' 'UserAccountControlMissing'
+    }
+    else {
+        Assert-DomainDecision $Scan $password $secondId 'Finding' 'ConditionMet'
+        if ($Scenario -ceq 'CatalogDisabledUser') {
+            Assert-DomainDecision $Scan 'catalog-expiry' $secondId 'NotApplicable' 'OutsideRuleScope'
+            Assert-DomainDecision $Scan 'playbook.hygiene.disabled.user' $firstId 'NotObserved' 'ConditionNotMet'
+            Assert-DomainDecision $Scan 'playbook.hygiene.disabled.user' $secondId 'Observed' 'ConditionMet'
+        }
+        else {
+            Assert-DomainDecision $Scan 'catalog-expiry' $secondId 'ScopedNonfinding' 'ConditionNotMet'
+        }
+    }
+    Assert-DomainReport $Scan 'Identity|Page:initial|Page:fixture-page-two'
+}
+
+function New-DeclaredDomainProfile([bool]$AllowExpiry = $false) {
+    $profile = New-DomainFixtureProfile
+    $profile.ObjectFamilies = @('Users')
+    $profile.Checks[0].Remove('AllowPasswordNeverExpires')
+    $profile.Checks += @{ CheckId = 'next-logon'; RuleId = 'ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING' }
+    foreach ($check in $profile.Checks) {
+        $check.DefinitionVersion = 1
+        $check.Enabled = $check.CheckId -cne 'next-logon'
+        $check.Family = 'Users'
+        $check.AppliesTo = 'Enabled'
+        $check.Operator = 'Equals'
+        $check.Expected = $true
+        $check.Unit = 'Boolean'
+        $check.Severity = 'Review'
+        $check.Guidance = 'Review with the owner.'
+    }
+    $profile.Checks[0].Operator = 'Allow'
+    $profile.Checks[0].Expected = $AllowExpiry
+    $profile
+}
+
 function Assert-ConfiguredDomainChecks($Checks) {
     Assert-DomainFixture (
         ($Checks.CheckId -join '|') -ceq 'expiry-strict|expiry-allowed|next-logon' -and
@@ -251,10 +322,15 @@ function Assert-DomainDecision($Scan, [string]$CheckId, [guid]$Subject, [string]
         $decisions[0].Reason -ceq $Reason) "Unexpected $CheckId decision for $Subject."
 }
 
-function Assert-CompleteDomainDecisions($Scan) {
+function Assert-CompleteDomainDecisions($Scan, [bool]$AllowExpiry = $false) {
     $first = [guid]'7625a91e-510d-4083-813b-210dfa6eda0c'
     $second = [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77'
-    Assert-DomainDecision $Scan 'expiry-fixture' $first 'Finding' 'PasswordNeverExpiresSet'
+    if ($AllowExpiry) {
+        Assert-DomainDecision $Scan 'expiry-fixture' $first 'ScopedNonfinding' 'AllowedByProfile'
+    }
+    else {
+        Assert-DomainDecision $Scan 'expiry-fixture' $first 'Finding' 'PasswordNeverExpiresSet'
+    }
     Assert-DomainDecision $Scan 'expiry-fixture' $second 'ScopedNonfinding' 'PasswordNeverExpiresClear'
     Assert-DomainDecision $Scan 'password-required-fixture' $first 'ScopedNonfinding' 'PasswordNotRequiredClear'
     Assert-DomainDecision $Scan 'password-required-fixture' $second 'Finding' 'PasswordNotRequiredSet'
@@ -842,7 +918,7 @@ function Read-ADAnalyzerUserPage {
         [guid]'7625a91e-510d-4083-813b-210dfa6eda0c', 'CN=First,OU=Nested,DC=domain,DC=fixture,DC=invalid',
         $classes, 'person', 0x10200
     )
-    $secondControl = 0x220
+    $secondControl = if ($scenario -ceq 'CatalogDisabledUser') { 0x222 } else { 0x220 }
     if ($scenario -ceq 'MissingAttribute' -or $scenario -ceq 'MissingAttributeWide') {
         $secondControl = $null
     }
@@ -969,6 +1045,9 @@ function Read-DomainFamilyFixture {
         $enabledGuid, 'CN=Enabled,CN=Computers,DC=domain,DC=fixture,DC=invalid',
         $computerClasses, 'Computer', 0x1000
     )
+    if ($scenario -ceq 'FamiliesCatalogComputerLimit') {
+        return $Request.CaptureDomainPage(@($disabled, $enabled), $false, $true, $observedAt, 'more-computers')
+    }
     $Request.CaptureDomainPage(@($disabled, $enabled), $true, $true, $observedAt, $null)
 }
 
@@ -1150,6 +1229,132 @@ function Read-ADAnalyzerGpoPage {
     $splitTrace = 'Identity|Page:initial|Page:fixture-page-two'
     $first = [guid]'7625a91e-510d-4083-813b-210dfa6eda0c'
     $second = [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77'
+    if (-not $ObserveInputs) {
+        # Exercise the first factory call with exact templates from the packaged profiles.
+        $domainCatalog = @{}
+        foreach ($shard in 'ResultantPolicy-01', 'HardeningPlaybook-06', 'HardeningPlaybook-07') {
+            $path = Join-Path $temporary "profiles/Catalog-$shard.psd1"
+            foreach ($rule in (Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $path).Rules) {
+                $domainCatalog.Add($rule.id, $rule)
+            }
+        }
+        [DomainAssessmentFixture]::Reset('SplitPage', 1)
+        Assert-DomainFixture (-not ('ADAnalyzer.Assessment.Analyzer' -as [type])) 'Expected a fresh packaged loader.'
+        $inputProfile = New-CatalogDomainProfile
+        $reader = (New-ADAnalyzer -DirectoryProfile $inputProfile).Assessment
+        $issued = $reader.Plan()
+        $inputProfile.Checks[0].parameters.allowNeverExpires = $true
+        $definitions = $issued.GetDomainSettings().GetDeclaredChecks()
+        Assert-DomainFixture (
+            ($definitions.CheckId -join '|') -ceq 'catalog-expiry|playbook.attributes.password.not.required' -and
+            ($definitions.RuleId -join '|') -ceq 'account.expiry.flag|playbook.attributes.password.not.required' -and
+            ($definitions.DefinitionVersion -join '|') -ceq '1|1' -and
+            ($definitions.AppliesTo -join '|') -ceq 'Enabled|All' -and
+            ($issued.UserRequest.Properties -join '|') -ceq 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName'
+        ) 'Plan lost approved catalog identities or projected unrelated facts.'
+        Assert-DomainAttempts ''
+        foreach ($scenario in 'SplitPage', 'MissingAttribute', 'CatalogDisabledUser') {
+            if ($scenario -ceq 'CatalogDisabledUser') {
+                $reader = (New-ADAnalyzer -DirectoryProfile (New-CatalogDomainProfile 'playbook.hygiene.disabled.user')).Assessment
+                $issued = $reader.Plan()
+            }
+            [DomainAssessmentFixture]::Reset($scenario, 1)
+            Assert-CatalogDomainUsers ($reader.Scan($issued, $credential)) $scenario
+            [DomainAssessmentFixture]::Reset($scenario, 1)
+            $capture = $reader.Collect($issued, $credential)
+            Assert-DomainAttempts $splitTrace
+            Assert-CatalogDomainUsers ($reader.Evaluate($issued, $capture)) $scenario
+        }
+        foreach ($allowExpiry in $false, $true) {
+            $policy = New-CatalogDomainProfile 'playbook.hygiene.disabled.user' $allowExpiry
+            $catalogReader = (New-ADAnalyzer -DirectoryProfile $policy).Assessment
+            $catalogPlan = $catalogReader.Plan()
+            foreach ($route in 'Scan', 'Standalone') {
+                [DomainAssessmentFixture]::Reset('DeniedPage', 1)
+                if ($route -ceq 'Scan') {
+                    $denied = $catalogReader.Scan($catalogPlan, $credential)
+                }
+                else {
+                    $capture = $catalogReader.Collect($catalogPlan, $credential)
+                    Assert-DomainAttempts $splitTrace
+                    $denied = $catalogReader.Evaluate($catalogPlan, $capture)
+                }
+                Assert-DomainCollection $denied 'Limited' 2 1 1 'Limited' 3
+                $partial = $denied.GetDomainEvaluation()
+                Assert-DomainFixture ($partial.Collection.Reason -ceq 'DirectoryReadDenied') (
+                    'A later denial lost the original provider reason.'
+                )
+                foreach ($check in $partial.Checks) {
+                    Assert-DomainFixture ($check.Results.Count -eq 1 -and $check.Results[0].ObjectGuid -eq $first) (
+                        'A later denial lost the admitted catalog subject or issued an unseen subject.'
+                    )
+                }
+                if ($allowExpiry) {
+                    Assert-DomainDecision $denied 'catalog-expiry' $first 'Unknown' 'PageIncomplete'
+                }
+                else {
+                    Assert-DomainDecision $denied 'catalog-expiry' $first 'Finding' 'ConditionMet'
+                }
+                Assert-DomainDecision $denied 'playbook.attributes.password.not.required' $first 'Unknown' 'PageIncomplete'
+                Assert-DomainDecision $denied 'playbook.hygiene.disabled.user' $first 'Unknown' 'PageIncomplete'
+                Assert-DomainReport $denied $splitTrace
+            }
+        }
+        foreach ($computerId in 'computer.disabled.flag', 'playbook.hygiene.disabled.computer') {
+            [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
+            $mixed = (New-ADAnalyzer -DirectoryProfile (New-CatalogDomainProfile $computerId $true)).Assessment
+            $mixedPlan = $mixed.Plan()
+            Assert-DomainAttempts ''
+            $result = $mixed.Scan($mixedPlan, $credential)
+            Assert-DomainCollection $result 'Complete' 2 2 3 'Complete' 3
+            $decisions = $result.GetDomainEvaluation().Checks
+            Assert-DomainFixture ($decisions[0].Results.Count -eq 1 -and $decisions[1].Results.Count -eq 1 -and
+                $decisions[2].Results.Count -eq 2) 'Unexpected family multiplicity.'
+            Assert-DomainDecision $result 'catalog-expiry' $first 'ScopedNonfinding' 'ConditionNotMet'
+            Assert-DomainDecision $result 'playbook.attributes.password.not.required' $first 'ScopedNonfinding' 'ConditionNotMet'
+            Assert-DomainDecision $result $computerId '25cad928-04c9-4382-bfd0-e146516a9574' 'Observed' 'ConditionMet'
+            Assert-DomainDecision $result $computerId '2c2fdff8-c53b-47d6-ace2-a00773ddcffd' 'NotObserved' 'ConditionNotMet'
+            Assert-DomainReport $result 'Identity|Users|Computers'
+
+            [DomainAssessmentFixture]::Reset('FamiliesDeniedUsers', 2)
+            $partial = $mixed.Scan($mixedPlan, $credential)
+            Assert-DomainCollection $partial 'Limited' 2 1 2 'Limited' 3
+            Assert-DomainDecision $partial $computerId '25cad928-04c9-4382-bfd0-e146516a9574' 'Observed' 'ConditionMet'
+            Assert-DomainDecision $partial $computerId '2c2fdff8-c53b-47d6-ace2-a00773ddcffd' 'NotObserved' 'ConditionNotMet'
+            Assert-DomainReport $partial 'Identity|Users|Computers'
+
+            [DomainAssessmentFixture]::Reset('FamiliesCatalogComputerLimit', 2)
+            $partial = $mixed.Scan($mixedPlan, $credential)
+            Assert-DomainCollection $partial 'Limited' 2 2 3 'Limited' 3
+            Assert-DomainDecision $partial 'catalog-expiry' $first 'ScopedNonfinding' 'ConditionNotMet'
+            Assert-DomainDecision $partial $computerId '25cad928-04c9-4382-bfd0-e146516a9574' 'Unknown' 'PageIncomplete'
+            Assert-DomainDecision $partial $computerId '2c2fdff8-c53b-47d6-ace2-a00773ddcffd' 'Unknown' 'PageIncomplete'
+            Assert-DomainReport $partial 'Identity|Users|Computers'
+        }
+        'PASS packaged Domain catalog family coverage via ' + $Loader
+        [DomainAssessmentFixture]::Reset('SplitPage', 1)
+        foreach ($mismatch in 'Descriptor', 'Mixed', 'Unsupported', 'OneLevel', 'Inventory') {
+            $bad = New-CatalogDomainProfile
+            switch ($mismatch) {
+                'Descriptor' { $bad.Checks[0].guidance = 'Unapproved replacement.' }
+                'Mixed' { $bad.Checks[1] = (New-DomainFixtureProfile).Checks[1] }
+                'Unsupported' { $bad.Checks[1] = $domainCatalog['resultant.length'] }
+                'OneLevel' {
+                    $bad.Checks = @($bad.Checks[0])
+                    $bad.SearchScope = 'OneLevel'
+                    $bad.SearchBase = 'OU=People,DC=domain,DC=fixture,DC=invalid'
+                }
+                'Inventory' { $bad.ObjectFamilies += 'Groups' }
+            }
+            $refusal = $null
+            try { $null = (New-ADAnalyzer -DirectoryProfile $bad).Assessment.Plan() }
+            catch { $refusal = $_.Exception.GetBaseException() }
+            Assert-DomainFixture ($refusal -is [ArgumentException]) "Catalog accepted $mismatch."
+        }
+        Assert-DomainAttempts ''
+        'PASS packaged Domain catalog definitions via ' + $Loader
+    }
+
     [DomainAssessmentFixture]::Reset('SplitPage', 1)
     $assessment = (New-ADAnalyzer -DirectoryProfile (New-DomainFixtureProfile)).Assessment
     $plan = $assessment.Plan()
@@ -1188,6 +1393,110 @@ function Read-ADAnalyzerGpoPage {
         $onePage.GetDomainEvaluation().Collection.CollectionId -ne $scan.GetDomainEvaluation().Collection.CollectionId) 'Independent work reused prior issued identities.'
     Assert-DomainReport $onePage 'Identity|Page:initial'
     'PASS packaged Domain shared decisions and structured report via ' + $Loader
+
+    [DomainAssessmentFixture]::Reset('SplitPage', 1)
+    foreach ($invalid in 'Missing', 'Version', 'Type', 'Operator', 'Extra', 'Unsupported', 'Mixed', 'Duplicate', 'Empty', 'Family', 'Applies', 'State', 'Severity', 'Guidance', 'Unit', 'Target') {
+        $definition = New-DeclaredDomainProfile
+        switch ($invalid) {
+            'Family' { $definition.Checks[0].Family = 'Computers' }
+            'Applies' { $definition.Checks[0].AppliesTo = 'All' }
+            'State' { $definition.Checks[0].Enabled = 1 }
+            'Severity' { $definition.Checks[0].Severity = 'unsupported' }
+            'Guidance' { $definition.Checks[0].Guidance = ' ' }
+            'Unit' { $definition.Checks[0].Unit = 'Minutes' }
+            'Target' { $definition.Checks[1].Expected = $false }
+            'Missing' { $definition.Checks[0].Remove('Expected') }
+            'Version' { $definition.Checks[0].DefinitionVersion = 2 }
+            'Type' { $definition.Checks[0].Expected = 'False' }
+            'Operator' { $definition.Checks[0].Operator = 'EvaluateExpression' }
+            'Extra' { $definition.Checks[0].Script = 'unexpected' }
+            'Unsupported' { $definition.Checks[0].RuleId = 'ACCOUNT.UNKNOWN' }
+            'Mixed' { $definition.Checks[1] = (New-DomainFixtureProfile).Checks[1] }
+            'Duplicate' { $definition.Checks[2].CheckId = 'EXPIRY-FIXTURE' }
+            'Empty' { foreach ($check in $definition.Checks) { $check.Enabled = $false } }
+        }
+        $failure = $null
+        try {
+            $null = (New-ADAnalyzer -DirectoryProfile $definition).Assessment.Plan()
+        }
+        catch {
+            $failure = $_.Exception.GetBaseException()
+        }
+        Assert-DomainFixture ($failure -is [ArgumentException]) "Invalid declaration $invalid escaped Plan validation."
+        Assert-DomainAttempts ''
+    }
+
+    foreach ($allow in $false, $true) {
+        [DomainAssessmentFixture]::Reset('SplitPage', 1)
+        $definition = New-DeclaredDomainProfile $allow
+        $declaredAssessment = (New-ADAnalyzer -DirectoryProfile $definition).Assessment
+        $declaredPlan = $declaredAssessment.Plan()
+        $definition.Checks[0].Expected = -not $allow
+        $definition.Checks[2].Enabled = $true
+        $definition.Checks[2].CheckId = 'changed-after-plan'
+        $settings = $declaredPlan.GetDomainSettings()
+        $declared = $settings.GetDeclaredChecks()
+        Assert-DomainPlan $declaredPlan 1 2
+        Assert-DomainFixture (
+            ($declared.CheckId -join '|') -ceq 'expiry-fixture|password-required-fixture|next-logon' -and
+            ($declared.Enabled -join '|') -ceq 'True|True|False' -and
+            $declared[0].DefinitionVersion -is [int] -and $declared[0].DefinitionVersion -eq 1 -and
+            $declared[0].Family -ceq 'Users' -and $declared[0].AppliesTo -ceq 'Enabled' -and
+            $declared[0].Operator -ceq 'Allow' -and $declared[0].Unit -ceq 'Boolean' -and
+            $declared[0].Severity -ceq 'Review' -and $declared[0].Guidance -ceq 'Review with the owner.' -and
+            $declared[0].Expected -is [bool] -and $declared[0].Expected -eq $allow -and
+            $settings.Checks[0].AllowPasswordNeverExpires -eq $allow -and
+            [Collections.ICollection].GetProperty('SyncRoot').GetValue($declared) -isnot [Collections.IList] -and
+            ($declaredPlan.UserRequest.Properties -join '|') -ceq 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName'
+        ) 'Plan changed the declared policy or requested a field solely for a disabled rule.'
+        Assert-DomainAttempts ''
+        foreach ($route in 'Scan', 'Standalone') {
+            [DomainAssessmentFixture]::Reset('SplitPage', 1)
+            if ($ObserveInputs) {
+                $trace = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+                [AppDomain]::CurrentDomain.SetData('ADAnalyzerFixture.Inputs', $trace)
+            }
+            if ($route -ceq 'Scan') {
+                $decision = $declaredAssessment.Scan($declaredPlan, $credential)
+            }
+            else {
+                $facts = $declaredAssessment.Collect($declaredPlan, $credential)
+                Assert-DomainAttempts $splitTrace
+                if ($ObserveInputs) { Assert-DomainFixture $trace.IsEmpty 'Collect evaluated a declared check.' }
+                $decision = $declaredAssessment.Evaluate($declaredPlan, $facts)
+            }
+            Assert-DomainCollection $decision 'Complete' 2 2 2
+            Assert-CompleteDomainDecisions $decision $allow
+            Assert-DomainReport $decision $splitTrace
+            if ($ObserveInputs) {
+                $invocations = @($trace.ToArray() | ForEach-Object { ($_ -split '\|')[0] })
+                Assert-DomainFixture (($invocations -join '|') -ceq (
+                    'ACCOUNT.PASSWORD_NEVER_EXPIRES|ACCOUNT.PASSWORD_NEVER_EXPIRES|' +
+                    'ACCOUNT.PASSWORD_NOT_REQUIRED|ACCOUNT.PASSWORD_NOT_REQUIRED'
+                )) 'A disabled evaluator ran or an enabled check missed an observed user.'
+                [AppDomain]::CurrentDomain.SetData('ADAnalyzerFixture.Inputs', $null)
+            }
+        }
+    }
+    [DomainAssessmentFixture]::Reset('ConfiguredMissing', 1)
+    $definition = New-DeclaredDomainProfile
+    $definition.Checks[2].Enabled = $true
+    $withDependency = (New-ADAnalyzer -DirectoryProfile $definition).Assessment
+    $dependencyPlan = $withDependency.Plan()
+    Assert-DomainFixture ($dependencyPlan.UserRequest.Properties -ccontains 'pwdLastSet') (
+        'Enabling the next-logon check did not restore its evidence requirement.'
+    )
+    Assert-DomainAttempts ''
+    $limited = $withDependency.Scan($dependencyPlan, $credential)
+    Assert-DomainCollection $limited 'Limited' 2 2 2 'Complete' 3
+    Assert-DomainDecision $limited 'next-logon' $first 'ScopedNonfinding' 'PasswordNeverExpiresOverridesNextLogonChange'
+    Assert-DomainDecision $limited 'next-logon' $second 'Unknown' 'PasswordLastSetMissing'
+    Assert-DomainDecision $limited 'expiry-fixture' $second 'ScopedNonfinding' 'PasswordNeverExpiresClear'
+    Assert-DomainDecision $limited 'password-required-fixture' $second 'ScopedNonfinding' 'PasswordNotRequiredClear'
+    Assert-DomainReport $limited $splitTrace
+    if (-not $ObserveInputs) {
+        'PASS packaged Domain declared policy and disabled checks via ' + $Loader
+    }
 
     [DomainAssessmentFixture]::Reset('Configured', 1)
     foreach ($invalidCheck in 'DuplicateId', 'EquivalentSettings') {
@@ -1512,6 +1821,29 @@ function Read-ADAnalyzerGpoPage {
         'The selected families did not share the issued source or evaluate their own typed rows.'
     )
     Assert-DomainAttempts 'Identity|Users|Computers'
+
+    [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
+    $versioned = New-DeclaredDomainProfile
+    $versioned.ObjectFamilies = @('Users', 'Computers')
+    $versioned.PageSize = 2
+    $computer = $versioned.Checks[2]
+    $computer.CheckId = 'computer.disabled.flag'
+    $computer.RuleId = 'COMPUTER.DISABLED_STATE'
+    $computer.Family = 'Computers'
+    $computer.AppliesTo = 'All'
+    $computer.Expected = $false
+    $computer.Enabled = $true
+    $versionedAssessment = (New-ADAnalyzer -DirectoryProfile $versioned).Assessment
+    $versionedPlan = $versionedAssessment.Plan()
+    Assert-DomainAttempts ''
+    $versionedResult = $versionedAssessment.Scan($versionedPlan, $credential)
+    $checks = $versionedResult.GetDomainEvaluation().Checks
+    Assert-DomainFixture (
+        $checks[2].CheckId -ceq 'computer.disabled.flag' -and
+        ($checks[2].Results.Reason -join '|') -ceq 'ComputerDisabledSet|ComputerDisabledClear' -and
+        $checks[0].Results.Count -eq 1 -and $checks[1].Results.Count -eq 1
+    ) 'Versioned computer and user definitions crossed family boundaries.'
+    Assert-DomainReport $versionedResult 'Identity|Users|Computers'
 
     foreach ($selectedFamily in 'Users', 'Computers') {
         [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
@@ -2231,6 +2563,27 @@ function Read-ADAnalyzerGpoPage {
     ) 'The selected membership target was lost or shared across checks.'
     Assert-DomainAttempts ''
 
+    $declaredMembership = New-MembershipProfile
+    $declaredMembership.Checks[0] = (New-DeclaredDomainProfile).Checks[0]
+    $groupCheck = $declaredMembership.Checks[1]
+    $groupCheck.DefinitionVersion = 1
+    $groupCheck.Enabled = $true
+    $groupCheck.Family = 'Users'
+    $groupCheck.AppliesTo = 'All'
+    $groupCheck.Operator = 'Contains'
+    $groupCheck.Unit = 'Guid'
+    $groupCheck.Expected = $groupCheck.GroupGuid
+    $groupCheck.Remove('GroupGuid')
+    $groupCheck.Severity = 'High'
+    $groupCheck.Guidance = 'Review membership with the group owner.'
+    [DomainAssessmentFixture]::Reset('MembershipComplete', 2)
+    $declaredReader = (New-ADAnalyzer -DirectoryProfile $declaredMembership).Assessment
+    $declaredPlan = $declaredReader.Plan()
+    Assert-DomainAttempts ''
+    $declaredResult = $declaredReader.Scan($declaredPlan, $credential)
+    Assert-MembershipResult $declaredResult 'MembershipComplete'
+    Assert-DomainReport $declaredResult 'Identity|Users:initial|Users:next|Groups:initial|Groups:next'
+
     # Obtain a genuine positive edge for the same user on a different dispatch.
     [DomainAssessmentFixture]::Reset('MembershipOriginal', 2)
     $positive = $membership.Scan($membershipPlan, $credential)
@@ -2474,6 +2827,98 @@ function Read-ADAnalyzerGpoPage {
             $workerOperation = $null
         }
         'PASS packaged Domain configured worker frozen settings and refused rebind'
+
+        [DomainAssessmentFixture]::Reset('SplitPage', 1)
+        $submitted = New-DeclaredDomainProfile
+        $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $submitted).Assessment
+        $workPlan = $workerAssessment.Plan()
+        [DomainAssessmentFixture]::ReleaseWorker.Reset()
+        $workerOperation = $workerAssessment.Start($workPlan, $credential)
+        Assert-DomainFixture ([DomainAssessmentFixture]::WorkerReady.Wait([timespan]::FromSeconds(20))) (
+            'The declared checks did not reach the worker preparation barrier.'
+        )
+        $submitted.Checks[0].Expected = $true
+        $submitted.Checks[2].Enabled = $true
+        Assert-DomainAttempts ''
+        [DomainAssessmentFixture]::ReleaseWorker.Set()
+        $result = $workerAssessment.GetResult($workerOperation)
+        Assert-CompleteDomainDecisions $result
+        Assert-DomainCollection $result 'Complete' 2 2 2
+        Assert-DomainReport $result $splitTrace
+        $workerOperation.Dispose()
+        $workerOperation = $null
+
+        # Compare distinct plans too. Substituting the worker's profile alone can fail on reference identity.
+        [DomainAssessmentFixture]::Reset('SplitPage', 1)
+        $intentMethod = $workPlan.GetType().GetMethod('MatchesDomainIntent', [Reflection.BindingFlags]'NonPublic, Instance')
+        $approved = [Convert]::ToBase64String($fingerprint.Invoke($null, [object[]]@($workPlan)))
+        foreach ($change in 'Same', 'Policy', 'DisabledId') {
+            $replacement = New-DeclaredDomainProfile
+            if ($change -ceq 'Policy') { $replacement.Checks[0].Expected = $true }
+            if ($change -ceq 'DisabledId') { $replacement.Checks[2].CheckId = 'other-next-logon' }
+            $otherPlan = (New-ADAnalyzer -DirectoryProfile $replacement).Assessment.Plan()
+            $otherKey = [Convert]::ToBase64String($fingerprint.Invoke($null, [object[]]@($otherPlan)))
+            $same = $change -ceq 'Same'
+            Assert-DomainFixture (
+                $intentMethod.Invoke($workPlan, [object[]]@($otherPlan)) -eq $same -and
+                ($approved -ceq $otherKey) -eq $same
+            ) "The worker or coordinator failed to bind the declared policy for $change."
+        }
+        Assert-DomainAttempts ''
+        [DomainAssessmentFixture]::ReplacementProfile = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($replacement)
+        $workerOperation = $workerAssessment.Start($workPlan, $credential)
+        $failure = $null
+        try {
+            $null = $workerAssessment.GetResult($workerOperation)
+        }
+        catch {
+            $failure = $_.Exception.GetBaseException()
+        }
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture (
+            $failure -is [ArgumentException] -and $failure.ParamName -ceq 'expected' -and
+            [DomainAssessmentFixture]::ReplacementUsed -and $progress.Settled -and
+            $progress.DirectoryReadAttempts -eq 0 -and -not $progress.ResultAvailable
+        ) 'A changed disabled declaration crossed the worker boundary.'
+        Assert-DomainAttempts ''
+        $workerOperation.Dispose()
+        $workerOperation = $null
+        'PASS packaged Domain declared worker and coordinator intent'
+
+        [DomainAssessmentFixture]::Reset('SplitPage', 1)
+        $submitted = New-CatalogDomainProfile
+        $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $submitted).Assessment
+        $workPlan = $workerAssessment.Plan()
+        $submitted.Checks[0].parameters.allowNeverExpires = $true
+        $replacement = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($submitted)
+        $changedPlan = (New-ADAnalyzer -DirectoryProfile $submitted).Assessment.Plan()
+        Assert-DomainFixture (
+            -not $intentMethod.Invoke($workPlan, [object[]]@($changedPlan)) -and
+            [Convert]::ToBase64String($fingerprint.Invoke($null, [object[]]@($workPlan))) -cne
+            [Convert]::ToBase64String($fingerprint.Invoke($null, [object[]]@($changedPlan)))
+        ) 'Changed catalog parameters reused the approved worker or coordinator selection.'
+        Assert-DomainAttempts ''
+        $workerOperation = $workerAssessment.Start($workPlan, $credential)
+        Assert-CatalogDomainUsers ($workerAssessment.GetResult($workerOperation)) 'SplitPage'
+        $workerOperation.Dispose()
+        $workerOperation = $null
+
+        [DomainAssessmentFixture]::Reset('SplitPage', 1)
+        [DomainAssessmentFixture]::ReplacementProfile = $replacement
+        $workerOperation = $workerAssessment.Start($workPlan, $credential)
+        $failure = $null
+        try { $null = $workerAssessment.GetResult($workerOperation) }
+        catch { $failure = $_.Exception.GetBaseException() }
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture (
+            $failure -is [ArgumentException] -and $failure.ParamName -ceq 'expected' -and
+            [DomainAssessmentFixture]::ReplacementUsed -and $progress.Settled -and
+            $progress.DirectoryReadAttempts -eq 0 -and -not $progress.ResultAvailable
+        ) 'Changed catalog policy dispatched a worker read.'
+        Assert-DomainAttempts ''
+        $workerOperation.Dispose()
+        $workerOperation = $null
+        'PASS packaged Domain catalog worker rebind'
 
         [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
         $budgetProfile = New-BudgetProfile @{ MaximumProviderAttempts = 3 }

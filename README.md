@@ -2,6 +2,36 @@
 
 AD Analyzer collects and evaluates Active Directory, Group Policy, and Windows host evidence. Start with the smallest scope that can answer your question. Keep the result together with its source, observation time, and coverage.
 
+## Scan all object classes and review findings by object
+
+Create one profile per domain. Each scan asks your authorized page reader for every object class in that profile and runs every applicable enabled rule on the objects it returns. You don't need to select individual objects or checks.
+
+After loading the package, use your approved normalized reader (`$readPage`). The reader is supplied by the host. This example makes no implicit connection to Active Directory.
+
+```powershell
+$profile = New-ADAnalyzerDomainProfile -ProfileId 'baseline' -ScopeId 'example.invalid' -ReaderViewId 'unit'
+$assessment = (New-ADAnalyzer -CatalogProfile $profile -PageSource $readPage).Assessment
+$report = $assessment.ScanReport()
+$report.Evaluation | Format-List Status, PopulationCoverage
+$report.FindingsByObject | Format-Table Family, SubjectId, @{Name='Checks'; Expression={ $_.Findings.CheckId -join ', ' }} -Wrap
+```
+
+Each group keeps the original findings, including severity, guidance and evidence IDs, in `Findings`. Only objects with findings appear here. For the overall counts, inspect `$report.Totals`. Check `Evaluation.Decisions` for unknowns and `Evaluation.BlockedChecks` for missing approvals. An empty list cannot establish compliance when coverage is limited.
+
+The default profile includes all 52 packaged families and 264 enabled checks. Three checks remain held and the backup role requires explicit selection. Supply the domain's managed rotation interval to add managed-account checks. Use a [custom profile](#create-an-independent-domain-profile) for a narrower scope. The [reader example](#read-the-selected-families-in-pages) shows how to return pages. Existing readers and explicit templates keep their scope.
+
+### Review groups
+
+A group is an assessed object in its own right. Return one qualified `Group` observation per group from the authorized page reader. A group mentioned only in a user's membership path does not count as a group observation. To see the group findings from the same report, use the following filter.
+
+```powershell
+$report.FindingsByObject | Where-Object Family -CEQ 'Group' | ForEach-Object {
+    $_.Findings | Select-Object SubjectId, CheckId, Severity, EvidenceId, Guidance
+}
+```
+
+The profile checks missing ownership, owners outside the approved inventory, empty groups, nesting, built-in operator membership and foreign members in privileged groups. Supply the observed member and parent counts, including explicit zeros. Missing or unreadable counts leave the affected check unknown. Built-in groups are excluded from the general empty and nested checks. When requested, `sid` and `groupSid` must describe the same group. The owner approval and privileged SID checks use the domain's separate approved inventory.
+
 ## Tactical Hardening Playbook
 
 1. **Start with an offline report or an inert Plan.** If you already have an independently approved artifact, use [recorded reporting](#view-an-approved-recorded-report). Otherwise [plan one account check](#plan-a-bounded-account-assessment) with an approved source, reader view, and OU. Inspect the planned rule, request, and scope before supplying a credential.
@@ -212,6 +242,41 @@ $domainPlan.UserRequest
 
 An explicit `ObjectFamilies` array can select `Users`, `Computers`, `Groups`, and `GPOs` in the desired collection order. Select at least one supported check for each selected account family. Users support the two checks shown above. An explicit Users selection also supports `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING`. Only that check adds `pwdLastSet` to the user request. Missing or invalid values leave its decision Unknown without invalidating sibling checks. Computers support `COMPUTER.DISABLED_STATE`. By default Groups and GPOs provide inventory only. A plan that selects only inventory families uses `Checks = @()`. For example, set `ObjectFamilies = @("GPOs")` for a GPO inventory. `$domainPlan.GetDomainRequests()` shows the ordered directory requests. Each family uses its own continuation and evidence. A short or empty page can have a successor. Inspect `$scan.GetDomainEvaluation().Collection.GetFamilyEvidence()` for the admitted observations, terminal replies, and limitations for each family. The packaged typed paths exercise these selections with synthetic replies. The Windows coordinator binds the original ordered family selection and every request when it replays an ordinary or scheduled scan. For example, use one approved profile for interactive Users and Groups and another for scheduled Computers and GPOs. Each scan covers its own approved families and reader observation. Native Domain paging and SYSVOL acquisition require separate qualification.
 
+**Declare policy in the profile.** For a versioned profile, use the same format for every entry in `Checks`. Start with the Domain example above. This copy keeps the original shorthand profile available for the examples below. The operator chooses the approved profile and scope once. Scan applies each enabled check to every applicable account it discovers, including later pages.
+
+```powershell
+$review = $domainProfile.Clone()
+$review.Checks = @(
+    @{
+        CheckId           = 'account.expiry.flag'
+        RuleId            = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+        DefinitionVersion = 1
+        Enabled           = $true
+        Family            = 'Users'
+        AppliesTo         = 'Enabled'
+        Operator          = 'Allow'
+        Expected          = $false
+        Unit              = 'Boolean'
+        Severity          = 'Review'
+        Guidance          = 'Review the account state with its owner. No automatic changes.'
+    }
+)
+$reviewPlan = (New-ADAnalyzer -DirectoryProfile $review).Assessment.Plan()
+$reviewPlan.GetDomainSettings().GetDeclaredChecks()
+```
+
+A set flag on an enabled user produces a finding under this rule. Setting `Expected` to `$true` allows that flag. Neither choice changes the account. The declared list includes disabled checks. Only enabled entries contribute evidence requests and decisions. Approval covers the full ordered declaration. Existing shorthand appears as version 0 with its effective values. Use one to three entries with explicit families and an active rule for each selected account family.
+
+| Rule | Family | AppliesTo | Operator | Unit | Expected |
+|---|---|---|---|---|---|
+| `ACCOUNT.PASSWORD_NEVER_EXPIRES` | Users | Enabled | Allow | Boolean | `$false` or `$true` |
+| `ACCOUNT.PASSWORD_NOT_REQUIRED` | Users | Enabled | Equals | Boolean | `$true` for the flag |
+| `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING` | Users | Enabled | Equals | Boolean | `$true` for pending |
+| `COMPUTER.DISABLED_STATE` | Computers | All | Equals | Boolean | `$false` for Enabled |
+| `ACCOUNT.PROHIBITED_GROUP_MEMBERSHIP` | Users with Groups selected | All | Contains | Guid | Group GUID in dashed text form |
+
+Use Review, Low, Medium, High or Critical for severity and up to 512 characters of non-sensitive guidance. A malformed or unsupported declaration fails before collection. A profile grants no directory access or remediation authority. Stored account flags and effective password policy require separate evidence.
+
 **Automatic paging.** Omit both `MaximumPages` and `MaximumRows`. No population estimate or count query is needed. The default `PageSize` is 128 and you can select a smaller positive size. `UsesAutomaticPaging()` returns true and both total limits read as zero to indicate omission. Supplying zero explicitly is invalid. A scan stops a family after 32 consecutive empty nonterminal replies or when a whole page would exceed the shared 512 MiB estimated evidence budget. The estimate charges for retained text, continuations, batches, rows and decision storage. Actual process memory varies. Automatic paging also refuses an account page before parsing if a distinguished name or category exceeds 4,096 characters or an account has more than 16 classes. Check `GetFamilyEvidence()` for `PageFieldLimitExceeded`, `PageProgressUnavailable` or `EvidenceBudgetExhausted`. Prior accepted batches remain available with Limited coverage. Completion describes the observed pages and reader view. A changing directory can prevent a point-in-time population claim.
 
 **Explicit limits.** To require a fixed ceiling, supply `PageSize` and `MaximumPages` (up to 32). With `MaximumRows` supplied, the page ceiling can be up to 1,024. The row ceiling is 100,000 for a single family. Multiple explicit families can request more within their page envelope. The collector reserves one initial page request per remaining family. A page exceeding the remaining row budget is refused as a whole. These limits stay bound to the approved Plan and scheduled occurrence.
@@ -290,6 +355,236 @@ $report.GetGuidance() | Format-List CheckId, RowOrdinal, ObjectGuid, Reason, Nex
 ```
 
 A collection-wide entry leaves `CheckId` and `RowOrdinal` empty. Later entries describe Unknown decisions in configured check and observed row order. The evaluation issues this guidance. The report displays it and leaves follow-up to the operator.
+
+### Evaluate a catalog of supplied observations
+
+Use the packaged factory after loading the module or the Class script as shown above. Set `$PackageRoot` to the unpacked package directory. The following example uses only synthetic evidence. Each enabled rule in the selected profile runs for each supplied object of its family. You do not need to select a rule or target again for each account.
+
+```powershell
+$part = Import-PowerShellDataFile -LiteralPath (
+    Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1'
+)
+$profile = @{
+    ProfileId = 'example-v1'
+    ScopeId = 'example.invalid'
+    ReaderViewId = 'reviewed'
+    Families = @('User', 'Computer')
+    Rules = $part.Rules
+}
+$assessment = (New-ADAnalyzer -CatalogProfile $profile).Assessment
+$plan = $assessment.Plan()
+$observation = @{
+    Family = 'User'
+    SubjectId = 'example-user'
+    EvidenceId = 'example-observation'
+    ScopeId = 'example.invalid'
+    ReaderViewId = 'reviewed'
+    Qualified = $true
+    Facts = @{
+        enabled = $true
+        passwordNeverExpires = $true
+    }
+}
+$result = $assessment.Scan($plan, @($observation))
+$report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+$report.Totals
+$report.Evaluation.PopulationCoverage
+```
+
+Expect a password-expiry finding and incomplete policy evidence. The example supplies neither resultant policy nor a computer observation. `PopulationCoverage` stays `Limited` because supplied rows alone cannot prove discovery. A scoped nonfinding applies only to the specific rule, subject and observed dimensions. Reporting uses the issued result. To inspect the phases separately, call `$assessment.Collect($plan, $rows)` followed by `$assessment.Evaluate($plan, $evidence)` on the same owner.
+
+The files under `profiles/Catalog-*.psd1` contain 86 legacy templates, 171 playbook templates and 11 worked policy templates. They overlap and include diagnostics and review observations. For a custom selection, use unique configured check IDs and supply the approved parameters and bindings before planning. The examples are not policy recommendations. A selected rule with unresolved bindings stops planning. The three held templates stay disabled. The separate backup role requires explicit selection. The evidence importer must establish source, subject, field visibility, observation interval and applicable policy before marking an observation qualified. Supply stable setting or assignment positions in `Dimensions` for rules that declare `each`. Missing evidence stays unknown. Never include credentials or secret values.
+
+This input route accepts normalized observations in memory. It performs no directory or file discovery, publication, remediation or automatic recheck. The separate bounded Domain route accepts only the supported account-control templates with their reviewed descriptors and its existing family, check and page limits. It refuses unsupported selections before acquisition. Other catalog rules require a qualified source of the corresponding facts. A successful example does not qualify a native provider or establish effective policy.
+
+Inspect `Evaluation.DimensionGaps` alongside observed decisions. For example, two selected audit subcategories with Success and Failure require four positions per observed controller. Three distinct approved positions leave one missing and set `Evaluation.Status` to `Limited`. The report keeps the three observed decisions and their original totals. A returned position with unreadable facts still gets its own `Unknown` decision.
+
+The check counts its configured audit flags and subcategories, channels, protocols, variants, exact rights, tier properties and required group bindings within each observed context. It combines admitted pages and counts each approved position once. It never creates another subject, group, role, window or setting from a missing observation. The same coverage check applies to supplied observations.
+
+#### Read the selected families in pages
+
+A trusted host can supply a normalized page reader separately from the data profile. Bind it once when creating the analyzer. The example below reuses the synthetic profile and observation above. The reader supplies a second user on a later page. Neither the profile nor the Plan contains an account list.
+
+```powershell
+$readPage = {
+    param($request)
+    if ($request.Family -ceq 'Computer') {
+        return $request.Complete(@())
+    }
+    if ($request.Family -cne 'User') {
+        return $request.Denied()
+    }
+    if ($null -eq $request.ContinuationToken) {
+        return $request.ContinueWith(@($observation), 'second')
+    }
+    if ($request.ContinuationToken -cne 'second') {
+        throw 'Unexpected continuation.'
+    }
+    $peer = $observation.Clone()
+    $peer.SubjectId = 'example-peer'
+    $peer.EvidenceId = 'peer-observation'
+    $peer.Facts = @{
+        enabled = $true
+        passwordNeverExpires = $false
+    }
+    return $request.Complete(@($peer))
+}.GetNewClosure()
+$paged = (New-ADAnalyzer -CatalogProfile $profile -PageSource $readPage).Assessment
+$intent = $paged.Plan()
+$scan = $paged.Scan($intent)
+$summary = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($scan)
+$summary.Totals
+$summary.Evaluation.Evidence.FamilyStatus
+```
+
+Expect three page calls and 20 user decisions, including one expiry finding and one explicit clear. The other 18 lack policy evidence. The split route uses `$paged.Collect($intent)` and `$paged.Evaluate($intent, $evidence)`. Only collection calls the reader. Every fresh scan starts at the first page. Never execute code from a profile. Use an independently authorized reader that honors the request scope, reader view, family, required facts and cancellation token.
+
+Each request accepts up to 256 rows. One scan follows continuations across all selected families with one collection ID and an 8,192-attempt default. Use `MaximumPageAttempts` to lower this limit, allowing at least one request per family. Scan reconciles duplicates and policy conflicts before evaluating batches. It retains the evidence needed for replay and the ordered results. Memory use still grows with the workload.
+
+At the start of each paged collection the scanner reserves up to a quarter of available headroom for its retained-data estimate. On Windows it checks available physical and commit memory. On modern .NET it also respects the runtime memory allowance less managed heap usage. The lower available figure governs. The plan ceiling defaults to 2,147,483,647 bytes. Set a smaller positive `MaximumRetainedBytes` to cap the estimate. Direct array input, 32-bit hosts and the fallback when memory information is unavailable retain a 512 MiB ceiling.
+
+Inspect `$scan.Evidence.RetainedByteLimit` and `$scan.Evidence.EstimatedBytes` for the effective budget and charges. These estimates exclude some host and transient allocations. When a whole page cannot fit, `FamilyStatus` reports `AllocationBudgetExhausted` and earlier admitted pages remain available. Also check for denials, incomplete continuations and exhausted attempts. A terminal page alone cannot establish complete population visibility. `Evaluation.Status` describes evaluation of admitted data. Check `PopulationCoverage` separately.
+
+Use `-PageCancellationToken` for cooperative cancellation. A synchronous reader must honor the token while it owns a call. This in-process interface does not start a managed worker, schedule a scan, retry a failed read, save state or authorize native access.
+
+#### Bind effective account policy to each page
+
+If the trusted reader supplies policy assignments, set `PolicyAuthority` on the catalog profile before creating the analyzer. Its three required identifiers are `ForestId`, `DomainId` and `SourceId`. Use the paged route. The operator chooses the profile once. The reader supplies the applicable evidence for each subject. Do not put a subject list or individual assignments in the profile.
+
+For each eligible row, the reader returns a `Policy` map with those identifiers, the request’s `CollectionId` and `RequestId`, the row’s `Family`, `SubjectId`, `EvidenceId`, `ScopeId` and `ReaderViewId`, and the observed interval in `ObservedFrom` and `ObservedThrough` as `DateTimeOffset` values inside the request. Explicitly attest `Visible`, `Eligible`, `CandidatesComplete`, `MembershipComplete` and `DefaultProven` as applicable. Each entry in `Candidates` supplies `Kind`, a nonempty GUID `PolicyId`, positive integer `Version` and `Precedence`, `Visible` and a `Values` map keyed by the requested normalized policy fields.
+
+Supply one qualified `Constructed` result or a complete set of candidates. Direct assignments take priority over group assignments. Group resolution and domain default require closed membership. Ties require a matching independent `TieWinner` GUID. A default requires explicit proof. For an exact tier property, bind `parameters.exactTierProperty` and the row dimension to the same normalized property name. Bind a required fine-grained policy ID as a GUID in hyphenated form.
+
+Inspect each decision’s `Policy` reference alongside its outcome. A missing, stale or incompatible association leaves dependent results unknown. Conflicting values from the same policy version invalidate the affected fields across admitted pages, even on repeated rows and losing candidates. A disputed rank makes a selection that depends on that ranking uncertain. A proven domain default with a distinct identity cannot satisfy a required fine-grained assignment. Its settings cannot stand in for the missing fine-grained policy’s properties. Raw account flags remain separate. The reader supplies this evidence as part of the authorized pages. No extra policy lookup occurs. These are normalized observations supplied by a trusted host. Native assignment, visibility and time qualification remain separate.
+
+#### Assess membership from authorized dependencies
+
+Set `MembershipAuthority` to the same three source identifiers when the page reader supplies membership links. For privileged membership checks, set the same nonempty effective `Policy.PrivilegedSids` list on every enabled privilege rule. Include the approved built-in and domain identities where applicable. A threshold alone does not require a privileged set.
+
+The `Membership` map uses the same request, subject, reader, time and visibility checks as policy evidence. Supply `PrimaryComplete`, `PrimaryId` (a GUID or explicit null), direct `Ranges` and dependency `Nodes`. Each group supplies `Id`, `Sid`, `Visible` and parent `Ranges`. Each range supplies `Start`, `Ids` and `Terminal`. A terminal empty range explicitly closes an empty list. The bounds are 4,096 groups, 8,192 ranges and 16,384 edges per observation.
+
+Only reachable, unambiguous groups contribute to the distinct count. Conflicting group identifiers across admitted pages invalidate dependent paths. The primary link counts toward the edge budget. Known positive membership can survive an unreadable branch. A negative requires closure. When the request includes both the graph and policy assignments, an incomplete graph also blocks group and default resolution. Dependency groups do not automatically become assessed subjects. Missing proof never triggers another lookup.
+
+A non-null primary link counts toward the edge limit even if it also appears in a range. When a request asks for both membership and policy, a group assignment or domain default requires both a complete membership graph and the policy reader’s `MembershipComplete` attestation. A qualified direct assignment or constructed result remains usable independently.
+
+#### Create an independent domain profile
+
+After loading the Class script or importing the packaged manifest, set `$PackageRoot` to the unpacked directory. This example uses one synthetic observation. Expect one finding and `Limited` population coverage.
+
+```powershell
+$catalogFile = Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1'
+$catalog = Import-PowerShellDataFile -LiteralPath $catalogFile
+$profile = New-ADAnalyzerDomainProfile -ProfileId 'contoso' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -Templates @(
+    $catalog.Rules | Where-Object id -CEQ 'account.expiry.flag'
+)
+$assessment = (New-ADAnalyzer -CatalogProfile $profile).Assessment
+$plan = $assessment.Plan()
+$observation = @{
+    Family = 'User'
+    SubjectId = 'employee-1'
+    EvidenceId = 'sample-1'
+    ScopeId = 'contoso.invalid'
+    ReaderViewId = 'audit'
+    Qualified = $true
+    Facts = @{
+        acctType = 'personal'
+        enabled = $true
+        passwordNeverExpires = $true
+    }
+}
+$result = $assessment.Scan($plan, @($observation))
+[ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+```
+
+Omit `-Templates` to load the packaged catalog, or supply your approved selection once. The C# equivalent after type loading is `[ADAnalyzer.Assessment.DomainProfile]::Create($id, $scope, $view, $templates)`. The starter deep-copies the rules. Edit the returned definition for that domain, then pass it to `New-ADAnalyzer -CatalogProfile` for each assessment. Each analyzer freezes its own copy. Existing profiles keep their previous values. The profile has no subject roster. Use the paged reader above for discovery.
+
+New profiles start with a 15-character minimum, 24-password history, complexity, 1–90 days for password age and a check for never-expire exemptions. Lockout targets accept 1–6 attempts, a timed lockout of at least 30 minutes and a reset window of at least 30 minutes. Administrator-only unlock fails the timed requirement. Reliable inactivity is flagged from day 90 for enabled users and computers. Human administrators start with the human defaults. Manual service identities use 25 characters and a 365-day maximum. These are policy targets. Never supply a password.
+
+Supply verified classification in `acctType` (`personal` for humans), `manualServiceIdentity` or `managedServiceIdentity`. Use Boolean service flags. Missing, malformed or contradictory classification evidence leaves dependent checks unknown. Supply elapsed password age in whole days. Equivalent 32-bit and 64-bit day counts give the same expiry warning. Bind `PolicyAuthority` and use the page contract above for effective settings. Inspect each decision's `SubjectId`, `Policy` and `EvidenceId`. A stored setting can fail while a user receives a stronger policy. The domain profile cannot establish effective policy from an unbound scalar.
+
+Keep approvals outside the profile. The trusted caller verifies the inventory independently before use. Set `DomainPolicy.DomainId` (initially the scope), `DomainPolicy.InventorySourceId` and positive integer `DomainPolicy.InventoryVersion`. Pass the separate map with `-ApprovedInventory`, or use `DomainProfile.WithInventory` as input to the C# catalog analyzer. The inventory must match `SourceId`, `Version`, `DomainId` and `ScopeId`, carry `Approved = $true`, an `ApprovalId` and a future `ExpiresUtc` as a DateTimeOffset. Its `Checks` map uses configured check IDs. Each entry supplies only the required external `Parameters` and `Bindings`, including approved identity and destination lists. A declaration or observed object cannot approve its own list. Missing, expired or mismatched approvals leave affected checks unknown. Inspect `Evaluation.BlockedChecks` on the report even when no subject was returned. If a required role mapping expires before evaluation or replay, the affected check also stays unknown. Independent checks continue.
+
+Set `DomainPolicy.Roles` before creating the analyzer. Each role names a family, one selector and the configured checks it changes. Reusing the observation above, this explicit naming convention replaces its 90-day threshold with 45 days for matching accounts.
+
+```powershell
+$templates = Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment-02.psd1')
+$definition = New-ADAnalyzerDomainProfile -ProfileId 'roles' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -Templates @(
+    $templates.Rules | Where-Object id -CEQ 'user.inactivity.logon'
+)
+$definition.DomainPolicy.Roles = @(
+    @{
+        Id = 'Support'
+        Family = 'User'
+        Selector = @{ NamePrefix = 'SUP-' }
+        Overrides = @(
+            @{ CheckId = 'user.inactivity.logon'; Parameter = 'Policy.UserInactivityDays'; Value = 45 }
+        )
+    }
+)
+$account = $observation.Clone()
+$account.Facts = @{
+    enabled = $true
+    wellKnownSid = $false
+    acctType = 'personal'
+    'role.name' = 'SUP-example'
+    'days.whenCreated' = 180
+    'days.lastlogon' = 45
+    'range.lastlogon' = 'known'
+}
+$service = (New-ADAnalyzer -CatalogProfile $definition).Assessment
+$service.Scan($service.Plan(), @($account)).Decisions
+```
+
+There are no implicit prefixes. A qualified page supplies `role.name` for that selector or `role.attribute.department` for `@{ Attribute = 'department'; Equals = 'Support' }`. Supply a verified single value with the configured type. Strings use ordinal comparison ignoring case. An unknown selector produces a reason naming the role and missing evidence. The class default still applies to confirmed nonmatches.
+
+For `@{ Ou = $true }` or `@{ Group = $true }`, map the role ID to the corresponding `Ou` or `Group` GUID in the independently approved inventory's `Roles`. Use the immediate parent `role.ouId`. With `MembershipAuthority`, user groups come from the sealed membership graph. Other families that require that graph remain unverified. Without this authority, the normalized input contract expects independently qualified `role.groupIds` and `role.groupsComplete`. Presence can be established on a partial list. Absence requires closure. The three user privilege checks require the graph and the approved SID set. For the foreign-member group check, supply the observed `groupSid` instead of a privileged flag.
+
+Overrides apply to editable comparison targets, with a numeric bound or Boolean requirement. To require membership use `@{ CheckId = 'support.member'; Membership = 'Require'; Target = 'SupportGroup' }` and map `SupportGroup` to a group GUID in the same inventory. Use `Prohibit` for the inverse. All compatible matches apply. A 12- and a 14-character minimum together require at least 14. Contradictory requirements that could overlap reject the definition before acquisition, including opposing membership duties pointing to the same group. Correct the profile and create a new analyzer.
+
+#### Managed credentials, OS support and exceptions
+
+The domain chooses the managed rotation interval. To add both managed checks, supply the required number of days to the domain profile constructor. This synthetic example uses 30 days. In C#, append the declarations from `DomainProfile.ManagedAccountChecks(30)` before calling `Create`.
+
+```powershell
+$computerCatalog = Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment-04.psd1')
+$managed = New-ADAnalyzerDomainProfile -ProfileId 'services' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -ManagedRotationDays 30 -Templates @(
+    $computerCatalog.Rules | Where-Object id -CEQ 'computer.os.lifecycle'
+)
+$managed.DomainPolicy.InventorySourceId = 'domain-approvals'
+$managed.DomainPolicy.InventoryVersion = 1
+$inventory = @{
+    Approved = $true
+    ApprovalId = 'fixture-approval'
+    SourceId = 'domain-approvals'
+    DomainId = 'contoso.invalid'
+    ScopeId = 'contoso.invalid'
+    Version = 1
+    ExpiresUtc = [DateTimeOffset]::UtcNow.AddDays(1)
+    ManagedAccounts = @{ 'svc-1' = @('S-1-5-32-544') }
+}
+$api = (New-ADAnalyzer -CatalogProfile $managed -ApprovedInventory $inventory).Assessment
+$sample = @{
+    Family = 'User'
+    ScopeId = 'contoso.invalid'
+    ReaderViewId = 'audit'
+    SubjectId = 'svc-1'
+    EvidenceId = 'fixture-1'
+    Qualified = $true
+    Facts = @{
+        managedServiceIdentity = $true
+        managedRotationDays = 30
+        managedReaderSids = @('S-1-5-32-544')
+        managedReadersComplete = $true
+    }
+}
+$api.Scan($api.Plan(), @($sample)).Decisions
+```
+
+The sample returns two scoped nonfindings. The computer lifecycle check remains blocked because the sample supplies no lifecycle catalog. The reader supplies the effective reader SIDs and evidence of complete visibility. A partial set or missing account approval cannot establish conformance. The interval checks configuration only. Never collect managed passwords.
+
+For enabled computers, supply `operatingSystem.empty`, `operatingSystem.productId`, `operatingSystem.edition` and `operatingSystem.build`. Set the rule's `catalogVersion` to the approved version. The inventory's `Lifecycle` map contains `CatalogVersion` and `Entries` with unique `EntryId`, exact `ProductId`, `Edition`, `Build`, inclusive `StartUtc` and exclusive `EndUtc`. An unlisted build remains unknown. A confirmed end of support produces a finding.
+
+Inspect `Evaluation.ActiveExceptions` alongside the original findings. An item links to the exact issued `Finding`. The approved inventory's optional `Exceptions` entries require `RuleId`, `DefinitionVersion`, configured `CheckId`, `Family`, `SubjectId`, matching `DomainId` and `ScopeId`, `Owner`, `Reason`, `Approved = $true`, `ApprovalId` and `ExpiresUtc`. Include the exact `Dimensions` map for a projected setting. For OS support use `Lifecycle.Extensions` with `CatalogVersion` and `EntryId` in place of rule ID, definition version, family and dimensions. Use DateTimeOffset values for time boundaries. Approvals expire no later than the inventory itself. If observations of the same computer point to different unsupported builds, the finding stays visible without an extension. Missing or ambiguous approvals never suppress findings. Keep owner and reason text appropriate for the report audience.
 
 ### Run a scan on the packaged worker
 

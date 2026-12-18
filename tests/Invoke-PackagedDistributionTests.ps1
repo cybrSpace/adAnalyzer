@@ -596,6 +596,56 @@ try {
                 }
             }
 
+            $catalogFixture = Join-Path $PSScriptRoot 'CatalogScanFixture.ps1'
+            $catalogOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $catalogFixture -PackageRoot $package -Loader $case)
+            $catalogExit = $LASTEXITCODE
+            $catalogOutput | Write-Host
+            if ($catalogExit -ne 0) {
+                throw ('The packaged catalog assessment failed via ' + $case)
+            }
+            foreach ($marker in @(
+                "PASS packaged catalog 909 decisions via $case"
+                "PASS catalog dimension and policy isolation via $case"
+                "PASS catalog configured dimension gaps via $case"
+                "PASS catalog adaptive memory and cross-batch replay via $case"
+                "PASS domain starter policy boundaries via $case"
+                "PASS user expiry and invalid service flags via $case"
+                "PASS domain inventory admission and check isolation via $case"
+                "PASS separate domain profiles and effective assignments via $case"
+                "PASS domain role selection and pre-read conflict detection via $case"
+                "PASS domain lifecycle and managed identity evidence via $case"
+                "PASS current inventory and unambiguous approvals via $case"
+                "PASS domain exception scope and retained findings via $case"
+                "PASS default catalog scan and findings by object via $case"
+                "PASS group SID replay via $case"
+                "PASS group findings and membership evidence via $case"
+                "PASS domain privilege authority and conflicting age bounds via $case"
+                "PASS CatalogPolicy $case 62 subjects, 248 decisions, 3 pages, no per-user lookups"
+                "PASS catalog policy version reservations via $case"
+                "PASS CatalogStoredLockout $case 2 families, 40 settings, 80 decisions"
+                "PASS CatalogPolicyDisputes $case 2 page orders, 36 decisions, replay, candidate rank and tier default"
+                "PASS CatalogAuthority $case 20 rules, 66 oracle cases, 2 default controls"
+                "PASS CatalogGroupIdentity $case 2 page orders, 54 decisions, alias and path isolation"
+                "PASS CatalogMembership $case 56 users and one computer, 281 decisions, dependency isolation"
+                "PASS CatalogMembershipPolicy $case 10 users, 20 decisions, primary edge limit and policy closure"
+                "PASS CatalogCombined $case direct and default, 8 then 9 then 13 conclusive, Scan and split"
+                "PASS sealed catalog dimensions, totals and provenance via $case"
+                "PASS catalog right and protocol selectors via $case"
+                "PASS profile-derived expiration and unclassified accounts via $case"
+                "PASS catalog membership closure and protected observations via $case"
+                "PASS catalog observed identities, omission and substitution via $case"
+                "PASS catalog paged oracle via $case 909 decisions, 909 page reads"
+                "PASS catalog page budgets and cancellation via $case"
+                "PASS catalog paged profile $case 8 then 9 conclusive, 13 after discovery"
+                "PASS CatalogPages $case 52 families, 264 active checks, split collection and rejected page controls"
+                "PASS CatalogResultantProof $case 11 definitions, 9 example decisions, 13 isolated omissions"
+                "PASS CatalogControls $case 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
+            )) {
+                if (@($catalogOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw ('Missing or duplicate catalog receipt: ' + $marker)
+                }
+            }
+
             $domainArguments = @(
                 '-NoLogo'
                 '-NoProfile'
@@ -614,6 +664,9 @@ try {
             $domainOutput | Write-Host
             $domainMarkers = @(
                 "PASS packaged Domain shared decisions and structured report via $case"
+                "PASS packaged Domain declared policy and disabled checks via $case"
+                "PASS packaged Domain catalog definitions via $case"
+                "PASS packaged Domain catalog family coverage via $case"
                 "PASS packaged Domain configured settings and dependent facts via $case"
                 "PASS packaged Domain standalone Collect and Evaluate via $case"
                 "PASS packaged Domain retained accepted reader and terminal metadata via $case"
@@ -633,6 +686,8 @@ try {
             if ($case -ceq 'Command') {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
                 $domainMarkers += 'PASS packaged Domain configured worker frozen settings and refused rebind'
+                $domainMarkers += 'PASS packaged Domain declared worker and coordinator intent'
+                $domainMarkers += 'PASS packaged Domain catalog worker rebind'
                 $domainMarkers += 'PASS packaged Domain worker stopped at its admitted attempt budget'
                 $domainMarkers += 'PASS packaged Domain cancellation retained the last admitted send'
                 $domainMarkers += 'PASS packaged Domain worker preserves the approved membership target'

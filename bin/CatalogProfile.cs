@@ -1,0 +1,2137 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.Globalization;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+namespace ADAnalyzer.Assessment
+{
+    // Passive, normalized input. This interface has no credential, resolver or provider.
+    internal static class CatalogInput
+    {
+        internal const int MaximumFacts = 512;
+
+        internal static ArgumentException Invalid()
+        {
+            return new ArgumentException("Invalid, unsupported or unbound catalog input.");
+        }
+
+        internal static string Name(object value, int limit = 128)
+        {
+            string text = value as string;
+            if (String.IsNullOrWhiteSpace(text) || text.Length > limit ||
+                text.Trim() != text || text.Any(Char.IsControl))
+                throw Invalid();
+            return text;
+        }
+
+        internal static Dictionary<string, object> Map(object value, int limit, int keyLength = 128)
+        {
+            if (value != null && value.GetType() == typeof(System.Management.Automation.PSObject))
+                value = ((System.Management.Automation.PSObject)value).ImmediateBaseObject;
+            if (value == null || (value.GetType() != typeof(Hashtable) && value.GetType() != typeof(OrderedDictionary)))
+                throw Invalid();
+            var data = (IDictionary)value;
+            if (data.Count > limit)
+                throw Invalid();
+            var result = new Dictionary<string, object>(StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DictionaryEntry item in data)
+            {
+                var key = Name(item.Key, keyLength);
+                if (!seen.Add(key) || result.Count >= limit)
+                    throw Invalid();
+                result.Add(key, item.Value);
+            }
+            return result;
+        }
+
+        internal static object Require(Dictionary<string, object> fields, string key)
+        {
+            object value;
+            if (!fields.TryGetValue(key, out value) || value == null)
+                throw Invalid();
+            return value;
+        }
+
+        internal static string[] Names(object input)
+        {
+            var items = input as object[];
+            if (items == null || items.Length > 128)
+                throw Invalid();
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            var ordered = new List<string>();
+            foreach (object item in items)
+            {
+                if (!names.Add(Name(item)))
+                    throw Invalid();
+                ordered.Add((string)item);
+            }
+            return ordered.ToArray();
+        }
+
+        internal static object CopyValue(object value)
+        {
+            if (value == null || value is bool || value is int || value is long ||
+                value is Decimal || value is DateTimeOffset || (value is string && ((string)value).Length <= 4096))
+                return value;
+            var items = value as object[];
+            if (items == null || items.Length > 4096)
+                throw Invalid();
+            var copy = new string[items.Length];
+            for (int i = 0; i < items.Length; i++)
+                copy[i] = Name(items[i], 4096);
+            return copy;
+        }
+    }
+
+    // A missing key, an invalid list and a valid empty list have distinct legacy outcomes.
+    internal sealed class UserRightPolicy
+    {
+        private readonly Dictionary<string, string[]> approved =
+            new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+
+        internal UserRightPolicy(object table)
+        {
+            foreach (var pair in CatalogInput.Map(table, 256))
+            {
+                var values = pair.Value is string ? new[] { pair.Value } : pair.Value as object[];
+                if (values != null && values.Length > 128)
+                    throw CatalogInput.Invalid();
+                string[] frozen = values == null ? null : new string[values.Length];
+                for (int i = 0; frozen != null && i < frozen.Length; i++)
+                {
+                    string sid = values[i] as string;
+                    if (!ValidSid(sid))
+                        frozen = null;
+                    else
+                        frozen[i] = sid.ToUpperInvariant();
+                }
+                approved.Add(pair.Key, frozen);
+            }
+        }
+
+        // GroupPolicyObject.IsUserRightSid accepts 32-bit decimal or larger 48-bit
+        // hexadecimal authorities followed by one through fifteen UInt32 components.
+        internal static bool ValidSid(string sid)
+        {
+            if (sid == null || sid.Length > 183 || !Regex.IsMatch(sid,
+                @"\AS-1-(?:0|[1-9][0-9]{0,9}|0x[0-9a-f]{12})(?:-(?:0|[1-9][0-9]{0,9})){1,15}\z",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                return false;
+            string[] parts = sid.Split('-');
+            bool hex = parts[2].StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+            ulong authority;
+            if (!UInt64.TryParse(hex ? parts[2].Substring(2) : parts[2],
+                hex ? NumberStyles.AllowHexSpecifier : NumberStyles.None, CultureInfo.InvariantCulture, out authority) ||
+                hex != (authority > UInt32.MaxValue))
+                return false;
+            uint component;
+            for (int i = 3; i < parts.Length; i++)
+                if (!UInt32.TryParse(parts[i], NumberStyles.None, CultureInfo.InvariantCulture, out component))
+                    return false;
+            return true;
+        }
+
+        internal void Project(string right, Dictionary<string, object> facts)
+        {
+            string[] sids;
+            facts["rightAllowlist.configured"] = approved.TryGetValue(right, out sids);
+            facts["rightAllowlist.valid"] = sids != null;
+            if (sids != null)
+                facts["rightAllowlist.sids"] = sids;
+            object input;
+            if (facts.TryGetValue("property.setting.sid", out input) && (input == null || input is string))
+            {
+                string member = ((string)input ?? "").Trim();
+                facts["memberSid.valid"] = ValidSid(member);
+                facts["property.setting.sid"] = member.ToUpperInvariant();
+            }
+        }
+    }
+
+    // One display record per configured check. Detached decisions need no
+    // reference to the rule's bindings, input facts or evaluation buffers.
+    internal sealed class CatalogLabels
+    {
+        internal readonly string Id, CheckId, Family, Severity, Guidance, Kind;
+
+        internal CatalogLabels(Dictionary<string, object> rule)
+        {
+            Id = CatalogInput.Name(CatalogInput.Require(rule, "id"));
+            CheckId = CatalogInput.Name(CatalogInput.Require(rule, "configuredCheckId"));
+            Family = CatalogInput.Name(CatalogInput.Require(rule, "family"));
+            Kind = CatalogInput.Name(CatalogInput.Require(rule, "kind"));
+            Severity = CatalogInput.Name(CatalogInput.Require(rule, "severity"));
+            Guidance = CatalogInput.Name(CatalogInput.Require(rule, "guidance"), 1024);
+        }
+    }
+
+    internal sealed class CatalogRule
+    {
+        internal readonly CatalogLabels Labels;
+        internal string Id { get { return Labels.Id; } }
+        internal string CheckId { get { return Labels.CheckId; } }
+        internal string Family { get { return Labels.Family; } }
+        internal string Kind { get { return Labels.Kind; } }
+        internal string Severity { get { return Labels.Severity; } }
+        internal string Guidance { get { return Labels.Guidance; } }
+        internal readonly bool Active;
+        internal bool UsesPolicy { get; private set; }
+        internal readonly HashSet<string> Fields;
+        internal readonly string[] Dimensions;
+        internal readonly long ExpectedPositions;
+        private readonly Dictionary<string, object> parameters;
+        private readonly Dictionary<string, object> bindings;
+        private readonly RulePredicate applies, when;
+        private readonly UserRightPolicy rights;
+        private string policyProperty;
+        private readonly string countdown;
+        private readonly int passwordAge;
+        private readonly Dictionary<string, string[]> prohibitedRoles =
+            new Dictionary<string, string[]>(StringComparer.Ordinal);
+
+        private readonly bool projectCredential;
+        private readonly HashSet<string> privilegedSids;
+        private readonly bool inclusiveInactivity;
+
+        private readonly DomainEvidence reference;
+        internal int? LifecycleVersion
+        {
+            get { return Id == DomainEvidence.Lifecycle && reference != null && BlockReason == null
+                ? reference.CatalogVersion : null; }
+        }
+
+        internal ExceptionApproval SupportExtension(CatalogRow row, DateTimeOffset at)
+        {
+            return LifecycleVersion.HasValue ? reference.Extension(CheckId, row, at) : null;
+        }
+
+        internal readonly string BlockReason;
+        internal readonly bool NeedsApproval;
+        internal DomainRoles RoleOverrides;
+        internal bool AllowsUnlimitedAge
+        {
+            get
+            {
+                object value;
+                return parameters != null && parameters.TryGetValue("allowNeverExpires", out value) && true.Equals(value);
+            }
+        }
+
+        internal CatalogRule(object input, bool domainProfile = false, DomainInventory inventory = null,
+            bool requirePolicyIds = false, bool hasMembership = false, DomainEvidence evidence = null)
+        {
+            var rule = CatalogInput.Map(input, 24);
+            foreach (var name in rule.Keys)
+            {
+                switch (name)
+                {
+                    case "catalog": case "id": case "configuredCheckId": case "definitionVersion":
+                    case "enabled": case "family": case "applies": case "when": case "parameters":
+                    case "facts": case "requires": case "needsBinding": case "profileBindings":
+                    case "each": case "kind": case "severity": case "guidance": case "disabledWhen":
+                    case "unit": case "evidenceGate": case "bindings": case "held":
+                        break;
+                    default: throw CatalogInput.Invalid();
+                }
+            }
+            string source = CatalogInput.Name(CatalogInput.Require(rule, "catalog"));
+            Labels = new CatalogLabels(rule);
+            if (Id == DomainEvidence.Lifecycle && Kind == "decision" && !domainProfile)
+                throw CatalogInput.Invalid();
+            if (source == "Domain" || DomainEvidence.IsManaged(Id))
+            {
+                if (!domainProfile || source != "Domain" || !DomainEvidence.IsManaged(Id))
+                    throw CatalogInput.Invalid();
+            }
+            else if (source != "ADEnvironment" && source != "HardeningPlaybook" && source != "ResultantPolicy")
+                throw CatalogInput.Invalid();
+            if (!Int32.Equals(1, CatalogInput.Require(rule, "definitionVersion")) ||
+                !(CatalogInput.Require(rule, "enabled") is bool))
+                throw CatalogInput.Invalid();
+            Fields = new HashSet<string>(CatalogInput.Names(CatalogInput.Require(rule, "facts")), StringComparer.Ordinal);
+            Dimensions = rule.ContainsKey("each") ? CatalogInput.Names(rule["each"]) : new string[0];
+            switch (Kind)
+            {
+                case "decision": case "stateObservation": case "operatorReviewReadiness": case "review":
+                case "collectionDiagnostic": case "validationDiagnostic": case "sharedEvidence": case "evidenceGap":
+                    break;
+                default: throw CatalogInput.Invalid();
+            }
+            applies = RulePredicate.Compile(CatalogInput.Require(rule, "applies"));
+            when = RulePredicate.Compile(CatalogInput.Require(rule, "when"));
+            if (!(bool)rule["enabled"])
+                return;
+            if (rule.ContainsKey("held") || StringComparer.OrdinalIgnoreCase.Equals(Id, "playbook.forest.recycle.bin") ||
+                StringComparer.OrdinalIgnoreCase.Equals(Id, "playbook.dc.spooler.disabled.startup") ||
+                StringComparer.OrdinalIgnoreCase.Equals(Id, "playbook.dc.spooler.stopped.runtime"))
+                throw CatalogInput.Invalid();
+
+            if (inventory != null)
+            {
+                var declaration = (Hashtable)input;
+                NeedsApproval = DomainInventory.DependsOnInventory(declaration);
+                BlockReason = inventory.Bind(declaration, requirePolicyIds);
+                if (BlockReason != null)
+                {
+                    // Preserve the requested check and an explicit gap without collecting its fields.
+                    Active = true;
+                    Fields.Clear();
+                    return;
+                }
+                rule = CatalogInput.Map(declaration, 24);
+            }
+            parameters = CatalogInput.Map(CatalogInput.Require(rule, "parameters"), 64);
+            foreach (string key in parameters.Keys.ToArray())
+            {
+                if (parameters[key] == null || (parameters[key] is int && (int)parameters[key] < 0) ||
+                    parameters[key] is long || parameters[key] is decimal)
+                    throw CatalogInput.Invalid();
+                if (key == "Policy.AllowedUserRightSids")
+                {
+                    rights = new UserRightPolicy(parameters[key]);
+                    parameters[key] = rights;
+                }
+                else if (key == "forbiddenRolesByTier")
+                {
+                    var map = CatalogInput.Map(parameters[key], 256);
+                    foreach (var item in map)
+                        prohibitedRoles.Add(item.Key, CatalogInput.Names(item.Value));
+                    parameters.Remove(key);
+                }
+                else
+                    parameters[key] = PolicyValue(Id, key, parameters[key]);
+            }
+            bindings = rule.ContainsKey("bindings") ? CatalogInput.Map(rule["bindings"], 64)
+                : new Dictionary<string, object>(StringComparer.Ordinal);
+            var approved = rule.ContainsKey("profileBindings")
+                ? CatalogInput.Names(rule["profileBindings"]) : new string[0];
+            if (bindings.Count != approved.Length || !AcceptsBindings(approved))
+                throw CatalogInput.Invalid();
+            foreach (var name in approved)
+            {
+                if (ResultantPolicy.IsField(name))
+                    throw CatalogInput.Invalid();
+                bindings[name] = PolicyValue(Id, name, CatalogInput.Require(bindings, name));
+                Fields.Remove(name);
+            }
+            foreach (string key in CatalogInput.Names(CatalogInput.Require(rule, "needsBinding")))
+            {
+                if (!parameters.ContainsKey(key) && !bindings.ContainsKey(key))
+                    throw CatalogInput.Invalid();
+            }
+            foreach (var predicate in new[] { applies, when })
+            {
+                if (predicate.Parameters.Any(key => !parameters.ContainsKey(key)) ||
+                    predicate.Fields.Any(key => !Fields.Contains(key) && !bindings.ContainsKey(key)))
+                    throw CatalogInput.Invalid();
+            }
+            if (domainProfile)
+            {
+                // A role flag or a precomputed count is not bound to this domain's approved SID set.
+                if (Id == "group.privileged.foreign.member")
+                {
+                    privilegedSids = new HashSet<string>((string[])parameters["Policy.PrivilegedSids"],
+                        StringComparer.OrdinalIgnoreCase);
+                    Fields.Remove("privilegedGroup");
+                    Fields.Add("groupSid");
+                }
+                if (Family == "User" && !hasMembership && Fields.Contains("privilegedGroup.count"))
+                    BlockReason = "MembershipAuthorityMissing";
+                // Legacy lifecycle declarations retain their original evidence-gap semantics.
+                if (DomainEvidence.IsManaged(Id) || (Id == DomainEvidence.Lifecycle && Kind == "decision"))
+                {
+                    DomainEvidence.ValidateDefinition(Id, rule);
+                    reference = evidence;
+                    NeedsApproval = Id != DomainEvidence.Rotation;
+                    BlockReason = reference.Bind(this, parameters, inventory);
+                }
+                if (Family == "User" && Fields.Remove(DomainDefaults.CredentialField))
+                {
+                    projectCredential = true;
+                    Fields.Add("acctType");
+                    Fields.Add("manualServiceIdentity");
+                    Fields.Add("managedServiceIdentity");
+                }
+                if (Id == "playbook.hygiene.dormant.user" || Id == "playbook.hygiene.dormant.computer")
+                {
+                    object op;
+                    inclusiveInactivity = !(rule["when"] is bool) &&
+                        CatalogInput.Map(rule["when"], 3).TryGetValue("op", out op) && "gte".Equals(op);
+                }
+            }
+            if (Fields.Remove("personalRemainingDays"))
+                countdown = "personalRemainingDays";
+            if (Fields.Remove("serviceRemainingDays"))
+            {
+                if (countdown != null)
+                    throw CatalogInput.Invalid();
+                countdown = "serviceRemainingDays";
+            }
+            if (countdown != null)
+            {
+                var key = countdown == "personalRemainingDays" ? "Policy.UserPasswordAgeDays" : "Policy.ServicePasswordAgeDays";
+                passwordAge = (int)CatalogInput.Require(parameters, key);
+                Fields.Add("days.pwdLastSet");
+            }
+            if (Id.StartsWith("gpo.right.", StringComparison.Ordinal))
+            {
+                if (rights == null || !Dimensions.Contains("right") || bindings.Count != 0)
+                    throw CatalogInput.Invalid();
+                Fields.Remove("rightAllowlist.configured");
+                Fields.Remove("rightAllowlist.valid");
+                Fields.Remove("rightAllowlist.sids");
+                if (Fields.Remove("memberSid.valid"))
+                    Fields.Add("property.setting.sid");
+            }
+            else if (rights != null)
+                throw CatalogInput.Invalid();
+            if (rule.ContainsKey("disabledWhen"))
+            {
+                var disabled = RulePredicate.Compile(rule["disabledWhen"]);
+                if (disabled.Fields.Any())
+                    throw CatalogInput.Invalid();
+                bool? skip = disabled.Test(null, parameters);
+                if (!skip.HasValue)
+                    throw CatalogInput.Invalid();
+                if (skip.Value)
+                    return;
+            }
+            RequireOrderedWindow("approvedSupportStartUtc", "approvedSupportLastUtc");
+            RequireOrderedWindow("approvedWindowStartUtc", "approvedWindowEndUtc");
+            if (Id == "resultant.lockout.attempts")
+            {
+                object maximum = CatalogInput.Require(parameters, "maximumAttempts");
+                if (!(maximum is int) || (int)maximum == 0 || (int)maximum > 65535)
+                    throw CatalogInput.Invalid();
+            }
+            UsesPolicy = applies.Fields.Any(ResultantPolicy.IsField) || when.Fields.Any(ResultantPolicy.IsField);
+            if (domainProfile && UsesPolicy && !requirePolicyIds)
+                BlockReason = "PolicyAuthorityMissing";
+            // Count the frozen product without materializing its combinations.
+            // Dimensions not selected by this check must come from the observation.
+            long expected = 1;
+            foreach (string name in Dimensions)
+            {
+                object target;
+                if (!Selector(name, out target))
+                    continue;
+                var choices = target as string[];
+                if (choices == null)
+                    CatalogInput.Name(target);
+                else
+                {
+                    if (choices.Length == 0)
+                        throw CatalogInput.Invalid();
+                    foreach (var choice in choices)
+                        CatalogInput.Name(choice);
+                    expected = checked(expected * choices.Distinct(StringComparer.Ordinal).Count());
+                }
+                ExpectedPositions = expected;
+            }
+            Active = true;
+        }
+
+        // Approved group IDs can identify distinct subjects. Do not multiply
+        // each group by its peers or infer another tier, role, window or level.
+        private bool Selector(string name, out object target)
+        {
+            switch (name)
+            {
+                case "auditSubcategory": case "requiredAuditFlag": case "channels":
+                case "protocol": case "disallowedVariants": case "right": case "exactTierProperty":
+                    return parameters.TryGetValue(name, out target);
+                case "requiredGroupId":
+                    return bindings.TryGetValue(name, out target);
+                default:
+                    target = null;
+                    return false;
+            }
+        }
+
+        private bool ApprovedTier(string assignment)
+        {
+            string[] roles;
+            string[] pair = assignment.Split('/');
+            return pair.Length == 2 && prohibitedRoles.TryGetValue(pair[0], out roles) &&
+                roles.Contains(pair[1], StringComparer.Ordinal);
+        }
+
+        // The caller supplies each distinct decision position once, across all
+        // admitted pages. A returned position may still have an Unknown verdict.
+        internal void RecordPosition(CatalogDecision decision, Dictionary<string, CatalogDimensionGap> index,
+            List<CatalogDimensionGap> ordered)
+        {
+            bool admitted = true;
+            var context = new CatalogMap<string>();
+            foreach (string name in Dimensions)
+            {
+                string observed;
+                bool present = decision.Dimensions.TryGetValue(name, out observed);
+                object target;
+                if (Selector(name, out target))
+                {
+                    if (!present || !(target is string ? target.Equals(observed) :
+                        ((string[])target).Contains(observed, StringComparer.Ordinal)))
+                        admitted = false;
+                }
+                else
+                {
+                    if (!present || (name == "forbiddenRolesByTier" && !ApprovedTier(observed)))
+                        return;
+                    context.Add(name, observed);
+                }
+            }
+            // Check IDs are unique in this plan. Its declaration fixes the order
+            // of the context keys and the input contract excludes NUL.
+            string key = CheckId + "\0" + decision.SubjectId + "\0" +
+                String.Join("\0", Dimensions.Where(context.ContainsKey).Select(name => context[name]));
+            CatalogDimensionGap group;
+            if (!index.TryGetValue(key, out group))
+            {
+                group = new CatalogDimensionGap(decision, context, ExpectedPositions);
+                index.Add(key, group);
+                ordered.Add(group);
+            }
+            if (admitted)
+                group.Observe();
+        }
+
+        // Compare only active targets within one family. An omitted target adds no constraint.
+        internal static void ValidateResultantBounds(IEnumerable<CatalogRule> rules, bool domainProfile)
+        {
+            int minimumAge = 0, maximumAge = Int32.MaxValue;
+            int reset = 0, duration = Int32.MaxValue;
+            foreach (var rule in rules)
+            {
+                switch (rule.Id)
+                {
+                    case "resultant.age.minimum":
+                        minimumAge = Math.Max(minimumAge, (int)CatalogInput.Require(rule.parameters, "minimumDays"));
+                        break;
+                    case "resultant.age.maximum":
+                        int upper = (int)CatalogInput.Require(rule.parameters, "maximumDays");
+                        if (!domainProfile || upper != 0 || !rule.AllowsUnlimitedAge)
+                            maximumAge = Math.Min(maximumAge, upper);
+                        break;
+                    case "resultant.lockout.duration":
+                    case "resultant.lockout.reset":
+                        int minutes = (int)CatalogInput.Require(rule.parameters, "minimumMinutes");
+                        if (minutes <= 0)
+                            throw CatalogInput.Invalid();
+                        if (rule.Id == "resultant.lockout.duration")
+                            duration = Math.Min(duration, minutes);
+                        else
+                            reset = Math.Max(reset, minutes);
+                        break;
+                }
+            }
+            // Both domain targets are minima. A longer reset minimum can still be met
+            // by a longer lockout. Keep the original catalog validation unchanged.
+            if (minimumAge > maximumAge || (!domainProfile && reset > duration))
+                throw CatalogInput.Invalid();
+        }
+
+        private void RequireOrderedWindow(string start, string end)
+        {
+            object from, through;
+            if (bindings.TryGetValue(start, out from) && bindings.TryGetValue(end, out through) &&
+                (DateTimeOffset)from > (DateTimeOffset)through)
+                throw CatalogInput.Invalid();
+        }
+
+        // Only these reviewed policy inputs can replace a projected field. The
+        // operator still supplies the values. Everything else is observation-only.
+        private bool AcceptsBindings(string[] names)
+        {
+            switch (Id)
+            {
+                case "playbook.gpo.local.users.groups":
+                    return names.Length == 3 && names.Contains("approvedAction") &&
+                        names.Contains("approvedMembers") &&
+                        names.Contains("approvedRemovals");
+                case "playbook.attributes.formerly.protected.user.residual.access":
+                    return names.Length == 1 && names.Contains("approvedGrantSet");
+                case "playbook.attributes.sid.history.approval":
+                    return names.Length == 1 && names.Contains("approvedHistorySidsForSubject");
+                case "playbook.service.fine.grained.password.policy":
+                    return names.Length == 1 && names.Contains("approvedServicePolicyId");
+                case "playbook.dc.patch.lifecycle.state":
+                    return names.Length == 2 && names.Contains("approvedSupportLastUtc") &&
+                        names.Contains("approvedSupportStartUtc");
+                case "playbook.tier.ou.placement":
+                    return names.Length == 1 && names.Contains("approvedTierOuId");
+                case "playbook.tier.fgpp.exact.property":
+                    return names.Length == 1 && names.Contains("approvedTierPropertyValue");
+                case "playbook.backup.proof.freshness":
+                case "playbook.dsrm.rotation":
+                    return names.Length == 2 && names.Contains("approvedWindowEndUtc") &&
+                        names.Contains("approvedWindowStartUtc");
+                case "playbook.service.principal.name.owner":
+                    return names.Length == 1 && names.Contains("authorizedServiceAccountIds");
+                case "playbook.hygiene.terminated.ad.account":
+                    return names.Length == 1 && names.Contains("disableDueUtc");
+                case "playbook.dns.aging.and.scavenging.record":
+                    return names.Length == 1 && names.Contains("eligibleAgeLimitSeconds");
+                case "playbook.dc.pki.certificate.binding":
+                    return names.Length == 2 && names.Contains("expectedEndpointId") &&
+                        names.Contains("expectedEndpointRole");
+                case "playbook.gpo.restricted.groups.memberof":
+                case "playbook.gpo.restricted.groups.members":
+                    return names.Length == 1 && names.Contains("expectedSidsForOperation");
+                case "playbook.gpo.user.rights":
+                    return names.Length == 1 && names.Contains("expectedSidsForRight");
+                case "playbook.tier.gpo.deployment.configured":
+                case "playbook.tier.gpo.deployment.effective":
+                    return names.Length == 1 && names.Contains("requiredGroupId");
+                case "playbook.tier.gpo.rights":
+                    return names.Length == 1 && names.Contains("requiredTierGroupSid");
+                case "playbook.tier.fgpp.identity":
+                    return names.Length == 1 && names.Contains("requiredTierPolicyId");
+                case "playbook.gpo.uac.settings":
+                    return names.Length == 1 && names.Contains("requiredUacValue");
+                case "playbook.dc.installed.update.deadline":
+                    return names.Length == 1 && names.Contains("requiredUpdateDeadlineUtc");
+                case "playbook.backup.identity.rights":
+                    return names.Length == 1 && names.Contains("requiredWorkloadRights");
+                case "playbook.dc.pending.reboot":
+                    return names.Length == 1 && names.Contains("restartDeadlineUtc");
+                default:
+                    return names.Length == 0;
+            }
+        }
+
+        internal static object PolicyValue(string id, string key, object raw)
+        {
+            object value = CatalogInput.CopyValue(raw);
+            if (key.EndsWith("Utc", StringComparison.Ordinal))
+            {
+                if (!(value is DateTimeOffset))
+                    throw CatalogInput.Invalid();
+                return value;
+            }
+            switch (key)
+            {
+                case "Policy.RequireLdapClientSigning": case "Policy.RequireLdapServerSigning":
+                case "Policy.AllowPasswordNeverExpires": case "roleRequirementApplies": case "required":
+                case "allowNeverExpires": case "allowAdministratorOnly": case "requireComplexity": case "allow":
+                    if (!(value is bool))
+                        throw CatalogInput.Invalid();
+                    break;
+                case "approvedTierPropertyValue":
+                    if (!(value is bool) && !(value is int && (int)value >= 0) && !(value is string))
+                        throw CatalogInput.Invalid();
+                    return value is string ? CatalogInput.Name(value) : value;
+                case "expected":
+                    if (id.EndsWith("enabled", StringComparison.Ordinal) ? !(value is bool) : !(value is string[]))
+                        throw CatalogInput.Invalid();
+                    break;
+                case "Policy.PrivilegedSids": case "Policy.AllowedAnonymousPipes":
+                case "approvedExactPaths": case "approvedPipeNames": case "approvedSids": case "auditSubcategory":
+                case "builtinSids": case "channels": case "disallowedVariants": case "protocol": case "requiredAuditFlag":
+                case "allowedDestinations": case "approvedGrantSet": case "approvedHistorySidsForSubject":
+                case "approvedManagerIds": case "approvedMembers": case "approvedOwnerIds": case "approvedRemovals":
+                case "approvedSubtreeRoots": case "approvedTrustRootIds": case "approvedUpdaterIds":
+                case "approvedWorkloadIds": case "authorizedServiceAccountIds": case "authorizedSids":
+                case "expectedSidsForOperation": case "expectedSidsForRight": case "groupBindings":
+                case "prohibitedPathClasses": case "requiredWorkloadRights":
+                    if (!(value is string[]))
+                        throw CatalogInput.Invalid();
+                    break;
+                case "approvedAction": case "approvedFilteringMode": case "approvedHostId": case "approvedMode":
+                case "exactTierProperty": case "approvedPrincipalId": case "approvedServicePolicyId": case "approvedTierOuId":
+                case "expectedEndpointId": case "expectedEndpointRole": case "requiredGroupId": case "requiredRoleSid":
+                case "requiredRootPeer": case "requiredTierGroupSid": case "requiredTierPolicyId": case "approvedCadence":
+                case "approvedDirection": case "approvedTrustType": case "expectedBuiltInBehavior": case "expectedConsentBehavior":
+                case "requiredMemberMode": case "requiredUsage": case "right":
+                    return CatalogInput.Name(value, 4096);
+                default:
+                    if (!(value is int) || (int)value < 0)
+                        throw CatalogInput.Invalid();
+                    break;
+            }
+            return value;
+        }
+
+        private bool Permits(Dictionary<string, object> facts, string parameter, string field)
+        {
+            object values, selected;
+            if (!parameters.TryGetValue(parameter, out values) || !facts.TryGetValue(field, out selected))
+                return true;
+            return values is string[] && selected is string &&
+                Array.IndexOf((string[])values, (string)selected) >= 0;
+        }
+
+        internal void BindMembership(CatalogMembership membership)
+        {
+            if (Family == "User" && (Fields.Contains("privilegedGroup.count") || Fields.Contains("privilegeResolution")))
+                membership.Bind(CatalogInput.Require(parameters, "Policy.PrivilegedSids") as string[]);
+        }
+
+        internal void BindPolicy()
+        {
+            if (!UsesPolicy)
+                return;
+            foreach (var name in new[] { "requiredTierPolicyId", "approvedServicePolicyId" })
+            {
+                object value;
+                if (!bindings.TryGetValue(name, out value))
+                    continue;
+                Guid id;
+                if (!Guid.TryParseExact(value as string, "D", out id) || id == Guid.Empty)
+                    throw CatalogInput.Invalid();
+                bindings[name] = id.ToString("D");
+            }
+            // The dimension identifies the exact property. A generic propertyValue
+            // in a reply cannot stand in for that field.
+            if (Fields.Remove("resultant.propertyValue"))
+            {
+                policyProperty = CatalogInput.Name(CatalogInput.Require(parameters, "exactTierProperty"));
+                if (!Dimensions.Contains("exactTierProperty") ||
+                    !ResultantPolicy.Admitted(policyProperty, CatalogInput.Require(bindings, "approvedTierPropertyValue")))
+                    throw CatalogInput.Invalid();
+                Fields.Add(policyProperty);
+            }
+        }
+
+        internal CatalogDecision Decide(CatalogRow row, Dictionary<string, object> scratch = null,
+            bool ignoreRoles = false, DateTimeOffset at = default(DateTimeOffset), string blocked = null)
+        {
+            if (blocked != null && reference == null)
+                return new CatalogDecision(this, row, "Unknown", blocked);
+            if (Dimensions.Any(name => !row.Dimensions.ContainsKey(name)))
+                return new CatalogDecision(this, row, "Unknown", "MissingDimension");
+            if (!row.Qualified || row.Conflict)
+                return new CatalogDecision(this, row, "Unknown", row.Conflict ? "ConflictingIdentity" : "UnqualifiedEvidence");
+
+            // Do not expose another rule's inputs or allow observed facts to overwrite approved policy.
+            var facts = scratch ?? new Dictionary<string, object>(StringComparer.Ordinal);
+            facts.Clear();
+            foreach (var binding in bindings)
+                facts.Add(binding.Key, binding.Value);
+            foreach (string key in Fields)
+            {
+                object value;
+                if (row.TryRead(key, out value))
+                    facts.Add(key, value);
+            }
+            if (privilegedSids != null)
+            {
+                object sid;
+                if (facts.TryGetValue("groupSid", out sid) && UserRightPolicy.ValidSid(sid as string))
+                    facts.Add("privilegedGroup", privilegedSids.Contains((string)sid));
+            }
+            if (projectCredential)
+                facts.Add(DomainDefaults.CredentialField, DomainDefaults.CredentialClass(facts));
+            // A role must not re-enter evaluation without the inventory block.
+            if (RoleOverrides != null && !ignoreRoles && blocked == null)
+                return RoleOverrides.Decide(row, facts);
+            // A domain default cannot satisfy a required fine-grained assignment.
+            if (row.Policy != null && row.Policy.Basis == "Default")
+            {
+                if (Id == "playbook.tier.fgpp.identity" &&
+                    !row.Policy.PolicyId.ToString("D").Equals(bindings["requiredTierPolicyId"]))
+                    return new CatalogDecision(this, row, "Finding", "RequiredPolicyAbsent");
+                if (policyProperty != null)
+                    return new CatalogDecision(this, row, "Unknown", "NoFineGrainedPolicyProperty");
+            }
+            object policyValue;
+            if (policyProperty != null && facts.TryGetValue(policyProperty, out policyValue))
+                facts.Add("resultant.propertyValue", policyValue);
+            object elapsed;
+            if (countdown != null && facts.TryGetValue("days.pwdLastSet", out elapsed))
+            {
+                if (elapsed is int && (int)elapsed >= 0)
+                    facts.Add(countdown, passwordAge - (int)elapsed);
+                else if (elapsed is long && (long)elapsed >= 0)
+                    facts.Add(countdown, passwordAge - (long)elapsed);
+            }
+            foreach (var dimension in Dimensions)
+            {
+                object choices;
+                if (parameters.TryGetValue(dimension, out choices) && choices is string &&
+                    !choices.Equals(row.Dimensions[dimension]))
+                {
+                    // A different label alone cannot establish a qualified observation.
+                    if (facts.Count == 0)
+                        return new CatalogDecision(this, row, "Unknown", "UnverifiedSelection");
+                    return new CatalogDecision(this, row, "NotApplicable", "OutsideRuleScope");
+                }
+                string selector = dimension == "disallowedVariants" ? "selectedVariant" :
+                    dimension == "dialect" ? "applicableDialect" : dimension;
+                object observed;
+                if (facts.TryGetValue(selector, out observed) && !row.Dimensions[dimension].Equals(observed))
+                    return new CatalogDecision(this, row, "Unknown", "ConflictingSelection");
+                if (parameters.TryGetValue(dimension, out choices) && choices is string[] &&
+                    !((string[])choices).Contains(row.Dimensions[dimension], StringComparer.Ordinal))
+                    return new CatalogDecision(this, row, "Unknown", "UnapprovedDimension");
+            }
+            if (Id == "playbook.tier.boundary")
+            {
+                string assignment;
+                if (!row.Dimensions.TryGetValue("forbiddenRolesByTier", out assignment))
+                    return new CatalogDecision(this, row, "Unknown", "MissingDimension");
+                if (!ApprovedTier(assignment))
+                    return new CatalogDecision(this, row, "Unknown", "UnapprovedDimension");
+            }
+            if (Id == "playbook.gpo.uac.settings")
+            {
+                string control;
+                if (!row.Dimensions.TryGetValue("uacControl", out control))
+                    return new CatalogDecision(this, row, "Unknown", "MissingDimension");
+                if (control != "EnableLUA")
+                {
+                    object mode;
+                    if (!facts.TryGetValue("controllingModeForDependentSetting", out mode) || !(mode is bool))
+                        return new CatalogDecision(this, row, "Unknown", "ControllingModeUnverified");
+                    if (!(bool)mode)
+                        return new CatalogDecision(this, row, "NotApplicable", "ControllingModeDisabled");
+                }
+            }
+            if (rights != null)
+                rights.Project(row.Dimensions["right"], facts);
+            if (!Permits(facts, "disallowedVariants", "selectedVariant") || !Permits(facts, "protocol", "protocol"))
+                return new CatalogDecision(this, row, "Unknown", "UnapprovedDimension");
+            bool? applicable = applies.Test(facts, parameters);
+            if (applicable == false)
+                return new CatalogDecision(this, row, "NotApplicable", "OutsideRuleScope");
+            if (UsesPolicy && row.RequiresPolicy && row.Policy == null)
+                return new CatalogDecision(this, row, "Unknown", "PolicyUnverified");
+            if (!applicable.HasValue)
+                return new CatalogDecision(this, row, "Unknown", "ApplicabilityUnverified");
+            if (reference != null)
+            {
+                string issue = blocked ?? reference.Project(Id, row, facts, at);
+                if (issue != null)
+                    return new CatalogDecision(this, row, "Unknown", issue);
+            }
+            if (Id == "policy.lockout.threshold" || Id == "gpo.account.lockout.threshold")
+            {
+                // Match the stored LockoutBadCount range in ADAnalyzerGpoPolicyEvaluator.EvaluateAccount.
+                // Normalize only this rule's copy for the typed zero comparison.
+                object raw;
+                if (!facts.TryGetValue("property.setting.value", out raw) || !(raw is int || raw is long))
+                    return new CatalogDecision(this, row, "Unknown", "InsufficientEvidence");
+                long count = raw is int ? (int)raw : (long)raw;
+                if (count < 0 || count > 65536)
+                    return new CatalogDecision(this, row, "Unknown", "InsufficientEvidence");
+                facts["property.setting.value"] = (int)count;
+            }
+            bool? match = when.Test(facts, parameters);
+            if (!match.HasValue || !Sufficient(facts, match.Value))
+                return new CatalogDecision(this, row, "Unknown", "InsufficientEvidence");
+            if (Kind == "evidenceGap" && match.Value)
+                return new CatalogDecision(this, row, "Unknown", "AdditionalEvidenceRequired");
+            string outcome;
+            if (Kind == "decision")
+                outcome = match.Value ? "Finding" : "ScopedNonfinding";
+            else if (!match.Value)
+                outcome = "NotObserved";
+            else if (Kind == "validationDiagnostic" || Kind == "collectionDiagnostic")
+                outcome = "Diagnostic";
+            else if (Kind == "review" || Kind == "operatorReviewReadiness")
+                outcome = "Review";
+            else
+                outcome = "Observed";
+            return new CatalogDecision(this, row, outcome, match.Value ? "ConditionMet" : "ConditionNotMet");
+        }
+
+        private bool Sufficient(Dictionary<string, object> facts, bool match)
+        {
+            object value;
+            switch (Id)
+            {
+                case "resultant.lockout.duration":
+                case "playbook.hygiene.lockout.auto.unlock":
+                    if (!facts.TryGetValue("resultant.unlockMode", out value))
+                        return false;
+                    if (value as string == "AdministratorOnly")
+                        return !facts.TryGetValue("resultant.durationMinutes", out value) || Int32.Equals(0, value);
+                    return value as string == "Timed" && facts.TryGetValue("resultant.durationMinutes", out value) &&
+                        value is int && (int)value > 0;
+                case "playbook.backup.proof.freshness":
+                case "playbook.dsrm.rotation":
+                    string eventName = Id == "playbook.backup.proof.freshness"
+                        ? "newestSuccessAtWindowEndUtc" : "lastRotationAtWindowEndUtc";
+                    object end;
+                    return facts.TryGetValue(eventName, out value) && value is DateTimeOffset &&
+                        bindings.TryGetValue("approvedWindowEndUtc", out end) && end is DateTimeOffset &&
+                        (DateTimeOffset)value <= (DateTimeOffset)end;
+                case "playbook.hygiene.membership.threshold":
+                    return match || (facts.TryGetValue("membershipComplete", out value) && true.Equals(value));
+                case "user.personal.privileged.membership":
+                case "user.service.privileged.membership":
+                    return match || (facts.TryGetValue("privilegeResolution", out value) && value as string == "Complete");
+                case "user.admincount.without.privileged.membership":
+                    return (facts.TryGetValue("privilegeResolution", out value) && value as string == "Complete") ||
+                        (facts.TryGetValue("privilegedGroup.count", out value) && value is int && (int)value > 0);
+                case "playbook.dc.ntp.measured.offset":
+                    return Interval(facts, "absoluteOffsetLowerBoundMs", "absoluteOffsetUpperBoundMs", "maxAbsoluteOffsetMs", match);
+                case "playbook.hygiene.dormant.user":
+                case "playbook.hygiene.dormant.computer":
+                    return Interval(facts, "confirmedInactivityLowerBoundDays", "confirmedInactivityUpperBoundDays", "limitDays", match);
+                case "playbook.dc.effective.named.network.denial":
+                    if (match)
+                        return true;
+                    object tokens, denies;
+                    if (!facts.TryGetValue("principalDenyTokenSids", out tokens) ||
+                        !facts.TryGetValue("effectiveNetworkAccessDenySids", out denies) ||
+                        !(tokens is string[]) || !(denies is string[]))
+                        return false;
+                    return new HashSet<string>((string[])tokens, StringComparer.Ordinal).Overlaps((string[])denies);
+                default:
+                    return true;
+            }
+        }
+
+        private bool Interval(Dictionary<string, object> facts, string lower, string upper, string limit, bool match)
+        {
+            object lo, hi, threshold;
+            if (!facts.TryGetValue(lower, out lo) || !(lo is int) || (int)lo < 0 ||
+                !parameters.TryGetValue(limit, out threshold) || !(threshold is int))
+                return false;
+            if (!facts.TryGetValue(upper, out hi))
+                return match;
+            return hi is int && (int)hi >= (int)lo &&
+                (match || (inclusiveInactivity ? (int)hi < (int)threshold : (int)hi <= (int)threshold));
+        }
+    }
+
+    // Keep the runtime probe out of the profile, the provider and the page loop.
+    internal static class CatalogMemory
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MemoryStatus
+        {
+            internal uint Length, Load;
+            internal ulong TotalPhysical, AvailablePhysical, TotalCommit, AvailableCommit;
+            internal ulong TotalVirtual, AvailableVirtual, ExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+
+        internal static int ForCollection(int ceiling)
+        {
+            if (!Environment.Is64BitProcess)
+                return Math.Min(ceiling, CatalogPlan.DefaultRetainedBytes);
+
+            long available = Int64.MaxValue;
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+            {
+                var status = new MemoryStatus();
+                status.Length = (uint)Marshal.SizeOf(typeof(MemoryStatus));
+                if (!GlobalMemoryStatusEx(ref status))
+                    return Math.Min(ceiling, CatalogPlan.DefaultRetainedBytes);
+                available = (long)Math.Min(status.AvailablePhysical, status.AvailableCommit);
+            }
+
+            // Windows PowerShell's .NET Framework has no GetGCMemoryInfo.
+            var method = typeof(GC).GetMethod("GetGCMemoryInfo", Type.EmptyTypes);
+            if (method != null)
+            {
+                var info = method.Invoke(null, null);
+                long limit = (long)info.GetType().GetProperty("TotalAvailableMemoryBytes").GetValue(info, null);
+                if (limit > 0)
+                    available = Math.Min(available, limit - GC.GetTotalMemory(false));
+            }
+            if (available == Int64.MaxValue)
+                return Math.Min(ceiling, CatalogPlan.DefaultRetainedBytes);
+            return Allowance(ceiling, available);
+        }
+
+        internal static int Allowance(int ceiling, long available)
+        {
+            // Leave room for the host, transient page work and other processes.
+            return (int)Math.Min(ceiling, Math.Max(0L, available) / 4);
+        }
+    }
+
+    public sealed class CatalogPlan
+    {
+        internal readonly Dictionary<string, int> DimensionChecks = new Dictionary<string, int>(StringComparer.Ordinal);
+        internal readonly Dictionary<string, List<CatalogRule>> Rules =
+            new Dictionary<string, List<CatalogRule>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, ReadOnlyCollection<string>> projections =
+            new Dictionary<string, ReadOnlyCollection<string>>(StringComparer.Ordinal);
+        public string ProfileId { get; private set; }
+        public string ScopeId { get; private set; }
+        public string ReaderViewId { get; private set; }
+        public ReadOnlyCollection<string> Families { get; private set; }
+        public ReadOnlyCollection<string> ActiveChecks { get; private set; }
+        public ReadOnlyCollection<string> DisabledChecks { get; private set; }
+
+        public int PageSize { get { return 256; } }
+        public PolicyAuthority PolicyAuthority { get; private set; }
+        public PolicyAuthority MembershipAuthority { get; private set; }
+        internal readonly CatalogMembership Membership;
+        public int MaximumPageAttempts { get; private set; }
+        public int MaximumRetainedBytes { get; private set; }
+        internal const int DefaultRetainedBytes = 512 * 1024 * 1024;
+
+        internal readonly DomainPolicy Domain;
+        public string DomainId { get { return Domain == null ? null : Domain.DomainId; } }
+        public string InventorySourceId { get { return Domain == null ? null : Domain.Inventory.PinnedSource; } }
+        public int? InventoryVersion { get { return Domain == null ? null : Domain.Inventory.PinnedVersion; } }
+        public int? LifecycleVersion { get; private set; }
+
+        internal CatalogPlan(string profile, string scope, string view, string[] families, object[] declarations,
+            int maximumPageAttempts = 8192, int maximumRetainedBytes = DefaultRetainedBytes,
+            PolicyAuthority policyAuthority = null, PolicyAuthority membershipAuthority = null,
+            DomainPolicy domain = null)
+        {
+            Domain = domain;
+            PolicyAuthority = policyAuthority;
+            MembershipAuthority = membershipAuthority;
+            if (membershipAuthority != null)
+            {
+                if (policyAuthority != null && (membershipAuthority.SourceId != policyAuthority.SourceId ||
+                    membershipAuthority.DomainId != policyAuthority.DomainId ||
+                    membershipAuthority.ForestId != policyAuthority.ForestId))
+                    throw CatalogInput.Invalid();
+                Membership = new CatalogMembership();
+            }
+            if (maximumRetainedBytes < 1)
+                throw CatalogInput.Invalid();
+            MaximumRetainedBytes = maximumRetainedBytes;
+            if (maximumPageAttempts < 1 || maximumPageAttempts > 8192)
+                throw CatalogInput.Invalid();
+            MaximumPageAttempts = maximumPageAttempts;
+            ProfileId = CatalogInput.Name(profile);
+            ScopeId = CatalogInput.Name(scope);
+            ReaderViewId = CatalogInput.Name(view);
+            if (families == null || families.Length == 0 || families.Length > 128 ||
+                declarations == null || declarations.Length > 4096)
+                throw CatalogInput.Invalid();
+            if (maximumPageAttempts < families.Length)
+                throw CatalogInput.Invalid();
+            Families = Plan.Freeze(families);
+            var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string family in Families)
+            {
+                if (!selected.Add(CatalogInput.Name(family)))
+                    throw CatalogInput.Invalid();
+                Rules.Add(family, new List<CatalogRule>());
+            }
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var active = new List<string>();
+            var disabled = new List<string>();
+            var evidence = domain == null ? null : new DomainEvidence(domain.DomainId, ScopeId);
+            foreach (object item in declarations)
+            {
+                var rule = new CatalogRule(item, domain != null,
+                    domain == null ? null : domain.Inventory, policyAuthority != null, Membership != null, evidence);
+                if (!ids.Add(rule.CheckId))
+                    throw CatalogInput.Invalid();
+                if (!rule.Active)
+                {
+                    disabled.Add(rule.CheckId);
+                    continue;
+                }
+                if (!Rules.ContainsKey(rule.Family))
+                    throw CatalogInput.Invalid();
+                if (policyAuthority != null)
+                    rule.BindPolicy();
+                if (Membership != null)
+                    rule.BindMembership(Membership);
+                if (rule.LifecycleVersion.HasValue)
+                    LifecycleVersion = rule.LifecycleVersion;
+                Rules[rule.Family].Add(rule);
+                active.Add(rule.CheckId);
+            }
+            if (domain != null)
+            {
+                DomainRoles.Bind(domain.Roles, declarations, Rules.Values.SelectMany(items => items),
+                    domain.Inventory, policyAuthority != null, Membership != null, evidence);
+                domain.Roles = null;
+                domain.Inventory.ReleaseInputs();
+            }
+            ActiveChecks = Plan.Freeze(active);
+            DisabledChecks = Plan.Freeze(disabled);
+            foreach (var family in Rules)
+            {
+                CatalogRule.ValidateResultantBounds(family.Value.Where(r =>
+                    r.BlockReason == null || r.BlockReason == "PolicyAuthorityMissing"), domain != null);
+                DimensionChecks.Add(family.Key, family.Value.Count(item => item.ExpectedPositions != 0));
+                var fields = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (var rule in family.Value)
+                {
+                    if (rule.RoleOverrides != null && (rule.BlockReason != null || rule.RoleOverrides.BlockReason != null))
+                        continue;
+                    fields.UnionWith(rule.Fields);
+                    if (rule.RoleOverrides != null)
+                        fields.UnionWith(rule.RoleOverrides.Fields);
+                }
+                if (fields.Count > CatalogInput.MaximumFacts)
+                    throw CatalogInput.Invalid();
+                projections.Add(family.Key, Plan.Freeze(fields));
+                var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (string field in fields)
+                    positions.Add(field, positions.Count);
+                columns.Add(family.Key, positions);
+            }
+        }
+
+        private readonly Dictionary<string, Dictionary<string, int>> columns =
+            new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
+
+        internal Dictionary<string, int> Columns(string family)
+        {
+            return columns[family];
+        }
+
+        public ReadOnlyCollection<string> RequiredFacts(string family)
+        {
+            if (family == null || !Rules.ContainsKey(family))
+                throw CatalogInput.Invalid();
+            return projections[family];
+        }
+    }
+
+    // ReadOnlyDictionary can expose its backing map via ICollection.SyncRoot,
+    // including on Keys and Values. Keep the synchronization object separate.
+    internal sealed class CatalogMap<T> : Dictionary<string, T>, ICollection
+    {
+        private readonly object gate = new object();
+        object ICollection.SyncRoot { get { return gate; } }
+
+        internal CatalogMap() : base(StringComparer.Ordinal) { }
+
+        internal ReadOnlyDictionary<string, T> Freeze()
+        {
+            return new ReadOnlyDictionary<string, T>(this);
+        }
+    }
+
+    internal sealed class CatalogRow
+    {
+        internal readonly string Family, Subject, EvidenceId;
+        internal readonly bool Qualified;
+        internal readonly bool RequiresPolicy;
+        internal PolicyReference Policy { get; private set; }
+        internal bool Conflict;
+        internal CatalogMembership.Paths Links;
+        private bool linksDisputed;
+        // All rows in this family share one field index. A missing cell must
+        // remain distinguishable from a qualified, explicitly null reading.
+        private static readonly object ExplicitNull = new object();
+        private readonly Dictionary<string, int> columns;
+        private readonly object[] cells;
+        private readonly Dictionary<string, object> domainFacts;
+        internal readonly ReadOnlyDictionary<string, string> Dimensions;
+        internal string InstanceKey { get; private set; }
+
+        private static readonly ReadOnlyDictionary<string, string> NoDimensions =
+            new CatalogMap<string>().Freeze();
+
+        // The Domain collector already qualified this family and subject. Project only
+        // the current descriptor's authorized facts from its immutable account row.
+        internal CatalogRow(string family, Guid subject, Guid collectionId, Dictionary<string, object> facts)
+        {
+            Family = family;
+            Subject = subject.ToString("D");
+            InstanceKey = Family + "\0" + Subject + "\0";
+            EvidenceId = collectionId.ToString("D") + "/" + Subject;
+            Dimensions = NoDimensions;
+            Qualified = true;
+            domainFacts = facts;
+        }
+
+        internal bool TryRead(string name, out object value)
+        {
+            if (domainFacts != null)
+                return domainFacts.TryGetValue(name, out value);
+            int position;
+            if (columns.TryGetValue(name, out position) && cells[position] != null)
+            {
+                value = Object.ReferenceEquals(cells[position], ExplicitNull) ? null : cells[position];
+                return true;
+            }
+            value = null;
+            return false;
+        }
+
+        internal CatalogRow(Dictionary<string, object> input, CatalogPlan plan, CatalogPageRequest request,
+            PolicyVersions versions)
+        {
+            Family = CatalogInput.Name(CatalogInput.Require(input, "Family"));
+            Subject = CatalogInput.Name(CatalogInput.Require(input, "SubjectId"), 256);
+            EvidenceId = CatalogInput.Name(CatalogInput.Require(input, "EvidenceId"));
+            if (!plan.Rules.ContainsKey(Family) || !(CatalogInput.Require(input, "Qualified") is bool) ||
+                CatalogInput.Name(CatalogInput.Require(input, "ScopeId")) != plan.ScopeId ||
+                CatalogInput.Name(CatalogInput.Require(input, "ReaderViewId")) != plan.ReaderViewId)
+                throw CatalogInput.Invalid();
+            var dimensions = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            if (input.ContainsKey("Dimensions"))
+            {
+                foreach (var pair in CatalogInput.Map(input["Dimensions"], 64))
+                    dimensions.Add(pair.Key, CatalogInput.Name(pair.Value));
+            }
+            Dimensions = dimensions.Count == 0 ? NoDimensions : new ReadOnlyDictionary<string, string>(dimensions);
+            // Names cannot contain NUL. The tuple retains assignment and setting positions.
+            InstanceKey = Family + "\0" + Subject + "\0" +
+                String.Join("\0", dimensions.Select(pair => pair.Key + "\0" + pair.Value));
+            Qualified = (bool)input["Qualified"];
+            var observed = CatalogInput.Map(CatalogInput.Require(input, "Facts"), CatalogInput.MaximumFacts);
+            columns = plan.Columns(Family);
+            cells = new object[columns.Count];
+            if (!Qualified)
+                return;
+            bool membershipSatisfied = true;
+            if (request != null && request.MembershipAuthority != null)
+            {
+                object links;
+                input.TryGetValue("Membership", out links);
+                membershipSatisfied = plan.Membership.Project(request, this, links, observed, out Links);
+            }
+            RequiresPolicy = plan.PolicyAuthority != null && plan.RequiredFacts(Family).Any(ResultantPolicy.IsField);
+            if (RequiresPolicy)
+            {
+                // Never use a caller's bare resultant scalars as a fallback for failed binding.
+                foreach (string key in plan.RequiredFacts(Family))
+                {
+                    if (ResultantPolicy.IsField(key))
+                        observed.Remove(key);
+                }
+                object rawPolicy;
+                if (input.TryGetValue("Policy", out rawPolicy))
+                    Policy = ResultantPolicy.Project(request, this, rawPolicy, observed, versions, membershipSatisfied);
+            }
+            foreach (string key in plan.RequiredFacts(Family))
+            {
+                object value, secret;
+                if (!observed.TryGetValue(key, out value))
+                    continue;
+                // Never retain a payload unless the setting explicitly permits a non-secret value.
+                object valid;
+                if (key == "property.setting.value" &&
+                    (!observed.TryGetValue("property.setting.secretPresent", out secret) || secret != null ||
+                    !observed.TryGetValue("property.setting.valid", out valid) || !true.Equals(valid)))
+                    continue;
+                try
+                {
+                    value = CatalogInput.CopyValue(value);
+                }
+                catch (ArgumentException)
+                {
+                    // A malformed service flag must not look omitted to the credential classifier.
+                    if (Family == "User" && (key == "manualServiceIdentity" || key == "managedServiceIdentity"))
+                        cells[columns[key]] = ExplicitNull;
+                    continue;
+                }
+                if (key == "acctType" && !Object.Equals(value, "personal") && !Object.Equals(value, "non-personal"))
+                    continue;
+                // Invalid counts cannot prove absence. Preserve signed stored policy sentinels.
+                if ((key.EndsWith(".count", StringComparison.Ordinal) || key.EndsWith("Count", StringComparison.Ordinal) ||
+                    key.EndsWith("CountInWindow", StringComparison.Ordinal) || key == "distinctTierAssignmentsToOu" ||
+                    key == "distinctUsesWithinApplication" || key == "machineAccountQuota") &&
+                    !(value is int && (int)value >= 0) && !(value is long && (long)value >= 0))
+                    continue;
+                // These integer facts drive exact comparisons and duplicate detection.
+                if (value is long && (long)value >= 0 && (long)value <= Int32.MaxValue &&
+                    ((Family == "Group" && key.EndsWith(".count", StringComparison.Ordinal)) ||
+                    (Family == "User" && key == "days.pwdLastSet")))
+                    value = (int)(long)value;
+                if ((key.StartsWith("resultant.", StringComparison.Ordinal) ||
+                    key == "distinctQualifyingGroupLowerBound") &&
+                    (value is long || value is decimal || (value is int && (int)value < 0)))
+                    value = null;
+                cells[columns[key]] = value ?? ExplicitNull;
+            }
+            if (Family == "Group")
+                NormalizeGroup();
+        }
+
+        private void NormalizeGroup()
+        {
+            object location;
+            if (TryRead("orgUnit.L0", out location))
+            {
+                string label = location as string;
+                if (String.IsNullOrWhiteSpace(label))
+                    cells[columns["orgUnit.L0"]] = null;
+                else if (String.Equals(label, "Builtin", StringComparison.OrdinalIgnoreCase))
+                    cells[columns["orgUnit.L0"]] = "Builtin";
+            }
+
+            // A confirmed foreign member rules out an empty member list.
+            object count, foreign;
+            if (TryRead("members.count", out count) && Int32.Equals(count, 0) &&
+                TryRead("foreignSecurityPrincipalMembers.count", out foreign) &&
+                ((foreign is int && (int)foreign > 0) || (foreign is long && (long)foreign > 0)))
+                cells[columns["members.count"]] = null;
+
+            // Normalize each requested selector independently, including single-check plans.
+            string sid = NormalizeGroupSid("sid");
+            string groupSid = NormalizeGroupSid("groupSid");
+            if (sid != null && groupSid != null && sid != groupSid)
+            {
+                cells[columns["sid"]] = null;
+                cells[columns["groupSid"]] = null;
+            }
+        }
+
+        private string NormalizeGroupSid(string name)
+        {
+            object value;
+            if (!TryRead(name, out value))
+                return null;
+
+            string sid = value as string;
+            if (!UserRightPolicy.ValidSid(sid))
+            {
+                cells[columns[name]] = null;
+                return null;
+            }
+            sid = sid.ToUpperInvariant();
+            cells[columns[name]] = sid;
+            return sid;
+        }
+
+        internal long Estimate(CatalogPlan plan)
+        {
+            // Charge for retained projections, identities and output before admitting a row.
+            int rules = plan.Rules[Family].Count;
+            // Reserve 128 bytes per flat result for its object header, seven
+            // references, list slot and alignment. Charge projected maps separately.
+            long decisionBytes = Dimensions.Count == 0 ? 128L :
+                1536L + 4L * InstanceKey.Length + 128L * Dimensions.Count;
+            long bytes = 2048L + 4L * InstanceKey.Length + 512L * Dimensions.Count + rules * decisionBytes;
+            // At most one new context and index entry per selected check and
+            // admitted row, even if every configured position is missing.
+            bytes += plan.DimensionChecks[Family] * (1536L + 4L * InstanceKey.Length + 128L * Dimensions.Count);
+            // Charge a slot for every field, including missing fields. Names
+            // and indexes belong to the plan, not to an individual observation.
+            if (Policy != null)
+                bytes += 256L + (Policy.Ranked == null ? 0L : 64L * Policy.Ranked.Length);
+            if (Links != null)
+                bytes += Links.Estimate();
+            bytes += 32L + 16L * cells.Length;
+            foreach (object cell in cells)
+            {
+                if (cell == null)
+                    continue;
+                bytes += 96L;
+                if (cell is string)
+                    bytes += 2L * ((string)cell).Length;
+                var items = cell as string[];
+                if (items != null)
+                {
+                    foreach (string value in items)
+                        bytes += 48L + 2L * value.Length;
+                }
+            }
+            return bytes;
+        }
+
+        internal void SealMembership(CatalogMembership.Bindings bindings, CatalogMembership membership,
+            CancellationToken cancellation)
+        {
+            int count = 0, matches = 0;
+            bool affected = linksDisputed || (Links != null &&
+                Links.Recount(bindings, membership, cancellation, out count, out matches));
+            Links = null;
+            if (!affected)
+                return;
+            if (Policy != null && (Policy.Basis == "Group" || Policy.Basis == "Default"))
+                UnbindPolicy();
+            foreach (var entry in columns)
+            {
+                if (!CatalogMembership.IsField(entry.Key))
+                    continue;
+                if (linksDisputed)
+                {
+                    cells[entry.Value] = null;
+                    continue;
+                }
+                switch (entry.Key)
+                {
+                    // Do not rely on a path through a disputed identity for a role.
+                    case DomainRoles.Groups:
+                    case DomainRoles.Complete:
+                        cells[entry.Value] = null;
+                        break;
+                    case "distinctQualifyingGroupLowerBound": cells[entry.Value] = count; break;
+                    case "membershipComplete": cells[entry.Value] = false; break;
+                    case "privilegedGroup.count": cells[entry.Value] = matches; break;
+                    case "privilegeResolution": cells[entry.Value] = "Incomplete"; break;
+                }
+            }
+        }
+
+        private void UnbindPolicy()
+        {
+            Policy = null;
+            foreach (var column in columns)
+                if (ResultantPolicy.IsField(column.Key))
+                    cells[column.Value] = null;
+        }
+
+        internal void Reconcile(PolicyVersions versions)
+        {
+            if (Policy == null || Conflict)
+                return;
+            if (Policy.Ranked != null && Policy.Ranked.Any(versions.RankDisputed))
+            {
+                UnbindPolicy();
+                return;
+            }
+            foreach (string name in versions.ConflictingFields(Policy))
+            {
+                int index;
+                // Administrator-only unlock permits omitted minutes. Dispute is not omission.
+                if (columns.TryGetValue(name, out index))
+                    cells[index] = name == "resultant.durationMinutes" ? ExplicitNull : null;
+            }
+        }
+
+        internal bool MergeDuplicate(CatalogRow other)
+        {
+            if (Qualified != other.Qualified || EvidenceId != other.EvidenceId ||
+                !Object.ReferenceEquals(columns, other.columns))
+                return false;
+            bool hasLinks = Links != null || other.Links != null;
+            if (hasLinks && (other.linksDisputed || Links == null || !Links.Equivalent(other.Links)))
+                linksDisputed = true;
+            if (RequiresPolicy && !PolicyReference.Equivalent(Policy, other.Policy))
+                UnbindPolicy();
+            foreach (var column in columns)
+            {
+                int slot = column.Value;
+                if (SameValue(cells[slot], other.cells[slot]))
+                    continue;
+                if (RequiresPolicy && ResultantPolicy.IsField(column.Key))
+                {
+                    if (Policy != null)
+                        cells[slot] = column.Key == "resultant.durationMinutes" ? ExplicitNull : null;
+                }
+                else if (hasLinks && CatalogMembership.IsField(column.Key))
+                    linksDisputed = true;
+                else
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool SameValue(object a, object b)
+        {
+            return Object.Equals(a, b) || (a is string[] && b is string[] && ((string[])a).SequenceEqual((string[])b));
+        }
+    }
+
+    // One reply belongs to one call. A continuation never authorizes a different scope.
+    public sealed class CatalogPage
+    {
+        internal readonly object Owner;
+        internal readonly CatalogEvidence Captured;
+        internal readonly string Next, Failure;
+
+        internal CatalogPage(object owner, CatalogEvidence captured, string next, string failure)
+        {
+            Owner = owner;
+            Captured = captured;
+            Next = next;
+            Failure = failure;
+        }
+    }
+
+    public sealed class CatalogPageRequest
+    {
+        internal readonly object Stamp = new object();
+        internal readonly int RetainedByteLimit;
+        private readonly CatalogPlan plan;
+        private int consumed;
+
+        public string Family { get; private set; }
+        public string ScopeId { get { return plan.ScopeId; } }
+        public string ReaderViewId { get { return plan.ReaderViewId; } }
+        public int PageSize { get { return plan.PageSize; } }
+        public PolicyAuthority PolicyAuthority { get { return plan.PolicyAuthority; } }
+        public PolicyAuthority MembershipAuthority { get; private set; }
+        public Guid CollectionId { get; private set; }
+        public Guid RequestId { get; private set; }
+        public DateTimeOffset StartedAt { get; private set; }
+        public string ContinuationToken { get; private set; }
+        public ReadOnlyCollection<string> RequiredFacts { get { return plan.RequiredFacts(Family); } }
+        public CancellationToken CancellationToken { get; private set; }
+
+        internal CatalogPageRequest(CatalogPlan plan, string family, string token, CancellationToken cancellation,
+            Guid collection, int retainedByteLimit)
+        {
+            RetainedByteLimit = retainedByteLimit;
+            CollectionId = collection;
+            RequestId = Guid.NewGuid();
+            StartedAt = DateTimeOffset.UtcNow;
+            if (plan.Membership != null && family == "User" && plan.RequiredFacts(family).Any(CatalogMembership.IsField))
+                MembershipAuthority = plan.MembershipAuthority;
+            this.plan = plan;
+            Family = family;
+            ContinuationToken = token;
+            CancellationToken = cancellation;
+        }
+
+        public CatalogPage Complete(object[] rows)
+        {
+            return Capture(rows, null, false);
+        }
+
+        public CatalogPage ContinueWith(object[] rows, string next)
+        {
+            return Capture(rows, next, true);
+        }
+
+        public CatalogPage Denied()
+        {
+            Consume();
+            return new CatalogPage(Stamp, null, null, "Denied");
+        }
+
+        internal void Close()
+        {
+            Interlocked.Exchange(ref consumed, 1);
+        }
+
+        private void Consume()
+        {
+            CancellationToken.ThrowIfCancellationRequested();
+            if (Interlocked.Exchange(ref consumed, 1) != 0)
+                throw new InvalidOperationException("The page request has already ended.");
+        }
+
+        private CatalogPage Capture(object[] rows, string next, bool more)
+        {
+            Consume();
+            try
+            {
+                if (rows == null || rows.Length > PageSize)
+                    throw CatalogInput.Invalid();
+                if (more)
+                    next = CatalogInput.Name(next, 1024);
+                // Freeze the entire page before handing control back to its supplier.
+                var copy = new CatalogEvidence(plan, rows, CancellationToken, this);
+                return new CatalogPage(Stamp, copy, next, null);
+            }
+            catch (ArgumentException)
+            {
+                return new CatalogPage(Stamp, null, null, "InvalidPage");
+            }
+            catch (InvalidOperationException)
+            {
+                return new CatalogPage(Stamp, null, null, "AllocationBudgetExhausted");
+            }
+        }
+    }
+
+    public sealed class CatalogEvidence
+    {
+        internal readonly CatalogPlan Plan;
+        private readonly PolicyVersions pagePolicies;
+        private readonly CatalogMembership.Bindings pageGroups;
+        internal readonly List<CatalogRow> Rows = new List<CatalogRow>();
+        public int Excluded { get; private set; }
+        public long EstimatedBytes { get; private set; }
+        public int RetainedByteLimit { get; private set; }
+        public int Dependencies { get; private set; }
+        public int DuplicateObservations { get; private set; }
+        public int Observed { get { return Rows.Count; } }
+
+        public Guid CollectionId { get; private set; }
+        public int PagesAttempted { get; private set; }
+        public ReadOnlyDictionary<string, string> FamilyStatus { get; private set; }
+
+        internal CatalogEvidence(CatalogPlan plan, Func<CatalogPageRequest, CatalogPage> source,
+            CancellationToken cancellation)
+        {
+            Plan = plan;
+            RetainedByteLimit = CatalogMemory.ForCollection(plan.MaximumRetainedBytes);
+            var policies = plan.PolicyAuthority == null ? null : new PolicyVersions();
+            var groups = plan.Membership == null ? null : new CatalogMembership.Bindings();
+            CollectionId = Guid.NewGuid();
+            var status = new CatalogMap<string>();
+            foreach (string family in plan.Families)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                // Reserve the first attempt of each remaining family.
+                int reserved = plan.Families.Count - status.Count - 1;
+                status.Add(family, RetainedByteLimit == 0 ? "AllocationBudgetExhausted" :
+                    ReadFamily(family, source, cancellation, reserved, policies, groups));
+            }
+            if (policies != null || groups != null)
+            {
+                foreach (var row in Rows)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    if (groups != null)
+                        row.SealMembership(groups, plan.Membership, cancellation);
+                    if (policies != null)
+                        row.Reconcile(policies);
+                }
+            }
+            FamilyStatus = status.Freeze();
+        }
+
+        private string ReadFamily(string family, Func<CatalogPageRequest, CatalogPage> source,
+            CancellationToken cancellation, int reserved, PolicyVersions policies, CatalogMembership.Bindings groups)
+        {
+            // A validated page cannot contain another family. Only the authority
+            // tables and accepted observations have to survive the family boundary.
+            var seen = new Dictionary<string, CatalogRow>(StringComparer.Ordinal);
+            var continuations = new HashSet<string>(StringComparer.Ordinal);
+            string token = null;
+            int emptyPages = 0;
+            while (PagesAttempted < Plan.MaximumPageAttempts - reserved)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var request = new CatalogPageRequest(Plan, family, token, cancellation, CollectionId, RetainedByteLimit);
+                CatalogPage reply;
+                try
+                {
+                    PagesAttempted++;
+                    reply = source(request);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (System.Management.Automation.PipelineStoppedException) { throw; }
+                catch (Exception failure)
+                {
+                    if (failure is OutOfMemoryException || failure is AccessViolationException)
+                        throw;
+                    cancellation.ThrowIfCancellationRequested();
+                    return "SourceFailure";
+                }
+                finally
+                {
+                    request.Close();
+                }
+                cancellation.ThrowIfCancellationRequested();
+                if (reply == null || !Object.ReferenceEquals(reply.Owner, request.Stamp))
+                    return "InvalidPage";
+                if (reply.Failure != null)
+                    return reply.Failure;
+                if (reply.Next != null && !continuations.Add(reply.Next))
+                    return "RepeatedContinuation";
+
+                // Replayed identities must still be checked for conflicts. Reserve
+                // space only for new records before admitting the whole page.
+                CatalogEvidence page = reply.Captured;
+                emptyPages = page.Observed + page.Excluded + page.Dependencies == 0 ? emptyPages + 1 : 0;
+                if (reply.Next != null && emptyPages >= DomainBufferBudget.EmptyPageLimit)
+                    return "EmptyPageLimitExceeded";
+                long required = 0;
+                foreach (CatalogRow row in page.Rows)
+                    if (!seen.ContainsKey(row.InstanceKey))
+                        required += row.Estimate(Plan);
+                long reserve = policies == null ? 0L : policies.Reservation(page.pagePolicies);
+                if (groups != null)
+                    reserve += groups.Reservation(page.pageGroups);
+                if (required + reserve > RetainedByteLimit - EstimatedBytes)
+                    return "AllocationBudgetExhausted";
+                if (policies != null)
+                    policies.Admit(page.pagePolicies);
+                if (groups != null)
+                    groups.Admit(page.pageGroups);
+                EstimatedBytes += reserve;
+                Excluded += page.Excluded;
+                Dependencies += page.Dependencies;
+                DuplicateObservations += page.DuplicateObservations;
+                foreach (CatalogRow row in page.Rows)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    Admit(row, seen);
+                }
+                if (reply.Next == null)
+                    return "Terminal";
+                token = reply.Next;
+            }
+            return "PageAttemptLimitExceeded";
+        }
+
+        internal CatalogEvidence(CatalogPlan plan, object[] observations, CancellationToken cancellation,
+            CatalogPageRequest request = null)
+        {
+            string family = request == null ? null : request.Family;
+            RetainedByteLimit = request == null
+                ? Math.Min(plan.MaximumRetainedBytes, CatalogPlan.DefaultRetainedBytes)
+                : request.RetainedByteLimit;
+            if (plan.PolicyAuthority != null)
+                pagePolicies = new PolicyVersions();
+            if (plan.Membership != null)
+                pageGroups = new CatalogMembership.Bindings();
+            Plan = plan;
+            FamilyStatus = new CatalogMap<string>().Freeze();
+            if (observations == null)
+                throw CatalogInput.Invalid();
+            var seen = new Dictionary<string, CatalogRow>(StringComparer.Ordinal);
+            foreach (object observation in observations)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var fields = CatalogInput.Map(observation, 11);
+                foreach (string name in fields.Keys)
+                {
+                    if (name != "Family" && name != "SubjectId" && name != "EvidenceId" &&
+                        name != "ScopeId" && name != "ReaderViewId" && name != "Qualified" &&
+                        name != "Facts" && name != "Dimensions" && name != "Role" &&
+                        !(name == "Policy" && plan.PolicyAuthority != null && request != null) &&
+                        !(name == "Membership" && request != null && request.MembershipAuthority != null))
+                        throw CatalogInput.Invalid();
+                }
+                if (CatalogInput.Name(CatalogInput.Require(fields, "ScopeId")) != plan.ScopeId ||
+                    CatalogInput.Name(CatalogInput.Require(fields, "ReaderViewId")) != plan.ReaderViewId)
+                    throw CatalogInput.Invalid();
+                if (family != null && CatalogInput.Name(CatalogInput.Require(fields, "Family")) != family)
+                    throw CatalogInput.Invalid();
+                if (fields.ContainsKey("Role"))
+                {
+                    string role = CatalogInput.Name(fields["Role"]);
+                    if (role == "Excluded")
+                        Excluded++;
+                    else if (role == "Dependency")
+                        Dependencies++;
+                    else
+                        throw CatalogInput.Invalid();
+                    continue;
+                }
+                var row = new CatalogRow(fields, plan, request, pagePolicies);
+                if (pageGroups != null)
+                    pageGroups.Observe(row.Links);
+                Admit(row, seen);
+            }
+        }
+
+        private void Admit(CatalogRow row, Dictionary<string, CatalogRow> seen)
+        {
+            CatalogRow prior;
+            if (seen.TryGetValue(row.InstanceKey, out prior))
+            {
+                DuplicateObservations++;
+                if (row.Conflict || !prior.MergeDuplicate(row))
+                    prior.Conflict = true;
+                return;
+            }
+            EstimatedBytes += row.Estimate(Plan);
+            if (EstimatedBytes > RetainedByteLimit)
+                throw new InvalidOperationException("The catalog input exceeds the bounded evidence and decision budget.");
+            seen.Add(row.InstanceKey, row);
+            Rows.Add(row);
+        }
+    }
+
+    public sealed class CatalogDecision
+    {
+        private readonly CatalogLabels labels;
+        public PolicyReference Policy { get; private set; }
+        public string RuleId { get { return labels.Id; } }
+        public string CheckId { get { return labels.CheckId; } }
+        public int DefinitionVersion { get { return 1; } }
+        public string Family { get { return labels.Family; } }
+        public string SubjectId { get; private set; }
+        public ReadOnlyDictionary<string, string> Dimensions { get; private set; }
+        public string EvidenceId { get; private set; }
+        public string Outcome { get; private set; }
+        public string Reason { get; private set; }
+        public string Kind { get { return labels.Kind; } }
+        public string Severity { get { return labels.Severity; } }
+        public string Guidance { get { return labels.Guidance; } }
+
+        internal CatalogDecision(CatalogRule rule, CatalogRow row, string outcome, string reason)
+        {
+            if (rule.UsesPolicy && !row.Conflict && reason != "ConflictingEvidence")
+                Policy = row.Policy;
+            labels = rule.Labels;
+            SubjectId = row.Subject;
+            if (row.Dimensions.Count == 0)
+                Dimensions = row.Dimensions;
+            else
+            {
+                var selected = new CatalogMap<string>();
+                foreach (string name in rule.Dimensions)
+                {
+                    string value;
+                    if (row.Dimensions.TryGetValue(name, out value))
+                        selected.Add(name, value);
+                }
+                Dimensions = selected.Freeze();
+            }
+            EvidenceId = outcome == "Unknown" ? null : row.EvidenceId;
+            Outcome = outcome;
+            Reason = reason;
+        }
+    }
+
+    public sealed class CatalogDimensionGap
+    {
+        public string RuleId { get; private set; }
+        public string CheckId { get; private set; }
+        public string Family { get; private set; }
+        public string SubjectId { get; private set; }
+        public ReadOnlyDictionary<string, string> Context { get; private set; }
+        public long ExpectedPositions { get; private set; }
+        public long ObservedPositions { get; private set; }
+        public long MissingPositions { get { return ExpectedPositions - ObservedPositions; } }
+
+        internal CatalogDimensionGap(CatalogDecision decision, CatalogMap<string> context, long expected)
+        {
+            RuleId = decision.RuleId;
+            CheckId = decision.CheckId;
+            Family = decision.Family;
+            SubjectId = decision.SubjectId;
+            Context = context.Freeze();
+            ExpectedPositions = expected;
+        }
+
+        internal void Observe()
+        {
+            ObservedPositions++;
+        }
+    }
+
+    public sealed class CatalogResult
+    {
+        public CatalogPlan Plan { get; private set; }
+        public CatalogEvidence Evidence { get; private set; }
+        public ReadOnlyCollection<CatalogDecision> Decisions { get; private set; }
+        public ReadOnlyCollection<CatalogException> ActiveExceptions { get; private set; }
+        public ReadOnlyCollection<CatalogDimensionGap> DimensionGaps { get; private set; }
+        public string Status { get; private set; }
+        // A supplied batch cannot assert directory closure or absence of an unseen object.
+        public string PopulationCoverage { get { return "Limited"; } }
+
+        public ReadOnlyDictionary<string, string> BlockedChecks { get; private set; }
+
+        internal CatalogResult(CatalogEvidence evidence, CancellationToken cancellation)
+        {
+            Plan = evidence.Plan;
+            Evidence = evidence;
+            Status = Plan.ActiveChecks.Count == 0 ? "InventoryOnly" : evidence.Observed == 0 ? "Limited" : "Complete";
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var blocked = new CatalogMap<string>();
+            var at = default(DateTimeOffset);
+            if (Plan.Domain != null)
+            {
+                // One time boundary for the evaluation, including replay of an earlier collection.
+                at = DateTimeOffset.UtcNow;
+                bool expired = at >= Plan.Domain.Inventory.ExpiresUtc;
+                foreach (CatalogRule rule in Plan.Rules.Values.SelectMany(list => list))
+                {
+                    if (rule.BlockReason != null)
+                        blocked.Add(rule.CheckId, rule.BlockReason);
+                    else if (rule.RoleOverrides != null && rule.RoleOverrides.BlockReason != null)
+                        blocked.Add(rule.CheckId, rule.RoleOverrides.BlockReason);
+                    else if (expired && (rule.NeedsApproval ||
+                        (rule.RoleOverrides != null && rule.RoleOverrides.NeedsInventory)))
+                        blocked.Add(rule.CheckId, "InventoryExpired");
+                }
+                if (blocked.Count != 0)
+                    Status = "Limited";
+            }
+            BlockedChecks = blocked.Freeze();
+            var projectedSubjects = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+            int capacity = 0;
+            foreach (var row in evidence.Rows)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                seen.Add(row.Family);
+                capacity = checked(capacity + Plan.Rules[row.Family].Count);
+                if (row.Dimensions.Count == 0)
+                    continue;
+                HashSet<string> subjects;
+                if (!projectedSubjects.TryGetValue(row.Family, out subjects))
+                {
+                    subjects = new HashSet<string>(StringComparer.Ordinal);
+                    projectedSubjects.Add(row.Family, subjects);
+                }
+                subjects.Add(row.Subject);
+            }
+
+            var decisions = new Plan.IntentItems<CatalogDecision>(capacity);
+            var annotations = new Dictionary<int, CatalogException>();
+            var contexts = new Dictionary<string, CatalogDimensionGap>(StringComparer.Ordinal);
+            var coverage = new List<CatalogDimensionGap>();
+            var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+            // Evaluate sealed evidence only. Late policy or identity conflicts can
+            // change an earlier page. No fact buffer escapes its batch.
+            for (int start = 0; start < evidence.Observed; start += Plan.PageSize)
+            {
+                var facts = new Dictionary<string, object>(StringComparer.Ordinal);
+                int end = Math.Min(start + Plan.PageSize, evidence.Observed);
+                for (int i = start; i < end; i++)
+                {
+                    var row = evidence.Rows[i];
+                    cancellation.ThrowIfCancellationRequested();
+                    // Include a plain row when another position for this same
+                    // subject projects to the same check, in either arrival order.
+                    HashSet<string> subjects;
+                    bool projected = projectedSubjects.TryGetValue(row.Family, out subjects) &&
+                        subjects.Contains(row.Subject);
+                    foreach (var rule in Plan.Rules[row.Family])
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        string block = null;
+                        if (blocked.Count != 0)
+                            blocked.TryGetValue(rule.CheckId, out block);
+                        var decision = rule.Decide(row, facts, false, at, block);
+                        if (projected)
+                        {
+                            string key = rule.CheckId + "\0" + row.Subject + "\0" +
+                                String.Join("\0", decision.Dimensions.Select(d => d.Key + "\0" + d.Value));
+                            int prior;
+                            if (positions.TryGetValue(key, out prior))
+                            {
+                                // A matching verdict can describe two different unsupported builds.
+                                CatalogException extension;
+                                if (rule.Id == DomainEvidence.Lifecycle && annotations.TryGetValue(prior, out extension))
+                                {
+                                    var current = rule.SupportExtension(row, at);
+                                    if (current == null || current.EntryId != extension.LifecycleEntryId)
+                                        annotations.Remove(prior);
+                                }
+                                var first = decisions[prior];
+                                if (first.Outcome != decision.Outcome || first.Reason != decision.Reason ||
+                                    first.EvidenceId != decision.EvidenceId ||
+                                    !PolicyReference.Equivalent(first.Policy, decision.Policy))
+                                {
+                                    decisions[prior] = new CatalogDecision(rule, row, "Unknown", "ConflictingEvidence");
+                                    Status = "Limited";
+                                }
+                                continue;
+                            }
+                            positions.Add(key, decisions.Count);
+                        }
+                        if (rule.ExpectedPositions != 0)
+                            rule.RecordPosition(decision, contexts, coverage);
+                        if (decision.Outcome == "Unknown" || decision.Outcome == "Diagnostic")
+                            Status = "Limited";
+                        if (Plan.Domain != null && decision.Outcome == "Finding" && at < Plan.Domain.Inventory.ExpiresUtc)
+                        {
+                            // OS exceptions also require the exact catalog entry and version.
+                            var approval = rule.Id == DomainEvidence.Lifecycle
+                                ? rule.SupportExtension(row, at) : Plan.Domain.Exceptions.Match(decision, at);
+                            if (approval != null)
+                                annotations.Add(decisions.Count,
+                                    new CatalogException(decision, approval, Plan.Domain.Inventory.ExpiresUtc));
+                        }
+                        decisions.Add(decision);
+                    }
+                }
+            }
+            DimensionGaps = ADAnalyzer.Assessment.Plan.Freeze(coverage.Where(item => item.MissingPositions > 0));
+            if (DimensionGaps.Count != 0 || evidence.FamilyStatus.Values.Any(status => status != "Terminal") ||
+                Plan.Rules.Any(pair => pair.Value.Count != 0 && !seen.Contains(pair.Key)))
+                Status = "Limited";
+            Decisions = decisions.AsReadOnly();
+            // A later position can replace an earlier finding with a conflict.
+            ActiveExceptions = ADAnalyzer.Assessment.Plan.Freeze(annotations.Where(pair =>
+                Object.ReferenceEquals(Decisions[pair.Key], pair.Value.Finding)).OrderBy(pair => pair.Key)
+                .Select(pair => pair.Value));
+        }
+    }
+
+    public sealed class CatalogAnalyzer
+    {
+        public CatalogProfile Assessment { get; private set; }
+
+        public CatalogAnalyzer(object definition)
+            : this(definition, null, CancellationToken.None)
+        {
+        }
+
+        public CatalogAnalyzer(object definition, Func<CatalogPageRequest, CatalogPage> source,
+            CancellationToken cancellation)
+        {
+            var wrapped = definition as System.Management.Automation.PSObject;
+            var inputs = (wrapped == null ? definition : wrapped.ImmediateBaseObject) as DomainProfile.Inputs;
+            var fields = CatalogInput.Map(inputs == null ? definition : inputs.Definition, 10);
+            var allowed = new[] { "ProfileId", "ScopeId", "ReaderViewId", "Families", "Rules",
+                "MaximumPageAttempts", "MaximumRetainedBytes", "PolicyAuthority", "MembershipAuthority", "DomainPolicy" };
+            if (fields.Keys.Any(key => !allowed.Contains(key, StringComparer.Ordinal)))
+                throw CatalogInput.Invalid();
+            int attempts = Limit(fields, "MaximumPageAttempts", 8192);
+            int bytes = Limit(fields, "MaximumRetainedBytes",
+                source == null ? CatalogPlan.DefaultRetainedBytes : Int32.MaxValue);
+            if (source == null && bytes > CatalogPlan.DefaultRetainedBytes)
+                throw CatalogInput.Invalid();
+            PolicyAuthority authority = null;
+            if (fields.ContainsKey("PolicyAuthority"))
+            {
+                if (source == null)
+                    throw CatalogInput.Invalid();
+                authority = new PolicyAuthority(fields["PolicyAuthority"]);
+            }
+            PolicyAuthority membership = null;
+            if (fields.ContainsKey("MembershipAuthority"))
+            {
+                if (source == null)
+                    throw CatalogInput.Invalid();
+                membership = new PolicyAuthority(fields["MembershipAuthority"]);
+            }
+            string scope = CatalogInput.Name(CatalogInput.Require(fields, "ScopeId"));
+            var declarations = CatalogInput.Require(fields, "Rules") as object[];
+            DomainPolicy domain = null;
+            if (fields.ContainsKey("DomainPolicy"))
+            {
+                domain = new DomainPolicy(fields["DomainPolicy"], inputs == null ? null : inputs.Inventory,
+                    scope, authority, membership);
+                declarations = DomainRoles.WithMembership(domain.Roles, DomainProfile.CopyRules(declarations));
+            }
+            else if (inputs != null)
+                throw CatalogInput.Invalid();
+
+            Assessment = new CatalogProfile(
+                CatalogInput.Name(CatalogInput.Require(fields, "ProfileId")), scope,
+                CatalogInput.Name(CatalogInput.Require(fields, "ReaderViewId")),
+                CatalogInput.Names(CatalogInput.Require(fields, "Families")),
+                declarations, source, cancellation, attempts, bytes, authority, membership, domain);
+        }
+
+        private static int Limit(Dictionary<string, object> fields, string key, int defaultValue)
+        {
+            object value;
+            if (!fields.TryGetValue(key, out value))
+                return defaultValue;
+            if (!(value is int))
+                throw CatalogInput.Invalid();
+            return (int)value;
+        }
+    }
+
+    public sealed class CatalogObjectFindings
+    {
+        public string Family { get; private set; }
+        public string SubjectId { get; private set; }
+        public ReadOnlyCollection<CatalogDecision> Findings { get; private set; }
+
+        internal CatalogObjectFindings(CatalogDecision first, Plan.IntentItems<CatalogDecision> items)
+        {
+            Family = first.Family;
+            SubjectId = first.SubjectId;
+            Findings = items.AsReadOnly();
+        }
+    }
+
+    public sealed class CatalogReport
+    {
+        public CatalogResult Evaluation { get; private set; }
+        public ReadOnlyCollection<CatalogObjectFindings> FindingsByObject { get; private set; }
+        public ReadOnlyDictionary<string, int> Totals { get; private set; }
+
+        internal CatalogReport(CatalogResult result)
+        {
+            if (result == null)
+                throw new ArgumentNullException("result");
+            Evaluation = result;
+            var totals = new CatalogMap<int>();
+            var groups = new Plan.IntentItems<CatalogObjectFindings>(0);
+            var byObject = new Dictionary<Tuple<string, string>, Plan.IntentItems<CatalogDecision>>();
+            foreach (var decision in result.Decisions)
+            {
+                int count;
+                totals.TryGetValue(decision.Outcome, out count);
+                totals[decision.Outcome] = count + 1;
+                if (decision.Outcome != "Finding")
+                    continue;
+
+                // Group only final decisions. A later page can invalidate an earlier observation.
+                var key = Tuple.Create(decision.Family, decision.SubjectId);
+                Plan.IntentItems<CatalogDecision> findings;
+                if (!byObject.TryGetValue(key, out findings))
+                {
+                    findings = new Plan.IntentItems<CatalogDecision>(1);
+                    byObject.Add(key, findings);
+                    groups.Add(new CatalogObjectFindings(decision, findings));
+                }
+                findings.Add(decision);
+            }
+            FindingsByObject = groups.AsReadOnly();
+            Totals = totals.Freeze();
+        }
+    }
+
+    public sealed class CatalogProfile
+    {
+        private readonly CatalogPlan plan;
+        private readonly Func<CatalogPageRequest, CatalogPage> source;
+        private readonly CancellationToken cancellation;
+
+        internal CatalogProfile(string profileId, string scopeId, string readerViewId,
+            string[] families, object[] definitions, Func<CatalogPageRequest, CatalogPage> source,
+            CancellationToken cancellation, int maximumPageAttempts, int maximumRetainedBytes,
+            PolicyAuthority authority, PolicyAuthority membership, DomainPolicy domain = null)
+        {
+            plan = new CatalogPlan(profileId, scopeId, readerViewId, families, definitions,
+                maximumPageAttempts, maximumRetainedBytes, authority, membership, domain);
+            this.source = source;
+            this.cancellation = cancellation;
+        }
+
+        public CatalogEvidence Collect(CatalogPlan issued)
+        {
+            if (!Object.ReferenceEquals(plan, issued) || source == null)
+                throw CatalogInput.Invalid();
+            cancellation.ThrowIfCancellationRequested();
+            return new CatalogEvidence(issued, source, cancellation);
+        }
+
+        public CatalogReport ScanReport()
+        {
+            return Reports.ForCatalogScan(Scan(Plan()));
+        }
+
+        public CatalogResult Scan(CatalogPlan issued)
+        {
+            return Evaluate(issued, Collect(issued), cancellation);
+        }
+
+        public CatalogProfile(string profileId, string scopeId, string readerViewId,
+            string[] families, object[] definitions)
+        {
+            plan = new CatalogPlan(profileId, scopeId, readerViewId, families, definitions);
+        }
+
+        public CatalogPlan Plan()
+        {
+            return plan;
+        }
+
+        public CatalogEvidence Collect(CatalogPlan issued, object[] observations)
+        {
+            return Collect(issued, observations, CancellationToken.None);
+        }
+
+        public CatalogEvidence Collect(CatalogPlan issued, object[] observations, CancellationToken cancellation)
+        {
+            if (!Object.ReferenceEquals(plan, issued) || plan.PolicyAuthority != null || plan.Membership != null)
+                throw CatalogInput.Invalid();
+            cancellation.ThrowIfCancellationRequested();
+            return new CatalogEvidence(issued, observations, cancellation);
+        }
+
+        public CatalogResult Evaluate(CatalogPlan issued, CatalogEvidence evidence)
+        {
+            return Evaluate(issued, evidence, evidence != null && evidence.PagesAttempted != 0 ?
+                cancellation : CancellationToken.None);
+        }
+
+        public CatalogResult Evaluate(CatalogPlan issued, CatalogEvidence evidence, CancellationToken cancellation)
+        {
+            if (!Object.ReferenceEquals(plan, issued) || evidence == null || !Object.ReferenceEquals(plan, evidence.Plan))
+                throw CatalogInput.Invalid();
+            cancellation.ThrowIfCancellationRequested();
+            return new CatalogResult(evidence, cancellation);
+        }
+
+        public CatalogResult Scan(CatalogPlan issued, object[] observations)
+        {
+            return Scan(issued, observations, CancellationToken.None);
+        }
+
+        public CatalogResult Scan(CatalogPlan issued, object[] observations, CancellationToken cancellation)
+        {
+            return Evaluate(issued, Collect(issued, observations, cancellation), cancellation);
+        }
+    }
+}

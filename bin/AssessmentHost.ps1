@@ -8,6 +8,15 @@ function Initialize-ADAnalyzerAssessmentTypes {
         LiteralPath = @(
             Join-Path $PSScriptRoot 'AssessmentModel.cs'
             Join-Path $PSScriptRoot 'DomainAssessment.cs'
+            Join-Path $PSScriptRoot 'RulePredicate.cs'
+            Join-Path $PSScriptRoot 'CatalogMembership.cs'
+            Join-Path $PSScriptRoot 'CatalogPolicy.cs'
+            Join-Path $PSScriptRoot 'CatalogProfile.cs'
+            Join-Path $PSScriptRoot 'DomainProfile.cs'
+            Join-Path $PSScriptRoot 'DomainDefaults.cs'
+            Join-Path $PSScriptRoot 'DomainInventory.cs'
+            Join-Path $PSScriptRoot 'DomainEvidence.cs'
+            Join-Path $PSScriptRoot 'DomainRoles.cs'
             Join-Path $PSScriptRoot 'AssessmentOperations.cs'
             Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
             Join-Path $PSScriptRoot 'ArtifactSave.cs'
@@ -139,9 +148,63 @@ function Read-ADAnalyzerAssessmentProfileFile {
     Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath ('FileSystem::' + $fullPath) -ErrorAction Stop
 }
 
+function New-ADAnalyzerDomainProfile {
+    [CmdletBinding(PositionalBinding = $false)]
+    param(
+        [Parameter(Mandatory)][string]$ProfileId,
+        [Parameter(Mandatory)][string]$ScopeId,
+        [Parameter(Mandatory)][string]$ReaderViewId,
+        [ValidateNotNullOrEmpty()][object[]]$Templates,
+        [object]$ManagedRotationDays
+    )
+
+    Initialize-ADAnalyzerAssessmentTypes
+    if (-not $PSBoundParameters.ContainsKey('Templates')) {
+        # Use only the packaged parts. A missing part must not silently narrow the scan.
+        $root = [IO.Path]::Combine([IO.Path]::GetDirectoryName($PSScriptRoot), 'profiles')
+        $catalogs = [ordered]@{ ADEnvironment = 7; HardeningPlaybook = 9; ResultantPolicy = 1 }
+        $Templates = @(
+            foreach ($name in $catalogs.Keys) {
+                for ($index = 1; $index -le $catalogs[$name]; $index++) {
+                    $file = 'Catalog-{0}-{1:00}.psd1' -f $name, $index
+                    $part = Read-ADAnalyzerAssessmentProfileFile -Path ([IO.Path]::Combine($root, $file))
+                    if ($part.FormatVersion -ne 1 -or -not $part.Rules) {
+                        throw "Invalid packaged catalog part: $file"
+                    }
+                    $part.Rules
+                }
+            }
+        )
+        if ($Templates.Count -ne 268) {
+            throw 'Incomplete packaged rule catalog.'
+        }
+    }
+    if ($PSBoundParameters.ContainsKey('ManagedRotationDays')) {
+        if ($ManagedRotationDays -isnot [int] -or $ManagedRotationDays -le 0) {
+            throw 'ManagedRotationDays requires a positive integer.'
+        }
+        $Templates = $Templates + [ADAnalyzer.Assessment.DomainProfile]::ManagedAccountChecks($ManagedRotationDays)
+    }
+    [ADAnalyzer.Assessment.DomainProfile]::Create($ProfileId, $ScopeId, $ReaderViewId, $Templates)
+}
+
 function New-ADAnalyzer {
     [CmdletBinding(DefaultParameterSetName = 'Dictionary', PositionalBinding = $false)]
     param(
+        [Parameter(Mandatory, ParameterSetName = 'Catalog')]
+        [object]$CatalogProfile,
+
+        [Parameter(ParameterSetName = 'Catalog')]
+        [ValidateNotNull()]
+        [object]$ApprovedInventory,
+
+        [Parameter(ParameterSetName = 'Catalog')]
+        [ValidateNotNull()]
+        [scriptblock]$PageSource,
+
+        [Parameter(ParameterSetName = 'Catalog')]
+        [Threading.CancellationToken]$PageCancellationToken = [Threading.CancellationToken]::None,
+
         [Parameter(Mandatory, ParameterSetName = 'Dictionary', Position = 0)]
         [System.Collections.IDictionary]$DirectoryProfile,
 
@@ -160,6 +223,20 @@ function New-ADAnalyzer {
         [object]$DirectoryReadApproval
     )
 
+    if ($PSCmdlet.ParameterSetName -eq 'Catalog') {
+        Initialize-ADAnalyzerAssessmentTypes
+        if ($PSBoundParameters.ContainsKey('ApprovedInventory')) {
+            $CatalogProfile = [ADAnalyzer.Assessment.DomainProfile]::WithInventory($CatalogProfile, $ApprovedInventory)
+        }
+        if ($PSBoundParameters.ContainsKey('PageSource')) {
+            $read = [Func[ADAnalyzer.Assessment.CatalogPageRequest, ADAnalyzer.Assessment.CatalogPage]]$PageSource
+            return [ADAnalyzer.Assessment.CatalogAnalyzer]::new($CatalogProfile, $read, $PageCancellationToken)
+        }
+        if ($PSBoundParameters.ContainsKey('PageCancellationToken')) {
+            throw 'PageCancellationToken requires an explicit PageSource.'
+        }
+        return [ADAnalyzer.Assessment.CatalogAnalyzer]::new($CatalogProfile)
+    }
     if ($PSCmdlet.ParameterSetName -eq 'Worker') {
         if (-not $UseScanWorker -or -not $PSBoundParameters.ContainsKey('WorkerProfile')) {
             throw 'The packaged scan worker requires -UseScanWorker and -WorkerProfile.'
