@@ -107,7 +107,21 @@ try {
     Microsoft.PowerShell.Utility\Add-Type @compile
 '@
     $encoding = [Text.UTF8Encoding]::new($false)
-    [IO.File]::WriteAllText($source, $hostText.Replace($marker, $instrumented), $encoding)
+    $rawProvider = @'
+
+function Open-ADAnalyzerPopulationSession {
+    param([pscredential]$Credential)
+
+    [ADAnalyzer.Assessment.DomainPagingCases]::OpenPopulation($Credential.UserName)
+}
+
+function Get-ADAnalyzerDirectoryCommand {
+    param([string]$Name, [switch]$AuthorizedReader)
+
+    [ADAnalyzer.Assessment.DomainPagingCases]::RefuseAlternate()
+}
+'@
+    [IO.File]::WriteAllText($source, $hostText.Replace($marker, $instrumented) + $rawProvider, $encoding)
     $reference = Join-Path $root 'protocol.txt'
     $missing = Join-Path $root 'missing.dll'
     [IO.File]::WriteAllText($reference, $missing, $encoding)
@@ -155,6 +169,148 @@ try {
         $approvedProfile,
         [ADAnalyzer.Assessment.Profile]::new($otherView)
     )
+    $selected = New-PagingProfile
+    $selected.ObjectFamilies = @('Users', 'Computers')
+    $selected.Checks += @{
+        CheckId = 'next-logon'
+        RuleId = 'ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
+    }
+    [ADAnalyzer.Assessment.DomainPagingCases]::VerifyLastSet(
+        (New-ADAnalyzer -DirectoryProfile $selected).Assessment,
+        [ADAnalyzer.Assessment.Profile]::new($selected)
+    )
+    $membership = New-PagingProfile
+    $membership.Checks += @{
+        CheckId = 'membership'
+        RuleId = 'ACCOUNT.PROHIBITED_GROUP_MEMBERSHIP'
+        GroupGuid = '00000000-0000-0000-0000-000000000512'
+    }
+    [ADAnalyzer.Assessment.DomainPagingCases]::VerifyUnsupportedMembership(
+        (New-ADAnalyzer -DirectoryProfile $membership).Assessment,
+        [ADAnalyzer.Assessment.Profile]::new($membership)
+    )
+
+    $useWorker = $Loader -ceq 'Command'
+    try {
+        if ($useWorker) {
+            & $module { Get-ADAnalyzerDirectoryCommand 'FixtureNegativeControl' }
+        }
+        else {
+            Get-ADAnalyzerDirectoryCommand 'FixtureNegativeControl'
+        }
+    }
+    catch {
+        if ($_.Exception.GetBaseException().Message -cne 'The population fixture refused an alternate provider.') {
+            throw
+        }
+    }
+    [ADAnalyzer.Assessment.DomainPagingCases]::ConfirmAlternateGuard()
+
+    $population = New-PagingProfile
+    $population.ObjectFamilies = @('Users')
+    $population.SearchScope = 'OneLevel'
+    $population.SearchBase = 'OU=Reviewed,DC=domain,DC=fixture,DC=invalid'
+    $population.PageSize = 1
+    $population.Limits = @{ MaximumProviderAttempts = 3 }
+    $population.Checks = @(
+        @{
+            CheckId = 'expiry'
+            RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+        }
+    )
+    foreach ($invalid in 'Outside', 'Selector', 'NonUser') {
+        $bad = $population.Clone()
+        switch ($invalid) {
+            'Outside' { $bad.SearchBase = 'OU=Reviewed,DC=other,DC=invalid' }
+            'Selector' { $bad.SubjectGuid = [guid]::NewGuid() }
+            'NonUser' { $bad.ObjectFamilies = @('Users', 'Groups') }
+        }
+        $failure = $null
+        try { $null = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($bad) }
+        catch { $failure = $_.Exception.GetBaseException() }
+        if ($failure -isnot [ArgumentException]) {
+            throw "The population profile admitted an unapproved selection ($invalid)."
+        }
+    }
+    if ($useWorker) {
+        # Exercise the README planning block independently of the configured scan.
+        $readme = [IO.File]::ReadAllText((Join-Path $copy 'README.md'))
+        $examplePlan = {
+            $population = $domainProfile.Clone()
+            $population.SearchScope = 'OneLevel'
+            $population.SearchBase = 'OU=Reviewed Users,' + $population.NamingContext
+            $population.ObjectFamilies = @('Users')
+            $population.Checks = @(
+                @{
+                    CheckId = 'expiry'
+                    RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+                }
+            )
+            $assessment = (New-ADAnalyzer -WorkerProfile $population -UseScanWorker).Assessment
+            $populationPlan = $assessment.Plan()
+            $populationPlan
+        }
+        $lines = $examplePlan.ToString().TrimEnd() -split '\r?\n'
+        $expected = ($lines[0..($lines.Length - 2)] -replace '^ {12}', '') -join "`n"
+        if (-not ($readme.Replace("`r`n", "`n")).Contains($expected.Trim())) {
+            throw 'The controlled population planning example changed.'
+        }
+        $domainProfile = New-PagingProfile
+        $example = & $examplePlan
+        if ($example.UserRequest.SearchScope -cne 'OneLevel' -or
+            $example.UserRequest.SearchBase -cne ('OU=Reviewed Users,' + $domainProfile.NamingContext) -or
+            $example.UserRequest.PopulationFilter -cne '(&(objectClass=user)(objectCategory=person))') {
+            throw 'The controlled population example changed the authorized search.'
+        }
+        'PASS packaged bounded population README plan via Command'
+    }
+    $password = [Security.SecureString]::new()
+    try {
+        $credential = [pscredential]::new('reader@domain.fixture.invalid', $password)
+        foreach ($scenario in 'ClearDenied', 'SetDenied', 'AllowedDenied', 'Complete', 'Omitted', 'Substituted',
+            'UnverifiedPopulation', 'RosterDrift', 'CohortDrift', 'MissingRoster', 'MissingField',
+            'Blind', 'Conflict', 'WrongSource', 'WrongSubject', 'HiddenField', 'WrongRequest', 'WrongReader') {
+            $population.Checks[0].AllowPasswordNeverExpires = $scenario -ceq 'AllowedDenied'
+            [ADAnalyzer.Assessment.DomainPagingCases]::PreparePopulation($scenario)
+            if ($useWorker) {
+                $reader = (New-ADAnalyzer -WorkerProfile $population -UseScanWorker).Assessment
+            }
+            else {
+                $reader = (New-ADAnalyzer -DirectoryProfile $population).Assessment
+            }
+            $plan = $reader.Plan()
+            [ADAnalyzer.Assessment.DomainPagingCases]::VerifyPopulationPlan($plan)
+            if ($useWorker) {
+                try {
+                    $scan = $reader.Scan($plan, $credential)
+                }
+                catch {
+                    $cause = $_.Exception.GetBaseException()
+                    $category = $cause.GetType().FullName
+                    if ($cause.Message -ceq 'The approved bounded population provider is unavailable.') {
+                        $category = 'UnboundPopulationSession'
+                    }
+                    throw "The population worker failed in $scenario ($category)."
+                }
+            }
+            else {
+                $approval = [ADAnalyzer.Assessment.Profile]::new($population)
+                $scan = [ADAnalyzer.Assessment.DomainPagingCases]::EvaluatePopulation($reader, $plan, $approval)
+            }
+            [ADAnalyzer.Assessment.DomainPagingCases]::VerifyPopulation($plan, $scan, $useWorker)
+            if ($useWorker -and $scenario -ceq 'AllowedDenied') {
+                'PASS wrapped population session retained original owner and disposed once'
+            }
+            'PASS packaged raw population ' + $scenario + ' via ' + $Loader
+        }
+        if ($useWorker) {
+            . (Join-Path $PSScriptRoot 'PopulationRecheckFixture.ps1')
+        }
+    }
+    finally {
+        $password.Dispose()
+    }
+
     if ((Get-FileHash -LiteralPath $assembly.Location -Algorithm SHA256).Hash -cne $hash) {
         throw 'The selected protocol assembly changed during verification.'
     }

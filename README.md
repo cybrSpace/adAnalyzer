@@ -173,6 +173,8 @@ $assessment.Results
 
 Evaluate reuses the immutable captured observation and makes no directory reads. Missing decisive facts, denied reads, or unproved coverage can leave a decision Unknown. A Limited assessment may still contain a qualified positive finding. The default native mapper gives Limited coverage when reader visibility or terminal paging is unproved. The opt-in named rule `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING` requests one additional account field. Qualified pending evidence describes the selected account at that observation and gives no reset-completion guarantee. Synthetic coverage against the packaged routes establishes behavior for the exercised inputs.
 
+For a scoped Password never expires scan, a qualified provider may identify a known account missing from a terminal response. The worker keeps the assessment Limited and returns only observed rows. A clear result applies only to the observed account named in that row. Check `$scan.GetPopulationGuidance()` for the missing-account follow-up. No guidance does not establish complete coverage. The native mapper still requires separate visibility qualification.
+
 ### Inspect a bounded multi-check Domain plan
 
 Select the domain, reader, object families and checks. Scan follows each family’s continuation until the provider returns a terminal page. You can reuse the same Plan as the population grows or shrinks. This example uses synthetic identity values and only calls Plan.
@@ -208,15 +210,75 @@ $domainPlan.GetDomainSettings().UsesAutomaticPaging()
 $domainPlan.UserRequest
 ```
 
-An explicit `ObjectFamilies` array can select `Users`, `Computers`, `Groups`, and `GPOs` in the desired collection order. Select at least one supported check for each selected account family. Users support the two checks shown above. Computers support `COMPUTER.DISABLED_STATE`. Groups and GPOs are inventory only. A plan that selects only inventory families uses `Checks = @()`. For example, set `ObjectFamilies = @("GPOs")` for a GPO inventory. `$domainPlan.GetDomainRequests()` shows the ordered directory requests. Each family uses its own continuation and evidence. A short or empty page can have a successor. Inspect `$scan.GetDomainEvaluation().Collection.GetFamilyEvidence()` for the admitted observations, terminal replies, and limitations for each family. The packaged typed paths exercise these selections with synthetic replies. The Windows coordinator binds the original ordered family selection and every request when it replays an ordinary or scheduled scan. For example, use one approved profile for interactive Users and Groups and another for scheduled Computers and GPOs. Each scan covers its own approved families and reader observation. Native Domain paging and SYSVOL acquisition require separate qualification.
+An explicit `ObjectFamilies` array can select `Users`, `Computers`, `Groups`, and `GPOs` in the desired collection order. Select at least one supported check for each selected account family. Users support the two checks shown above. An explicit Users selection also supports `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING`. Only that check adds `pwdLastSet` to the user request. Missing or invalid values leave its decision Unknown without invalidating sibling checks. Computers support `COMPUTER.DISABLED_STATE`. By default Groups and GPOs provide inventory only. A plan that selects only inventory families uses `Checks = @()`. For example, set `ObjectFamilies = @("GPOs")` for a GPO inventory. `$domainPlan.GetDomainRequests()` shows the ordered directory requests. Each family uses its own continuation and evidence. A short or empty page can have a successor. Inspect `$scan.GetDomainEvaluation().Collection.GetFamilyEvidence()` for the admitted observations, terminal replies, and limitations for each family. The packaged typed paths exercise these selections with synthetic replies. The Windows coordinator binds the original ordered family selection and every request when it replays an ordinary or scheduled scan. For example, use one approved profile for interactive Users and Groups and another for scheduled Computers and GPOs. Each scan covers its own approved families and reader observation. Native Domain paging and SYSVOL acquisition require separate qualification.
 
 **Automatic paging.** Omit both `MaximumPages` and `MaximumRows`. No population estimate or count query is needed. The default `PageSize` is 128 and you can select a smaller positive size. `UsesAutomaticPaging()` returns true and both total limits read as zero to indicate omission. Supplying zero explicitly is invalid. A scan stops a family after 32 consecutive empty nonterminal replies or when a whole page would exceed the shared 512 MiB estimated evidence budget. The estimate charges for retained text, continuations, batches, rows and decision storage. Actual process memory varies. Automatic paging also refuses an account page before parsing if a distinguished name or category exceeds 4,096 characters or an account has more than 16 classes. Check `GetFamilyEvidence()` for `PageFieldLimitExceeded`, `PageProgressUnavailable` or `EvidenceBudgetExhausted`. Prior accepted batches remain available with Limited coverage. Completion describes the observed pages and reader view. A changing directory can prevent a point-in-time population claim.
 
 **Explicit limits.** To require a fixed ceiling, supply `PageSize` and `MaximumPages` (up to 32). With `MaximumRows` supplied, the page ceiling can be up to 1,024. The row ceiling is 100,000 for a single family. Multiple explicit families can request more within their page envelope. The collector reserves one initial page request per remaining family. A page exceeding the remaining row budget is refused as a whole. These limits stay bound to the approved Plan and scheduled occurrence.
 
-A qualified typed page provider admits each reply through the active request, which checks the row limit before copying it. The two user checks evaluate the same acquired users and account-control values. A computer check evaluates only the admitted computers. The Domain report’s `GetGroups()` method returns the directory GUID and distinguished name of each verified, unambiguous Group observation in collection order. Inspect the Group family’s coverage before interpreting that inventory. Group discovery does not read or evaluate membership. `GetGpos()` returns verified directory object GUIDs, policy GUIDs, and distinguished names from the selected domain’s policy container. This inventory does not read policy files, resolve links, or evaluate effective policy. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and page coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
+**Check one group.** To identify users who belong to a group excluded by your policy, select Users and Groups together. Replace the example GUID with the approved in-domain group identifier. This example keeps the first password check and adds a second check on the same users.
 
-The package includes an internal LDAP paging adapter for synthetic tests. Only the fixture compiles it. It builds page requests and decodes supplied directory attributes and response cookies. A terminal reply ends that search. Reader visibility remains unverified, so the assessment stays Limited. No operator setting enables the adapter or opens a live connection.
+```powershell
+$domainProfile.ObjectFamilies = @('Users', 'Groups')
+$domainProfile.Checks = @(
+    $domainProfile.Checks[0]
+    @{
+        CheckId = 'membership-review'
+        RuleId = 'ACCOUNT.PROHIBITED_GROUP_MEMBERSHIP'
+        GroupGuid = '00000000-0000-0000-0000-000000000512'
+    }
+)
+$membershipPlan = (New-ADAnalyzer -DirectoryProfile $domainProfile).Assessment.Plan()
+$membershipPlan.GetDomainRequests()
+```
+
+This typed check requires a provider that resolves parent groups to GUIDs. Only the synthetic provider has been exercised. The internal paging adapter refuses this selection before reading. Use `CaptureMembershipLinks` on the active page request to bind a returned subject and its SID to at most 32 resolved parent links. Supply the primary group ID for users. A verified direct, primary or nested path supports a finding even if another edge is unavailable. Missing or ambiguous identity, incomplete paths, an unresolved primary group or partial coverage can leave the result Unknown. The result describes the selected directory scope. It does not establish effective permissions.
+
+**Optional scan limits.** Add `Limits` to the Domain profile before calling the factory. For example, the following settings allow one identity lookup and up to seven page requests in total. An empty page and each continuation still cost one request.
+
+```powershell
+$domainProfile.Limits = @{
+    MaximumProviderAttempts = 8
+    DeadlineMilliseconds = 30000
+    MaximumAllocationBytes = 67108864
+}
+$limitedAssessment = (New-ADAnalyzer -DirectoryProfile $domainProfile).Assessment
+$limitedPlan = $limitedAssessment.Plan()
+$limitedPlan.GetDomainSettings().GetLimits()
+```
+
+Select one or more positive integer limits. Omit `Limits` for the existing paging behavior. The allocation limit can be at most 512 MiB. It bounds the collector's estimate for full requested pages, decoding, retained evidence, indexes, decisions and report projections. Actual process memory varies. A smaller page size can make a first request fit. For a budgeted scan inspect `$scan.GetDomainEvaluation().Collection.GetBudgetUsage()` for provider attempts, retained bytes and peak scratch and total reservations.
+
+Deadline checks begin with the scan or collection operation and include worker preparation. An outstanding call can return late. The collector refuses that page, keeps ownership through settlement and stops further reads. Work already reserved for accepted batches can finish. On exhaustion inspect family coverage and report guidance before using partial results. Standalone evaluation reuses the sealed evidence without fresh calls.
+
+Use distinct check IDs. To compare two password-expiry settings on the same observations, select `ACCOUNT.PASSWORD_NEVER_EXPIRES` twice, with a different ID for each check. Set `AllowPasswordNeverExpires` to `$false` (the default) on one and `$true` on the other. With complete evidence for an enabled user whose flag is set, the first reports a finding and the second reports `AllowedByProfile`. Repeating the same effective setting is rejected. Domain profiles with explicit families support up to three checks. The separate named-account route still requires a subject GUID for next-logon checks.
+
+A qualified typed page provider admits each reply through the active request, which checks the row limit before copying it. The two user checks evaluate the same acquired users and account-control values. A computer check evaluates only the admitted computers. The Domain report’s `GetGroups()` method returns the directory GUID and distinguished name of each verified, unambiguous Group observation in collection order. Inspect the Group family’s coverage before interpreting that inventory. Group inventory alone does not establish membership. `GetGpos()` returns verified directory object GUIDs, policy GUIDs, and distinguished names from the selected domain’s policy container. This inventory does not read policy files, resolve links, or evaluate effective policy. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and page coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
+
+The package includes an internal LDAP paging adapter. The synthetic fixture compiles it with a raw provider and uses the packaged scan worker. There is no production connection setting. A successful page alone leaves reader visibility unverified.
+
+**Controlled OU population scan.** With the synthetic provider, use the Domain profile above with an explicit Users selection, an approved OU immediately below or nested in the naming context, and the Password never expires check. The example requires the Windows manifest worker. It only creates a Plan.
+
+```powershell
+$population = $domainProfile.Clone()
+$population.SearchScope = 'OneLevel'
+$population.SearchBase = 'OU=Reviewed Users,' + $population.NamingContext
+$population.ObjectFamilies = @('Users')
+$population.Checks = @(
+    @{
+        CheckId = 'expiry'
+        RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+    }
+)
+$assessment = (New-ADAnalyzer -WorkerProfile $population -UseScanWorker).Assessment
+$populationPlan = $assessment.Plan()
+```
+
+The provider must qualify the selected reader, subject and fields for each request. This controlled route also requires an independent, consistent roster for complete coverage. The roster is never a query filter. A normally terminal response with a missing or substituted identity leaves coverage `Limited` with reason `PopulationRosterMismatch`. Missing or inconsistent roster proof yields `PopulationCoverageUnverified`. Reconcile the expected population before using the totals. In the Domain report, a visible enabled user's explicit clear bit yields `ScopedNonfinding` with reason `PasswordNeverExpiresClear`. The set bit normally yields a finding. A later denied page leaves both decisions usable and the population `Limited`. Keep the family reason and review the affected scope before drawing a wider conclusion. `GetObservationId()` on the decision identifies the observation within its batch. Missing, ambiguous or unverified evidence yields no decisive reference. An omitted account has no issued result. Recheck its visibility before making any claim about it.
+
+**Controlled population recheck (synthetic Windows worker).** This path uses the same bounded OU scan and the configured Password never expires check. The test provider supplies independent visibility and view provenance. Use the issued finding and its observation in `Documents.PreparePopulation` and the keyed `Documents.PrepareOrigin`. Protect both outputs. Independent approval must identify the exact local files and digests, version, configured check, evaluation, finding, subject, observation interval and validity. The package never supplies its own approval.
+
+`PlanPopulationRecheck` performs no directory reads. `ScanPopulationRecheck` admits the approved pair before requesting the ordinary population. `Reports.ForPopulationRecheck` shows the recorded result, the fresh assessment if available and the linked outcome. Only a later comparable observation of the same enabled subject supports `Persists` or `VerifiedAbsentWithinCheckedScope`. An unrelated page failure keeps population coverage Limited. A missing subject, an earlier or overlapping observation, or insufficient origin or reader proof leaves the link `Incomplete`. Review the reason and original scope before authorizing a new observation. A standalone observation requires separate approval and an explicit request on that same read. Revocation blocks new sends and new result disclosure. This controlled route offers no automatic fallback, Resume, publication or remediation.
 
 With a qualified typed page provider, `$domainAssessment.Collect($domainPlan, $approvedReaderCredential)` returns `DirectoryEvidence`. Its `ReaderViewVerified` property describes the admitted batches, and `TerminalPage` indicates that all selected families admitted a terminal reply. Coverage can still be `Limited`, for example when a later page request fails or an explicit family contains repeated object identities. Previously verified batches keep their reader-view evidence.
 
@@ -484,7 +546,9 @@ For Password never expires, `Assessment.PlanForOriginal(subjectGuid)` selects wh
 
 After ordinary `Documents.Prepare`, the keyed `Documents.PrepareOrigin(scan, content, readerBindingKey)` projects the minimal provenance needed to verify that exact artifact later. It returns bytes in memory. The caller independently approves the original and origin selections and provides a protected local directory and a separately provisioned 32-byte reader-binding key. The package makes no protected publication.
 
-Use `Assessment.PlanOriginRecheck(selection)` to plan. On Windows, `Assessment.ScanOriginRecheck(plan, currentApproval, readerBindingKey, credential, maximumEvidenceAge)` verifies current approval and captures the exact approved pair before any fresh directory read. It closes both local handles and retains the immutable proof through the operation. Select two ordinary files in the same stable, approved directory on one local fixed drive, protected from untrusted changes to its ancestors. The caller process owns local file access. The selected AD credential applies to the fresh directory read. `Reports.ForOriginRecheck(result)` shows the issued linked or incomplete outcome and any qualified fresh identifiers. A stale or mismatched observation does not establish clearance.
+Use `Assessment.PlanOriginRecheck(selection)` to plan. If you already admitted the original with `Documents.Read`, use `Assessment.PlanRecheck(original, findingSelection, approvedOrigin)` to bind that same local source and exact finding to the independent origin approval. This overload returns an origin plan, even when a coverage gap elsewhere left the original assessment Limited. Planning alone cannot establish linkage. The two-argument form still requires a complete legacy record with embedded provenance.
+
+On Windows, `Assessment.ScanOriginRecheck(plan, currentApproval, readerBindingKey, credential, maximumEvidenceAge)` verifies current approval and captures the exact approved pair before any fresh directory read. It closes both local handles and retains the immutable proof through the operation. Select two ordinary files in the same stable, approved directory on one local fixed drive, protected from untrusted changes to its ancestors. The caller process owns local file access. The selected AD credential applies to the fresh directory read. `Reports.ForOriginRecheck(result)` shows the issued linked or incomplete outcome and any qualified fresh identifiers. A stale or mismatched observation does not establish clearance.
 
 An exact selection mismatch is refused before fresh directory reads. If the exact original is admissible but its decision facts or effective reader binding are unverified, the recorded result is preserved and linkage stays incomplete. There is no automatic fallback. Pass a sixth argument of `$true` to `ScanOriginRecheck` to request a separately qualified fresh observation from the same approved collection. Use `GetStandaloneObservation()` on the result or report. It returns null when approval expires or fresh evidence is missing, too old or unqualified. For example, a fresh observation can establish that the selected account is now disabled while the linked result remains incomplete. This option does not initiate another collection or establish clearance.
 

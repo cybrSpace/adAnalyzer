@@ -108,7 +108,12 @@ namespace ADAnalyzer.Assessment
                     throw new ArgumentException("The Domain profile contains unsupported fields.");
                 if (Uri.CheckHostName(Server) != UriHostNameType.Dns || Server.IndexOf('.') < 0)
                     throw new ArgumentException("Server must identify an explicit directory host by DNS name.");
-                if (!StringComparer.OrdinalIgnoreCase.Equals(SearchBase, NamingContext) ||
+                if (Domain.OneLevel)
+                {
+                    if (!DirectoryName.IsDomainContext(NamingContext) || !DirectoryName.IsOuInContext(SearchBase, NamingContext))
+                        throw new ArgumentException("Select one bounded OU in the approved naming context.");
+                }
+                else if (!StringComparer.OrdinalIgnoreCase.Equals(SearchBase, NamingContext) ||
                     !DirectoryName.IsDomainContext(NamingContext))
                     throw new ArgumentException("The Domain search base must match the selected domain naming context.");
                 AccountRule = AccountRule.PasswordNeverExpires;
@@ -239,6 +244,21 @@ namespace ADAnalyzer.Assessment
         internal DomainSettings Domain { get { return Profile.Domain; } }
         internal ReadOnlyCollection<DirectoryRequest> DomainRequests { get; private set; }
 
+        // ReadOnlyCollection normally exposes the mutable backing list via ICollection.SyncRoot.
+        private sealed class IntentItems<T> : List<T>, ICollection
+        {
+            private readonly object sync = new object();
+
+            internal IntentItems(IEnumerable<T> items) : base(items) { }
+
+            object ICollection.SyncRoot { get { return sync; } }
+        }
+
+        internal static ReadOnlyCollection<T> Freeze<T>(IEnumerable<T> items)
+        {
+            return new IntentItems<T>(items).AsReadOnly();
+        }
+
         public DomainSettings GetDomainSettings()
         {
             return Domain;
@@ -275,13 +295,13 @@ namespace ADAnalyzer.Assessment
                         requests.Add(family == "Users" ? UserRequest :
                             new DirectoryRequest(profile, true, null, Domain.PageSize, domainFamily: family));
                     }
-                    DomainRequests = requests.AsReadOnly();
+                    DomainRequests = Freeze(requests);
                     UserRequest = DomainRequests[0];
                     EvidenceBoundary = "One selected domain and reader, with bounded pages for the selected object families. " +
                         "Population coverage is established separately for each family.";
                     return;
                 }
-                DomainRequests = Array.AsReadOnly(new[] { UserRequest });
+                DomainRequests = Freeze(new[] { UserRequest });
                 EvidenceBoundary = "One selected domain and reader, with bounded user pages. " +
                     "Decisions apply to observed users. Population coverage requires a verified view and a terminal page.";
                 return;
@@ -311,7 +331,7 @@ namespace ADAnalyzer.Assessment
             var requests = new List<DirectoryRequest>(DomainRequests.Count);
             foreach (var request in DomainRequests)
                 requests.Add(request.ForDispatch());
-            intent.DomainRequests = requests.AsReadOnly();
+            intent.DomainRequests = Freeze(requests);
             intent.UserRequest = intent.DomainRequests[0];
             return intent;
         }
@@ -364,6 +384,7 @@ namespace ADAnalyzer.Assessment
             Server = profile.Server;
             ReaderViewId = profile.ReaderViewId;
             ReaderIdentity = profile.ReaderIdentity;
+            DomainContext = profile.NamingContext;
             if (domainFamily == "GPOs")
             {
                 Operation = "ReadDomainGpoPage";
@@ -371,7 +392,7 @@ namespace ADAnalyzer.Assessment
                 SearchBase = "CN=Policies,CN=System," + profile.SearchBase;
                 SearchScope = "OneLevel";
                 PopulationFilter = "(objectClass=groupPolicyContainer)";
-                Properties = Array.AsReadOnly(new[] { "objectGUID", "name", "objectClass", "distinguishedName" });
+                Properties = Plan.Freeze(new[] { "objectGUID", "name", "objectClass", "distinguishedName" });
                 PageSize = pageSize;
             }
             else if (domainFamily == "Groups")
@@ -381,7 +402,10 @@ namespace ADAnalyzer.Assessment
                 SearchBase = profile.SearchBase;
                 SearchScope = "Subtree";
                 PopulationFilter = "(&(objectClass=group)(objectCategory=group))";
-                Properties = Array.AsReadOnly(new[] { "objectGUID", "objectClass", "objectCategory", "distinguishedName" });
+                var properties = new List<string> { "objectGUID", "objectClass", "objectCategory", "distinguishedName" };
+                if (profile.Domain.ReadsMembership)
+                    properties.AddRange(new[] { "objectSid", "memberOf" });
+                Properties = Plan.Freeze(properties);
                 PageSize = pageSize;
             }
             else if (users)
@@ -391,28 +415,76 @@ namespace ADAnalyzer.Assessment
                     computer ? "ReadScopedComputerPage" : "ReadScopedUserPage";
                 ScopeId = profile.ScopeId;
                 SearchBase = profile.SearchBase;
-                SearchScope = profile.Domain == null ? "OneLevel" : "Subtree";
+                SearchScope = profile.Domain == null || profile.Domain.OneLevel ? "OneLevel" : "Subtree";
                 var classClauses = computer
                     ? "(objectClass=computer)(objectCategory=computer)"
                     : "(objectClass=user)(objectCategory=person)";
                 var guidClause = subjectGuid.HasValue ? FormatGuidClause(subjectGuid.Value) : string.Empty;
                 PopulationFilter = "(&" + classClauses + guidClause + ")";
-                var properties = new[] {
+                var properties = new List<string> {
                     "objectGUID", "userAccountControl", "objectClass", "objectCategory", "distinguishedName"
                 };
-                if (profile.AccountRule.ReadsPasswordLastSet)
+                if (profile.AccountRule.ReadsPasswordLastSet ||
+                    (!computer && profile.Domain != null &&
+                     System.Linq.Enumerable.Any(profile.Domain.Checks, check => check.Rule != null && check.Rule.ReadsPasswordLastSet)))
                 {
-                    Array.Resize(ref properties, properties.Length + 1);
-                    properties[properties.Length - 1] = "pwdLastSet";
+                    properties.Add("pwdLastSet");
                 }
-                Properties = Array.AsReadOnly(properties);
+                if (!computer && profile.Domain != null && profile.Domain.ReadsMembership)
+                {
+                    if (!System.Linq.Enumerable.Any(profile.Domain.Checks,
+                        check => check.ObjectFamily == "Users" && check.Rule != null))
+                        properties.Remove("userAccountControl");
+                    properties.AddRange(new[] { "objectSid", "primaryGroupID", "memberOf" });
+                }
+                Properties = Plan.Freeze(properties);
                 PageSize = pageSize;
             }
             else
             {
                 Operation = profile.Domain == null ? "ReadBoundDirectoryIdentity" : "ReadDomainDirectoryIdentity";
-                Properties = Array.AsReadOnly(new[] { "dnsHostName", "defaultNamingContext" });
+                Properties = Plan.Freeze(new[] { "dnsHostName", "defaultNamingContext" });
             }
+        }
+
+        internal string DomainContext { get; private set; }
+
+        private object membershipDispatch;
+        private int issuedMemberships;
+
+        public MembershipLinks CaptureMembershipLinks(Guid subjectGuid, string objectSid,
+            Guid[] parentGroupGuids, bool complete)
+        {
+            if (membershipDispatch == null)
+                throw new InvalidOperationException("Select an active Domain membership page request.");
+            lock (membershipDispatch)
+            {
+                if (issuedMemberships >= PageSize)
+                    throw new InvalidOperationException("The membership receipt count exceeds the approved page size.");
+                issuedMemberships++;
+            }
+            return new MembershipLinks(membershipDispatch, subjectGuid, objectSid, parentGroupGuids, complete);
+        }
+
+        internal bool OwnsLinks(Guid? subject, MembershipLinks links)
+        {
+            return links != null && ReferenceEquals(membershipDispatch, links.Dispatch) && subject == links.Subject;
+        }
+
+        internal object PopulationDispatch { get; private set; }
+
+        // A provider can identify known members omitted from this response. This evidence
+        // narrows population coverage only and never supplies a reader or terminal receipt.
+        public UserPage CaptureScopedPage(UserRecord[] rows, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, Guid[] knownSubjects)
+        {
+            if (PopulationDispatch == null)
+                throw new InvalidOperationException("Select a dispatched scoped Password never expires request.");
+            if (rows == null || rows.Length > PageSize)
+                throw new ArgumentException("Return at most one bounded account page.", "rows");
+            if (knownSubjects == null || knownSubjects.Length == 0 || knownSubjects.Length > PageSize)
+                throw new ArgumentException("Supply a bounded set of known subjects.", "knownSubjects");
+            return UserPage.CaptureScoped(PopulationDispatch, rows, terminal, readerViewVerified, observedAt, knownSubjects);
         }
 
         public UserPage CaptureDomainPage(UserRecord[] rows, bool terminal, bool readerViewVerified,
@@ -477,16 +549,26 @@ namespace ADAnalyzer.Assessment
             return (DirectoryRequest)MemberwiseClone();
         }
 
+        internal DirectoryRequest ForPopulationDispatch()
+        {
+            var request = ForDispatch();
+            request.PopulationDispatch = new object();
+            return request;
+        }
+
         internal DirectoryRequest ForContinuation(string token)
         {
             var request = ForDispatch();
             request.continuationToken = token;
+            if (Properties.Contains("memberOf"))
+                request.membershipDispatch = new object();
             return request;
         }
 
         internal bool Matches(DirectoryRequest candidate)
         {
             return Operation == candidate.Operation && DirectoryAuthority == candidate.DirectoryAuthority &&
+                DomainContext == candidate.DomainContext &&
                 SourceId == candidate.SourceId && Server == candidate.Server &&
                 ReaderViewId == candidate.ReaderViewId && ReaderIdentity == candidate.ReaderIdentity &&
                 ScopeId == candidate.ScopeId && SearchBase == candidate.SearchBase &&
@@ -540,6 +622,17 @@ namespace ADAnalyzer.Assessment
         internal bool HasAccountControl { get; private set; }
         internal PasswordLastSetState PasswordLastSet { get; private set; }
 
+        internal MembershipLinks Membership { get; private set; }
+        internal int? PrimaryGroupId { get; private set; }
+
+        public UserRecord(object guid, string dn, string[] classes, string category, object uac, object passwordLastSet,
+            MembershipLinks membership, int? primaryGroupId)
+            : this(guid, dn, classes, category, uac, passwordLastSet)
+        {
+            Membership = membership;
+            PrimaryGroupId = primaryGroupId;
+        }
+
         public UserRecord(object guid, string dn, string[] classes, string category, object uac)
             : this(guid, dn, classes, category, uac, null)
         {
@@ -561,7 +654,7 @@ namespace ADAnalyzer.Assessment
             if (identity != Guid.Empty)
                 ObjectGuid = identity;
             DistinguishedName = dn;
-            ObjectClasses = Array.AsReadOnly(classes == null ? new string[0] : (string[])classes.Clone());
+            ObjectClasses = Plan.Freeze(classes ?? new string[0]);
             ObjectCategory = category;
             HasAccountControl = uac != null;
 
@@ -608,6 +701,42 @@ namespace ADAnalyzer.Assessment
         internal string NextToken { get; private set; }
         internal DirectoryRequest DomainRequest { get; private set; }
         internal string DomainPageRefusal { get; private set; }
+
+        internal PopulationEvidence Population { get; private set; }
+
+        internal PopulationRoster Roster { get; private set; }
+
+        internal void BindPopulation(bool verified, PopulationEvidence evidence, PopulationRoster roster)
+        {
+            Roster = roster;
+            Population = evidence;
+            ReaderViewVerified = verified;
+        }
+
+        internal object PopulationDispatch { get; private set; }
+        internal bool KnownSubjectMissing { get; private set; }
+
+        internal static UserPage CaptureScoped(object dispatch, UserRecord[] rows, bool terminal,
+            bool readerViewVerified, DateTimeOffset observedAt, Guid[] knownSubjects)
+        {
+            var missing = new HashSet<Guid>();
+            foreach (var subject in knownSubjects)
+            {
+                if (subject == Guid.Empty || !missing.Add(subject))
+                    throw new ArgumentException("Known subjects require distinct nonempty GUIDs.", "knownSubjects");
+            }
+
+            var page = new UserPage(rows, true, terminal, readerViewVerified, observedAt);
+            page.Rows = Plan.Freeze(page.Rows);
+            foreach (var row in page.Rows)
+            {
+                if (row != null && row.ObjectGuid.HasValue)
+                    missing.Remove(row.ObjectGuid.Value);
+            }
+            page.KnownSubjectMissing = missing.Count != 0;
+            page.PopulationDispatch = dispatch;
+            return page;
+        }
 
         internal static UserPage Capture(DirectoryRequest request, UserRecord[] rows, bool terminal,
             bool readerViewVerified, DateTimeOffset observedAt, string nextToken)
@@ -779,6 +908,34 @@ namespace ADAnalyzer.Assessment
         public bool? PasswordNeverExpires { get; private set; }
         internal bool? Eligible { get; private set; }
 
+        internal SubjectObservation Observation { get; private set; }
+
+        private Guid? findingId;
+
+        public Guid? GetFindingId()
+        {
+            return findingId;
+        }
+
+        public Guid? GetObservationId()
+        {
+            return Observation == null ? (Guid?)null : Observation.Id;
+        }
+
+        public ObservationWindow GetObservationWindow()
+        {
+            return Observation == null ? null : Observation.Window;
+        }
+
+        internal void AttachObservation(SubjectObservation observation)
+        {
+            if (Observation != null || observation == null || observation.Subject != ObjectGuid || Outcome == "Unknown")
+                throw new InvalidOperationException("The observation does not identify this decision.");
+            Observation = observation;
+            if (Outcome == "Finding")
+                findingId = Guid.NewGuid();
+        }
+
         internal AccountResult(string outcome, string reason, Guid? guid = null,
             bool? enabled = null, bool? neverExpires = null, bool? eligible = null)
         {
@@ -819,6 +976,15 @@ namespace ADAnalyzer.Assessment
         internal QualifiedAccountObservation OriginalObservation { get; private set; }
         internal CollectionExecution Collection { get; private set; }
 
+        private bool knownSubjectMissing;
+
+        public string GetPopulationGuidance()
+        {
+            return knownSubjectMissing
+                ? "A known account was not returned. Verify visibility for the same OU and reader before relying on population coverage."
+                : null;
+        }
+
         internal ScanResult WithPlan(Plan callerPlan)
         {
             var result = (ScanResult)MemberwiseClone();
@@ -842,6 +1008,7 @@ namespace ADAnalyzer.Assessment
                 CaptureId = evidence.CaptureId;
                 ReaderViewVerified = evidence.ReaderViewVerified;
                 TerminalPage = evidence.TerminalPage;
+                knownSubjectMissing = evidence.Page != null && evidence.Page.KnownSubjectMissing;
                 var observation = evidence.OriginalObservation;
                 if (observation != null)
                 {

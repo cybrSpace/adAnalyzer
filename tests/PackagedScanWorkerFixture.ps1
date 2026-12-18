@@ -37,6 +37,8 @@ public static class PackagedScanFixture
     public static Guid Foreground { get; set; }
     public static Guid ProviderRunspace { get; set; }
     public static Type ProviderResultType { get; set; }
+    public static string PopulationCase { get; set; }
+    public static object PriorPage { get; set; }
     public static bool Named { get; set; }
     public static bool Warn { get; set; }
     public static bool FailCleanup { get; set; }
@@ -78,6 +80,7 @@ public static class PackagedScanFixture
         SelfTargetReady.Reset();
         SelfCallsObserved.Reset();
         AllowForeground = false;
+        PopulationCase = null;
         Named = named;
         Warn = warn;
     }
@@ -274,6 +277,95 @@ function Get-ADAnalyzerDirectoryCommand([string]$Name) {
     }
     [PackagedScanFixture]::Trace.Enqueue('RefusedSelector:' + $Name)
     throw 'The packaged fixture refused a directory selector.'
+}
+
+# Keep all raw-provider controls. Only the qualified synthetic adapter can
+# provide independently known subjects and evidence of reader visibility.
+$script:WorkerNativeUserPage = (Get-Command Read-ADAnalyzerUserPage -CommandType Function).ScriptBlock
+function Read-ADAnalyzerUserPage {
+    param($Request, [pscredential]$Credential)
+
+    $scenario = [PackagedScanFixture]::PopulationCase
+    if ([string]::IsNullOrEmpty($scenario)) {
+        return & $script:WorkerNativeUserPage -Request $Request -Credential $Credential
+    }
+
+    [PackagedScanFixture]::Trace.Enqueue('ScopedPage')
+    if (-not $script:FixtureIsWorker -or
+        -not [object]::ReferenceEquals($Credential, [PackagedScanFixture]::WorkerCredential) -or
+        $Request.Operation -cne 'ReadScopedUserPage' -or $Request.PageSize -ne 4 -or
+        $Request.DirectoryAuthority -cne 'worker.fixture.invalid' -or $Request.Server -cne 'dc.worker.fixture.invalid' -or
+        $Request.SourceId -cne 'worker-fixture-source' -or $Request.ScopeId -cne 'worker-fixture-ou' -or
+        $Request.ReaderViewId -cne 'fixture-reader-view' -or $Request.ReaderIdentity -cne 'reader@worker.fixture.invalid' -or
+        $Request.SearchBase -cne 'OU=Reviewed,DC=worker,DC=fixture,DC=invalid' -or $Request.SearchScope -cne 'OneLevel' -or
+        $Request.PopulationFilter -cne '(&(objectClass=user)(objectCategory=person))' -or
+        ($Request.Properties -join '|') -cne 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName') {
+        throw 'The scoped worker made an unexpected request.'
+    }
+    $time = [datetimeoffset]::new(2026, 5, 1, 10, 0, 0, [timespan]::Zero)
+    if ($scenario -ceq 'Denied') {
+        return [ADAnalyzer.Assessment.UserPage]::new($null, $false, $false, $false, $time, 'DirectoryReadDenied')
+    }
+    if ($scenario -ceq 'Replay') {
+        return [PackagedScanFixture]::PriorPage
+    }
+
+    $known = [guid[]]@(
+        '00000000-1234-4321-8000-000000000001'
+        '00000000-1234-4321-8000-000000000002'
+        '00000000-1234-4321-8000-000000000003'
+    )
+    $classes = [string[]]@('person', 'user')
+    $base = $Request.SearchBase
+    $control = 512
+    if ($scenario -ceq 'Missing') {
+        $control = $null
+    }
+    $rows = [ADAnalyzer.Assessment.UserRecord[]]@(
+        [ADAnalyzer.Assessment.UserRecord]::new($known[0], "CN=One,$base", $classes, 'person', $control)
+        [ADAnalyzer.Assessment.UserRecord]::new($known[1], "CN=Two,$base", $classes, 'person', 66048)
+        if ($scenario -ceq 'Substitution') {
+            $extra = [guid]'00000000-1234-4321-8000-000000000004'
+            [ADAnalyzer.Assessment.UserRecord]::new($extra, "CN=Four,$base", $classes, 'person', 512)
+        }
+        elseif ($scenario -cne 'Omission') {
+            [ADAnalyzer.Assessment.UserRecord]::new($known[2], "CN=Three,$base", $classes, 'person', 512)
+        }
+        if ($scenario -ceq 'Conflict') {
+            [ADAnalyzer.Assessment.UserRecord]::new($known[0], "CN=One,$base", $classes, 'person', 66048)
+        }
+    )
+    if ($scenario -ceq 'Full') {
+        foreach ($bad in 'EmptyId', 'Duplicate', 'Oversized') {
+            $invalid = switch ($bad) {
+                'EmptyId' { [guid]::Empty }
+                'Duplicate' {
+                    $known[0]
+                    $known[0]
+                }
+                'Oversized' { $known + $known }
+            }
+            $caught = $null
+            try {
+                $null = $Request.CaptureScopedPage($rows, $true, $true, $time, [guid[]]$invalid)
+            }
+            catch {
+                $caught = $_.Exception.GetBaseException()
+            }
+            if ($caught -isnot [ArgumentException] -or $caught.ParamName -cne 'knownSubjects') {
+                throw 'The scoped provider admitted invalid population evidence.'
+            }
+        }
+    }
+    $page = $Request.CaptureScopedPage(
+        $rows, ($scenario -cne 'Partial'), ($scenario -cne 'Hidden'), $time, $known
+    )
+    if ($scenario -ceq 'Full') {
+        [PackagedScanFixture]::PriorPage = $page
+    }
+    $rows[0] = $null
+    $known[0] = [guid]::Empty
+    return $page
 }
 
 function Invoke-FixtureSelfCall {
@@ -697,6 +789,56 @@ function Invoke-FixtureWorkerUser {
     Assert-WorkerScan $next $foreignPlan $true
     Assert-WorkerTrace 'Preparation|Identity|User|Cleanup'
     Assert-WorkerCredentialReleased $credential
+
+    $populationCases = [ordered]@{
+        Full = 'Complete|ScopedNonfinding|PasswordNeverExpiresClear|3'
+        Replay = 'Limited|Unknown|ScopedResponseUnverified|1'
+        Omission = 'Limited|ScopedNonfinding|PasswordNeverExpiresClear|2'
+        Substitution = 'Limited|ScopedNonfinding|PasswordNeverExpiresClear|3'
+        Missing = 'Limited|Unknown|UserAccountControlMissing|3'
+        Conflict = 'Limited|Unknown|SubjectIdentityAmbiguous|4'
+        Denied = 'Limited|Unknown|DirectoryReadDenied|1'
+        Hidden = 'Limited|Unknown|ReaderViewUnverified|3'
+        Partial = 'Limited|Unknown|PageIncomplete|3'
+    }
+    foreach ($scenario in $populationCases.Keys) {
+        [PackagedScanFixture]::Reset($false, $false)
+        [PackagedScanFixture]::PopulationCase = $scenario
+        $scoped = $assessment.Scan($plan, $credential)
+        Assert-WorkerTrace 'Preparation|Identity|ScopedPage|Cleanup'
+        Assert-WorkerCredentialReleased $credential
+        $first = $scoped.Results[0]
+        $actual = @($scoped.Status, $first.Outcome, $first.Reason, $scoped.Results.Count) -join '|'
+        Assert-WorkerFixture ($actual -ceq $populationCases[$scenario] -and
+            [object]::ReferenceEquals($scoped.Plan, $plan)) "Scoped $scenario returned $actual."
+        $gap = $scoped.GetPopulationGuidance()
+        if ($scenario -cin 'Omission', 'Substitution') {
+            Assert-WorkerFixture ($gap -ceq 'A known account was not returned. Verify visibility for the same OU and reader before relying on population coverage.' -and
+                $scoped.Results.ObjectGuid -notcontains [guid]'00000000-1234-4321-8000-000000000003') (
+                'Missing membership was not reported independently of the observed accounts.'
+            )
+        }
+        else {
+            Assert-WorkerFixture ($null -eq $gap) "Unexpected population guidance for $scenario."
+        }
+        if ($scenario -cin 'Full', 'Omission', 'Substitution') {
+            $peer = $scoped.Results[1]
+            Assert-WorkerFixture ($first.ObjectGuid -eq [guid]'00000000-1234-4321-8000-000000000001' -and
+                $first.Enabled -eq $true -and $first.PasswordNeverExpires -eq $false -and
+                $peer.ObjectGuid -eq [guid]'00000000-1234-4321-8000-000000000002' -and
+                $peer.Outcome -ceq 'Finding' -and $peer.Reason -ceq 'PasswordNeverExpiresSet' -and
+                $scoped.ObservedAt -eq [datetimeoffset]::new(2026, 5, 1, 10, 0, 0, [timespan]::Zero)) (
+                'The scoped decision, positive peer, or observation time changed with population coverage.'
+            )
+        }
+        if ($scenario -ceq 'Conflict') {
+            Assert-WorkerFixture ($scoped.Results[3].Outcome -ceq 'Unknown' -and
+                $scoped.Results[3].Reason -ceq 'SubjectIdentityAmbiguous') 'Conflicting duplicate escaped Unknown.'
+        }
+    }
+    [PackagedScanFixture]::PriorPage = $null
+    [PackagedScanFixture]::Reset($false, $false)
+    'PASS packaged worker independent scoped decisions and known population gaps'
 
     if ($Measure) {
         $inline = (New-ADAnalyzer -DirectoryProfile $profile).Assessment

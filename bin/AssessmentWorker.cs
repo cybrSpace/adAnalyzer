@@ -47,12 +47,23 @@ namespace ADAnalyzer.Assessment
 
         public Guid Id { get; private set; }
         internal object Owner { get; private set; }
+        internal DomainBudget Budget { get; private set; }
         internal Task Completion { get { return completion.Task; } }
 
-        internal ScanOperation(object owner, Plan plan)
+        private readonly PopulationPin populationPin;
+
+        internal void RequirePopulationAuthority()
         {
+            if (populationPin != null)
+                populationPin.RequireCurrent();
+        }
+
+        internal ScanOperation(object owner, Plan plan, PopulationPin populationPin = null)
+        {
+            this.populationPin = populationPin;
             Owner = owner;
             callerPlan = plan;
+            Budget = DomainBudget.Start(plan.Domain);
             Id = Guid.NewGuid();
         }
 
@@ -136,12 +147,21 @@ namespace ADAnalyzer.Assessment
 
         internal void BeforeDirectoryRead()
         {
+            TryBeginRead(null, 0);
+        }
+
+        internal bool TryBeginRead(DomainBudget budget, int pageSize)
+        {
             lock (gate)
             {
                 // The committed handoff may finish after cancellation. No later handoff can win.
                 RequireActive();
+                RequirePopulationAuthority();
+                if (budget != null && !budget.TryBeginRead(pageSize))
+                    return false;
                 phase = "Collecting";
                 attempts++;
+                return true;
             }
         }
 
@@ -327,13 +347,20 @@ namespace ADAnalyzer.Assessment
             this.checkpoint = checkpoint;
         }
 
+        public bool UsesPopulation { get { return Profile.Domain != null && Profile.Domain.OneLevel; } }
+
         public ScanResult Execute(Operations assessment, PSCredential credential)
+        {
+            return Execute(assessment, credential, null);
+        }
+
+        public ScanResult Execute(Operations assessment, PSCredential credential, Func<PSCredential, object> openPopulation)
         {
             if (checkpoint != null || assessment == null || Interlocked.Exchange(ref executed, 1) != 0)
                 throw new InvalidOperationException("The worker requires one new assessment execution.");
 
             operation.RequireActive();
-            var result = assessment.ScanInWorker(Profile, subject, originalSubject, credential, operation, domainIntent);
+            var result = assessment.ScanInWorker(Profile, subject, originalSubject, credential, operation, domainIntent, openPopulation);
             return operation.PublishResult(result);
         }
 
@@ -442,7 +469,7 @@ namespace ADAnalyzer.Assessment
         }
 
         internal ScanOperation Start(Plan plan, PSCredential credential, object owner, CheckpointStep checkpoint = null,
-            Action beforeDispatch = null)
+            Action beforeDispatch = null, PopulationPin populationPin = null)
         {
             RequireStartupPolicy();
             SecureString password = null;
@@ -465,7 +492,7 @@ namespace ADAnalyzer.Assessment
                     throw new InvalidOperationException("The packaged scan worker is at capacity.");
 
                 var workerCredential = new PSCredential(credential.UserName, password);
-                var operation = new ScanOperation(owner, plan);
+                var operation = new ScanOperation(owner, plan, populationPin);
                 var work = new ScanWork(plan, operation, checkpoint);
                 var task = new Task<WorkerCompletion>(() => Execute(work, workerCredential, operation));
                 task.ContinueWith(ended =>
@@ -557,7 +584,7 @@ namespace ADAnalyzer.Assessment
                     // Keep the charge and only the resources whose disposal is still uncertain.
                     Volatile.Write(ref retainedCleanup, work.UsesCheckpoint
                         ? new object[] { shell, runspace, password, work.CheckpointOwnership }
-                        : new object[] { shell, runspace, password });
+                        : new object[] { shell, runspace, password, operation });
                     outcome.CleanupPending = true;
                     if (outcome.Error == null)
                         outcome.Error = new InvalidOperationException("Packaged scan worker cleanup remains pending.");
@@ -603,7 +630,16 @@ $DebugPreference = 'Continue'
             }
             else {
                 $analyzer = New-ADAnalyzerAssessmentInstance -Configuration $Work.Profile
-                $Work.Execute($analyzer.Assessment, $Credential)
+                if ($Work.UsesPopulation) {
+                    $open = [Func[pscredential, object]] {
+                        param([pscredential]$Selected)
+                        Open-ADAnalyzerPopulationSession -Credential $Selected
+                    }
+                    $Work.Execute($analyzer.Assessment, $Credential, $open)
+                }
+                else {
+                    $Work.Execute($analyzer.Assessment, $Credential)
+                }
             }
         } $Work $Credential
     }

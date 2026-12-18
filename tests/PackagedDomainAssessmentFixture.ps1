@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$PackageRoot,
     [Parameter(Mandatory)][string]$FixtureRoot,
-    [Parameter(Mandatory)][ValidateSet('Class', 'Command')][string]$Loader
+    [Parameter(Mandatory)][ValidateSet('Class', 'Command')][string]$Loader,
+    [switch]$ObserveInputs
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +33,8 @@ public static class DomainAssessmentFixture
     public static object ReplacementProfile { get; set; }
     public static bool ReplacementUsed { get; set; }
     public static int ComputedReads { get; set; }
+    public static long HeldResponseMilliseconds { get; set; }
+    public static object EarlierLinks { get; set; }
     public static object GroupReceipt { get; set; }
     public static object GpoReceipt { get; set; }
 
@@ -44,6 +47,8 @@ public static class DomainAssessmentFixture
         ProviderRunspace = Guid.Empty;
         ReplacementProfile = null;
         ReplacementUsed = false;
+        HeldResponseMilliseconds = 0;
+        EarlierLinks = null;
         GroupReceipt = null;
         GpoReceipt = null;
         PageHeld.Reset();
@@ -104,6 +109,84 @@ function New-SelectedFamilyProfile([string[]]$Families) {
     $profile
 }
 
+function New-BudgetProfile([hashtable]$Limits, [bool]$Bounded = $false) {
+    $profile = New-SelectedFamilyProfile @('Users', 'Groups', 'GPOs')
+    $profile.Limits = $Limits.Clone()
+    if ($Bounded) {
+        $profile.MaximumPages = 5
+    }
+    else {
+        $profile.Remove('MaximumPages')
+    }
+    $profile
+}
+
+function New-MembershipProfile {
+    $profile = New-SelectedFamilyProfile @('Users', 'Groups')
+    $profile.Remove('MaximumPages')
+    $profile.Limits = @{ MaximumProviderAttempts = 5 }
+    $profile.Checks = @(
+        $profile.Checks[0]
+        @{
+            CheckId = 'prohibited-membership'
+            RuleId = 'ACCOUNT.PROHIBITED_GROUP_MEMBERSHIP'
+            GroupGuid = '00000000-0000-0000-0000-000000000512'
+        }
+    )
+    $profile
+}
+
+function New-ConfiguredDomainProfile([int]$PageSize = 1) {
+    $profile = New-DomainFixtureProfile $PageSize
+    $profile.ObjectFamilies = @('Users')
+    $profile.Checks = @(
+        @{
+            CheckId = 'expiry-strict'
+            RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+            AllowPasswordNeverExpires = $false
+        }
+        @{
+            CheckId = 'expiry-allowed'
+            RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+            AllowPasswordNeverExpires = $true
+        }
+        @{
+            CheckId = 'next-logon'
+            RuleId = 'ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
+        }
+    )
+    $profile
+}
+
+function Assert-ConfiguredDomainChecks($Checks) {
+    Assert-DomainFixture (
+        ($Checks.CheckId -join '|') -ceq 'expiry-strict|expiry-allowed|next-logon' -and
+        $Checks[0].RuleId -ceq 'ACCOUNT.PASSWORD_NEVER_EXPIRES' -and
+        $Checks[1].RuleId -ceq 'ACCOUNT.PASSWORD_NEVER_EXPIRES' -and
+        $Checks[2].RuleId -ceq 'ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
+    ) 'The configured check IDs or rule selections were merged, changed or reordered.'
+}
+
+function Assert-ConfiguredDomainPlan($Plan, [int]$PageSize) {
+    $settings = $Plan.GetDomainSettings()
+    $checks = $settings.Checks
+    $syncRoot = [Collections.ICollection].GetProperty('SyncRoot')
+    foreach ($items in @($checks, $settings.GetObjectFamilies(), $Plan.GetDomainRequests(),
+            $Plan.IdentityRequest.Properties, $Plan.UserRequest.Properties)) {
+        $root = $syncRoot.GetValue($items)
+        Assert-DomainFixture ($root -isnot [Collections.IList]) 'The issued plan exposed mutable intent through SyncRoot.'
+    }
+    Assert-ConfiguredDomainChecks $checks
+    Assert-DomainFixture (
+        ($settings.GetObjectFamilies() -join '|') -ceq 'Users' -and
+        $checks[0].AllowPasswordNeverExpires -eq $false -and
+        $checks[1].AllowPasswordNeverExpires -eq $true -and
+        $settings.PageSize -eq $PageSize -and $settings.MaximumPages -eq 2 -and
+        $Plan.GetDomainRequests().Count -eq 1 -and
+        ($Plan.UserRequest.Properties -join '|') -ceq 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName|pwdLastSet'
+    ) 'The configured Domain plan lost its frozen settings or requested an unexpected field union.'
+}
+
 function Assert-DomainPlan($Plan, [int]$PageSize, [int]$MaximumPages) {
     Assert-DomainFixture ($Plan.GetType().FullName -ceq 'ADAnalyzer.Assessment.Plan' -and
         $Plan.GetDomainSettings().PageSize -eq $PageSize -and $Plan.GetDomainSettings().MaximumPages -eq $MaximumPages -and
@@ -115,7 +198,8 @@ function Assert-DomainPlan($Plan, [int]$PageSize, [int]$MaximumPages) {
     )
 }
 
-function Assert-DomainCollection($Scan, [string]$Status, [int]$Calls, [int]$Batches, [int]$Rows, [string]$Coverage = $Status) {
+function Assert-DomainCollection($Scan, [string]$Status, [int]$Calls, [int]$Batches, [int]$Rows,
+    [string]$Coverage = $Status, [int]$CheckCount = 2) {
     $collection = $Scan.GetDomainEvaluation().Collection
     Assert-DomainFixture ($Scan.GetType().FullName -ceq 'ADAnalyzer.Assessment.ScanResult' -and
         $Scan.Status -ceq $Status -and $Scan.GetDomainEvaluation().Status -ceq $Status -and $collection.Coverage -ceq $Coverage -and
@@ -125,7 +209,7 @@ function Assert-DomainCollection($Scan, [string]$Status, [int]$Calls, [int]$Batc
         $collection.CollectionId -is [guid] -and $collection.CollectionId -ne [guid]::Empty -and
         $Scan.GetDomainEvaluation().EvaluationId -is [guid] -and $Scan.GetDomainEvaluation().EvaluationId -ne [guid]::Empty -and
         $Scan.GetDomainEvaluation().EvaluationId -ne $collection.CollectionId -and
-        $Scan.GetDomainEvaluation().Checks.Count -eq 2 -and $Scan.GetDomainEvaluation().GetType().Assembly -eq $Scan.GetType().Assembly) (
+        $Scan.GetDomainEvaluation().Checks.Count -eq $CheckCount -and $Scan.GetDomainEvaluation().GetType().Assembly -eq $Scan.GetType().Assembly) (
         'Scan lost typed ownership, issued identities, bounded collection counts, check cardinality or truthful coverage.'
     )
 }
@@ -210,7 +294,248 @@ function Assert-DomainGuidance($Scan, [string]$Trace, [string[]]$Expected) {
     Assert-DomainAttempts $Trace
 }
 
+function Assert-ConfiguredDomainResult($Scan, [string]$Trace, [int[]]$Rows, [string]$Gap) {
+    $status = 'Complete'
+    if ($Gap) {
+        $status = 'Limited'
+    }
+    Assert-DomainCollection $Scan $status $Rows.Count $Rows.Count 2 'Complete' 3
+    Assert-DomainBatches $Scan $Rows
+    Assert-DomainReport $Scan $Trace
+
+    $first = [guid]'7625a91e-510d-4083-813b-210dfa6eda0c'
+    $second = [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77'
+    $report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($Scan)
+    $checks = $report.Evaluation.Checks
+    Assert-ConfiguredDomainChecks $checks
+    foreach ($check in $checks) {
+        Assert-DomainFixture (
+            $check.Results.Count -eq 2 -and
+            $check.Results[0].ObjectGuid -eq $first -and $check.Results[1].ObjectGuid -eq $second
+        ) 'Configured checks must retain the two observed subjects in order.'
+    }
+    foreach ($check in @($checks[0], $checks[1])) {
+        Assert-DomainFixture (
+            $check.Results[0].PasswordNeverExpires -eq $true -and $check.Results[1].PasswordNeverExpires -eq $false
+        ) 'The shared account-control fact changed between checks.'
+        foreach ($decision in $check.Results) {
+            Assert-DomainFixture (
+                (($decision.PSObject.Properties.Name | Sort-Object) -join '|') -ceq 'Enabled|ObjectGuid|Outcome|PasswordNeverExpires|Reason'
+            ) 'The expiry report exposed an extra field.'
+        }
+        Assert-DomainDecision $Scan $check.CheckId $second 'ScopedNonfinding' 'PasswordNeverExpiresClear'
+    }
+    Assert-DomainDecision $Scan 'expiry-strict' $first 'Finding' 'PasswordNeverExpiresSet'
+    Assert-DomainDecision $Scan 'expiry-allowed' $first 'ScopedNonfinding' 'AllowedByProfile'
+    Assert-DomainDecision $Scan 'next-logon' $first 'ScopedNonfinding' 'PasswordNeverExpiresOverridesNextLogonChange'
+    if ($Gap) {
+        Assert-DomainDecision $Scan 'next-logon' $second 'Unknown' $Gap
+        $guidance = $report.GetGuidance()
+        Assert-DomainFixture (
+            $guidance.Count -eq 1 -and $guidance[0].CheckId -ceq 'next-logon' -and
+            $guidance[0].Reason -ceq $Gap -and $guidance[0].RowOrdinal -eq 2 -and
+            $guidance[0].ObjectGuid -eq $second -and
+            -not [string]::IsNullOrWhiteSpace($guidance[0].NextSafeObservation)
+        ) 'The missing or invalid fact must limit only the dependent check on the second subject.'
+    }
+    else {
+        Assert-DomainDecision $Scan 'next-logon' $second 'Finding' 'PasswordChangePendingAtNextLogon'
+        Assert-DomainGuidance $Scan $Trace @()
+    }
+    Assert-DomainAttempts $Trace
+}
+
+function Assert-MembershipResult($Scan, [string]$Scenario) {
+    $trace = 'Identity|Users:initial|Users:next|Groups:initial|Groups:next'
+    $status = if ($Scenario -ceq 'MembershipComplete') { 'Complete' } else { 'Limited' }
+    Assert-DomainAttempts $trace
+    Assert-DomainCollection $Scan $status 4 4 8 'Complete'
+    Assert-DomainReport $Scan $trace
+    $report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($Scan)
+    $collection = $report.Evaluation.Collection
+    $families = $collection.GetFamilyEvidence()
+    Assert-DomainFixture (
+        $collection.GetBudgetUsage().ProviderAttempts -eq 5 -and
+        ($families.ObjectFamily -join '|') -ceq 'Users|Groups' -and
+        ($families.Coverage -join '|') -ceq 'Complete|Complete' -and
+        ($families.ProviderPageCalls -join '|') -ceq '2|2' -and
+        ($families.AcceptedBatchCount -join '|') -ceq '2|2' -and
+        ($families.ObservedRowCount -join '|') -ceq '4|4' -and
+        ($collection.Batches.RowCount -join '|') -ceq '2|2|2|2' -and
+        $report.GetGroups().Count -eq 4
+    ) 'Incomplete link evidence changed the acquired population or triggered another request.'
+
+    $checks = $report.Evaluation.Checks
+    $members = $checks[1].Results
+    $subjects = @(1..4 | ForEach-Object { [guid]("00000000-0000-0000-0000-00000000100$_") })
+    Assert-DomainFixture (
+        ($checks.CheckId -join '|') -ceq 'expiry-fixture|prohibited-membership' -and
+        ($checks[0].Results.ObjectGuid -join '|') -ceq ($subjects -join '|') -and
+        ($checks[0].Results.Outcome -join '|') -ceq 'ScopedNonfinding|ScopedNonfinding|NotApplicable|ScopedNonfinding' -and
+        ($members.ObjectGuid -join '|') -ceq ($subjects -join '|') -and
+        @($members | Where-Object Outcome -CEQ 'Finding').Count -eq 3
+    ) 'A duplicate path, dependency-only group or denied edge changed independent user decisions.'
+    Assert-DomainDecision $Scan 'prohibited-membership' $subjects[0] 'Finding' 'PrimaryGroupMembership'
+    Assert-DomainDecision $Scan 'prohibited-membership' $subjects[1] 'Finding' 'DirectGroupMembership'
+    Assert-DomainDecision $Scan 'prohibited-membership' $subjects[2] 'Finding' 'NestedGroupMembership'
+    $guidance = $report.GetGuidance()
+    if ($status -ceq 'Complete') {
+        Assert-DomainDecision $Scan 'prohibited-membership' $subjects[3] 'ScopedNonfinding' 'GroupMembershipAbsent'
+        Assert-DomainFixture ($guidance.Count -eq 0) 'A fully resolved graph reported a gap.'
+    }
+    else {
+        Assert-DomainDecision $Scan 'prohibited-membership' $subjects[3] 'Unknown' 'GroupMembershipUnverified'
+        Assert-DomainFixture (
+            $guidance.Count -eq 1 -and $guidance[0].CheckId -ceq 'prohibited-membership' -and
+            $guidance[0].ObjectGuid -eq $subjects[3] -and $guidance[0].RowOrdinal -eq 4 -and
+            $guidance[0].Reason -ceq 'GroupMembershipUnverified'
+        ) "The $Scenario gap did not remain scoped to the affected user."
+    }
+    $output = ConvertTo-Json -InputObject @($report, $report.GetGroups(), $guidance) -Depth 12 -Compress
+    Assert-DomainFixture ($output -notmatch 'S-1-5-21-|memberOf|00000000-0000-0000-0000-000000000999') (
+        'Membership discovery exposed provider-only evidence in the report.'
+    )
+    Assert-DomainAttempts $trace
+}
+
+function Assert-BudgetResult($Scan, [string]$Reason, [string]$Route) {
+    $trace = 'Identity|Users|Groups:initial'
+    $batches = 2
+    $status = 'Limited'
+    if (-not $Reason) {
+        $trace += '|Groups:next|GPOs:initial|GPOs:next'
+        $batches = 5
+        $status = 'Complete'
+    }
+    elseif ($Reason -ceq 'DeadlineExceeded') {
+        $trace += '|Groups:next'
+        Assert-DomainFixture ([DomainAssessmentFixture]::HeldResponseMilliseconds -ge 2000) (
+            'The deadline test did not cross the limit inside the continuation read.'
+        )
+    }
+    $attempts = $trace.Split('|').Length
+    Assert-DomainAttempts $trace
+    Assert-DomainCollection $Scan $status ($attempts - 1) $batches $batches
+    Assert-DomainReport $Scan $trace
+    $report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($Scan)
+    $collection = $report.Evaluation.Collection
+    $families = $collection.GetFamilyEvidence()
+    $usage = $collection.GetBudgetUsage()
+    Assert-DomainFixture (
+        $usage.ProviderAttempts -eq $attempts -and
+        $usage.RetainedBytes -gt 0 -and $usage.PeakScratchBytes -gt 0 -and
+        $usage.PeakReservedBytes -ge $usage.PeakScratchBytes -and
+        $usage.PeakReservedBytes -ge $usage.RetainedBytes
+    ) 'The operation budget lost an attempt or an admitted allocation.'
+    $ceiling = $Scan.Plan.GetDomainSettings().GetLimits().MaximumAllocationBytes
+    if ($null -ne $ceiling) {
+        Assert-DomainFixture ($usage.PeakReservedBytes -le $ceiling) 'The provider was admitted beyond the byte limit.'
+    }
+    Assert-DomainFixture (
+        ($families.ObjectFamily -join '|') -ceq 'Users|Groups|GPOs' -and
+        $families[0].Coverage -ceq 'Complete' -and $families[0].TerminalPage -and
+        $families[0].ProviderPageCalls -eq 1 -and $families[0].AcceptedBatchCount -eq 1 -and
+        $report.Evaluation.Checks[0].Results.Count -eq 1 -and
+        $report.Evaluation.Checks[1].Results.Count -eq 1
+    ) 'Later pressure changed the completed Users family.'
+    $syncRoot = [Collections.ICollection].GetProperty('SyncRoot')
+    foreach ($view in @($collection.Batches, $families, $report.GetGroups(), $report.GetGpos())) {
+        Assert-DomainFixture ($syncRoot.GetValue($view) -isnot [Collections.IList]) (
+            'An issued budgeted result exposed its shared mutable backing collection.'
+        )
+    }
+    $secondReport = [ADAnalyzer.Assessment.Reports]::ForDomainScan($Scan)
+    Assert-DomainFixture (
+        [object]::ReferenceEquals($report.GetGroups(), $secondReport.GetGroups()) -and
+        [object]::ReferenceEquals($report.GetGpos(), $secondReport.GetGpos())
+    ) 'Repeated reports allocated new inventory projections for the budgeted collection.'
+    $user = [guid]'7625a91e-510d-4083-813b-210dfa6eda0c'
+    Assert-DomainDecision $Scan 'expiry-fixture' $user 'Finding' 'PasswordNeverExpiresSet'
+    Assert-DomainDecision $Scan 'password-required-fixture' $user 'ScopedNonfinding' 'PasswordNotRequiredClear'
+    if ($Reason) {
+        $guidance = $report.GetGuidance()
+        Assert-DomainFixture (
+            $collection.Reason -ceq $Reason -and $guidance.Count -eq 1 -and $guidance[0].Reason -ceq $Reason -and
+            ($families.Coverage -join '|') -ceq 'Complete|Limited|Limited' -and
+            $families[1].Reason -ceq $Reason -and $families[2].Reason -ceq $Reason -and
+            $families[1].ProviderPageCalls -eq ($attempts - 2) -and $families[2].ProviderPageCalls -eq 0 -and
+            -not $families[1].TerminalPage -and -not $families[2].TerminalPage -and
+            ($families.AcceptedBatchCount -join '|') -ceq '1|1|0' -and
+            ($families.ObservedRowCount -join '|') -ceq '1|1|0' -and
+            $report.GetGroups().Count -eq 1 -and $report.GetGpos().Count -eq 0
+        ) "Unexpected partial or unstarted family evidence after $Reason."
+    }
+    else {
+        Assert-DomainFixture (
+            ($families.AcceptedBatchCount -join '|') -ceq '1|2|2' -and
+            $report.GetGroups().Count -eq 2 -and $report.GetGpos().Count -eq 2 -and
+            $report.GetGuidance().Count -eq 0
+        ) 'The ordinary workload did not complete under the selected limit.'
+    }
+    Assert-DomainAttempts $trace
+    'DOMAIN_BUDGET {0} {1} {2} attempts={3} batches={4} retained={5} scratch={6} reserved={7} heldMs={8}' -f (
+        $Loader, $Route, $Reason, $attempts, $batches, $usage.RetainedBytes,
+        $usage.PeakScratchBytes, $usage.PeakReservedBytes, [DomainAssessmentFixture]::HeldResponseMilliseconds
+    )
+}
+
 Assert-DomainFixture (-not (Test-Path -LiteralPath $FixtureRoot)) 'Use a fresh owned fixture directory.'
+# A second, disposable compile records the scalar arguments inside each actual evaluator.
+# The ordinary packaged run separately verifies the unchanged implementation.
+function Install-InputObserver([string]$Source) {
+    $code = [IO.File]::ReadAllText($Source)
+    $calls = @{
+        'EvaluateSetting' = 'rule.RuleId, allowPasswordNeverExpires, guid, enabled, flagSet, readerViewVerified, decisionCovered'
+        'EvaluateNextLogonPasswordChange' = 'rule.RuleId, guid, lastSet, enabled, neverExpires, readerViewVerified, terminalPage'
+    }
+    foreach ($method in $calls.Keys) {
+        $signature = 'internal AccountResult ' + $method + '\(AccountRule rule,([^)]*)\)\s*\{'
+        $bindings = [regex]::Matches($code, $signature)
+        Assert-DomainFixture ($bindings.Count -eq 1) 'The evaluator observer needs rebinding.'
+        $binding = $bindings[0]
+        $parameters = ($binding.Groups[1].Value.Trim() -split ',').Trim()
+        $expected = ($calls[$method] -split ', ')[1..6]
+        Assert-DomainFixture ($parameters.Count -eq 6 -and
+            (($parameters -replace '^(bool|Guid|PasswordLastSetState) ', '') -join ',') -ceq ($expected -join ',')) (
+            'The actual evaluator received an unapproved input.'
+        )
+        $trace = 'var trace = AppDomain.CurrentDomain.GetData("ADAnalyzerFixture.Inputs") as System.Collections.Concurrent.ConcurrentQueue<string>;' +
+            'if (trace != null) trace.Enqueue(string.Join("|", new object[] { ' + $calls[$method] + ' }));'
+        $code = $code.Insert($binding.Index + $binding.Length, $trace)
+    }
+    [IO.File]::WriteAllText($Source, $code, [Text.UTF8Encoding]::new($false))
+
+    $domain = Join-Path ([IO.Path]::GetDirectoryName($Source)) 'DomainAssessment.cs'
+    $code = [IO.File]::ReadAllText($domain)
+    $method = 'internal AccountResult Decide(Guid subject, MembershipLinks links, int? primaryGroupId, bool usersComplete)'
+    $bindings = [regex]::Matches($code, ([regex]::Escape($method) + '\s*\{'))
+    Assert-DomainFixture ($bindings.Count -eq 1) 'The membership evaluator observer needs rebinding.'
+    $trace = 'var trace = AppDomain.CurrentDomain.GetData("ADAnalyzerFixture.Inputs") as System.Collections.Concurrent.ConcurrentQueue<string>;' +
+        'if (trace != null) trace.Enqueue("Membership|" + subject.ToString("D"));'
+    $code = $code.Insert($bindings[0].Index + $bindings[0].Length, $trace)
+    [IO.File]::WriteAllText($domain, $code, [Text.UTF8Encoding]::new($false))
+}
+
+function Assert-DecisionInputs($Trace, [string]$Scenario) {
+    $state = switch ($Scenario) {
+        'Configured' { 'Zero' }
+        'ConfiguredMissing' { 'Missing' }
+        'ConfiguredInvalid' { 'Invalid' }
+        default { throw 'Unexpected input observation.' }
+    }
+    $expected = @(
+        "ACCOUNT.PASSWORD_NEVER_EXPIRES|False|$first|True|True|True|True"
+        "ACCOUNT.PASSWORD_NEVER_EXPIRES|False|$second|True|False|True|True"
+        "ACCOUNT.PASSWORD_NEVER_EXPIRES|True|$first|True|True|True|True"
+        "ACCOUNT.PASSWORD_NEVER_EXPIRES|True|$second|True|False|True|True"
+        "ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING|$first|Zero|True|True|True|True"
+        "ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING|$second|$state|True|False|True|True"
+    )
+    Assert-DomainFixture (($Trace.ToArray() -join ';') -ceq ($expected -join ';')) (
+        'The actual check settings, subjects, input facts or invocation count differed.'
+    )
+}
+
 $temporary = [IO.Directory]::CreateDirectory($FixtureRoot).FullName
 $module = $null
 $workerOperation = $null
@@ -223,6 +548,9 @@ $previousModulePath = $env:PSModulePath
 try {
     foreach ($path in 'ADEnvironment.psd1', 'bin', 'profiles', 'lib') {
         Copy-Item -LiteralPath (Join-Path $PackageRoot $path) -Destination $temporary -Recurse
+    }
+    if ($ObserveInputs) {
+        Install-InputObserver (Join-Path $temporary 'bin/AssessmentOperations.cs')
     }
     $hostSource = Join-Path $temporary 'bin/AssessmentHost.ps1'
     $overlay = @'
@@ -289,9 +617,129 @@ function Read-ADAnalyzerDirectoryIdentity {
     [ADAnalyzer.Assessment.DirectoryIdentity]::new($server, 'DC=domain,DC=fixture,DC=invalid', $true)
 }
 
+function Read-MembershipPage {
+    param($Request, [pscredential]$Credential, [string]$Family)
+
+    Assert-DomainProviderEnvelope $Request $Credential
+    $scenario = [DomainAssessmentFixture]::Scenario
+    $users = $Family -ceq 'Users'
+    $operation = 'ReadDomainGroupPage'
+    $filter = '(&(objectClass=group)(objectCategory=group))'
+    $properties = 'objectGUID|objectClass|objectCategory|distinguishedName|objectSid|memberOf'
+    if ($users) {
+        $operation = 'ReadDomainUserPage'
+        $filter = '(&(objectClass=user)(objectCategory=person))'
+        $properties = 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName|objectSid|primaryGroupID|memberOf'
+    }
+    $next = $null -ne $Request.ContinuationToken
+    $marker = if ($next) { 'next' } else { 'initial' }
+    [DomainAssessmentFixture]::Attempts.Enqueue($Family + ':' + $marker)
+    if ($Request.Operation -cne $operation -or $Request.PageSize -ne 2 -or
+        $Request.ScopeId -cne 'domain-fixture-scope' -or $Request.SearchScope -cne 'Subtree' -or
+        $Request.SearchBase -cne 'DC=domain,DC=fixture,DC=invalid' -or
+        $Request.PopulationFilter -cne $filter -or ($Request.Properties -join '|') -cne $properties -or
+        ($next -and $Request.ContinuationToken -cne ($Family + '-next'))) {
+        throw 'The membership request exceeded its authorized projection or continuation.'
+    }
+    $continuation = if ($next) { $null } else { $Family + '-next' }
+    $when = [datetimeoffset]'2030-01-02T10:00:04Z'
+    $target = [guid]'00000000-0000-0000-0000-000000000512'
+    $via = [guid]'00000000-0000-0000-0000-000000000514'
+    $cycle = [guid]'00000000-0000-0000-0000-000000000515'
+    $ordinals = if ($next) { 3, 4 } else { 1, 2 }
+    $rows = foreach ($number in $ordinals) {
+        $parents = [guid[]]@()
+        if ($users) {
+            $id = [guid]("00000000-0000-0000-0000-00000000100$number")
+            $sid = "S-1-5-21-1-2-3-100$number"
+            $complete = $true
+            $primary = if ($number -eq 1) { 512 } else { 513 }
+            $control = if ($number -eq 3) { 514 } else { 512 }
+            if ($number -eq 2) {
+                $parents = [guid[]]@($via, $target)
+                $complete = $scenario -cne 'MembershipDenied'
+            }
+            elseif ($number -eq 3) {
+                $parents = [guid[]]@($via)
+            }
+            elseif ($number -eq 4) {
+                switch ($scenario) {
+                    'MembershipDenied' {
+                        $complete = $false
+                    }
+                    'MembershipUnresolved' {
+                        $parents = [guid[]]@('00000000-0000-0000-0000-000000000999')
+                    }
+                    'MembershipForeign' {
+                        $sid = 'S-1-5-21-1-2-9-1004'
+                        $primary = 512
+                    }
+                    'MembershipOversize' {
+                        $parents = [guid[]](@($via) * 33)
+                    }
+                    'MembershipOriginal' {
+                        $parents = [guid[]]@($target)
+                    }
+                }
+            }
+            if ($number -eq 4 -and $scenario -ceq 'MembershipReplay') {
+                $links = [DomainAssessmentFixture]::EarlierLinks
+            }
+            elseif ($number -eq 4 -and $scenario -ceq 'MembershipWrongSubject') {
+                $wrong = [guid]'00000000-0000-0000-0000-000000001003'
+                $links = $Request.CaptureMembershipLinks($wrong, $sid, [guid[]]@($target), $true)
+            }
+            else {
+                $links = $Request.CaptureMembershipLinks($id, $sid, $parents, $complete)
+            }
+            if ($number -eq 4 -and $scenario -ceq 'MembershipOriginal') {
+                [DomainAssessmentFixture]::EarlierLinks = $links
+                $excess = $null
+                try {
+                    $null = $Request.CaptureMembershipLinks($id, $sid, $parents, $complete)
+                }
+                catch {
+                    $excess = $_.Exception.GetBaseException()
+                }
+                if ($excess -isnot [InvalidOperationException]) {
+                    throw 'The provider issued more membership receipts than its approved page size.'
+                }
+            }
+            [ADAnalyzer.Assessment.UserRecord]::new(
+                $id, "CN=User$number,OU=People,DC=domain,DC=fixture,DC=invalid",
+                [string[]]@('top', 'person', 'user'), 'Person', $control, $null, $links, $primary
+            )
+        }
+        else {
+            $rid = 511 + $number
+            $id = [guid]("00000000-0000-0000-0000-000000000$rid")
+            if ($number -eq 3) {
+                $parents = [guid[]]@($cycle, $target)
+            }
+            elseif ($number -eq 4) {
+                $parents = [guid[]]@($via)
+            }
+            $complete = -not ($scenario -ceq 'MembershipNestedDenied' -and $number -eq 2)
+            $links = $Request.CaptureMembershipLinks($id, "S-1-5-21-1-2-3-$rid", $parents, $complete)
+            [ADAnalyzer.Assessment.GroupRecord]::new(
+                $id, "CN=Group$number,OU=Groups,DC=domain,DC=fixture,DC=invalid",
+                [string[]]@('top', 'group'), 'Group', $links
+            )
+        }
+        [array]::Clear($parents, 0, $parents.Length)
+    }
+    if ($users) {
+        return $Request.CaptureDomainPage($rows, $next, $true, $when, $continuation)
+    }
+    $Request.CaptureGroupPage($rows, $next, $true, $when, $continuation)
+}
+
 function Read-ADAnalyzerUserPage {
     param($Request, [pscredential]$Credential)
 
+    if ([DomainAssessmentFixture]::Scenario.StartsWith('Membership', [StringComparison]::Ordinal)) {
+        return Read-MembershipPage $Request $Credential 'Users'
+    }
     if ([DomainAssessmentFixture]::Scenario.StartsWith('Families', [StringComparison]::Ordinal)) {
         return Read-DomainFamilyFixture $Request $Credential
     }
@@ -305,10 +753,15 @@ function Read-ADAnalyzerUserPage {
     Assert-DomainProviderEnvelope $Request $Credential
     $scenario = [DomainAssessmentFixture]::Scenario
     $automatic = $scenario.StartsWith('Dynamic', [StringComparison]::Ordinal)
+    $configured = $scenario.StartsWith('Configured', [StringComparison]::Ordinal)
+    $projection = 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName'
+    if ($configured) {
+        $projection += '|pwdLastSet'
+    }
     if ($Request.Operation -cne 'ReadDomainUserPage' -or $Request.ScopeId -cne 'domain-fixture-scope' -or
         $Request.SearchBase -cne 'DC=domain,DC=fixture,DC=invalid' -or $Request.SearchScope -cne 'Subtree' -or
         $Request.PopulationFilter -cne '(&(objectClass=user)(objectCategory=person))' -or
-        ($Request.Properties -join '|') -cne 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName' -or
+        ($Request.Properties -join '|') -cne $projection -or
         $Request.PageSize -ne [DomainAssessmentFixture]::ExpectedPageSize -or
         (-not $automatic -and $null -ne $token -and $token -cne 'fixture-page-two')) {
         [DomainAssessmentFixture]::Attempts.Enqueue('InvalidPage')
@@ -317,6 +770,30 @@ function Read-ADAnalyzerUserPage {
 
     $observedAt = [datetimeoffset]'2030-01-02T10:00:04Z'
     $classes = [string[]]@('top', 'person', 'organizationalPerson', 'user')
+    if ($configured) {
+        $first = [ADAnalyzer.Assessment.UserRecord]::new(
+            [guid]'7625a91e-510d-4083-813b-210dfa6eda0c', 'CN=First,OU=Nested,DC=domain,DC=fixture,DC=invalid',
+            $classes, 'person', 65536, 0
+        )
+        if ($null -eq $token -and $Request.PageSize -eq 1) {
+            return $Request.CaptureDomainPage(@($first), $false, $true, $observedAt, 'fixture-page-two')
+        }
+        $lastSet = 0
+        if ($scenario -ceq 'ConfiguredMissing') {
+            $lastSet = $null
+        }
+        elseif ($scenario -ceq 'ConfiguredInvalid') {
+            $lastSet = 'invalid'
+        }
+        $second = [ADAnalyzer.Assessment.UserRecord]::new(
+            [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77', 'CN=Second,CN=Users,DC=domain,DC=fixture,DC=invalid',
+            $classes, 'person', 512, $lastSet
+        )
+        if ($Request.PageSize -eq 2) {
+            return $Request.CaptureDomainPage(@($first, $second), $true, $true, $observedAt, $null)
+        }
+        return $Request.CaptureDomainPage(@($second), $true, $true, $observedAt, $null)
+    }
     if ($automatic) {
         $number = [DomainAssessmentFixture]::Attempts.Count - 1
         $expected = if ($number -gt 1) { 'cursor-' + ($number - 1) }
@@ -498,6 +975,9 @@ function Read-DomainFamilyFixture {
 function Read-ADAnalyzerGroupPage {
     param($Request, [pscredential]$Credential)
 
+    if ([DomainAssessmentFixture]::Scenario.StartsWith('Membership', [StringComparison]::Ordinal)) {
+        return Read-MembershipPage $Request $Credential 'Groups'
+    }
     Assert-DomainProviderEnvelope $Request $Credential
     if ($Request.Operation -cne 'ReadDomainGroupPage' -or
         $Request.ScopeId -cne 'domain-fixture-scope' -or $Request.SearchScope -cne 'Subtree' -or
@@ -529,6 +1009,9 @@ function Read-ADAnalyzerGroupPage {
 
     $guid = [guid]'c129172e-e81b-4897-91ae-f7ca4df44b36'
     $dn = 'CN=First,OU=Groups,DC=domain,DC=fixture,DC=invalid'
+    if ($scenario -ceq 'FamiliesBudgetWide' -and -not $next) {
+        $dn = 'CN=First,' + ('OU=x,' * 720) + 'OU=Groups,DC=domain,DC=fixture,DC=invalid'
+    }
     if ($next -and $scenario -cne 'FamiliesGroupsDuplicates') {
         $guid = [guid]'5a0d2ecd-ea26-4827-bb6f-0e19cef64500'
         $dn = 'CN=Second,CN=Users,DC=domain,DC=fixture,DC=invalid'
@@ -556,6 +1039,12 @@ function Read-ADAnalyzerGroupPage {
     $visible = -not ($next -and $scenario -ceq 'FamiliesGroupsUnverified')
     $continuation = if ($terminal) { $null } else { 'groups-next' }
     $page = $Request.CaptureGroupPage($records, $terminal, $visible, $when, $continuation)
+    if ($scenario -ceq 'FamiliesBudgetDeadline' -and $next) {
+        # Delay only this valid reply. Measure elapsed time before returning it.
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        [Threading.Thread]::Sleep(2100)
+        [DomainAssessmentFixture]::HeldResponseMilliseconds = $timer.ElapsedMilliseconds
+    }
     $records[0] = $null
     if ($scenario -ceq 'FamiliesGroupsStale') {
         [DomainAssessmentFixture]::GroupReceipt = $page
@@ -699,6 +1188,121 @@ function Read-ADAnalyzerGpoPage {
         $onePage.GetDomainEvaluation().Collection.CollectionId -ne $scan.GetDomainEvaluation().Collection.CollectionId) 'Independent work reused prior issued identities.'
     Assert-DomainReport $onePage 'Identity|Page:initial'
     'PASS packaged Domain shared decisions and structured report via ' + $Loader
+
+    [DomainAssessmentFixture]::Reset('Configured', 1)
+    foreach ($invalidCheck in 'DuplicateId', 'EquivalentSettings') {
+        $invalidProfile = New-ConfiguredDomainProfile
+        if ($invalidCheck -ceq 'DuplicateId') {
+            $invalidProfile.Checks[1].CheckId = 'EXPIRY-STRICT'
+        }
+        else {
+            $invalidProfile.Checks[1].Remove('AllowPasswordNeverExpires')
+        }
+        $refusal = $null
+        try {
+            $null = New-ADAnalyzer -DirectoryProfile $invalidProfile
+        }
+        catch {
+            $refusal = $_.Exception.GetBaseException()
+        }
+        Assert-DomainFixture ($refusal -is [ArgumentException] -and $refusal.ParamName -ceq 'Checks') (
+            "The $invalidCheck profile did not fail at the configured check boundary."
+        )
+        Assert-DomainAttempts ''
+    }
+
+    $configured = (New-ADAnalyzer -DirectoryProfile (New-ConfiguredDomainProfile)).Assessment
+    $configuredPlan = $configured.Plan()
+    Assert-ConfiguredDomainPlan $configuredPlan 1
+    Assert-DomainAttempts ''
+    $cases = [ordered]@{
+        Configured = ''
+        ConfiguredMissing = 'PasswordLastSetMissing'
+        ConfiguredInvalid = 'PasswordLastSetInvalid'
+    }
+    foreach ($scenario in $cases.Keys) {
+        [DomainAssessmentFixture]::Reset($scenario, 1)
+        if ($ObserveInputs) {
+            $trace = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+            [AppDomain]::CurrentDomain.SetData('ADAnalyzerFixture.Inputs', $trace)
+        }
+        $direct = $configured.Scan($configuredPlan, $credential)
+        Assert-ConfiguredDomainResult $direct $splitTrace @(1, 1) $cases[$scenario]
+
+        [DomainAssessmentFixture]::Reset($scenario, 1)
+        if ($ObserveInputs) {
+            Assert-DecisionInputs $trace $scenario
+            $trace = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+            [AppDomain]::CurrentDomain.SetData('ADAnalyzerFixture.Inputs', $trace)
+        }
+        $captured = $configured.Collect($configuredPlan, $credential)
+        if ($ObserveInputs) {
+            Assert-DomainFixture $trace.IsEmpty 'Collect invoked a decision.'
+        }
+        Assert-DomainAttempts $splitTrace
+        Assert-DomainCaptureMetadata $captured $true $true 'Complete' $null
+        $recorded = $captured.GetDomainCollection()
+        $original = $direct.GetDomainEvaluation()
+        Assert-DomainFixture (
+            $recorded.CollectionId -ne $original.Collection.CollectionId -and
+            $recorded.RunId -ne $original.Collection.RunId -and
+            $recorded.ObservedAt -eq $original.Collection.ObservedAt -and
+            $null -eq $captured.PSObject.Properties['EvaluationId'] -and
+            $null -eq $captured.PSObject.Properties['Checks']
+        ) 'Standalone Collect must issue independent evidence without evaluation.'
+        $evaluated = $configured.Evaluate($configuredPlan, $captured)
+        Assert-ConfiguredDomainResult $evaluated $splitTrace @(1, 1) $cases[$scenario]
+        if ($ObserveInputs) {
+            Assert-DecisionInputs $trace $scenario
+        }
+        Assert-DomainFixture (
+            [object]::ReferenceEquals($evaluated.GetDomainEvaluation().Collection, $recorded) -and
+            $evaluated.GetDomainEvaluation().EvaluationId -ne $original.EvaluationId
+        ) 'Standalone Evaluate must reuse the exact collection and issue a fresh evaluation.'
+    }
+    if ($ObserveInputs) {
+        [DomainAssessmentFixture]::Reset('MembershipComplete', 2)
+        $membership = (New-ADAnalyzer -DirectoryProfile (New-MembershipProfile)).Assessment
+        $membershipPlan = $membership.Plan()
+        Assert-DomainAttempts ''
+        $expected = @(
+            foreach ($number in 1..4) {
+                $enabled = $number -ne 3
+                "ACCOUNT.PASSWORD_NEVER_EXPIRES|False|00000000-0000-0000-0000-00000000100$number|$enabled|False|True|True"
+            }
+            foreach ($number in 1..4) {
+                "Membership|00000000-0000-0000-0000-00000000100$number"
+            }
+        )
+        foreach ($route in 'Scan', 'Standalone') {
+            [DomainAssessmentFixture]::Reset('MembershipComplete', 2)
+            $trace = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+            [AppDomain]::CurrentDomain.SetData('ADAnalyzerFixture.Inputs', $trace)
+            if ($route -ceq 'Standalone') {
+                $capture = $membership.Collect($membershipPlan, $credential)
+                Assert-DomainFixture $trace.IsEmpty 'Collect ran a membership decision.'
+                $result = $membership.Evaluate($membershipPlan, $capture)
+            }
+            else {
+                $result = $membership.Scan($membershipPlan, $credential)
+            }
+            Assert-MembershipResult $result 'MembershipComplete'
+            Assert-DomainFixture (($trace.ToArray() -join ';') -ceq ($expected -join ';')) (
+                "The $route membership or independent account rule invocation trace changed."
+            )
+        }
+        [AppDomain]::CurrentDomain.SetData('ADAnalyzerFixture.Inputs', $null)
+        'PASS actual Domain membership evaluator invocations via ' + $Loader
+        'PASS actual Domain evaluator inputs via ' + $Loader
+        return
+    }
+    [DomainAssessmentFixture]::Reset('Configured', 2)
+    $wide = (New-ADAnalyzer -DirectoryProfile (New-ConfiguredDomainProfile 2)).Assessment
+    $widePlan = $wide.Plan()
+    Assert-ConfiguredDomainPlan $widePlan 2
+    Assert-DomainAttempts ''
+    Assert-ConfiguredDomainResult ($wide.Scan($widePlan, $credential)) 'Identity|Page:initial' @(2) ''
+    'PASS packaged Domain configured settings and dependent facts via ' + $Loader
 
     [DomainAssessmentFixture]::Reset('SplitPage', 1)
     $capture = $assessment.Collect($plan, $credential)
@@ -1431,6 +2035,279 @@ function Read-ADAnalyzerGpoPage {
     Assert-DomainAttempts ''
     'PASS packaged Domain automatic paging, partial replies and pressure limits via ' + $Loader
 
+    # Compare with the route fingerprint issued before optional limits existed.
+    $routeType = [ADAnalyzer.Assessment.ScanCoordinator].GetNestedType('Route', 'NonPublic')
+    $fingerprint = $routeType.GetMethod('FingerprintDomainPlan', [Reflection.BindingFlags]'NonPublic, Static')
+    $seenKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($name in 'Default', 'MaximumAllocationBytes', 'MaximumProviderAttempts', 'DeadlineMilliseconds') {
+        $profile = New-SelectedFamilyProfile @('Users', 'Groups', 'GPOs')
+        $profile.Remove('MaximumPages')
+        if ($name -cne 'Default') {
+            $profile.Limits = @{ $name = 2000000 }
+        }
+        $routePlan = (New-ADAnalyzer -DirectoryProfile $profile).Assessment.Plan()
+        $key = [Convert]::ToBase64String($fingerprint.Invoke($null, [object[]]@($routePlan)))
+        Assert-DomainFixture ($seenKeys.Add($key)) 'A changed budget reused an existing admission identity.'
+        if ($name -ceq 'Default') {
+            Assert-DomainFixture ($key -ceq 'l/fUoYLYWrJJgQWa7t/TSZaGki0j6ShzytiD3V6EbpY=') (
+                'Adding optional Domain limits changed an existing admission identity.'
+            )
+        }
+    }
+
+    $duplicateLimits = [hashtable]::new([StringComparer]::Ordinal)
+    $duplicateLimits.Add('MaximumProviderAttempts', 1)
+    $duplicateLimits.Add('maximumproviderattempts', 2)
+    $computed = [pscustomobject]@{}
+    $computed | Add-Member -MemberType ScriptProperty -Name Value -Value {
+        [DomainAssessmentFixture]::ComputedReads++
+        1
+    }
+    [DomainAssessmentFixture]::ComputedReads = 0
+    foreach ($invalidLimits in @(
+        $duplicateLimits
+        @{ MaximumAllocationBytes = $null }
+        @{ MaximumProviderAttempts = 1.25 }
+        @{ MaximumProviderAttempts = $computed }
+        @{}
+        @{ DeadlineMilliseconds = 0 }
+        @{ MaximumAllocationBytes = 536870913 }
+        @{ MaximumProviderAttempts = -1 }
+        @{ MaximumProviderAttempts = '3' }
+        @{ Unknown = 1 }
+    )) {
+        $rejected = $null
+        try {
+            $null = New-ADAnalyzer -DirectoryProfile (New-BudgetProfile $invalidLimits)
+        }
+        catch {
+            $rejected = $_.Exception.GetBaseException()
+        }
+        Assert-DomainFixture ($rejected -is [ArgumentException]) 'An invalid limit silently removed a bound.'
+    }
+    Assert-DomainAttempts ''
+
+    Assert-DomainFixture ([DomainAssessmentFixture]::ComputedReads -eq 0) 'Budget validation executed supplied code.'
+    $noRoom = New-BudgetProfile @{ MaximumAllocationBytes = 1 }
+    $refusing = (New-ADAnalyzer -DirectoryProfile $noRoom).Assessment
+    $noRoomPlan = $refusing.Plan()
+    $emptyCapture = $refusing.Collect($noRoomPlan, $credential)
+    Assert-DomainCaptureMetadata $emptyCapture $false $false 'Limited' 'AllocationBudgetExhausted'
+    foreach ($emptyScan in @(
+        $refusing.Evaluate($noRoomPlan, $emptyCapture)
+        $refusing.Scan($noRoomPlan, $credential)
+    )) {
+        Assert-DomainCollection $emptyScan 'Limited' 0 0 0
+        $emptyCollection = $emptyScan.GetDomainEvaluation().Collection
+        Assert-DomainFixture (
+            $emptyCollection.Reason -ceq 'AllocationBudgetExhausted' -and
+            $emptyCollection.GetBudgetUsage().ProviderAttempts -eq 0 -and
+            $emptyCollection.GetBudgetUsage().PeakReservedBytes -eq 0
+        ) 'An unavailable identity reservation admitted provider work.'
+    }
+    Assert-DomainAttempts ''
+
+    # Each operation has just one binding limit. The complete cases also warm both routes.
+    foreach ($variant in @(
+        @{
+            Limits = @{ MaximumProviderAttempts = 6 }
+            Scenario = 'FamiliesComplete'
+        }
+        @{
+            Limits = @{ MaximumProviderAttempts = 3 }
+            Scenario = 'FamiliesComplete'
+            Reason = 'ProviderAttemptLimitExceeded'
+        }
+        @{
+            Limits = @{ MaximumProviderAttempts = 3 }
+            Scenario = 'FamiliesComplete'
+            Reason = 'ProviderAttemptLimitExceeded'
+            Bounded = $true
+        }
+        @{
+            Limits = @{ MaximumAllocationBytes = 420000 }
+            Scenario = 'FamiliesComplete'
+        }
+        @{
+            Limits = @{ MaximumAllocationBytes = 420000 }
+            Scenario = 'FamiliesBudgetWide'
+            Reason = 'AllocationBudgetExhausted'
+        }
+        @{
+            Limits = @{ DeadlineMilliseconds = 2000 }
+            Scenario = 'FamiliesBudgetDeadline'
+            Reason = 'DeadlineExceeded'
+        }
+    )) {
+        [DomainAssessmentFixture]::Reset($variant.Scenario, 2)
+        $definition = New-BudgetProfile $variant.Limits ([bool]$variant['Bounded'])
+        $budgetAssessment = (New-ADAnalyzer -DirectoryProfile $definition).Assessment
+        $budgetPlan = $budgetAssessment.Plan()
+        $bound = @($variant.Limits.Keys)[0]
+        $definition.Limits[$bound] = 1
+        Assert-DomainFixture (
+            $budgetPlan.GetDomainSettings().GetLimits().$bound -eq $variant.Limits[$bound] -and
+            $budgetPlan.GetDomainSettings().UsesAutomaticPaging() -eq (-not $variant['Bounded'])
+        ) 'Plan lost its original paging policy or shared a mutable budget.'
+        Assert-DomainAttempts ''
+        $expectedReason = $variant['Reason']
+        $budgetScan = $budgetAssessment.Scan($budgetPlan, $credential)
+        Assert-BudgetResult $budgetScan $expectedReason 'Scan'
+
+        [DomainAssessmentFixture]::Reset($variant.Scenario, 2)
+        $capture = $budgetAssessment.Collect($budgetPlan, $credential)
+        $traceBeforeEvaluation = [DomainAssessmentFixture]::Attempts.ToArray() -join '|'
+        $coverage = if ($expectedReason) { 'Limited' } else { 'Complete' }
+        Assert-DomainCaptureMetadata $capture $true (-not $expectedReason) $coverage $expectedReason
+        $standalone = $budgetAssessment.Evaluate($budgetPlan, $capture)
+        Assert-DomainAttempts $traceBeforeEvaluation
+        Assert-BudgetResult $standalone $expectedReason 'Collect'
+        $original = $budgetScan.GetDomainEvaluation().Collection
+        $collected = $capture.GetDomainCollection()
+        Assert-DomainFixture (
+            [object]::ReferenceEquals($standalone.GetDomainEvaluation().Collection, $collected) -and
+            $original.CollectionId -ne $collected.CollectionId -and
+            $original.RunId -ne $collected.RunId -and
+            $original.GetBudgetUsage().RetainedBytes -eq $collected.GetBudgetUsage().RetainedBytes -and
+            $original.GetBudgetUsage().PeakReservedBytes -eq $collected.GetBudgetUsage().PeakReservedBytes
+        ) 'Independent collection or offline evaluation changed admitted work or reused a previous operation.'
+    }
+    'PASS packaged Domain independent deadline, attempt and allocation limits via ' + $Loader
+
+    [DomainAssessmentFixture]::Reset('MembershipComplete', 2)
+    foreach ($invalid in 'MissingGroups', 'MissingTarget', 'EmptyTarget', 'DuplicateTarget') {
+        $inputProfile = New-MembershipProfile
+        switch ($invalid) {
+            'MissingGroups' {
+                $inputProfile.ObjectFamilies = @('Users')
+            }
+            'MissingTarget' {
+                $inputProfile.Checks[1].Remove('GroupGuid')
+            }
+            'EmptyTarget' {
+                $inputProfile.Checks[1].GroupGuid = [guid]::Empty.ToString('D')
+            }
+            'DuplicateTarget' {
+                $extra = $inputProfile.Checks[1].Clone()
+                $extra.CheckId = 'duplicate-membership'
+                $inputProfile.Checks += $extra
+            }
+        }
+        $refusal = $null
+        try {
+            $null = New-ADAnalyzer -DirectoryProfile $inputProfile
+        }
+        catch {
+            $refusal = $_.Exception.GetBaseException()
+        }
+        Assert-DomainFixture ($refusal -is [ArgumentException]) "Membership profile admitted $invalid."
+    }
+    $only = New-MembershipProfile
+    $only.Checks = @($only.Checks[1])
+    $membershipOnly = (New-ADAnalyzer -DirectoryProfile $only).Assessment.Plan()
+    Assert-DomainFixture (
+        ($membershipOnly.UserRequest.Properties -join '|') -ceq
+            'objectGUID|objectClass|objectCategory|distinguishedName|objectSid|primaryGroupID|memberOf'
+    ) 'A membership-only plan requested unrelated account fields.'
+    $refusal = $null
+    try {
+        $null = $membershipOnly.UserRequest.CaptureMembershipLinks(
+            [guid]::NewGuid(), 'S-1-5-21-1-2-3-1004', [guid[]]@(), $true
+        )
+    }
+    catch {
+        $refusal = $_.Exception.GetBaseException()
+    }
+    Assert-DomainFixture ($refusal -is [InvalidOperationException]) 'An undispatched Plan issued membership links.'
+    $membershipProfile = New-MembershipProfile
+    $membership = (New-ADAnalyzer -DirectoryProfile $membershipProfile).Assessment
+    $membershipPlan = $membership.Plan()
+    $membershipProfile.Checks[1].GroupGuid = '00000000-0000-0000-0000-000000000513'
+    $settings = $membershipPlan.GetDomainSettings()
+    Assert-DomainFixture (
+        ($settings.GetObjectFamilies() -join '|') -ceq 'Users|Groups' -and
+        $null -eq $settings.Checks[0].GetGroupGuid() -and
+        $settings.Checks[1].GetGroupGuid() -eq [guid]'00000000-0000-0000-0000-000000000512'
+    ) 'The selected membership target was lost or shared across checks.'
+    Assert-DomainAttempts ''
+
+    # Obtain a genuine positive edge for the same user on a different dispatch.
+    [DomainAssessmentFixture]::Reset('MembershipOriginal', 2)
+    $positive = $membership.Scan($membershipPlan, $credential)
+    $fourth = [guid]'00000000-0000-0000-0000-000000001004'
+    Assert-DomainAttempts 'Identity|Users:initial|Users:next|Groups:initial|Groups:next'
+    Assert-DomainDecision $positive 'prohibited-membership' $fourth 'Finding' 'DirectGroupMembership'
+    $earlier = [DomainAssessmentFixture]::EarlierLinks
+    Assert-DomainFixture ($null -ne $earlier) 'The replay control did not capture its original positive edge.'
+
+    foreach ($scenario in @(
+        'MembershipComplete'
+        'MembershipDenied'
+        'MembershipNestedDenied'
+        'MembershipUnresolved'
+        'MembershipForeign'
+        'MembershipOversize'
+        'MembershipReplay'
+        'MembershipWrongSubject'
+        'MembershipComplete'
+    )) {
+        [DomainAssessmentFixture]::Reset($scenario, 2)
+        if ($scenario -ceq 'MembershipReplay') {
+            [DomainAssessmentFixture]::EarlierLinks = $earlier
+        }
+        $membershipScan = $membership.Scan($membershipPlan, $credential)
+        Assert-MembershipResult $membershipScan $scenario
+        [DomainAssessmentFixture]::Reset($scenario, 2)
+        if ($scenario -ceq 'MembershipReplay') {
+            [DomainAssessmentFixture]::EarlierLinks = $earlier
+        }
+        $capture = $membership.Collect($membershipPlan, $credential)
+        Assert-DomainAttempts 'Identity|Users:initial|Users:next|Groups:initial|Groups:next'
+        Assert-DomainCaptureMetadata $capture $true $true 'Complete' $null
+        $standalone = $membership.Evaluate($membershipPlan, $capture)
+        Assert-MembershipResult $standalone $scenario
+        Assert-DomainFixture (
+            [object]::ReferenceEquals($standalone.GetDomainEvaluation().Collection, $capture.GetDomainCollection()) -and
+            $capture.GetDomainCollection().CollectionId -ne $membershipScan.GetDomainEvaluation().Collection.CollectionId -and
+            $standalone.GetDomainEvaluation().EvaluationId -ne $membershipScan.GetDomainEvaluation().EvaluationId
+        ) 'Standalone membership decisions lost their own issued identities.'
+    }
+    [DomainAssessmentFixture]::Reset('MembershipComplete', 2)
+    $multi = New-MembershipProfile
+    $multi.Remove('Limits')
+    $multi.MaximumPages = 4
+    $secondary = $multi.Checks[1].Clone()
+    $secondary.GroupGuid = '00000000-0000-0000-0000-000000000513'
+    $secondary.CheckId = 'other-membership'
+    $multi.Checks += $secondary
+    $both = (New-ADAnalyzer -DirectoryProfile $multi).Assessment
+    $bothPlan = $both.Plan()
+    Assert-DomainAttempts ''
+    $outcomes = $both.Scan($bothPlan, $credential)
+    Assert-DomainCollection $outcomes 'Complete' 4 4 8 'Complete' 3
+    Assert-DomainAttempts 'Identity|Users:initial|Users:next|Groups:initial|Groups:next'
+    $answers = $outcomes.GetDomainEvaluation().Checks
+    Assert-DomainFixture (
+        ($answers[1].Results.Outcome -join '|') -ceq 'Finding|Finding|Finding|ScopedNonfinding' -and
+        ($answers[2].Results.Outcome -join '|') -ceq 'ScopedNonfinding|Finding|Finding|Finding'
+    ) 'Reachability leaked between configured membership targets.'
+    # Offline evaluation and reporting share these decisions and family receipts.
+    $shared = $outcomes.GetDomainEvaluation()
+    $syncRoot = [Collections.ICollection].GetProperty('SyncRoot')
+    $report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($outcomes)
+    $row = [ADAnalyzer.Assessment.UserRecord]::new(
+        $fourth, 'CN=User,DC=example,DC=test', [string[]]@('user'), 'person', 512
+    )
+    foreach ($view in @(
+        $shared.Collection.GetFamilyEvidence(), $shared.Collection.Batches,
+        $shared.Checks, $answers[1].Results, $report.GetGuidance(), $row.ObjectClasses
+    )) {
+        Assert-DomainFixture ($syncRoot.GetValue($view) -isnot [Collections.IList]) (
+            'A membership input or issued decision exposed its mutable backing storage.'
+        )
+    }
+    'PASS packaged Domain primary, direct, nested and unverified membership via ' + $Loader
+
     if ($Loader -ceq 'Command') {
         [DomainAssessmentFixture]::Reset('SplitPage', 1)
         $computed = [pscustomobject]@{
@@ -1526,6 +2403,142 @@ function Read-ADAnalyzerGpoPage {
             $workerOperation = $null
         }
         'PASS packaged Domain detached worker intent and refused changed rebind'
+
+        [DomainAssessmentFixture]::Reset('Configured', 1)
+        $submitted = New-ConfiguredDomainProfile
+        $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $submitted).Assessment
+        $workPlan = $workerAssessment.Plan()
+        Assert-ConfiguredDomainPlan $workPlan 1
+        Assert-DomainAttempts ''
+        [DomainAssessmentFixture]::ReleaseWorker.Reset()
+        $workerOperation = $workerAssessment.Start($workPlan, $credential)
+        Assert-DomainFixture ([DomainAssessmentFixture]::WorkerReady.Wait([timespan]::FromSeconds(20))) (
+            'The configured worker did not reach the preparation barrier.'
+        )
+        $submitted.Checks[0].AllowPasswordNeverExpires = $true
+        $submitted.Checks[1].CheckId = 'changed-after-admission'
+        $submitted.Checks = $submitted.Checks[1, 0]
+        $submitted.ObjectFamilies[0] = 'Computers'
+        Assert-ConfiguredDomainPlan $workPlan 1
+        Assert-DomainAttempts ''
+        [DomainAssessmentFixture]::ReleaseWorker.Set()
+        $result = $workerAssessment.GetResult($workerOperation)
+        Assert-ConfiguredDomainResult $result $splitTrace @(1, 1) ''
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture (
+            [object]::ReferenceEquals($result.Plan, $workPlan) -and
+            $result.GetDomainEvaluation().Collection.RunId -eq $workerOperation.Id -and
+            [DomainAssessmentFixture]::ProviderRunspace -ne [guid]::Empty -and
+            [DomainAssessmentFixture]::ProviderRunspace -ne [DomainAssessmentFixture]::CallerRunspace -and
+            $progress.Admissions -eq 1 -and $progress.DirectoryReadAttempts -eq 3 -and $progress.Settled
+        ) 'The configured worker lost the admitted plan, request counts or settlement.'
+        $workerOperation.Dispose()
+        $workerOperation = $null
+
+        foreach ($change in 'Settings', 'Order', 'Projection', 'Limits') {
+            [DomainAssessmentFixture]::Reset('Configured', 1)
+            $changedProfile = New-ConfiguredDomainProfile
+            switch ($change) {
+                'Settings' {
+                    $changedProfile.Checks[0].AllowPasswordNeverExpires = $true
+                    $changedProfile.Checks[1].AllowPasswordNeverExpires = $false
+                }
+                'Order' {
+                    $changedProfile.Checks = $changedProfile.Checks[1, 0, 2]
+                }
+                'Projection' {
+                    $changedProfile.Checks = $changedProfile.Checks[0, 1]
+                }
+                'Limits' {
+                    $changedProfile.Limits = @{ MaximumProviderAttempts = 1 }
+                }
+            }
+            [DomainAssessmentFixture]::ReplacementProfile = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($changedProfile)
+            $workerOperation = $workerAssessment.Start($workPlan, $credential)
+            $failure = $null
+            try {
+                $null = $workerAssessment.GetResult($workerOperation)
+            }
+            catch {
+                $failure = $_.Exception.GetBaseException()
+            }
+            $progress = $workerAssessment.Status($workerOperation)
+            Assert-DomainFixture (
+                $failure -is [ArgumentException] -and $failure.ParamName -ceq 'expected' -and
+                [DomainAssessmentFixture]::ReplacementUsed -and $progress.Settled -and
+                $progress.Admissions -eq 1 -and $progress.Phase -ceq 'Failed' -and
+                $progress.DirectoryReadAttempts -eq 0 -and -not $progress.ResultAvailable
+            ) "The worker failed to refuse changed $change before dispatch."
+            Assert-DomainAttempts ''
+            $workerOperation.Dispose()
+            $workerOperation = $null
+        }
+        'PASS packaged Domain configured worker frozen settings and refused rebind'
+
+        [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
+        $budgetProfile = New-BudgetProfile @{ MaximumProviderAttempts = 3 }
+        $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $budgetProfile).Assessment
+        $workPlan = $workerAssessment.Plan()
+        $budgetProfile.Limits.MaximumProviderAttempts = 6
+        Assert-DomainAttempts ''
+        $workerOperation = $workerAssessment.Start($workPlan, $credential)
+        $result = $workerAssessment.GetResult($workerOperation)
+        Assert-BudgetResult $result 'ProviderAttemptLimitExceeded' 'Worker'
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture (
+            [object]::ReferenceEquals($result.Plan, $workPlan) -and
+            $result.GetDomainEvaluation().Collection.RunId -eq $workerOperation.Id -and
+            $progress.Admissions -eq 1 -and $progress.DirectoryReadAttempts -eq 3 -and
+            $progress.Settled -and $progress.CleanupState -ceq 'Complete'
+        ) 'Worker charged a refused request or failed to settle the approved operation.'
+        $workerOperation.Dispose()
+        $workerOperation = $null
+        'PASS packaged Domain worker stopped at its admitted attempt budget'
+
+        [DomainAssessmentFixture]::Reset('MembershipDenied', 2)
+        $workerProfile = New-MembershipProfile
+        $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $workerProfile).Assessment
+        $workPlan = $workerAssessment.Plan()
+        [DomainAssessmentFixture]::ReleaseWorker.Reset()
+        $workerOperation = $workerAssessment.Start($workPlan, $credential)
+        Assert-DomainFixture ([DomainAssessmentFixture]::WorkerReady.Wait([timespan]::FromSeconds(15))) (
+            'The membership fixture did not reach the worker preparation barrier.'
+        )
+        $workerProfile.Checks[1].GroupGuid = '00000000-0000-0000-0000-000000000513'
+        Assert-DomainAttempts ''
+        [DomainAssessmentFixture]::ReleaseWorker.Set()
+        $result = $workerAssessment.GetResult($workerOperation)
+        Assert-MembershipResult $result 'MembershipDenied'
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture (
+            $progress.Settled -and $progress.DirectoryReadAttempts -eq 5 -and
+            [object]::ReferenceEquals($result.Plan, $workPlan) -and
+            $result.GetDomainEvaluation().Collection.RunId -eq $workerOperation.Id -and
+            [DomainAssessmentFixture]::ProviderRunspace -ne [DomainAssessmentFixture]::CallerRunspace
+        ) 'The membership worker lost its own dispatch or mismatched the admitted intent.'
+        $workerOperation.Dispose()
+        $workerOperation = $null
+
+        [DomainAssessmentFixture]::Reset('MembershipComplete', 2)
+        [DomainAssessmentFixture]::ReplacementProfile = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($workerProfile)
+        $workerOperation = $workerAssessment.Start($workPlan, $credential)
+        $failure = $null
+        try {
+            $null = $workerAssessment.GetResult($workerOperation)
+        }
+        catch {
+            $failure = $_.Exception.GetBaseException()
+        }
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture (
+            $failure -is [ArgumentException] -and $failure.ParamName -ceq 'expected' -and
+            [DomainAssessmentFixture]::ReplacementUsed -and $progress.Settled -and
+            $progress.Phase -ceq 'Failed' -and $progress.DirectoryReadAttempts -eq 0
+        ) 'A changed membership target reached dispatch during worker rebind.'
+        Assert-DomainAttempts ''
+        $workerOperation.Dispose()
+        $workerOperation = $null
+        'PASS packaged Domain worker preserves the approved membership target'
 
         [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
         $managedProfile = New-SelectedFamilyProfile @('Computers', 'Users')
@@ -1811,6 +2824,36 @@ function Read-ADAnalyzerGpoPage {
         $workerOperation.Dispose()
         $workerOperation = $null
         'PASS packaged Domain automatic worker cancellation and readmission'
+
+        [DomainAssessmentFixture]::Reset('DynamicHeld', 1)
+        [DomainAssessmentFixture]::ReleasePage.Reset()
+        $boundedWorker = $continuationProfile.Clone()
+        $boundedWorker.Limits = @{
+            MaximumProviderAttempts = 2
+            MaximumAllocationBytes = 1048576
+        }
+        $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $boundedWorker).Assessment
+        $boundedPlan = $workerAssessment.Plan()
+        $workerOperation = $workerAssessment.Start($boundedPlan, $credential)
+        Assert-DomainFixture ([DomainAssessmentFixture]::PageHeld.Wait([timespan]::FromSeconds(20))) (
+            'The final admitted send did not reach the held provider.'
+        )
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture (
+            $progress.DirectoryReadAttempts -eq 2 -and -not $progress.Settled -and
+            $workerAssessment.Cancel($workerOperation) -and -not $workerAssessment.Status($workerOperation).Settled
+        ) 'Exhausting the attempt allowance released a live send or prevented cancellation.'
+        [DomainAssessmentFixture]::ReleasePage.Set()
+        $null = $workerAssessment.Shutdown($workerOperation, [timespan]::FromSeconds(25))
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture (
+            $progress.Settled -and $progress.CancellationRequested -and $progress.CleanupState -ceq 'Complete' -and
+            $progress.DirectoryReadAttempts -eq 2 -and -not $progress.ResultAvailable
+        ) 'A cancelled limited operation failed to settle its outstanding send.'
+        Assert-DomainAttempts 'Identity|Page:initial'
+        $workerOperation.Dispose()
+        $workerOperation = $null
+        'PASS packaged Domain cancellation retained the last admitted send'
     }
 }
 finally {

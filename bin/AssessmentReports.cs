@@ -39,11 +39,79 @@ namespace ADAnalyzer.Assessment
             return new AccountRecheckReport(selected);
         }
 
+        public static PopulationRecheckReport ForPopulationRecheck(PopulationRecheckResult result)
+        {
+            if (result == null)
+                throw new ArgumentNullException("result");
+            result.Validity.RequireCurrent();
+            return new PopulationRecheckReport(result);
+        }
+
         public static AccountOriginRecheckReport ForOriginRecheck(AccountOriginRecheckResult selected)
         {
             if (selected == null)
                 throw new ArgumentNullException("selected");
             return new AccountOriginRecheckReport(selected);
+        }
+    }
+
+    public sealed class PopulationRecheckReport
+    {
+        private readonly AccountResult standalone;
+
+        internal PopulationRecheckReport(PopulationRecheckResult result)
+        {
+            Original = result.Original;
+            OriginalRunId = result.OriginalRun;
+            OriginalCollectionId = result.OriginalCollection;
+            OriginalCollectionVersion = result.OriginalVersion;
+            SubjectGuid = result.Subject;
+            OriginalOriginSha256 = result.OriginalOriginSha256;
+            OriginalFindingId = result.OriginalFindingId;
+            OriginalObservationId = result.OriginalObservationId;
+            OriginalWindow = result.OriginalWindow;
+            Outcome = result.Outcome;
+            Reason = result.Reason;
+            CheckId = result.CheckId;
+            standalone = result.Standalone;
+            if (result.Fresh == null)
+                return;
+
+            Fresh = Reports.ForDomainScan(result.Fresh);
+            FreshRunId = Fresh.Evaluation.Collection.RunId;
+            FreshCollectionId = Fresh.Evaluation.Collection.CollectionId;
+            FreshCollectionVersion = CollectionExecution.Version;
+            FreshEvaluationId = Fresh.Evaluation.EvaluationId;
+            if (result.Selected != null)
+            {
+                FreshObservationId = result.Selected.GetObservationId();
+                FreshWindow = result.Selected.GetObservationWindow();
+            }
+        }
+
+        public string Outcome { get; private set; }
+        public string Reason { get; private set; }
+        public string CheckId { get; private set; }
+        public SavedEvaluation Original { get; private set; }
+        public Guid OriginalRunId { get; private set; }
+        public Guid OriginalCollectionId { get; private set; }
+        public int OriginalCollectionVersion { get; private set; }
+        public Guid SubjectGuid { get; private set; }
+        public string OriginalOriginSha256 { get; private set; }
+        public string OriginalFindingId { get; private set; }
+        public string OriginalObservationId { get; private set; }
+        public ObservationWindow OriginalWindow { get; private set; }
+        public DomainReport Fresh { get; private set; }
+        public Guid? FreshRunId { get; private set; }
+        public Guid? FreshCollectionId { get; private set; }
+        public int? FreshCollectionVersion { get; private set; }
+        public Guid? FreshEvaluationId { get; private set; }
+        public Guid? FreshObservationId { get; private set; }
+        public ObservationWindow FreshWindow { get; private set; }
+
+        public AccountResult GetStandaloneObservation()
+        {
+            return standalone;
         }
     }
 

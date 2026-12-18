@@ -187,7 +187,135 @@ function Invoke-PairedAccountOriginFixture {
     }
 }
 
+function Read-PairedOriginal {
+    param($Selected)
+
+    $stream = [IO.File]::OpenRead($artifactPath)
+    try {
+        [ADAnalyzer.Assessment.Documents]::Read(
+            $stream, $artifactPath, $Selected.Sha256, $Selected.ArtifactId, $Selected.ArtifactVersion
+        )
+    }
+    finally {
+        $stream.Dispose()
+    }
+}
+
+function Test-DirectOriginSelection {
+    Reset-AssessmentFixtureObserver
+    $original = Read-PairedOriginal $finding
+    $direct = $operations.PlanRecheck($original, $finding, $approval)
+    Assert-AccountFixture ($direct -is [ADAnalyzer.Assessment.AccountOriginPlan] -and
+        $direct.SubjectGuid -eq $Fixture.UserId -and $direct.PopulationFilter -ceq $filter -and
+        $original.Recorded.Coverage -ceq 'Limited' -and $original.Recorded.Outcome -ceq 'Finding' -and
+        $Fixture.Trace.Count -eq 0) 'The direct selector widened scope or required population completeness.'
+
+    $wrongSource = [ADAnalyzer.Assessment.AccountOriginSelection]::new(
+        $finding, (Join-Path $temp 'other.json'), $originPath, $approval.OriginSha256
+    )
+    $wrongFinding = [ADAnalyzer.Assessment.AccountRecheckSelection]::new(
+        $finding.ArtifactId, $finding.ArtifactVersion, $finding.Sha256, $finding.EvaluationId,
+        'different-finding', $finding.ObservationId, $finding.RuleVersion, $finding.SubjectGuid,
+        $finding.ObservedAt, $finding.OriginalWindow, $finding.ValidThrough
+    )
+    foreach ($attempt in 'Unpaired', 'WrongSource', 'WrongFinding', 'ChangedApproval') {
+        $caught = $null
+        try {
+            switch ($attempt) {
+                'Unpaired' {
+                    $null = $operations.PlanRecheck($original, $finding)
+                }
+                'WrongSource' {
+                    $null = $operations.PlanRecheck($original, $finding, $wrongSource)
+                }
+                'WrongFinding' {
+                    $null = $operations.PlanRecheck($original, $wrongFinding, $approval)
+                }
+                'ChangedApproval' {
+                    $null = $operations.ScanOriginRecheck($direct, $wrongSource, $key, $Fixture.Credential, $age)
+                }
+            }
+        }
+        catch {
+            $caught = $_.Exception.GetBaseException()
+        }
+        $expected = if ($attempt -ceq 'ChangedApproval') { 'currentApproval' } else { 'selection' }
+        Assert-AccountFixture ($caught -is [ArgumentException] -and $caught.ParamName -ceq $expected -and
+            $Fixture.Trace.Count -eq 0 -and $Fixture.AmbientAttempts.Count -eq 0) (
+            "Direct selector did not refuse $attempt before dispatch."
+        )
+    }
+
+    [IO.File]::Move($originPath, $originPath + '.held')
+    try {
+        $incomplete = $operations.ScanOriginRecheck($direct, $approval, $key, $Fixture.Credential, $age, $true)
+        Assert-AccountFixture ($incomplete.Outcome -ceq 'Incomplete' -and
+            $incomplete.Reason -ceq 'OriginalOriginUnavailable' -and
+            $incomplete.Original.Coverage -ceq 'Limited' -and $incomplete.Original.Outcome -ceq 'Finding' -and
+            $null -eq $incomplete.GetStandaloneObservation() -and $null -eq $incomplete.FreshRunId -and
+            $Fixture.Trace.Count -eq 0 -and $Fixture.AmbientAttempts.Count -eq 0) (
+            'Missing direct provenance changed the recorded decision or triggered a read.'
+        )
+    }
+    finally {
+        [IO.File]::Move($originPath + '.held', $originPath)
+    }
+
+    $unconfirmed = $originText.Replace('"selectedCoverageVerified":true', '"selectedCoverageVerified":false')
+    Assert-AccountFixture ($unconfirmed -cne $originText) 'The selected-coverage control was ineffective.'
+    $uncertainBytes = [Text.Encoding]::UTF8.GetBytes($unconfirmed)
+    $uncertainApproval = [ADAnalyzer.Assessment.AccountOriginSelection]::new(
+        $finding, $artifactPath, $originPath, (Get-PairedFixtureHash $uncertainBytes)
+    )
+    $uncertainPlan = $operations.PlanRecheck($original, $finding, $uncertainApproval)
+    try {
+        [IO.File]::WriteAllBytes($originPath, $uncertainBytes)
+        $unverified = $operations.ScanOriginRecheck(
+            $uncertainPlan, $uncertainApproval, $key, $Fixture.Credential, $age, $true
+        )
+        Assert-AccountFixture ($Fixture.Trace.Count -eq 0 -and $Fixture.AmbientAttempts.Count -eq 0 -and
+            $unverified.Original.Coverage -ceq 'Limited' -and $unverified.Original.Outcome -ceq 'Finding' -and
+            $unverified.Outcome -ceq 'Incomplete' -and $unverified.Reason -ceq 'OriginalSelectedCoverageUnverified' -and
+            $null -eq $unverified.Linked -and $null -eq $unverified.GetStandaloneObservation()) (
+            'An exact finding without selected coverage qualified using aggregate or peer evidence.'
+        )
+    }
+    finally {
+        [IO.File]::WriteAllBytes($originPath, $originBytes)
+    }
+
+    foreach ($scenario in 'Clear', 'Disabled') {
+        Reset-AssessmentFixtureObserver
+        $Fixture.PairCase = $scenario
+        $result = $operations.ScanOriginRecheck($direct, $approval, $key, $Fixture.Credential, $age, $true)
+        $report = [ADAnalyzer.Assessment.Reports]::ForOriginRecheck($result)
+        Assert-AccountFixture ($Fixture.Trace.Count -eq 2 -and $Fixture.ResponseCount -eq 2 -and
+            $Fixture.AmbientAttempts.Count -eq 0 -and $report.Original.Coverage -ceq 'Limited' -and
+            $report.Original.EvaluationId -ceq $finding.EvaluationId -and
+            $report.OriginalOriginSha256 -ceq $approval.OriginSha256 -and
+            $report.Linked.FreshObservedAt -gt $finding.OriginalWindow.Latest -and
+            (Get-PairedFixtureHash ($original.GetOriginalBytes())) -ceq $finding.Sha256) (
+            'Direct linkage lost the recorded decision, timing or exact original.'
+        )
+        if ($scenario -ceq 'Clear') {
+            Assert-AccountFixture ($report.Outcome -ceq 'VerifiedAbsentWithinCheckedScope' -and
+                $report.Linked.PasswordNeverExpires -eq $false -and $report.Linked.FreshObservationId) (
+                'The qualified selected observation did not establish its own scoped result.'
+            )
+        }
+        else {
+            $standalone = $report.GetStandaloneObservation()
+            Assert-AccountFixture ($report.Outcome -ceq 'Incomplete' -and $report.Reason -ceq 'AccountDisabled' -and
+                $standalone.SubjectGuid -eq $finding.SubjectGuid -and $standalone.Outcome -ceq 'NotApplicable' -and
+                $standalone.Enabled -eq $false -and $standalone.RunId -eq $report.FreshRunId) (
+                'An independently qualified disabled-account observation became a clearance claim.'
+            )
+        }
+    }
+}
+
 function Invoke-PairedWindowsProof {
+    Test-DirectOriginSelection
     $Fixture.PairCase = 'Clear'
     $runs = [Collections.Generic.HashSet[guid]]::new()
     $collections = [Collections.Generic.HashSet[guid]]::new()
@@ -320,6 +448,7 @@ function Invoke-PairedWindowsProof {
     Test-PairedTimestamps
     Test-PairedExpiryBeforeTargetedRead
     Test-PairedLocalAccess
+    'PASS direct approved Limited original selection and scoped linkage'
     'PASS paired admission selection, standalone observation and targeted read expiry'
 }
 
@@ -404,6 +533,17 @@ function Test-PairedExactSelection {
                     $returned.Original.EvaluationId -ceq $finding.EvaluationId -and
                     $returned.Original.Outcome -ceq 'Finding' -and $null -eq $returned.GetStandaloneObservation()) (
                     'The exact separately approved record lost its historical decision when proof was insufficient.'
+                )
+                $directOriginal = Read-PairedOriginal $currentFinding
+                $directPlan = $operations.PlanRecheck($directOriginal, $currentFinding, $current)
+                $directResult = $operations.ScanOriginRecheck(
+                    $directPlan, $current, $key, $Fixture.Credential, $age, $true
+                )
+                Assert-AccountFixture ($Fixture.Trace.Count -eq 0 -and $Fixture.AmbientAttempts.Count -eq 0 -and
+                    $directResult.Original.Coverage -ceq 'Limited' -and $directResult.Original.Outcome -ceq 'Finding' -and
+                    $directResult.Outcome -ceq 'Incomplete' -and $directResult.Reason -ceq 'OriginalFindingEvidenceUnverified' -and
+                    $null -eq $directResult.Linked -and $null -eq $directResult.GetStandaloneObservation()) (
+                    'Direct selection lost the recorded decision or dispatched despite a decisive gap.'
                 )
             }
             else {

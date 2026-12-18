@@ -493,6 +493,11 @@ try {
                 if ($childExit -ne 0 -or $matched.Count -ne 1) {
                     throw ('The unpacked account assessment {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
                 }
+                if ($windows -and $scopeCase -ceq 'PairedOriginPackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS direct approved Limited original selection and scoped linkage'
+                        }).Count -ne 1) {
+                    throw ('The direct approved original selection via ' + $case + ' did not execute.')
+                }
                 if ($scopeCase -ceq 'PasswordExpiryDirect') {
                     $diagnostics = @($childOutput | Where-Object {
                             $_ -ceq 'PASS unpacked package account provider diagnostic categories 2'
@@ -549,6 +554,11 @@ try {
             )
             $pagingOutput = @(& $engine @pagingArguments)
             $pagingExit = $LASTEXITCODE
+            if ($case -ceq 'Command' -and @($pagingOutput | Where-Object {
+                        $_ -ceq 'PASS wrapped population session retained original owner and disposed once'
+                    }).Count -ne 1) {
+                throw 'The wrapped population worker did not confirm ownership and cleanup.'
+            }
             $pagingOutput | Write-Host
             $pagingMarker = 'PASS packaged internal Domain paging adapter via ' + $case
             $protocolReceipt = '^PAGING_PROTOCOL=System[.]DirectoryServices[.]Protocols, .+ MVID=[a-f0-9-]{36} SHA256=[A-F0-9]{64}$'
@@ -556,6 +566,34 @@ try {
                 @($pagingOutput | Where-Object { $_ -ceq $pagingMarker }).Count -ne 1 -or
                 @($pagingOutput | Where-Object { $_ -cmatch $protocolReceipt }).Count -ne 1) {
                 throw ('The internal Domain paging adapter did not qualify via ' + $case)
+            }
+            foreach ($scenario in 'ClearDenied', 'SetDenied', 'AllowedDenied', 'Complete', 'Omitted', 'Substituted',
+                'UnverifiedPopulation', 'RosterDrift', 'CohortDrift', 'MissingRoster', 'MissingField',
+                'Blind', 'Conflict', 'WrongSource', 'WrongSubject', 'HiddenField', 'WrongRequest', 'WrongReader') {
+                $marker = 'PASS packaged raw population ' + $scenario + ' via ' + $case
+                if (@($pagingOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                    throw ('Missing or duplicate raw population receipt: ' + $marker)
+                }
+            }
+
+            if ($case -ceq 'Command') {
+                $linkedMarkers = @(
+                    'PASS population exact selection and pre-dispatch refusals'
+                    'PASS population wrong source refused before fresh I/O'
+                    'PASS population invalidation at worker dispatch'
+                    'PASS population authority checked at settlement and report'
+                    'PASS population issued Limited original with selected gap'
+                    foreach ($scenario in 'LinkedClear', 'LinkedSet', 'ClearDenied', 'SetDenied', 'LinkedDenied',
+                        'LinkedEmpty', 'LinkedOmitted', 'LinkedHidden', 'LinkedMissing', 'LinkedDisabled',
+                        'LinkedEarlier', 'LinkedOverlap', 'LinkedOtherView', 'LinkedStandalone', 'LinkedReplace') {
+                        'PASS packaged population recheck ' + $scenario
+                    }
+                )
+                foreach ($marker in $linkedMarkers) {
+                    if (@($pagingOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                        throw ('Missing or duplicate population recheck receipt: ' + $marker)
+                    }
+                }
             }
 
             $domainArguments = @(
@@ -576,6 +614,7 @@ try {
             $domainOutput | Write-Host
             $domainMarkers = @(
                 "PASS packaged Domain shared decisions and structured report via $case"
+                "PASS packaged Domain configured settings and dependent facts via $case"
                 "PASS packaged Domain standalone Collect and Evaluate via $case"
                 "PASS packaged Domain retained accepted reader and terminal metadata via $case"
                 "PASS packaged Domain bounded partial and refused acquisition via $case"
@@ -588,9 +627,15 @@ try {
                 "PASS packaged Domain GPO metadata acquisition, identity and coverage via $case"
                 "PASS packaged Domain explicit shared capacity admission via $case"
                 "PASS packaged Domain automatic paging, partial replies and pressure limits via $case"
+                "PASS packaged Domain independent deadline, attempt and allocation limits via $case"
+                "PASS packaged Domain primary, direct, nested and unverified membership via $case"
             )
             if ($case -ceq 'Command') {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
+                $domainMarkers += 'PASS packaged Domain configured worker frozen settings and refused rebind'
+                $domainMarkers += 'PASS packaged Domain worker stopped at its admitted attempt budget'
+                $domainMarkers += 'PASS packaged Domain cancellation retained the last admitted send'
+                $domainMarkers += 'PASS packaged Domain worker preserves the approved membership target'
                 $domainMarkers += 'PASS packaged Domain automatic worker cancellation and readmission'
                 $domainMarkers += 'PASS packaged Domain detached object families and held coordination'
                 $domainMarkers += 'PASS packaged Domain worker rejected same-profile request drift before provider I/O'
@@ -607,6 +652,22 @@ try {
                     throw ('Missing or repeated packaged Domain proof: ' + $marker)
                 }
             }
+
+            $observerArguments = $domainArguments.Clone()
+            $observerArguments[$observerArguments.IndexOf('-FixtureRoot') + 1] = Join-Path $temporaryRoot ('observe-' + $case)
+            $observed = @(& $engine @observerArguments -ObserveInputs)
+            $observerExit = $LASTEXITCODE
+            $marker = 'PASS actual Domain evaluator inputs via ' + $case
+            if ($observerExit -ne 0 -or @($observed | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                throw ('The evaluator input proof did not qualify via ' + $case)
+            }
+            Write-Host $marker
+
+            $membershipMarker = 'PASS actual Domain membership evaluator invocations via ' + $case
+            if (@($observed | Where-Object { $_ -ceq $membershipMarker }).Count -ne 1) {
+                throw ('Missing or repeated membership evaluator proof via ' + $case)
+            }
+            Write-Host $membershipMarker
 
             if ($windows) {
                 $copiedFileArguments = @(
@@ -682,6 +743,7 @@ try {
                         'PASS packaged pair refused while the scan worker owns capacity'
                         'PASS packaged worker self-dependent wait and disposal refusal'
                         'PASS packaged worker usable result while cleanup owns capacity'
+                        'PASS packaged worker independent scoped decisions and known population gaps'
                         'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
                     )
                     'CoordinatorFamilyIntentFixture.ps1' = @(
