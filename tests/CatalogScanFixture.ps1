@@ -1180,14 +1180,107 @@ foreach ($rule in $templates) {
         }
     }
     $result = $owner.Scan($plan, $observations)
-    if ($result.Decisions.Count -ne 4 -or
+    if ($result.Decisions.Count -ne 4 -or $result.Status -cne 'Complete' -or $result.DimensionGaps.Count -ne 0 -or
         ($result.Decisions.Outcome -join ',') -cne 'Finding,ScopedNonfinding,Finding,ScopedNonfinding') {
         throw 'Audit dimensions were collapsed or reordered.'
     }
+    function Assert-AuditGap($Scan, [int]$Count, [int]$Missing) {
+        $issued = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($Scan)
+        $gap = $issued.Evaluation.DimensionGaps
+        if ($issued.Evaluation.Status -cne 'Limited' -or $issued.Evaluation.PopulationCoverage -cne 'Limited' -or
+            $issued.Evaluation.Decisions.Count -ne $Count -or $gap.Count -ne 1 -or
+            $gap[0].SubjectId -cne 'subject' -or $gap[0].Family -cne 'DomainController' -or
+            $gap[0].RuleId -cne 'playbook.dc.audit.effective.subcategory' -or $gap[0].CheckId -cne $gap[0].RuleId -or
+            $gap[0].Context.Count -ne 0 -or $gap[0].ExpectedPositions -ne 4 -or
+            $gap[0].ObservedPositions -ne (4 - $Missing) -or $gap[0].MissingPositions -ne $Missing) {
+            throw 'Missing or misplaced audit coverage.'
+        }
+    }
+    $alone = $owner.Scan($plan, @($observations[1]))
+    Assert-AuditGap $alone 1 3
+    if ($alone.Decisions[0].Outcome -cne 'ScopedNonfinding' -or $alone.Decisions[0].EvidenceId -cne 'evidence') {
+        throw 'The one observed position was lost.'
+    }
+    $partial = $owner.Scan($plan, $observations[0..2])
+    Assert-AuditGap $partial 3 1
+    if (($partial.Decisions.Outcome -join ',') -cne 'Finding,ScopedNonfinding,Finding') {
+        throw 'An omitted position changed another decision.'
+    }
+    $wrong = New-SyntheticRow $audit @{auditSubcategory = 'CredentialValidation'; otherFlag = 'Success'} @{
+        effectiveRequiredFlagEnabled = $true
+    }
+    $miskeyed = $owner.Scan($plan, ($observations[0..2] + @($wrong)))
+    Assert-AuditGap $miskeyed 4 1
+    if ($miskeyed.Decisions[3].Reason -cne 'MissingDimension') { throw 'A wrong subkey filled a gap.' }
+
+    # Only one check is incomplete. Its selected flag set cannot be reduced by
+    # another check, a duplicate, another controller or a change after Plan.
+    $primary = $audit.Clone()
+    $primary.parameters = $primary.parameters.Clone()
+    $primary.parameters.requiredAuditFlag = @('Success', 'Failure')
+    $single = $audit.Clone()
+    $single.configuredCheckId = 'failure-only'
+    $single.parameters = $single.parameters.Clone()
+    $single.parameters.requiredAuditFlag = @('Failure')
+    $selection = @{
+        ProfileId = 'audit'; ScopeId = 'example.invalid'; ReaderViewId = 'reviewed'
+        Families = @('DomainController'); Rules = @($primary, $single)
+    }
+    $peer = foreach ($item in $observations) {
+        $copy = $item.Clone()
+        $copy.SubjectId = 'peer'
+        $copy.EvidenceId = 'peer-proof'
+        $copy
+    }
+    $pages = @{ Calls = 0; First = @($observations[0], $observations[1]); Last = @($observations[1], $observations[2]) + $peer }
+    $reader = {
+        param($request)
+        $pages.Calls++
+        if ($request.Family -cne 'DomainController' -or
+            ($request.RequiredFacts -join ',') -cne 'effectiveRequiredFlagEnabled') { throw 'Unexpected audit read.' }
+        if ($null -eq $request.ContinuationToken) { return $request.ContinueWith($pages.First, 'more') }
+        if ($request.ContinuationToken -cne 'more') { throw 'Unexpected audit continuation.' }
+        return $request.Complete($pages.Last)
+    }.GetNewClosure()
+    $paged = (New-ADAnalyzer -CatalogProfile $selection -PageSource $reader).Assessment
+    $intent = $paged.Plan()
+    if ($pages.Calls) { throw 'The audit plan read evidence.' }
+    $primary.parameters.requiredAuditFlag[0] = 'Failure'
+    $scanned = $paged.Scan($intent)
+    $capture = $paged.Collect($intent)
+    $pages.Last += $observations[3]
+    $replayed = $paged.Evaluate($intent, $capture)
+    foreach ($scan in @($scanned, $replayed)) {
+        Assert-AuditGap $scan 14 1
+        $summary = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($scan)
+        if ($scan.Evidence.DuplicateObservations -ne 1 -or $scan.Evidence.Observed -ne 7 -or
+            $scan.Evidence.FamilyStatus['DomainController'] -cne 'Terminal' -or $scan.Evidence.PagesAttempted -ne 2 -or
+            $summary.Totals['Finding'] -ne 8 -or $summary.Totals['ScopedNonfinding'] -ne 3 -or
+            $summary.Totals['Unknown'] -ne 3) { throw 'Sparse coverage changed the observed report.' }
+    }
+    if ($pages.Calls -ne 4 -or $paged.Scan($intent).DimensionGaps.Count -ne 0 -or $pages.Calls -ne 6) {
+        throw 'A later position was lost or evidence was reread.'
+    }
+    $primary.parameters.requiredAuditFlag[0] = 'Success'
+    $selection.MaximumRetainedBytes = [int]$capture.EstimatedBytes
+    $pages.Last = @($observations[1], $observations[2]) + $peer
+    $exact = (New-ADAnalyzer -CatalogProfile $selection -PageSource $reader).Assessment
+    Assert-AuditGap ($exact.Scan($exact.Plan())) 14 1
+    $selection.MaximumRetainedBytes--
+    $tight = (New-ADAnalyzer -CatalogProfile $selection -PageSource $reader).Assessment
+    $prefix = $tight.Scan($tight.Plan())
+    if ($prefix.Evidence.FamilyStatus['DomainController'] -cne 'AllocationBudgetExhausted' -or
+        $prefix.Evidence.Observed -ne 2 -or $prefix.DimensionGaps.Count -ne 2 -or
+        $prefix.DimensionGaps[0].MissingPositions -ne 2 -or $prefix.DimensionGaps[1].MissingPositions -ne 1) {
+        throw 'An inadmissible page changed dimension coverage.'
+    }
     $observations[0].Dimensions.auditSubcategory = 'unapproved'
-    if ($owner.Scan($plan, $observations).Decisions[0].Reason -cne 'UnapprovedDimension') {
+    $replaced = $owner.Scan($plan, $observations)
+    Assert-AuditGap $replaced 4 1
+    if ($replaced.Decisions[0].Reason -cne 'UnapprovedDimension') {
         throw 'Unknown subcategory accepted.'
     }
+    Write-Host "PASS catalog configured dimension gaps via $Loader"
 
     $rule = $Lookup['account.expiry.flag']
     $owner = Get-SyntheticAssessment $rule
@@ -1616,7 +1709,16 @@ foreach ($rule in $templates) {
         }
     )
 
-    $aligned = $assessment.Scan($plan, $rows).Decisions
+    $selected = $assessment.Scan($plan, $rows)
+    $aligned = $selected.Decisions
+    $gaps = $selected.DimensionGaps
+    if ($selected.Status -cne 'Limited' -or $gaps.Count -ne 2 -or
+        $gaps[0].CheckId -cne 'playbook.dc.ntlm.refuse.lm.and.ntlmv1' -or $gaps[0].MissingPositions -ne 1 -or
+        $gaps[1].CheckId -cne 'playbook.legacy.tls10.11' -or $gaps[1].MissingPositions -ne 1 -or
+        $gaps[1].Context.Count -ne 2 -or $gaps[1].Context['role'] -cne 'server' -or
+        $gaps[1].Context['observationWindow'] -cne 'sample-window') {
+        throw 'Position coverage crossed rights, protocols or the captured service context.'
+    }
     $sequence = 'Finding,NotApplicable,NotApplicable,ScopedNonfinding,Finding,ScopedNonfinding'
     if ($aligned.Count -ne 6 -or ($aligned.Outcome -join ',') -cne $sequence -or
         $aligned[0].CheckId -cne 'playbook.attributes.repl.changes' -or

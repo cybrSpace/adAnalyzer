@@ -367,6 +367,10 @@ The files under `profiles/Catalog-*.psd1` contain 86 legacy templates, 171 playb
 
 This input route accepts normalized observations in memory. It performs no directory or file discovery, publication, remediation or automatic recheck. The separate bounded Domain route accepts only the supported account-control templates with their reviewed descriptors and its existing family, check and page limits. It refuses unsupported selections before acquisition. Other catalog rules require a qualified source of the corresponding facts. A successful example does not qualify a native provider or establish effective policy.
 
+Inspect `Evaluation.DimensionGaps` alongside observed decisions. For example, two selected audit subcategories with Success and Failure require four positions per observed controller. Three distinct approved positions leave one missing and set `Evaluation.Status` to `Limited`. The report keeps the three observed decisions and their original totals. A returned position with unreadable facts still gets its own `Unknown` decision.
+
+The check counts its configured audit flags and subcategories, channels, protocols, variants, exact rights, tier properties and required group bindings within each observed context. It combines admitted pages and counts each approved position once. It never creates another subject, group, role, window or setting from a missing observation. The same coverage check applies to supplied observations.
+
 #### Read the selected families in pages
 
 A trusted host can supply a normalized page reader separately from the data profile. Bind it once when creating the analyzer. The example below reuses the synthetic profile and observation above. The reader supplies a second user on a later page. Neither the profile nor the Plan contains an account list.

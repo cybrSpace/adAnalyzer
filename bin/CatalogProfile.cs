@@ -161,6 +161,7 @@ namespace ADAnalyzer.Assessment
         internal bool UsesPolicy { get; private set; }
         internal readonly HashSet<string> Fields;
         internal readonly string[] Dimensions;
+        internal readonly long ExpectedPositions;
         private readonly Dictionary<string, object> parameters;
         private readonly Dictionary<string, object> bindings;
         private readonly RulePredicate applies, when;
@@ -308,7 +309,93 @@ namespace ADAnalyzer.Assessment
                     throw CatalogInput.Invalid();
             }
             UsesPolicy = applies.Fields.Any(ResultantPolicy.IsField) || when.Fields.Any(ResultantPolicy.IsField);
+            // Count the frozen product without materializing its combinations.
+            // Dimensions not selected by this check must come from the observation.
+            long expected = 1;
+            foreach (string name in Dimensions)
+            {
+                object target;
+                if (!Selector(name, out target))
+                    continue;
+                var choices = target as string[];
+                if (choices == null)
+                    CatalogInput.Name(target);
+                else
+                {
+                    if (choices.Length == 0)
+                        throw CatalogInput.Invalid();
+                    foreach (var choice in choices)
+                        CatalogInput.Name(choice);
+                    expected = checked(expected * choices.Distinct(StringComparer.Ordinal).Count());
+                }
+                ExpectedPositions = expected;
+            }
             Active = true;
+        }
+
+        // Approved group IDs can identify distinct subjects. Do not multiply
+        // each group by its peers or infer another tier, role, window or level.
+        private bool Selector(string name, out object target)
+        {
+            switch (name)
+            {
+                case "auditSubcategory": case "requiredAuditFlag": case "channels":
+                case "protocol": case "disallowedVariants": case "right": case "exactTierProperty":
+                    return parameters.TryGetValue(name, out target);
+                case "requiredGroupId":
+                    return bindings.TryGetValue(name, out target);
+                default:
+                    target = null;
+                    return false;
+            }
+        }
+
+        private bool ApprovedTier(string assignment)
+        {
+            string[] roles;
+            string[] pair = assignment.Split('/');
+            return pair.Length == 2 && prohibitedRoles.TryGetValue(pair[0], out roles) &&
+                roles.Contains(pair[1], StringComparer.Ordinal);
+        }
+
+        // The caller supplies each distinct decision position once, across all
+        // admitted pages. A returned position may still have an Unknown verdict.
+        internal void RecordPosition(CatalogDecision decision, Dictionary<string, CatalogDimensionGap> index,
+            List<CatalogDimensionGap> ordered)
+        {
+            bool admitted = true;
+            var context = new CatalogMap<string>();
+            foreach (string name in Dimensions)
+            {
+                string observed;
+                bool present = decision.Dimensions.TryGetValue(name, out observed);
+                object target;
+                if (Selector(name, out target))
+                {
+                    if (!present || !(target is string ? target.Equals(observed) :
+                        ((string[])target).Contains(observed, StringComparer.Ordinal)))
+                        admitted = false;
+                }
+                else
+                {
+                    if (!present || (name == "forbiddenRolesByTier" && !ApprovedTier(observed)))
+                        return;
+                    context.Add(name, observed);
+                }
+            }
+            // Check IDs are unique in this plan. Its declaration fixes the order
+            // of the context keys and the input contract excludes NUL.
+            string key = CheckId + "\0" + decision.SubjectId + "\0" +
+                String.Join("\0", Dimensions.Where(context.ContainsKey).Select(name => context[name]));
+            CatalogDimensionGap group;
+            if (!index.TryGetValue(key, out group))
+            {
+                group = new CatalogDimensionGap(decision, context, ExpectedPositions);
+                index.Add(key, group);
+                ordered.Add(group);
+            }
+            if (admitted)
+                group.Observe();
         }
 
         // Compare only active targets within one family. An omitted target adds no constraint.
@@ -561,13 +648,10 @@ namespace ADAnalyzer.Assessment
             }
             if (Id == "playbook.tier.boundary")
             {
-                string[] roles;
                 string assignment;
                 if (!row.Dimensions.TryGetValue("forbiddenRolesByTier", out assignment))
                     return new CatalogDecision(this, row, "Unknown", "MissingDimension");
-                string[] pair = assignment.Split('/');
-                if (pair.Length != 2 || !prohibitedRoles.TryGetValue(pair[0], out roles) ||
-                    !roles.Contains(pair[1], StringComparer.Ordinal))
+                if (!ApprovedTier(assignment))
                     return new CatalogDecision(this, row, "Unknown", "UnapprovedDimension");
             }
             if (Id == "playbook.gpo.uac.settings")
@@ -688,6 +772,7 @@ namespace ADAnalyzer.Assessment
 
     public sealed class CatalogPlan
     {
+        internal readonly Dictionary<string, int> DimensionChecks = new Dictionary<string, int>(StringComparer.Ordinal);
         internal readonly Dictionary<string, List<CatalogRule>> Rules =
             new Dictionary<string, List<CatalogRule>>(StringComparer.Ordinal);
         private readonly Dictionary<string, ReadOnlyCollection<string>> projections =
@@ -770,6 +855,7 @@ namespace ADAnalyzer.Assessment
             foreach (var family in Rules)
             {
                 CatalogRule.ValidateResultantBounds(family.Value);
+                DimensionChecks.Add(family.Key, family.Value.Count(item => item.ExpectedPositions != 0));
                 var fields = new SortedSet<string>(StringComparer.Ordinal);
                 foreach (var rule in family.Value)
                     fields.UnionWith(rule.Fields);
@@ -944,11 +1030,15 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal long Estimate(int rules)
+        internal long Estimate(CatalogPlan plan)
         {
             // Charge for retained projections, identities and output before admitting a row.
+            int rules = plan.Rules[Family].Count;
             long bytes = 2048L + 4L * InstanceKey.Length + 512L * Dimensions.Count +
                 rules * (Dimensions.Count == 0 ? 512L : 1536L + 4L * InstanceKey.Length + 128L * Dimensions.Count);
+            // At most one new context and index entry per selected check and
+            // admitted row, even if every configured position is missing.
+            bytes += plan.DimensionChecks[Family] * (1536L + 4L * InstanceKey.Length + 128L * Dimensions.Count);
             // Charge a slot for every field, including missing fields. Names
             // and indexes belong to the plan, not to an individual observation.
             if (Policy != null)
@@ -1257,7 +1347,7 @@ namespace ADAnalyzer.Assessment
                 long required = 0;
                 foreach (CatalogRow row in page.Rows)
                     if (!seen.ContainsKey(row.InstanceKey))
-                        required += row.Estimate(Plan.Rules[family].Count);
+                        required += row.Estimate(Plan);
                 long reserve = policies == null ? 0L : policies.Reservation(page.pagePolicies);
                 if (groups != null)
                     reserve += groups.Reservation(page.pageGroups);
@@ -1342,7 +1432,7 @@ namespace ADAnalyzer.Assessment
                     prior.Conflict = true;
                 return;
             }
-            EstimatedBytes += row.Estimate(Plan.Rules[row.Family].Count);
+            EstimatedBytes += row.Estimate(Plan);
             if (EstimatedBytes > Plan.MaximumRetainedBytes)
                 throw new InvalidOperationException("The catalog input exceeds the bounded evidence and decision budget.");
             seen.Add(row.InstanceKey, row);
@@ -1396,11 +1486,39 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    public sealed class CatalogDimensionGap
+    {
+        public string RuleId { get; private set; }
+        public string CheckId { get; private set; }
+        public string Family { get; private set; }
+        public string SubjectId { get; private set; }
+        public ReadOnlyDictionary<string, string> Context { get; private set; }
+        public long ExpectedPositions { get; private set; }
+        public long ObservedPositions { get; private set; }
+        public long MissingPositions { get { return ExpectedPositions - ObservedPositions; } }
+
+        internal CatalogDimensionGap(CatalogDecision decision, CatalogMap<string> context, long expected)
+        {
+            RuleId = decision.RuleId;
+            CheckId = decision.CheckId;
+            Family = decision.Family;
+            SubjectId = decision.SubjectId;
+            Context = context.Freeze();
+            ExpectedPositions = expected;
+        }
+
+        internal void Observe()
+        {
+            ObservedPositions++;
+        }
+    }
+
     public sealed class CatalogResult
     {
         public CatalogPlan Plan { get; private set; }
         public CatalogEvidence Evidence { get; private set; }
         public ReadOnlyCollection<CatalogDecision> Decisions { get; private set; }
+        public ReadOnlyCollection<CatalogDimensionGap> DimensionGaps { get; private set; }
         public string Status { get; private set; }
         // A supplied batch cannot assert directory closure or absence of an unseen object.
         public string PopulationCoverage { get { return "Limited"; } }
@@ -1411,6 +1529,8 @@ namespace ADAnalyzer.Assessment
             Evidence = evidence;
             Status = Plan.ActiveChecks.Count == 0 ? "InventoryOnly" : evidence.Observed == 0 ? "Limited" : "Complete";
             var decisions = new List<CatalogDecision>();
+            var contexts = new Dictionary<string, CatalogDimensionGap>(StringComparer.Ordinal);
+            var coverage = new List<CatalogDimensionGap>();
             // A subject may have several setting observations. Only the rule's declared
             // axes distinguish its decisions. A conflict cannot be resolved by row order.
             var positions = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -1440,13 +1560,16 @@ namespace ADAnalyzer.Assessment
                         }
                         positions.Add(key, decisions.Count);
                     }
+                    if (rule.ExpectedPositions != 0)
+                        rule.RecordPosition(decision, contexts, coverage);
                     if (decision.Outcome == "Unknown" || decision.Outcome == "Diagnostic")
                         Status = "Limited";
                     decisions.Add(decision);
                 }
             }
             var seen = new HashSet<string>(evidence.Rows.Select(row => row.Family), StringComparer.Ordinal);
-            if (evidence.FamilyStatus.Values.Any(status => status != "Terminal") ||
+            DimensionGaps = ADAnalyzer.Assessment.Plan.Freeze(coverage.Where(item => item.MissingPositions > 0));
+            if (DimensionGaps.Count != 0 || evidence.FamilyStatus.Values.Any(status => status != "Terminal") ||
                 Plan.Rules.Any(pair => pair.Value.Count != 0 && !seen.Contains(pair.Key)))
                 Status = "Limited";
             Decisions = ADAnalyzer.Assessment.Plan.Freeze(decisions);
