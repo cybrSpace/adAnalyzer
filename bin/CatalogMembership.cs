@@ -127,6 +127,8 @@ namespace ADAnalyzer.Assessment
                 return String.Equals(sids[id], sid, StringComparison.OrdinalIgnoreCase) && ids[sid] == id;
             }
 
+            internal long TableBytes { get { return 128L * sids.Count + 576L * ids.Count; } }
+
             internal long Reservation(Bindings page)
             {
                 return 128L * page.sids.Keys.Count(id => !sids.ContainsKey(id)) +

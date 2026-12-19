@@ -1171,6 +1171,332 @@ foreach ($rule in $templates) {
     }
     Write-Host "PASS catalog population cohorts and qualified identities via $Loader"
 
+    # The issuer and reader generate independent sequences in opposite orders.
+    $boundary = @{ Calls = 0; Proofs = 0; Collection = $null }
+    $boundaryIssuer = {
+        param($request)
+        $boundary.Proofs++
+        $boundary.Collection = $request.CollectionId
+        $ids = [string[]]::new($boundary.Size)
+        for ($i = 0; $i -lt $ids.Length; $i++) {
+            $ids[$i] = 'subject-' + ($ids.Length - $i)
+        }
+        $now = [datetimeoffset]::UtcNow
+        return $request.Seal(@{
+            CollectionId = $request.CollectionId
+            ProfileId = 'pair'
+            Family = 'User'
+            ScopeId = 'approved'
+            ReaderViewId = 'reader'
+            AuthorityId = 'issuer'
+            SourceId = 'source'
+            CohortId = 'stable'
+            ValidFrom = $now.AddMinutes(-1)
+            ValidUntil = $now.AddMinutes(5)
+            SubjectIds = $ids
+        })
+    }.GetNewClosure()
+    $boundaryPages = {
+        param($request)
+        $boundary.Calls++
+        if ($request.Family -cne 'User' -or $request.CollectionId -ne $boundary.Collection -or
+            $request.PageSize -ne 256 -or $request.ScopeId -cne 'approved' -or $request.ReaderViewId -cne 'reader' -or
+            ($request.RequiredFacts -join ',') -cne 'enabled,passwordNeverExpires') {
+            throw 'Changed boundary request.'
+        }
+        if ($null -eq $request.ContinuationToken) {
+            if ($boundary.Size -le 256) { return $request.CompleteFrom($boundary.First, 'source', 'stable') }
+            return $request.ContinueFrom($boundary.First, 'tail', 'source', 'stable')
+        }
+        if ($request.ContinuationToken -cne 'tail') { throw 'Unexpected boundary continuation.' }
+        if ($boundary.Mode -ceq 'deny') { return $request.Denied() }
+        return $request.CompleteFrom($boundary.Tail, 'source', 'stable')
+    }.GetNewClosure()
+    $boundaryInputs = @{
+        CatalogProfile = $single
+        PageSource = $boundaryPages
+        PopulationSource = $boundaryIssuer
+        PopulationBindings = @{ User = $mixedBinding.User }
+    }
+    $boundaryOwner = (New-ADAnalyzer @boundaryInputs).Assessment
+    $boundaryPlan = $boundaryOwner.Plan()
+    if ($boundary.Calls -or $boundary.Proofs) { throw 'Boundary Plan acquired evidence.' }
+    $boundaryCollections = [Collections.Generic.HashSet[guid]]::new()
+    foreach ($size in 127, 128, 129, 255, 256, 257) {
+        $boundary.Size = $size
+        $boundary.First = [object[]]::new([Math]::Min(256, $size))
+        for ($i = 1; $i -le $size; $i++) {
+            $item = $firstUser.Clone()
+            $item.SubjectId = "subject-$i"
+            $item.EvidenceId = "evidence-$i"
+            if ($i -le 256) { $boundary.First[$i - 1] = $item }
+            else { $boundary.Tail = @($item) }
+        }
+        $modes = @('complete')
+        if ($size -eq 257) { $modes += 'deny', 'positions' }
+        foreach ($boundaryMode in $modes) {
+            $boundary.Mode = $boundaryMode
+            if ($boundaryMode -ceq 'positions') {
+                $extra = $boundary.First[0].Clone()
+                $extra.Dimensions = @{ position = 'additional' }
+                $boundary.Tail += $boundary.First[0], $extra
+            }
+            $wanted = if ($boundaryMode -ceq 'deny') { 256 } else { $size }
+            $calls = if ($size -gt 256) { 2 } else { 1 }
+            $coverage = if ($boundaryMode -ceq 'deny') { 'Limited' } else { 'Complete' }
+            $reason = if ($boundaryMode -ceq 'deny') { 'Denied' } else { 'Complete' }
+            $positions = [int]($boundaryMode -ceq 'positions')
+            foreach ($route in 'Scan', 'Collect') {
+                $boundary.Proofs = 0
+                $boundary.Calls = 0
+                if ($route -ceq 'Scan') {
+                    $view = $boundaryOwner.Scan($boundaryPlan)
+                }
+                else {
+                    $capture = $boundaryOwner.Collect($boundaryPlan)
+                    $view = $boundaryOwner.Evaluate($boundaryPlan, $capture)
+                }
+                $evidence = $view.Evidence
+                $counts = $evidence.Population['User']
+                $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($view)
+                if ($boundary.Proofs -ne 1 -or $boundary.Calls -ne $calls -or $evidence.PagesAttempted -ne $calls -or
+                    $evidence.CollectionId -ne $boundary.Collection -or -not $boundaryCollections.Add($evidence.CollectionId) -or
+                    $counts.Expected -ne $size -or $counts.Matched -ne $wanted -or $counts.Observed -ne $wanted -or
+                    $counts.Reason -cne $reason -or $view.PopulationCoverage -cne $coverage -or
+                    $evidence.Observed -ne ($wanted + $positions) -or $evidence.DuplicateObservations -ne $positions -or
+                    $evidence.EstimatedBytes -gt $evidence.RetainedByteLimit -or $view.Decisions.Count -ne $wanted -or
+                    $report.FindingsByObject.Count -ne $wanted -or $report.Totals['Finding'] -ne $wanted) {
+                    throw "Population boundary mismatch at $size in $route / $boundaryMode."
+                }
+                for ($i = 1; $i -le $wanted; $i++) {
+                    $decision = $view.Decisions[$i - 1]
+                    if ($decision.SubjectId -cne "subject-$i" -or $decision.EvidenceId -cne "evidence-$i" -or
+                        $decision.CheckId -cne 'account.expiry.flag' -or $decision.Outcome -cne 'Finding') {
+                        throw "Position or order changed at $size in $route / $boundaryMode."
+                    }
+                }
+            }
+        }
+    }
+    if ($boundaryCollections.Count -ne 16) { throw 'A population boundary case did not run.' }
+    Write-Host "PASS catalog population boundaries 127-129 and 255-257 via $Loader"
+
+    # For 'first', two scalar fields and one rule, the row costs 2348 bytes,
+    # the decision 128, the independent index 2106 and the request 2048.
+    # A continuation reserves another 2304. Charge replays before merging.
+    $allocationCases = @(
+        @{ Mode = 'terminal'; Limit = 6630; Calls = 1 }
+        @{ Mode = 'denied'; Limit = 8934; Calls = 2 }
+        @{ Mode = 'repeat'; Limit = 11410; Calls = 2 }
+        @{ Mode = 'conflict'; Limit = 11410; Calls = 2 }
+        # 32 rows at 2564 + 256 decision bytes plus a 2048-byte summary.
+        # Collection alone fits in 91968. The result reserve is decisive.
+        @{ Mode = 'results'; Limit = 92288; Calls = 1 }
+    )
+    $checked = 0
+    foreach ($shape in $allocationCases) {
+        $selection = $single.Clone()
+        $proofState = @{ Mode = $shape.Mode; Rows = @($firstUser); Ids = @('first') }
+        if ($shape.Mode -ceq 'results') {
+            $selection.Rules = @($source['account.expiry.flag'], $source['playbook.hygiene.membership.threshold'])
+            $proofState.Ids = @(1..32 | ForEach-Object { 'u{0:00}' -f $_ })
+            $proofState.Rows = @(foreach ($key in $proofState.Ids) {
+                $item = $firstUser.Clone()
+                $item.SubjectId = $key
+                $item.EvidenceId = "ev-$key"
+                $item.Facts = $firstUser.Facts.Clone()
+                $item.Facts.distinctQualifyingGroupLowerBound = 1001
+                $item.Facts.membershipComplete = $false
+                $item
+            })
+        }
+        $budgetAuthority = {
+            param($request)
+            $proofState.Proofs++
+            $proofState.Collection = $request.CollectionId
+            $now = [datetimeoffset]::UtcNow
+            return $request.Seal(@{
+                CollectionId = $request.CollectionId
+                ProfileId = 'pair'
+                Family = 'User'
+                ScopeId = 'approved'
+                ReaderViewId = 'reader'
+                AuthorityId = 'issuer'
+                SourceId = 'source'
+                CohortId = 'stable'
+                ValidFrom = $now.AddMinutes(-1)
+                ValidUntil = $now.AddMinutes(5)
+                SubjectIds = $proofState.Ids
+            })
+        }.GetNewClosure()
+        $readBudget = {
+            param($request)
+            $proofState.Calls++
+            if ($request.CollectionId -ne $proofState.Collection -or $request.Family -cne 'User') {
+                throw 'Unexpected request.'
+            }
+            if ($proofState.Mode -cin 'terminal', 'results') {
+                return $request.CompleteFrom($proofState.Rows, 'source', 'stable')
+            }
+            if ($null -eq $request.ContinuationToken) {
+                return $request.ContinueFrom($proofState.Rows, 'more', 'source', 'stable')
+            }
+            if ($request.ContinuationToken -cne 'more') { throw 'Unexpected continuation.' }
+            if ($proofState.Mode -ceq 'denied') { return $request.Denied() }
+            if ($proofState.Mode -ceq 'conflict') { return $request.CompleteFrom(@($clearUser), 'source', 'stable') }
+            return $request.CompleteFrom($proofState.Rows, 'source', 'stable')
+        }.GetNewClosure()
+        foreach ($short in 0, 1) {
+            $selection.MaximumRetainedBytes = $shape.Limit - $short
+            $options = @{
+                CatalogProfile = $selection
+                PopulationSource = $budgetAuthority
+                PopulationBindings = @{ User = $mixedBinding.User }
+                PageSource = $readBudget
+            }
+            $boundedScan = (New-ADAnalyzer @options).Assessment
+            $boundedIntent = $boundedScan.Plan()
+            foreach ($route in 'Scan', 'Collect') {
+                $proofState.Calls = 0
+                $proofState.Proofs = 0
+                if ($route -ceq 'Scan') {
+                    $issued = $boundedScan.Scan($boundedIntent)
+                }
+                else {
+                    $admitted = $boundedScan.Collect($boundedIntent)
+                    $issued = $boundedScan.Evaluate($boundedIntent, $admitted)
+                }
+                $capture = $issued.Evidence
+                $population = $capture.Population['User']
+                $replay = $shape.Mode -cin 'conflict', 'repeat'
+                $calls = if ($short -and -not $replay) { 1 } else { $shape.Calls }
+                $observed = if ($short -and -not $replay) { 0 } else { $proofState.Ids.Count }
+                $reason = if ($short) { 'AllocationBudgetExhausted' }
+                    elseif ($shape.Mode -ceq 'denied') { 'Denied' }
+                    else { 'Complete' }
+                $cost = if (-not $short) { $shape.Limit }
+                    elseif ($replay) { 8934 }
+                    elseif ($shape.Mode -ceq 'results') { 5824 }
+                    else { 4154 }
+                if ($capture.RetainedByteLimit -ne $selection.MaximumRetainedBytes -or
+                    $capture.EstimatedBytes -ne $cost -or $proofState.Proofs -ne 1 -or
+                    $proofState.Calls -ne $calls -or $capture.PagesAttempted -ne $calls -or
+                    $capture.DuplicateObservations -ne [int]($replay -and -not $short) -or
+                    $population.Reason -cne $reason -or $population.Matched -ne $observed -or
+                    $population.Expected -ne $proofState.Ids.Count -or $population.Observed -ne $observed -or
+                    $issued.Decisions.Count -ne ($observed * $selection.Rules.Count)) {
+                    throw "Budget mismatch $($shape.Mode)/$short/$route $($capture.EstimatedBytes) $($population.Reason)."
+                }
+                foreach ($decision in $issued.Decisions) {
+                    if ($shape.Mode -ceq 'conflict' -and -not $short) {
+                        if ($decision.Outcome -cne 'Unknown' -or $null -ne $decision.EvidenceId) {
+                            throw 'Accepted conflict was ignored.'
+                        }
+                    }
+                    elseif ($decision.Outcome -cne 'Finding' -or
+                        ($shape.Mode -cne 'results' -and $decision.EvidenceId -cne 'first-input')) {
+                        throw 'A rejected page changed an admitted finding.'
+                    }
+                }
+                $checked++
+            }
+        }
+    }
+    if ($checked -ne 20) { throw 'A phase budget case did not run.' }
+    Write-Host "PASS catalog collection and result reserves via $Loader"
+
+    # Freeze the limit at construction. Expire a late receipt after the
+    # callback has built it, before the collector can admit it.
+    foreach ($mechanism in 'Attempt', 'LatePage', 'LateProof') {
+        $controlled = $single.Clone()
+        if ($mechanism -ceq 'Attempt') { $controlled.MaximumPageAttempts = 1 }
+        else { $controlled.CollectionDeadlineMilliseconds = 500 }
+        $receiptState = @{ Mode = $mechanism; Pages = 0; Proofs = 0 }
+        $readerControl = {
+            param($request)
+            $receiptState.Proofs++
+            $receiptState.Collection = $request.CollectionId
+            $at = [datetimeoffset]::UtcNow
+            $answer = $request.Seal(@{
+                CollectionId = $request.CollectionId
+                ProfileId = 'pair'
+                Family = 'User'
+                ScopeId = 'approved'
+                ReaderViewId = 'reader'
+                AuthorityId = 'issuer'
+                SourceId = 'source'
+                CohortId = 'bounded'
+                ValidFrom = $at.AddMinutes(-1)
+                ValidUntil = $at.AddMinutes(5)
+                SubjectIds = @('first', 'later')
+            })
+            if ($receiptState.Mode -ceq 'LateProof') {
+                $wait = $request.RemainingMilliseconds
+                if ($null -eq $wait -or $wait -gt 500) { throw 'No proof deadline.' }
+                [Threading.Thread]::Sleep([int]$wait + 5)
+                $receiptState.Expired = $request.RemainingMilliseconds -eq 0
+            }
+            return $answer
+        }.GetNewClosure()
+        $pagesControl = {
+            param($request)
+            $receiptState.Pages++
+            if ($request.Family -cne 'User' -or $request.CollectionId -ne $receiptState.Collection) {
+                throw 'Unexpected request.'
+            }
+            if ($null -eq $request.ContinuationToken) {
+                return $request.ContinueFrom(@($firstUser), 'more', 'source', 'bounded')
+            }
+            if ($request.ContinuationToken -cne 'more' -or $receiptState.Mode -cne 'LatePage') {
+                throw 'Unexpected continuation.'
+            }
+            $answer = $request.CompleteFrom(@($laterUser), 'source', 'bounded')
+            $wait = $request.RemainingMilliseconds
+            if ($null -eq $wait -or $wait -gt 500) { throw 'No page deadline.' }
+            [Threading.Thread]::Sleep([int]$wait + 5)
+            $receiptState.Expired = $request.RemainingMilliseconds -eq 0
+            return $answer
+        }.GetNewClosure()
+        $settings = @{
+            CatalogProfile = $controlled
+            PopulationBindings = @{ User = $mixedBinding.User }
+            PopulationSource = $readerControl
+            PageSource = $pagesControl
+        }
+        $limitedOwner = (New-ADAnalyzer @settings).Assessment
+        $controlled.MaximumPageAttempts = 8192
+        $controlled.CollectionDeadlineMilliseconds = [int]::MaxValue
+        $issuedIntent = $limitedOwner.Plan()
+        if ($receiptState.Pages -or $receiptState.Proofs) { throw 'Plan made a request.' }
+        foreach ($route in 'Scan', 'Collect') {
+            $receiptState.Pages = 0
+            $receiptState.Proofs = 0
+            $receiptState.Expired = $false
+            if ($route -ceq 'Scan') {
+                $issued = $limitedOwner.Scan($issuedIntent)
+            }
+            else {
+                $admitted = $limitedOwner.Collect($issuedIntent)
+                $issued = $limitedOwner.Evaluate($issuedIntent, $admitted)
+            }
+            $cause = if ($mechanism -ceq 'Attempt') { 'PageAttemptLimitExceeded' } else { 'DeadlineExceeded' }
+            $calls = if ($mechanism -ceq 'LateProof') { 0 } elseif ($mechanism -ceq 'LatePage') { 2 } else { 1 }
+            $count = [int]($mechanism -cne 'LateProof')
+            if ($receiptState.Proofs -ne 1 -or $receiptState.Pages -ne $calls -or
+                $receiptState.Expired -ne ($mechanism -cne 'Attempt') -or
+                $issued.Evidence.PagesAttempted -ne $calls -or $issued.Evidence.Observed -ne $count -or
+                $issued.Evidence.FamilyStatus['User'] -cne $cause -or $issued.PopulationCoverage -cne 'Limited' -or
+                $issued.Evidence.Population['User'].Reason -cne $cause -or $issued.Decisions.Count -ne $count -or
+                ($count -and ($issued.Decisions[0].Outcome -cne 'Finding' -or
+                    $issued.Decisions[0].EvidenceId -cne 'first-input'))) {
+                throw "Incorrect deadline or attempt accounting for $mechanism/$route."
+            }
+        }
+    }
+    Write-Host "PASS catalog authority, page and continuation limits via $Loader"
+
+
+
     foreach ($fault in 'Denied', 'Family', 'ScopeId', 'ReaderViewId', 'MissingRoleFamily', 'WrongRoleFamily', 'Replay', 'RepeatedContinuation') {
         $state = @{Calls = 0; First = $null}
         $badRow = $laterUser.Clone()
@@ -2685,7 +3011,7 @@ foreach ($rule in $templates) {
         Families = @('User')
         Rules = @($Lookup['resultant.lockout.attempts'])
     }
-    $phase = @{ Versions = @(1, 1); Calls = 0 }
+    $phase = @{ Versions = @(1, 1); Calls = 0; Bound = $false }
     $pages = {
         param($request)
         $phase.Calls++
@@ -2728,6 +3054,10 @@ foreach ($rule in $templates) {
                 )
             }
         }
+        if ($phase.Bound) {
+            if ($index -eq 0) { return $request.ContinueFrom(@($row), 'last', 'source', 'stable') }
+            return $request.CompleteFrom(@($row), 'source', 'stable')
+        }
         if ($index -eq 0) { return $request.ContinueWith(@($row), 'last') }
         return $request.Complete(@($row))
     }.GetNewClosure()
@@ -2762,6 +3092,48 @@ foreach ($rule in $templates) {
         throw 'A repeated policy version could not use its reservation.'
     }
     Write-Host "PASS catalog policy version reservations via $Loader"
+
+    # A version shared by two pages needs one retained table entry and a
+    # separate 1280-byte scratch entry during the second read.
+    # First page peaks at 11704. Drop its scratch and add one row (2496),
+    # one page index slot (128) and the new scratch entry for a 14328 peak.
+    $phase.Bound = $true
+    $qualified = @{
+        CatalogProfile = $profile
+        PageSource = $pages
+        PopulationBindings = @{User = @{SourceId = 'source'; AuthorityId = 'issuer'}}
+        PopulationSource = {
+            param($request)
+            $now = [datetimeoffset]::UtcNow
+            return $request.Seal(@{
+                CollectionId = $request.CollectionId
+                ProfileId = 'policy-capacity'
+                Family = 'User'
+                ScopeId = 'approved'
+                ReaderViewId = 'reader'
+                AuthorityId = 'issuer'
+                SourceId = 'source'
+                CohortId = 'stable'
+                ValidFrom = $now.AddMinutes(-1)
+                ValidUntil = $now.AddMinutes(5)
+                SubjectIds = @('user-0', 'user-1')
+            })
+        }
+    }
+    foreach ($short in 0, 1) {
+        $profile.MaximumRetainedBytes = 14328 - $short
+        $phase.Calls = 0
+        $owner = (New-ADAnalyzer @qualified).Assessment
+        $bound = $owner.Scan($owner.Plan())
+        $reason = if ($short) { 'AllocationBudgetExhausted' } else { 'Complete' }
+        if ($phase.Calls -ne 2 -or $bound.Evidence.Population['User'].Reason -cne $reason -or
+            $bound.Evidence.EstimatedCollectionPeakBytes -ne (14328 - 2624 * $short) -or
+            $bound.Evidence.EstimatedResultBytes -ne (8576 - 2624 * $short) -or
+            $bound.Decisions.Count -ne (2 - $short) -or $bound.Decisions[0].Outcome -cne 'ScopedNonfinding') {
+            throw "Incorrect policy scratch charge $short $($bound.Evidence.EstimatedCollectionPeakBytes) $($bound.Evidence.EstimatedResultBytes)."
+        }
+    }
+    Write-Host "PASS catalog scratch for a repeated policy version via $Loader"
 } $lookup $Loader
 
 

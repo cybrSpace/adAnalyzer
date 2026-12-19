@@ -1313,13 +1313,15 @@ namespace ADAnalyzer.Assessment
             return sid;
         }
 
+        internal const long FlatDecisionBytes = 128L;
+
         internal long Estimate(CatalogPlan plan)
         {
             // Charge for retained projections, identities and output before admitting a row.
             int rules = plan.Rules[Family].Count;
             // Reserve 128 bytes per flat result for its object header, seven
             // references, list slot and alignment. Charge projected maps separately.
-            long decisionBytes = Dimensions.Count == 0 ? 128L :
+            long decisionBytes = Dimensions.Count == 0 ? FlatDecisionBytes :
                 1536L + 4L * InstanceKey.Length + 128L * Dimensions.Count;
             long bytes = 2048L + 4L * InstanceKey.Length + 512L * Dimensions.Count + rules * decisionBytes;
             // At most one new context and index entry per selected check and
@@ -1460,11 +1462,71 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // One monotonic budget for all proof and page calls in this collection.
+    // A blocking adapter owns its call until it returns.
+    internal sealed class CatalogDeadline
+    {
+        private readonly System.Diagnostics.Stopwatch clock;
+        private readonly int? duration;
+
+        internal CatalogDeadline(int? milliseconds)
+        {
+            duration = milliseconds;
+            if (duration.HasValue)
+                clock = System.Diagnostics.Stopwatch.StartNew();
+        }
+
+        internal int? Remaining
+        {
+            get
+            {
+                if (!duration.HasValue)
+                    return null;
+                return (int)Math.Max(0L, duration.Value - clock.ElapsedMilliseconds);
+            }
+        }
+
+        internal bool Expired { get { return Remaining == 0; } }
+    }
+
+    // The callback can retain the request and receipt. Only the collection
+    // may keep the captured data after the callback, even on an exceptional exit.
+    internal sealed class CatalogTransfer<T> where T : class
+    {
+        internal readonly object Stamp = new object();
+        private T pending;
+        private bool closed;
+
+        internal object Store(T value)
+        {
+            lock (Stamp)
+            {
+                if (closed)
+                    throw CatalogInput.Invalid();
+                pending = value;
+                return Stamp;
+            }
+        }
+
+        internal T Finish(object receipt)
+        {
+            lock (Stamp)
+            {
+                closed = true;
+                T result = Object.ReferenceEquals(Stamp, receipt) ? pending : null;
+                pending = null;
+                return result;
+            }
+        }
+    }
+
     // Only the trusted host supplies this channel. The page adapter receives neither
     // the expected identities nor the authority to issue a population reference.
     public sealed class CatalogPopulationRequest
     {
-        internal readonly object Stamp = new object();
+        private readonly CatalogDeadline deadline;
+        public int? RemainingMilliseconds { get { return deadline.Remaining; } }
+        private readonly CatalogTransfer<PopulationSnapshot> capture = new CatalogTransfer<PopulationSnapshot>();
         private readonly long available;
         internal string Failure = "PopulationCoverageUnverified";
         private int consumed;
@@ -1475,8 +1537,9 @@ namespace ADAnalyzer.Assessment
         public CancellationToken CancellationToken { get; private set; }
 
         internal CatalogPopulationRequest(CatalogPlan plan, string family, Guid collection,
-            long availableBytes, CancellationToken cancellation)
+            long availableBytes, CancellationToken cancellation, CatalogDeadline deadline)
         {
+            this.deadline = deadline;
             Plan = plan;
             Family = family;
             CollectionId = collection;
@@ -1484,9 +1547,10 @@ namespace ADAnalyzer.Assessment
             CancellationToken = cancellation;
         }
 
-        internal void Close()
+        internal PopulationSnapshot Finish(CatalogPopulation receipt)
         {
             Interlocked.Exchange(ref consumed, 1);
+            return capture.Finish(receipt == null ? null : receipt.Owner);
         }
 
         public CatalogPopulation Seal(object reference)
@@ -1496,7 +1560,10 @@ namespace ADAnalyzer.Assessment
                 throw CatalogInput.Invalid();
             try
             {
-                return new CatalogPopulation(this, reference, available);
+                if (deadline.Expired)
+                    throw CatalogInput.Invalid();
+                var snapshot = new PopulationSnapshot(this, reference, available);
+                return new CatalogPopulation(capture.Store(snapshot));
             }
             catch (InvalidOperationException)
             {
@@ -1509,14 +1576,24 @@ namespace ADAnalyzer.Assessment
     public sealed class CatalogPopulation
     {
         internal readonly object Owner;
+
+        internal CatalogPopulation(object owner)
+        {
+            Owner = owner;
+        }
+    }
+
+    // Keep the large index inside Collect. A caller holding the receipt can
+    // neither keep the index alive nor reuse it on another collection.
+    internal sealed class PopulationSnapshot
+    {
         internal readonly string Source, Cohort;
         internal readonly DateTimeOffset Until;
         internal readonly string[] Subjects;
         internal readonly long Bytes;
 
-        internal CatalogPopulation(CatalogPopulationRequest request, object reference, long available)
+        internal PopulationSnapshot(CatalogPopulationRequest request, object reference, long available)
         {
-            Owner = request.Stamp;
             var fields = CatalogInput.Map(reference, 11);
             var plan = request.Plan;
             if (!request.CollectionId.Equals(CatalogInput.Require(fields, "CollectionId")) ||
@@ -1553,20 +1630,36 @@ namespace ADAnalyzer.Assessment
                     throw new InvalidOperationException("Population reference exceeds the collection budget.");
                 Subjects[i] = id;
             }
-            Array.Sort(Subjects, StringComparer.Ordinal);
+            var cancellation = request.CancellationToken;
+            if (cancellation.CanBeCanceled)
+            {
+                Array.Sort(Subjects, delegate(string left, string right)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    return StringComparer.Ordinal.Compare(left, right);
+                });
+            }
+            else
+                Array.Sort(Subjects, StringComparer.Ordinal);
             for (int i = 1; i < Subjects.Length; i++)
+            {
+                cancellation.ThrowIfCancellationRequested();
                 if (Subjects[i] == Subjects[i - 1])
                     throw CatalogInput.Invalid();
+            }
+            cancellation.ThrowIfCancellationRequested();
             Bytes = charge;
         }
 
-        internal static CatalogPopulation Read(CatalogPopulationRequest request,
+        internal static PopulationSnapshot Read(CatalogPopulationRequest request,
             Func<CatalogPopulationRequest, CatalogPopulation> authority)
         {
+            CatalogPopulation receipt = null;
+            PopulationSnapshot snapshot;
             try
             {
-                var value = authority(request);
-                return value != null && Object.ReferenceEquals(value.Owner, request.Stamp) ? value : null;
+                receipt = authority(request);
+                request.CancellationToken.ThrowIfCancellationRequested();
             }
             catch (OperationCanceledException) { throw; }
             catch (System.Management.Automation.PipelineStoppedException) { throw; }
@@ -1579,8 +1672,9 @@ namespace ADAnalyzer.Assessment
             }
             finally
             {
-                request.Close();
+                snapshot = request.Finish(receipt);
             }
+            return snapshot;
         }
     }
 
@@ -1592,7 +1686,7 @@ namespace ADAnalyzer.Assessment
         public string Reason { get; private set; }
         internal DateTimeOffset ValidUntil;
 
-        internal CatalogCoverage(CatalogPopulation reference, string status, string unverified, List<CatalogRow> rows,
+        internal CatalogCoverage(PopulationSnapshot reference, string status, string unverified, List<CatalogRow> rows,
             int offset, CancellationToken cancellation)
         {
             // Rows already have unique position keys. Only dimensional observations
@@ -1662,16 +1756,14 @@ namespace ADAnalyzer.Assessment
     public sealed class CatalogPage
     {
         internal readonly object Owner;
-        internal readonly CatalogEvidence Captured;
         internal readonly string Next, Failure, Source, Cohort;
 
-        internal CatalogPage(object owner, CatalogEvidence captured, string next, string failure,
+        internal CatalogPage(object owner, string next, string failure,
             string source = null, string cohort = null)
         {
             Source = source;
             Cohort = cohort;
             Owner = owner;
-            Captured = captured;
             Next = next;
             Failure = failure;
         }
@@ -1679,7 +1771,9 @@ namespace ADAnalyzer.Assessment
 
     public sealed class CatalogPageRequest
     {
-        internal readonly object Stamp = new object();
+        private readonly CatalogDeadline deadline;
+        public int? RemainingMilliseconds { get { return deadline.Remaining; } }
+        private readonly CatalogTransfer<CatalogEvidence> capture = new CatalogTransfer<CatalogEvidence>();
         internal readonly int RetainedByteLimit;
         private readonly CatalogPlan plan;
         private int consumed;
@@ -1698,8 +1792,9 @@ namespace ADAnalyzer.Assessment
         public CancellationToken CancellationToken { get; private set; }
 
         internal CatalogPageRequest(CatalogPlan plan, string family, string token, CancellationToken cancellation,
-            Guid collection, int retainedByteLimit)
+            Guid collection, int retainedByteLimit, CatalogDeadline deadline)
         {
+            this.deadline = deadline;
             RetainedByteLimit = retainedByteLimit;
             CollectionId = collection;
             RequestId = Guid.NewGuid();
@@ -1735,12 +1830,18 @@ namespace ADAnalyzer.Assessment
         public CatalogPage Denied()
         {
             Consume();
-            return new CatalogPage(Stamp, null, null, "Denied");
+            return new CatalogPage(capture.Stamp, null, "Denied");
         }
 
-        internal void Close()
+        internal CatalogEvidence Finish(CatalogPage reply)
         {
             Interlocked.Exchange(ref consumed, 1);
+            return capture.Finish(reply == null ? null : reply.Owner);
+        }
+
+        internal bool Issued(CatalogPage reply)
+        {
+            return reply != null && Object.ReferenceEquals(reply.Owner, capture.Stamp);
         }
 
         private void Consume()
@@ -1756,21 +1857,23 @@ namespace ADAnalyzer.Assessment
             Consume();
             try
             {
+                if (deadline.Expired)
+                    return new CatalogPage(capture.Stamp, null, "DeadlineExceeded");
                 if (rows == null || rows.Length > PageSize)
                     throw CatalogInput.Invalid();
                 if (more)
                     next = CatalogInput.Name(next, 1024);
                 // Freeze the entire page before handing control back to its supplier.
                 var copy = new CatalogEvidence(plan, rows, CancellationToken, this);
-                return new CatalogPage(Stamp, copy, next, null, source, cohort);
+                return new CatalogPage(capture.Store(copy), next, null, source, cohort);
             }
             catch (ArgumentException)
             {
-                return new CatalogPage(Stamp, null, null, "InvalidPage");
+                return new CatalogPage(capture.Stamp, null, "InvalidPage");
             }
             catch (InvalidOperationException)
             {
-                return new CatalogPage(Stamp, null, null, "AllocationBudgetExhausted");
+                return new CatalogPage(capture.Stamp, null, "AllocationBudgetExhausted");
             }
         }
     }
@@ -1779,6 +1882,10 @@ namespace ADAnalyzer.Assessment
     {
         internal readonly CatalogPlan Plan;
         private readonly PolicyVersions pagePolicies;
+        private long snapshotBytes;
+        private long futureDecisions;
+        public long EstimatedCollectionPeakBytes { get; private set; }
+        public long EstimatedResultBytes { get; private set; }
         private readonly CatalogMembership.Bindings pageGroups;
         internal readonly List<CatalogRow> Rows = new List<CatalogRow>();
         public int Excluded { get; private set; }
@@ -1795,8 +1902,10 @@ namespace ADAnalyzer.Assessment
         public ReadOnlyDictionary<string, CatalogCoverage> Population { get; private set; }
 
         internal CatalogEvidence(CatalogPlan plan, Func<CatalogPageRequest, CatalogPage> source,
-            CancellationToken cancellation, Func<CatalogPopulationRequest, CatalogPopulation> populationSource)
+            CancellationToken cancellation, Func<CatalogPopulationRequest, CatalogPopulation> populationSource,
+            int? deadlineMilliseconds)
         {
+            var deadline = new CatalogDeadline(deadlineMilliseconds);
             Plan = plan;
             RetainedByteLimit = CatalogMemory.ForCollection(plan.MaximumRetainedBytes);
             var policies = plan.PolicyAuthority == null ? null : new PolicyVersions();
@@ -1805,7 +1914,7 @@ namespace ADAnalyzer.Assessment
             var status = new CatalogMap<string>();
             var coverage = new CatalogMap<CatalogCoverage>();
             // Freeze every independent reference before the first page callback.
-            var references = new CatalogMap<CatalogPopulation>();
+            var references = new CatalogMap<PopulationSnapshot>();
             var gaps = new CatalogMap<string>();
             var cohorts = new CatalogMap<string>();
             if (populationSource != null)
@@ -1813,20 +1922,28 @@ namespace ADAnalyzer.Assessment
                 foreach (string family in plan.Families)
                 {
                     cancellation.ThrowIfCancellationRequested();
+                    if (deadline.Expired)
+                        break;
                     if (!plan.PopulationBindings.ContainsKey(family))
                         continue;
-                    if (RetainedByteLimit - EstimatedBytes < 2048)
+                    if (RetainedByteLimit - EstimatedBytes - snapshotBytes < 2048)
                     {
                         gaps.Add(family, "PopulationBudgetExhausted");
                         continue;
                     }
                     var request = new CatalogPopulationRequest(plan, family, CollectionId,
-                        RetainedByteLimit - EstimatedBytes, cancellation);
-                    var reference = CatalogPopulation.Read(request, populationSource);
+                        RetainedByteLimit - EstimatedBytes - snapshotBytes, cancellation, deadline);
+                    if (deadline.Expired)
+                        break;
+                    var reference = PopulationSnapshot.Read(request, populationSource);
+                    if (deadline.Expired)
+                        break;
                     if (reference != null)
                     {
                         references.Add(family, reference);
-                        EstimatedBytes += reference.Bytes;
+                        EstimatedBytes += 2048L;
+                        snapshotBytes += reference.Bytes - 2048L;
+                        EstimatedCollectionPeakBytes = Math.Max(EstimatedCollectionPeakBytes, EstimatedBytes + snapshotBytes);
                         string prior;
                         cohorts[reference.Source] = cohorts.TryGetValue(reference.Source, out prior) &&
                             prior != reference.Cohort ? null : reference.Cohort;
@@ -1841,12 +1958,12 @@ namespace ADAnalyzer.Assessment
                 // Reserve the first attempt of each remaining family.
                 int reserved = plan.Families.Count - status.Count - 1;
                 int offset = Rows.Count;
-                CatalogPopulation reference;
+                PopulationSnapshot reference;
                 references.TryGetValue(family, out reference);
                 if (reference != null && cohorts[reference.Source] == null)
                     reference = null;
                 string end = RetainedByteLimit == 0 ? "AllocationBudgetExhausted" :
-                    ReadFamily(family, source, cancellation, reserved, policies, groups, ref reference);
+                    ReadFamily(family, source, cancellation, reserved, policies, groups, ref reference, deadline);
                 status.Add(family, end);
                 if (populationSource != null)
                 {
@@ -1867,6 +1984,10 @@ namespace ADAnalyzer.Assessment
                         row.Reconcile(policies);
                 }
             }
+            // The reference index dies with Collect, before any decision is
+            // constructed. Preserve the greater of the two simultaneous charges.
+            EstimatedResultBytes = EstimatedBytes;
+            EstimatedBytes = Math.Max(EstimatedBytes, EstimatedCollectionPeakBytes);
             var sealedAt = DateTimeOffset.UtcNow;
             foreach (var item in coverage.Values)
                 item.Seal(sealedAt);
@@ -1876,7 +1997,7 @@ namespace ADAnalyzer.Assessment
 
         private string ReadFamily(string family, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation, int reserved, PolicyVersions policies, CatalogMembership.Bindings groups,
-            ref CatalogPopulation reference)
+            ref PopulationSnapshot reference, CatalogDeadline deadline)
         {
             // A validated page cannot contain another family. Only the authority
             // tables and accepted observations have to survive the family boundary.
@@ -1887,8 +2008,26 @@ namespace ADAnalyzer.Assessment
             while (PagesAttempted < Plan.MaximumPageAttempts - reserved)
             {
                 cancellation.ThrowIfCancellationRequested();
-                var request = new CatalogPageRequest(Plan, family, token, cancellation, CollectionId, RetainedByteLimit);
-                CatalogPage reply;
+                if (deadline.Expired)
+                    return "DeadlineExceeded";
+                int pageBudget = RetainedByteLimit;
+                long live = 0;
+                if (Plan.PopulationBindings.Count != 0)
+                {
+                    // Account for the index, continuations and current request even
+                    // when the next response is a replay or an empty final page.
+                    live = EstimatedBytes - futureDecisions + snapshotBytes +
+                        128L * seen.Count + 2304L * continuations.Count + 2048L;
+                    if (live > RetainedByteLimit)
+                        return "AllocationBudgetExhausted";
+                    pageBudget = (int)(RetainedByteLimit - live);
+                    EstimatedCollectionPeakBytes = Math.Max(EstimatedCollectionPeakBytes, live);
+                }
+                var request = new CatalogPageRequest(Plan, family, token, cancellation, CollectionId, pageBudget, deadline);
+                if (deadline.Expired)
+                    return "DeadlineExceeded";
+                CatalogPage reply = null;
+                CatalogEvidence page;
                 try
                 {
                     PagesAttempted++;
@@ -1901,14 +2040,16 @@ namespace ADAnalyzer.Assessment
                     if (failure is OutOfMemoryException || failure is AccessViolationException)
                         throw;
                     cancellation.ThrowIfCancellationRequested();
-                    return "SourceFailure";
+                    return deadline.Expired ? "DeadlineExceeded" : "SourceFailure";
                 }
                 finally
                 {
-                    request.Close();
+                    page = request.Finish(reply);
                 }
                 cancellation.ThrowIfCancellationRequested();
-                if (reply == null || !Object.ReferenceEquals(reply.Owner, request.Stamp))
+                if (deadline.Expired)
+                    return "DeadlineExceeded";
+                if (!request.Issued(reply) || (reply.Failure == null && page == null))
                     return "InvalidPage";
                 if (reply.Failure != null)
                     return reply.Failure;
@@ -1919,19 +2060,35 @@ namespace ADAnalyzer.Assessment
 
                 // Replayed identities must still be checked for conflicts. Reserve
                 // space only for new records before admitting the whole page.
-                CatalogEvidence page = reply.Captured;
                 emptyPages = page.Observed + page.Excluded + page.Dependencies == 0 ? emptyPages + 1 : 0;
                 if (reply.Next != null && emptyPages >= DomainBufferBudget.EmptyPageLimit)
                     return "EmptyPageLimitExceeded";
                 long required = 0;
+                int flatRows = 0;
                 foreach (CatalogRow row in page.Rows)
-                    if (!seen.ContainsKey(row.InstanceKey))
-                        required += row.Estimate(Plan);
+                {
+                    if (seen.ContainsKey(row.InstanceKey))
+                        continue;
+                    required += row.Estimate(Plan);
+                    if (row.Dimensions.Count == 0)
+                        flatRows++;
+                }
                 long reserve = policies == null ? 0L : policies.Reservation(page.pagePolicies);
                 if (groups != null)
                     reserve += groups.Reservation(page.pageGroups);
                 if (required + reserve > RetainedByteLimit - EstimatedBytes)
                     return "AllocationBudgetExhausted";
+                if (Plan.PopulationBindings.Count != 0)
+                {
+                    long duringRead = live + page.EstimatedBytes + reserve +
+                        128L * page.Observed + (reply.Next == null ? 0L : 2304L);
+                    if (duringRead > RetainedByteLimit)
+                        return "AllocationBudgetExhausted";
+                    EstimatedCollectionPeakBytes = Math.Max(EstimatedCollectionPeakBytes, duringRead);
+                    futureDecisions += flatRows * CatalogRow.FlatDecisionBytes * Plan.Rules[family].Count;
+                }
+                if (deadline.Expired)
+                    return "DeadlineExceeded";
                 if (policies != null)
                     policies.Admit(page.pagePolicies);
                 if (groups != null)
@@ -2001,11 +2158,28 @@ namespace ADAnalyzer.Assessment
                 var row = new CatalogRow(fields, plan, request, pagePolicies);
                 if (pageGroups != null)
                     pageGroups.Observe(row.Links);
-                Admit(row, seen);
+                bool temporary = request != null && plan.PopulationBindings.Count != 0;
+                Admit(row, seen, temporary);
+                if (temporary && TemporaryTableBytes > RetainedByteLimit - EstimatedBytes)
+                    throw new InvalidOperationException("The catalog page index exceeds the collection budget.");
+            }
+            if (request != null && plan.PopulationBindings.Count != 0)
+                EstimatedBytes += TemporaryTableBytes;
+            EstimatedResultBytes = EstimatedBytes;
+        }
+
+        // Even a replay needs its own join tables before the existing bindings
+        // can be checked. Only new keys consume space in the retained tables.
+        private long TemporaryTableBytes
+        {
+            get
+            {
+                return (pagePolicies == null ? 0L : pagePolicies.TableBytes) +
+                    (pageGroups == null ? 0L : pageGroups.TableBytes);
             }
         }
 
-        private void Admit(CatalogRow row, Dictionary<string, CatalogRow> seen)
+        private void Admit(CatalogRow row, Dictionary<string, CatalogRow> seen, bool temporary = false)
         {
             CatalogRow prior;
             if (seen.TryGetValue(row.InstanceKey, out prior))
@@ -2013,15 +2187,26 @@ namespace ADAnalyzer.Assessment
                 DuplicateObservations++;
                 if (row.IdentityConflict || row.Qualified != prior.Qualified || row.EvidenceId != prior.EvidenceId)
                     prior.IdentityConflict = true;
+                // Different policy or group observations on a duplicate can
+                // occupy page-local join tables until admission.
+                if (temporary && (pageGroups != null || pagePolicies != null))
+                    Charge(row, true);
                 if (row.Conflict || !prior.MergeDuplicate(row))
                     prior.Conflict = true;
                 return;
             }
-            EstimatedBytes += row.Estimate(Plan);
-            if (EstimatedBytes > RetainedByteLimit)
-                throw new InvalidOperationException("The catalog input exceeds the bounded evidence and decision budget.");
+            Charge(row, temporary);
             seen.Add(row.InstanceKey, row);
             Rows.Add(row);
+        }
+
+        private void Charge(CatalogRow row, bool temporary)
+        {
+            EstimatedBytes += row.Estimate(Plan);
+            if (temporary && row.Dimensions.Count == 0)
+                EstimatedBytes -= CatalogRow.FlatDecisionBytes * Plan.Rules[row.Family].Count;
+            if (EstimatedBytes > RetainedByteLimit)
+                throw new InvalidOperationException("The catalog input exceeds the bounded evidence and decision budget.");
         }
     }
 
@@ -2264,11 +2449,19 @@ namespace ADAnalyzer.Assessment
                 throw CatalogInput.Invalid();
             var wrapped = definition as System.Management.Automation.PSObject;
             var inputs = (wrapped == null ? definition : wrapped.ImmediateBaseObject) as DomainProfile.Inputs;
-            var fields = CatalogInput.Map(inputs == null ? definition : inputs.Definition, 10);
+            var fields = CatalogInput.Map(inputs == null ? definition : inputs.Definition, 11);
             var allowed = new[] { "ProfileId", "ScopeId", "ReaderViewId", "Families", "Rules",
-                "MaximumPageAttempts", "MaximumRetainedBytes", "PolicyAuthority", "MembershipAuthority", "DomainPolicy" };
+                "MaximumPageAttempts", "MaximumRetainedBytes", "PolicyAuthority", "MembershipAuthority", "DomainPolicy",
+                "CollectionDeadlineMilliseconds" };
             if (fields.Keys.Any(key => !allowed.Contains(key, StringComparer.Ordinal)))
                 throw CatalogInput.Invalid();
+            int? duration = null;
+            if (fields.ContainsKey("CollectionDeadlineMilliseconds"))
+            {
+                duration = Limit(fields, "CollectionDeadlineMilliseconds", 0);
+                if (source == null || duration < 1)
+                    throw CatalogInput.Invalid();
+            }
             int attempts = Limit(fields, "MaximumPageAttempts", 8192);
             int bytes = Limit(fields, "MaximumRetainedBytes",
                 source == null ? CatalogPlan.DefaultRetainedBytes : Int32.MaxValue);
@@ -2304,7 +2497,8 @@ namespace ADAnalyzer.Assessment
                 CatalogInput.Name(CatalogInput.Require(fields, "ProfileId")), scope,
                 CatalogInput.Name(CatalogInput.Require(fields, "ReaderViewId")),
                 CatalogInput.Names(CatalogInput.Require(fields, "Families")),
-                declarations, source, cancellation, attempts, bytes, authority, membership, domain, populationSource, bindings);
+                declarations, source, cancellation, attempts, bytes, authority, membership, domain, populationSource,
+                bindings, duration);
         }
 
         private static int Limit(Dictionary<string, object> fields, string key, int defaultValue)
@@ -2376,13 +2570,16 @@ namespace ADAnalyzer.Assessment
         private readonly Func<CatalogPageRequest, CatalogPage> source;
         private readonly Func<CatalogPopulationRequest, CatalogPopulation> populationSource;
         private readonly CancellationToken cancellation;
+        private readonly int? deadlineMilliseconds;
 
         internal CatalogProfile(string profileId, string scopeId, string readerViewId,
             string[] families, object[] definitions, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation, int maximumPageAttempts, int maximumRetainedBytes,
             PolicyAuthority authority, PolicyAuthority membership, DomainPolicy domain,
-            Func<CatalogPopulationRequest, CatalogPopulation> populationSource, object bindings)
+            Func<CatalogPopulationRequest, CatalogPopulation> populationSource, object bindings,
+            int? deadlineMilliseconds)
         {
+            this.deadlineMilliseconds = deadlineMilliseconds;
             plan = new CatalogPlan(profileId, scopeId, readerViewId, families, definitions,
                 maximumPageAttempts, maximumRetainedBytes, authority, membership, domain, bindings);
             this.source = source;
@@ -2395,7 +2592,7 @@ namespace ADAnalyzer.Assessment
             if (!Object.ReferenceEquals(plan, issued) || source == null)
                 throw CatalogInput.Invalid();
             cancellation.ThrowIfCancellationRequested();
-            return new CatalogEvidence(issued, source, cancellation, populationSource);
+            return new CatalogEvidence(issued, source, cancellation, populationSource, deadlineMilliseconds);
         }
 
         public CatalogReport ScanReport()

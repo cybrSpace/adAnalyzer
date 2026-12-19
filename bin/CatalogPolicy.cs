@@ -144,6 +144,8 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        internal long TableBytes { get { return 1280L * versions.Count; } }
+
         internal long Reservation(PolicyVersions page)
         {
             return 1280L * page.versions.Keys.Count(key => !versions.ContainsKey(key));
