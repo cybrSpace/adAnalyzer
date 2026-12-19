@@ -447,6 +447,14 @@ Inspect `$scan.Evidence.RetainedByteLimit` and `$scan.Evidence.EstimatedBytes` f
 
 Use `-PageCancellationToken` for cooperative cancellation. A synchronous reader must honor the token while it owns a call. This in-process interface does not start a managed worker, schedule a scan, retry a failed read, save state or authorize native access.
 
+#### Check population coverage
+
+`PopulationCoverage` answers whether every authorized identity was observed. `Status` describes the evaluation of the rows that arrived. A complete population can still have findings or unknown decisions. A missing object has no invented result. Keep earlier findings when a later page is denied.
+
+For normalized input, a trusted host may bind an independent reference with `-PopulationBindings` and `-PopulationSource` alongside `-PageSource`. The binding maps each selected family to an approved `SourceId` and a separate `AuthorityId`. Before the first page read, the independent supplier seals its own snapshot for each bound family using the current collection ID, exact profile, family, scope, reader view, source, authority, cohort, validity interval and unique subject IDs. The page reader uses `ContinueFrom` and `CompleteFrom` with the source and cohort it observed. Keep the reference outside the reader, Plan and search filters.
+
+Inspect `$scan.Evidence.Population` for each family's expected, observed and matched identities as counts, plus its coverage reason. A missing denominator means the reference could not be qualified. Check the reader, source, snapshot and scope before relying on a result. Existing page callbacks without independent evidence and supplied arrays remain Limited. The host must establish independence and visibility. Two callbacks alone cannot prove either. This controlled interface does not establish native directory coverage.
+
 #### Bind effective account policy to each page
 
 If the trusted reader supplies policy assignments, set `PolicyAuthority` on the catalog profile before creating the analyzer. Its three required identifiers are `ForestId`, `DomainId` and `SourceId`. Use the paged route. The operator chooses the profile once. The reader supplies the applicable evidence for each subject. Do not put a subject list or individual assignments in the profile.

@@ -203,6 +203,14 @@ function New-ADAnalyzer {
         [scriptblock]$PageSource,
 
         [Parameter(ParameterSetName = 'Catalog')]
+        [ValidateNotNull()]
+        [scriptblock]$PopulationSource,
+
+        [Parameter(ParameterSetName = 'Catalog')]
+        [ValidateNotNull()]
+        [object]$PopulationBindings,
+
+        [Parameter(ParameterSetName = 'Catalog')]
         [Threading.CancellationToken]$PageCancellationToken = [Threading.CancellationToken]::None,
 
         [Parameter(Mandatory, ParameterSetName = 'Dictionary', Position = 0)]
@@ -228,9 +236,22 @@ function New-ADAnalyzer {
         if ($PSBoundParameters.ContainsKey('ApprovedInventory')) {
             $CatalogProfile = [ADAnalyzer.Assessment.DomainProfile]::WithInventory($CatalogProfile, $ApprovedInventory)
         }
+        if ($PSBoundParameters.ContainsKey('PopulationSource') -ne $PSBoundParameters.ContainsKey('PopulationBindings')) {
+            throw 'Supply PopulationSource and PopulationBindings together.'
+        }
         if ($PSBoundParameters.ContainsKey('PageSource')) {
             $read = [Func[ADAnalyzer.Assessment.CatalogPageRequest, ADAnalyzer.Assessment.CatalogPage]]$PageSource
+            if ($PSBoundParameters.ContainsKey('PopulationSource')) {
+                if ([object]::ReferenceEquals($PageSource, $PopulationSource)) {
+                    throw 'The independent population source must be separate from the page reader.'
+                }
+                $issue = [Func[ADAnalyzer.Assessment.CatalogPopulationRequest, ADAnalyzer.Assessment.CatalogPopulation]]$PopulationSource
+                return [ADAnalyzer.Assessment.CatalogAnalyzer]::new($CatalogProfile, $read, $PageCancellationToken, $issue, $PopulationBindings)
+            }
             return [ADAnalyzer.Assessment.CatalogAnalyzer]::new($CatalogProfile, $read, $PageCancellationToken)
+        }
+        if ($PSBoundParameters.ContainsKey('PopulationSource')) {
+            throw 'PopulationSource requires an explicit PageSource.'
         }
         if ($PSBoundParameters.ContainsKey('PageCancellationToken')) {
             throw 'PageCancellationToken requires an explicit PageSource.'

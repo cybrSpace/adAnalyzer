@@ -971,6 +971,7 @@ namespace ADAnalyzer.Assessment
         public PolicyAuthority PolicyAuthority { get; private set; }
         public PolicyAuthority MembershipAuthority { get; private set; }
         internal readonly CatalogMembership Membership;
+        public ReadOnlyDictionary<string, PopulationBinding> PopulationBindings { get; private set; }
         public int MaximumPageAttempts { get; private set; }
         public int MaximumRetainedBytes { get; private set; }
         internal const int DefaultRetainedBytes = 512 * 1024 * 1024;
@@ -984,7 +985,7 @@ namespace ADAnalyzer.Assessment
         internal CatalogPlan(string profile, string scope, string view, string[] families, object[] declarations,
             int maximumPageAttempts = 8192, int maximumRetainedBytes = DefaultRetainedBytes,
             PolicyAuthority policyAuthority = null, PolicyAuthority membershipAuthority = null,
-            DomainPolicy domain = null)
+            DomainPolicy domain = null, object bindings = null)
         {
             Domain = domain;
             PolicyAuthority = policyAuthority;
@@ -1019,6 +1020,23 @@ namespace ADAnalyzer.Assessment
                     throw CatalogInput.Invalid();
                 Rules.Add(family, new List<CatalogRule>());
             }
+            var approved = new CatalogMap<PopulationBinding>();
+            if (bindings != null)
+            {
+                foreach (var binding in CatalogInput.Map(bindings, Families.Count))
+                {
+                    var value = new PopulationBinding(binding.Value, ReaderViewId);
+                    if (!Rules.ContainsKey(binding.Key) ||
+                        (binding.Key == "User" &&
+                            ((policyAuthority != null && policyAuthority.SourceId != value.SourceId) ||
+                             (membershipAuthority != null && membershipAuthority.SourceId != value.SourceId))))
+                        throw CatalogInput.Invalid();
+                    approved.Add(binding.Key, value);
+                }
+                if (approved.Count == 0)
+                    throw CatalogInput.Invalid();
+            }
+            PopulationBindings = approved.Freeze();
             var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var active = new List<string>();
             var disabled = new List<string>();
@@ -1116,6 +1134,7 @@ namespace ADAnalyzer.Assessment
         internal readonly bool RequiresPolicy;
         internal PolicyReference Policy { get; private set; }
         internal bool Conflict;
+        internal bool IdentityConflict;
         internal CatalogMembership.Paths Links;
         private bool linksDisputed;
         // All rows in this family share one field index. A missing cell must
@@ -1425,15 +1444,232 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    public sealed class PopulationBinding
+    {
+        public string SourceId { get; private set; }
+        public string AuthorityId { get; private set; }
+
+        internal PopulationBinding(object binding, string reader)
+        {
+            var fields = CatalogInput.Map(binding, 2);
+            SourceId = CatalogInput.Name(CatalogInput.Require(fields, "SourceId"));
+            AuthorityId = CatalogInput.Name(CatalogInput.Require(fields, "AuthorityId"));
+            if (String.Equals(AuthorityId, SourceId, StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(AuthorityId, reader, StringComparison.OrdinalIgnoreCase))
+                throw CatalogInput.Invalid();
+        }
+    }
+
+    // Only the trusted host supplies this channel. The page adapter receives neither
+    // the expected identities nor the authority to issue a population reference.
+    public sealed class CatalogPopulationRequest
+    {
+        internal readonly object Stamp = new object();
+        private readonly long available;
+        internal string Failure = "PopulationCoverageUnverified";
+        private int consumed;
+
+        public CatalogPlan Plan { get; private set; }
+        public string Family { get; private set; }
+        public Guid CollectionId { get; private set; }
+        public CancellationToken CancellationToken { get; private set; }
+
+        internal CatalogPopulationRequest(CatalogPlan plan, string family, Guid collection,
+            long availableBytes, CancellationToken cancellation)
+        {
+            Plan = plan;
+            Family = family;
+            CollectionId = collection;
+            available = availableBytes;
+            CancellationToken = cancellation;
+        }
+
+        internal void Close()
+        {
+            Interlocked.Exchange(ref consumed, 1);
+        }
+
+        public CatalogPopulation Seal(object reference)
+        {
+            CancellationToken.ThrowIfCancellationRequested();
+            if (Interlocked.Exchange(ref consumed, 1) != 0)
+                throw CatalogInput.Invalid();
+            try
+            {
+                return new CatalogPopulation(this, reference, available);
+            }
+            catch (InvalidOperationException)
+            {
+                Failure = "PopulationBudgetExhausted";
+                throw;
+            }
+        }
+    }
+
+    public sealed class CatalogPopulation
+    {
+        internal readonly object Owner;
+        internal readonly string Source, Cohort;
+        internal readonly DateTimeOffset Until;
+        internal readonly string[] Subjects;
+        internal readonly long Bytes;
+
+        internal CatalogPopulation(CatalogPopulationRequest request, object reference, long available)
+        {
+            Owner = request.Stamp;
+            var fields = CatalogInput.Map(reference, 11);
+            var plan = request.Plan;
+            if (!request.CollectionId.Equals(CatalogInput.Require(fields, "CollectionId")) ||
+                !plan.ProfileId.Equals(CatalogInput.Require(fields, "ProfileId")) ||
+                !plan.ReaderViewId.Equals(CatalogInput.Require(fields, "ReaderViewId")) ||
+                !plan.ScopeId.Equals(CatalogInput.Require(fields, "ScopeId")) ||
+                !request.Family.Equals(CatalogInput.Require(fields, "Family")))
+                throw CatalogInput.Invalid();
+
+            Source = CatalogInput.Name(CatalogInput.Require(fields, "SourceId"));
+            Cohort = CatalogInput.Name(CatalogInput.Require(fields, "CohortId"));
+            var issuer = CatalogInput.Name(CatalogInput.Require(fields, "AuthorityId"));
+            var from = CatalogInput.Require(fields, "ValidFrom");
+            var until = CatalogInput.Require(fields, "ValidUntil");
+            var subjects = CatalogInput.Require(fields, "SubjectIds") as object[];
+            var now = DateTimeOffset.UtcNow;
+            var approved = plan.PopulationBindings[request.Family];
+            if (issuer != approved.AuthorityId || Source != approved.SourceId ||
+                !(from is DateTimeOffset) || !(until is DateTimeOffset) ||
+                (DateTimeOffset)from > now || (DateTimeOffset)until <= now || subjects == null)
+                throw CatalogInput.Invalid();
+            Until = (DateTimeOffset)until;
+
+            long charge = 2048L + 48L * subjects.Length;
+            if (charge > available)
+                throw new InvalidOperationException("Population reference exceeds the collection budget.");
+            Subjects = new string[subjects.Length];
+            for (int i = 0; i < subjects.Length; i++)
+            {
+                request.CancellationToken.ThrowIfCancellationRequested();
+                string id = CatalogInput.Name(subjects[i], 256);
+                charge += 2L * id.Length;
+                if (charge > available)
+                    throw new InvalidOperationException("Population reference exceeds the collection budget.");
+                Subjects[i] = id;
+            }
+            Array.Sort(Subjects, StringComparer.Ordinal);
+            for (int i = 1; i < Subjects.Length; i++)
+                if (Subjects[i] == Subjects[i - 1])
+                    throw CatalogInput.Invalid();
+            Bytes = charge;
+        }
+
+        internal static CatalogPopulation Read(CatalogPopulationRequest request,
+            Func<CatalogPopulationRequest, CatalogPopulation> authority)
+        {
+            try
+            {
+                var value = authority(request);
+                return value != null && Object.ReferenceEquals(value.Owner, request.Stamp) ? value : null;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (System.Management.Automation.PipelineStoppedException) { throw; }
+            catch (Exception error)
+            {
+                if (error is OutOfMemoryException || error is AccessViolationException)
+                    throw;
+                request.CancellationToken.ThrowIfCancellationRequested();
+                return null;
+            }
+            finally
+            {
+                request.Close();
+            }
+        }
+    }
+
+    public sealed class CatalogCoverage
+    {
+        public int? Expected { get; private set; }
+        public int Observed { get; private set; }
+        public int? Matched { get; private set; }
+        public string Reason { get; private set; }
+        internal DateTimeOffset ValidUntil;
+
+        internal CatalogCoverage(CatalogPopulation reference, string status, string unverified, List<CatalogRow> rows,
+            int offset, CancellationToken cancellation)
+        {
+            // Rows already have unique position keys. Only dimensional observations
+            // need extra tracking to count a subject once across several positions.
+            HashSet<string> dimensional = null;
+            int matches = 0;
+            bool disputed = false;
+            for (int i = offset; i < rows.Count; i++)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var row = rows[i];
+                if (!row.Qualified || row.IdentityConflict)
+                {
+                    disputed = true;
+                    continue;
+                }
+                if (row.Dimensions.Count != 0)
+                {
+                    if (dimensional == null)
+                        dimensional = new HashSet<string>(StringComparer.Ordinal);
+                    if (!dimensional.Add(row.Subject))
+                        continue;
+                }
+                Observed++;
+                if (reference != null && Array.BinarySearch(reference.Subjects, row.Subject, StringComparer.Ordinal) >= 0)
+                    matches++;
+            }
+            if (dimensional != null)
+            {
+                for (int i = offset; i < rows.Count; i++)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    var row = rows[i];
+                    if (row.Dimensions.Count == 0 && row.Qualified && !row.IdentityConflict &&
+                        dimensional.Remove(row.Subject))
+                    {
+                        Observed--;
+                        if (reference != null && Array.BinarySearch(reference.Subjects, row.Subject, StringComparer.Ordinal) >= 0)
+                            matches--;
+                    }
+                }
+            }
+            if (reference != null)
+            {
+                Expected = reference.Subjects.Length;
+                Matched = matches;
+                ValidUntil = reference.Until;
+            }
+            Reason = status != "Terminal" ? status :
+                reference == null ? unverified :
+                disputed ? "PopulationIdentityUnverified" :
+                matches != Expected || matches != Observed ? "PopulationRosterMismatch" : "Complete";
+        }
+
+        internal void Seal(DateTimeOffset now)
+        {
+            if (Expected.HasValue && now >= ValidUntil)
+            {
+                Expected = Matched = null;
+                if (Reason == "Complete" || Reason == "PopulationRosterMismatch")
+                    Reason = "PopulationCoverageUnverified";
+            }
+        }
+    }
+
     // One reply belongs to one call. A continuation never authorizes a different scope.
     public sealed class CatalogPage
     {
         internal readonly object Owner;
         internal readonly CatalogEvidence Captured;
-        internal readonly string Next, Failure;
+        internal readonly string Next, Failure, Source, Cohort;
 
-        internal CatalogPage(object owner, CatalogEvidence captured, string next, string failure)
+        internal CatalogPage(object owner, CatalogEvidence captured, string next, string failure,
+            string source = null, string cohort = null)
         {
+            Source = source;
+            Cohort = cohort;
             Owner = owner;
             Captured = captured;
             Next = next;
@@ -1486,6 +1722,16 @@ namespace ADAnalyzer.Assessment
             return Capture(rows, next, true);
         }
 
+        public CatalogPage CompleteFrom(object[] rows, string sourceId, string cohortId)
+        {
+            return Capture(rows, null, false, sourceId, cohortId);
+        }
+
+        public CatalogPage ContinueFrom(object[] rows, string next, string sourceId, string cohortId)
+        {
+            return Capture(rows, next, true, sourceId, cohortId);
+        }
+
         public CatalogPage Denied()
         {
             Consume();
@@ -1504,7 +1750,8 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("The page request has already ended.");
         }
 
-        private CatalogPage Capture(object[] rows, string next, bool more)
+        private CatalogPage Capture(object[] rows, string next, bool more,
+            string source = null, string cohort = null)
         {
             Consume();
             try
@@ -1515,7 +1762,7 @@ namespace ADAnalyzer.Assessment
                     next = CatalogInput.Name(next, 1024);
                 // Freeze the entire page before handing control back to its supplier.
                 var copy = new CatalogEvidence(plan, rows, CancellationToken, this);
-                return new CatalogPage(Stamp, copy, next, null);
+                return new CatalogPage(Stamp, copy, next, null, source, cohort);
             }
             catch (ArgumentException)
             {
@@ -1545,8 +1792,10 @@ namespace ADAnalyzer.Assessment
         public int PagesAttempted { get; private set; }
         public ReadOnlyDictionary<string, string> FamilyStatus { get; private set; }
 
+        public ReadOnlyDictionary<string, CatalogCoverage> Population { get; private set; }
+
         internal CatalogEvidence(CatalogPlan plan, Func<CatalogPageRequest, CatalogPage> source,
-            CancellationToken cancellation)
+            CancellationToken cancellation, Func<CatalogPopulationRequest, CatalogPopulation> populationSource)
         {
             Plan = plan;
             RetainedByteLimit = CatalogMemory.ForCollection(plan.MaximumRetainedBytes);
@@ -1554,13 +1803,58 @@ namespace ADAnalyzer.Assessment
             var groups = plan.Membership == null ? null : new CatalogMembership.Bindings();
             CollectionId = Guid.NewGuid();
             var status = new CatalogMap<string>();
+            var coverage = new CatalogMap<CatalogCoverage>();
+            // Freeze every independent reference before the first page callback.
+            var references = new CatalogMap<CatalogPopulation>();
+            var gaps = new CatalogMap<string>();
+            var cohorts = new CatalogMap<string>();
+            if (populationSource != null)
+            {
+                foreach (string family in plan.Families)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    if (!plan.PopulationBindings.ContainsKey(family))
+                        continue;
+                    if (RetainedByteLimit - EstimatedBytes < 2048)
+                    {
+                        gaps.Add(family, "PopulationBudgetExhausted");
+                        continue;
+                    }
+                    var request = new CatalogPopulationRequest(plan, family, CollectionId,
+                        RetainedByteLimit - EstimatedBytes, cancellation);
+                    var reference = CatalogPopulation.Read(request, populationSource);
+                    if (reference != null)
+                    {
+                        references.Add(family, reference);
+                        EstimatedBytes += reference.Bytes;
+                        string prior;
+                        cohorts[reference.Source] = cohorts.TryGetValue(reference.Source, out prior) &&
+                            prior != reference.Cohort ? null : reference.Cohort;
+                    }
+                    else
+                        gaps.Add(family, request.Failure);
+                }
+            }
             foreach (string family in plan.Families)
             {
                 cancellation.ThrowIfCancellationRequested();
                 // Reserve the first attempt of each remaining family.
                 int reserved = plan.Families.Count - status.Count - 1;
-                status.Add(family, RetainedByteLimit == 0 ? "AllocationBudgetExhausted" :
-                    ReadFamily(family, source, cancellation, reserved, policies, groups));
+                int offset = Rows.Count;
+                CatalogPopulation reference;
+                references.TryGetValue(family, out reference);
+                if (reference != null && cohorts[reference.Source] == null)
+                    reference = null;
+                string end = RetainedByteLimit == 0 ? "AllocationBudgetExhausted" :
+                    ReadFamily(family, source, cancellation, reserved, policies, groups, ref reference);
+                status.Add(family, end);
+                if (populationSource != null)
+                {
+                    string gap;
+                    if (!gaps.TryGetValue(family, out gap))
+                        gap = "PopulationCoverageUnverified";
+                    coverage.Add(family, new CatalogCoverage(reference, end, gap, Rows, offset, cancellation));
+                }
             }
             if (policies != null || groups != null)
             {
@@ -1573,11 +1867,16 @@ namespace ADAnalyzer.Assessment
                         row.Reconcile(policies);
                 }
             }
+            var sealedAt = DateTimeOffset.UtcNow;
+            foreach (var item in coverage.Values)
+                item.Seal(sealedAt);
+            Population = coverage.Freeze();
             FamilyStatus = status.Freeze();
         }
 
         private string ReadFamily(string family, Func<CatalogPageRequest, CatalogPage> source,
-            CancellationToken cancellation, int reserved, PolicyVersions policies, CatalogMembership.Bindings groups)
+            CancellationToken cancellation, int reserved, PolicyVersions policies, CatalogMembership.Bindings groups,
+            ref CatalogPopulation reference)
         {
             // A validated page cannot contain another family. Only the authority
             // tables and accepted observations have to survive the family boundary.
@@ -1613,6 +1912,8 @@ namespace ADAnalyzer.Assessment
                     return "InvalidPage";
                 if (reply.Failure != null)
                     return reply.Failure;
+                if (reference != null && (reply.Source != reference.Source || reply.Cohort != reference.Cohort))
+                    reference = null;
                 if (reply.Next != null && !continuations.Add(reply.Next))
                     return "RepeatedContinuation";
 
@@ -1664,6 +1965,7 @@ namespace ADAnalyzer.Assessment
                 pageGroups = new CatalogMembership.Bindings();
             Plan = plan;
             FamilyStatus = new CatalogMap<string>().Freeze();
+            Population = new CatalogMap<CatalogCoverage>().Freeze();
             if (observations == null)
                 throw CatalogInput.Invalid();
             var seen = new Dictionary<string, CatalogRow>(StringComparer.Ordinal);
@@ -1709,6 +2011,8 @@ namespace ADAnalyzer.Assessment
             if (seen.TryGetValue(row.InstanceKey, out prior))
             {
                 DuplicateObservations++;
+                if (row.IdentityConflict || row.Qualified != prior.Qualified || row.EvidenceId != prior.EvidenceId)
+                    prior.IdentityConflict = true;
                 if (row.Conflict || !prior.MergeDuplicate(row))
                     prior.Conflict = true;
                 return;
@@ -1798,8 +2102,14 @@ namespace ADAnalyzer.Assessment
         public ReadOnlyCollection<CatalogException> ActiveExceptions { get; private set; }
         public ReadOnlyCollection<CatalogDimensionGap> DimensionGaps { get; private set; }
         public string Status { get; private set; }
-        // A supplied batch cannot assert directory closure or absence of an unseen object.
-        public string PopulationCoverage { get { return "Limited"; } }
+        public string PopulationCoverage
+        {
+            get
+            {
+                return Evidence.Population.Count == Plan.Families.Count &&
+                    Evidence.Population.Values.All(item => item.Reason == "Complete") ? "Complete" : "Limited";
+            }
+        }
 
         public ReadOnlyDictionary<string, string> BlockedChecks { get; private set; }
 
@@ -1942,7 +2252,16 @@ namespace ADAnalyzer.Assessment
 
         public CatalogAnalyzer(object definition, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation)
+            : this(definition, source, cancellation, null, null)
         {
+        }
+
+        public CatalogAnalyzer(object definition, Func<CatalogPageRequest, CatalogPage> source,
+            CancellationToken cancellation, Func<CatalogPopulationRequest, CatalogPopulation> populationSource,
+            object bindings)
+        {
+            if ((populationSource == null) != (bindings == null) || (populationSource != null && source == null))
+                throw CatalogInput.Invalid();
             var wrapped = definition as System.Management.Automation.PSObject;
             var inputs = (wrapped == null ? definition : wrapped.ImmediateBaseObject) as DomainProfile.Inputs;
             var fields = CatalogInput.Map(inputs == null ? definition : inputs.Definition, 10);
@@ -1985,7 +2304,7 @@ namespace ADAnalyzer.Assessment
                 CatalogInput.Name(CatalogInput.Require(fields, "ProfileId")), scope,
                 CatalogInput.Name(CatalogInput.Require(fields, "ReaderViewId")),
                 CatalogInput.Names(CatalogInput.Require(fields, "Families")),
-                declarations, source, cancellation, attempts, bytes, authority, membership, domain);
+                declarations, source, cancellation, attempts, bytes, authority, membership, domain, populationSource, bindings);
         }
 
         private static int Limit(Dictionary<string, object> fields, string key, int defaultValue)
@@ -2055,16 +2374,19 @@ namespace ADAnalyzer.Assessment
     {
         private readonly CatalogPlan plan;
         private readonly Func<CatalogPageRequest, CatalogPage> source;
+        private readonly Func<CatalogPopulationRequest, CatalogPopulation> populationSource;
         private readonly CancellationToken cancellation;
 
         internal CatalogProfile(string profileId, string scopeId, string readerViewId,
             string[] families, object[] definitions, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation, int maximumPageAttempts, int maximumRetainedBytes,
-            PolicyAuthority authority, PolicyAuthority membership, DomainPolicy domain = null)
+            PolicyAuthority authority, PolicyAuthority membership, DomainPolicy domain,
+            Func<CatalogPopulationRequest, CatalogPopulation> populationSource, object bindings)
         {
             plan = new CatalogPlan(profileId, scopeId, readerViewId, families, definitions,
-                maximumPageAttempts, maximumRetainedBytes, authority, membership, domain);
+                maximumPageAttempts, maximumRetainedBytes, authority, membership, domain, bindings);
             this.source = source;
+            this.populationSource = populationSource;
             this.cancellation = cancellation;
         }
 
@@ -2073,7 +2395,7 @@ namespace ADAnalyzer.Assessment
             if (!Object.ReferenceEquals(plan, issued) || source == null)
                 throw CatalogInput.Invalid();
             cancellation.ThrowIfCancellationRequested();
-            return new CatalogEvidence(issued, source, cancellation);
+            return new CatalogEvidence(issued, source, cancellation, populationSource);
         }
 
         public CatalogReport ScanReport()

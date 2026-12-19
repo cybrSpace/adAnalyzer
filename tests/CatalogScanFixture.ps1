@@ -978,6 +978,199 @@ foreach ($rule in $templates) {
     }
     Write-Host "PASS catalog observed identities, omission and substitution via $Loader"
 
+
+    # Keep the independent expectation fixed. Only the returned pages change.
+    $proofTrace = [Collections.Generic.List[string]]::new()
+    $proofCase = @{ Mode = 'complete'; Previous = $null; Collection = $null }
+    $issuer = {
+        param($request)
+        $proofTrace.Add('issue')
+        $proofCase.Collection = $request.CollectionId
+        if ($proofCase.Mode -ceq 'replay') { return $proofCase.Previous }
+        $ids = [string[]]@('first', 'later')
+        $now = [datetimeoffset]::UtcNow
+        if ($proofCase.Mode -ceq 'unavailable') { return $null }
+        $referenceData = @{
+            CollectionId = $request.CollectionId
+            ProfileId = 'pair'
+            Family = 'User'
+            ScopeId = 'approved'
+            ReaderViewId = 'reader'
+            AuthorityId = 'issuer'
+            SourceId = 'source'
+            CohortId = 'cohort'
+            ValidFrom = $now.AddMinutes(-2)
+            ValidUntil = $now.AddMinutes(5)
+            SubjectIds = $ids
+        }
+        switch ($proofCase.Mode) {
+            'wrongReader' { $referenceData.ReaderViewId = 'other' }
+            'bothWrong' { $referenceData.SourceId = 'other' }
+            'wrongIssuer' { $referenceData.AuthorityId = 'reader' }
+            'expired' { $referenceData.ValidUntil = $now.AddMinutes(-1) }
+        }
+        $reference = $request.Seal($referenceData)
+        $ids[1] = 'substitute'
+        $proofCase.Previous = $reference
+        return $reference
+    }.GetNewClosure()
+    $proofPages = {
+        param($request)
+        $proofTrace.Add($request.Family + '/' + $request.ContinuationToken)
+        if ($request.CollectionId -ne $proofCase.Collection -or $request.ScopeId -cne 'approved' -or
+            $request.ReaderViewId -cne 'reader' -or ($request.RequiredFacts -join ',') -cne 'enabled,passwordNeverExpires') {
+            throw 'Changed request while reconciling the population.'
+        }
+        $pageSourceId = if ($proofCase.Mode -ceq 'bothWrong') { 'other' } else { 'source' }
+        if ($null -eq $request.ContinuationToken) {
+            $rows = @($clearUser)
+            if ($proofCase.Mode -ceq 'deny') { $rows += $laterUser }
+            return $request.ContinueFrom($rows, 'next', $pageSourceId, 'cohort')
+        }
+        if ($request.ContinuationToken -cne 'next') { throw 'Unexpected population continuation.' }
+        switch ($proofCase.Mode) {
+            'omit' { return $request.CompleteFrom(@(), 'source', 'cohort') }
+            'substitute' { return $request.CompleteFrom(@($swapUser), 'source', 'cohort') }
+            'deny' { return $request.Denied() }
+            'source' { return $request.CompleteFrom(@($laterUser), 'other', 'cohort') }
+            'cohort' { return $request.CompleteFrom(@($laterUser), 'source', 'other') }
+            'unbound' { return $request.Complete(@($laterUser)) }
+            default { return $request.CompleteFrom(@($laterUser), $pageSourceId, 'cohort') }
+        }
+    }.GetNewClosure()
+    $proofInputs = @{
+        CatalogProfile = $single
+        PageSource = $proofPages
+        PopulationSource = $issuer
+        PopulationBindings = @{User = @{SourceId = 'source'; AuthorityId = 'issuer'}}
+    }
+    $proofOwner = (New-ADAnalyzer @proofInputs).Assessment
+    $proofInputs.PopulationBindings.User.SourceId = 'other'
+    $proofPlan = $proofOwner.Plan()
+    $bare = $proofOwner.Scan($proofPlan, @($clearUser, $laterUser))
+    if ($proofTrace.Count -ne 0 -or $bare.PopulationCoverage -cne 'Limited') {
+        throw 'Plan or bare observations acquired or certified a population.'
+    }
+    $collections = [Collections.Generic.HashSet[guid]]::new()
+    foreach ($mode in 'complete', 'replay', 'omit', 'substitute', 'deny', 'source', 'cohort',
+        'unbound', 'expired', 'wrongReader', 'wrongIssuer', 'bothWrong', 'unavailable', 'split') {
+        $proofCase.Mode = $mode
+        $proofTrace.Clear()
+        if ($mode -ceq 'split') {
+            $capture = $proofOwner.Collect($proofPlan)
+            $evaluated = $proofOwner.Evaluate($proofPlan, $capture)
+            $proofReport = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($evaluated)
+        }
+        else {
+            $proofReport = $proofOwner.ScanReport()
+        }
+        $evaluation = $proofReport.Evaluation
+        $evidence = $evaluation.Evidence
+        $counts = $evidence.Population['User']
+        $subjects = switch ($mode) {
+            'omit' { 'first' }
+            'substitute' { 'first,substitute' }
+            default { 'first,later' }
+        }
+        $reason = switch ($mode) {
+            'complete' { 'Complete' }
+            'split' { 'Complete' }
+            'omit' { 'PopulationRosterMismatch' }
+            'substitute' { 'PopulationRosterMismatch' }
+            'deny' { 'Denied' }
+            default { 'PopulationCoverageUnverified' }
+        }
+        $coverage = if ($reason -ceq 'Complete') { 'Complete' } else { 'Limited' }
+        $expectedEnd = if ($mode -ceq 'deny') { 'Denied' } else { 'Terminal' }
+        if (($proofTrace -join '|') -cne 'issue|User/|User/next' -or $evidence.PagesAttempted -ne 2 -or
+            $evidence.CollectionId -ne $proofCase.Collection -or -not $collections.Add($evidence.CollectionId) -or
+            $evidence.FamilyStatus['User'] -cne $expectedEnd -or $evaluation.PopulationCoverage -cne $coverage -or
+            $counts.Reason -cne $reason -or $counts.Observed -ne $subjects.Split(',').Length -or
+            ($evaluation.Decisions.SubjectId -join ',') -cne $subjects -or
+            $evaluation.Decisions[0].Outcome -cne 'ScopedNonfinding' -or $evaluation.Decisions[0].EvidenceId -cne 'first-input' -or
+            $proofReport.FindingsByObject.Count -ne ($evaluation.Decisions.Count - 1)) {
+            throw "Population accounting or scoped findings changed in $mode."
+        }
+        if ($reason -ceq 'PopulationCoverageUnverified') {
+            if ($null -ne $counts.Expected -or $null -ne $counts.Matched) { throw "Untrusted denominator in $mode." }
+        }
+        else {
+            $matched = if ($reason -ceq 'PopulationRosterMismatch') { 1 } else { 2 }
+            if ($counts.Expected -ne 2 -or $counts.Matched -ne $matched) { throw "Wrong identity reconciliation in $mode." }
+        }
+    }
+    Write-Host "PASS catalog independent population closure via $Loader"
+
+    # Replaying a page, omitting a family and losing a field have different meanings.
+    $mix = @{Mode = 'complete'}
+    $mixedTrace = [Collections.Generic.List[string]]::new()
+    $mixedBinding = @{
+        User = @{SourceId = 'source'; AuthorityId = 'issuer'}
+        Computer = @{SourceId = 'source'; AuthorityId = 'issuer'}
+    }
+    $mixedOwner = (New-ADAnalyzer -CatalogProfile $pair -PopulationBindings $mixedBinding -PopulationSource {
+        param($request)
+        $mixedTrace.Add('authority/' + $request.Family)
+        $cohort = 'cohort'
+        if ($mix.Mode -ceq 'drift' -and $request.Family -ceq 'Computer') { $cohort = 'changed' }
+        $ids = [string[]]@('first')
+        if ($mix.Mode -ceq 'empty') { $ids = [string[]]@() }
+        $now = [datetimeoffset]::UtcNow
+        return $request.Seal(@{
+            CollectionId = $request.CollectionId
+            ProfileId = 'pair'
+            Family = $request.Family
+            ScopeId = 'approved'
+            ReaderViewId = 'reader'
+            AuthorityId = 'issuer'
+            SourceId = 'source'
+            CohortId = $cohort
+            ValidFrom = $now.AddMinutes(-1)
+            ValidUntil = $now.AddMinutes(5)
+            SubjectIds = $ids
+        })
+    } -PageSource {
+        param($request)
+        $mixedTrace.Add('page/' + $request.Family)
+        if ($mix.Mode -ceq 'empty') { return $request.CompleteFrom(@(), 'source', 'cohort') }
+        if ($request.Family -ceq 'User') { return $request.CompleteFrom(@($clearUser), 'source', 'cohort') }
+        $record = $machine.Clone()
+        $record.SubjectId = 'first'
+        switch ($mix.Mode) {
+            'drift' { return $request.CompleteFrom(@($record), 'source', 'changed') }
+            'omit' { return $request.CompleteFrom(@(), 'source', 'cohort') }
+            'unknown' { $record.Facts = @{} }
+            'unqualified' { $record.Qualified = $false }
+            'duplicate' { return $request.CompleteFrom(@($record, $record), 'source', 'cohort') }
+            'conflict' {
+                $second = $record.Clone()
+                $second.EvidenceId = 'disputed'
+                return $request.CompleteFrom(@($record, $second), 'source', 'cohort')
+            }
+        }
+        return $request.CompleteFrom(@($record), 'source', 'cohort')
+    }).Assessment
+    $mixedPlan = $mixedOwner.Plan()
+    if ($mixedTrace.Count) { throw 'Mixed Plan read the population.' }
+    foreach ($testMode in 'complete', 'drift', 'empty', 'unknown', 'unqualified', 'omit', 'duplicate', 'conflict') {
+        $mix.Mode = $testMode
+        $mixedTrace.Clear()
+        $result = $mixedOwner.Scan($mixedPlan)
+        $required = if ($testMode -in 'drift', 'unqualified', 'omit', 'conflict') { 'Limited' } else { 'Complete' }
+        $rowCount = if ($testMode -ceq 'empty') { 0 } elseif ($testMode -ceq 'omit') { 1 } else { 2 }
+        $counts = $result.Evidence.Population['Computer']
+        if (($mixedTrace -join '|') -cne 'authority/User|authority/Computer|page/User|page/Computer' -or
+            $result.PopulationCoverage -cne $required -or $result.Decisions.Count -ne $rowCount -or
+            ($testMode -ceq 'unknown' -and $result.Decisions[1].Outcome -cne 'Unknown') -or
+            ($testMode -ceq 'empty' -and ($counts.Expected -ne 0 -or $counts.Observed -ne 0)) -or
+            ($testMode -ceq 'duplicate' -and ($counts.Matched -ne 1 -or $result.Evidence.DuplicateObservations -ne 1)) -or
+            ($testMode -ceq 'omit' -and $counts.Reason -cne 'PopulationRosterMismatch') -or
+            ($testMode -ceq 'drift' -and $null -ne $counts.Expected)) {
+            throw "Mixed population proof failed in $testMode."
+        }
+    }
+    Write-Host "PASS catalog population cohorts and qualified identities via $Loader"
+
     foreach ($fault in 'Denied', 'Family', 'ScopeId', 'ReaderViewId', 'MissingRoleFamily', 'WrongRoleFamily', 'Replay', 'RepeatedContinuation') {
         $state = @{Calls = 0; First = $null}
         $badRow = $laterUser.Clone()
