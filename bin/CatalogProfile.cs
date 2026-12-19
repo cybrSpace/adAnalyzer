@@ -1134,7 +1134,12 @@ namespace ADAnalyzer.Assessment
         internal readonly bool RequiresPolicy;
         internal PolicyReference Policy { get; private set; }
         internal bool Conflict;
-        internal bool IdentityConflict;
+        // Preserve the first row's qualification for its facts. A disputed
+        // position may still contain a qualified encounter in either order.
+        private enum Dispute : byte { None, UnqualifiedOnly, QualifiedSeen }
+        private Dispute dispute;
+        internal bool IdentityConflict { get { return dispute != Dispute.None; } }
+        internal bool QualifiedEncounter { get { return Qualified || dispute == Dispute.QualifiedSeen; } }
         internal CatalogMembership.Paths Links;
         private bool linksDisputed;
         // All rows in this family share one field index. A missing cell must
@@ -1412,10 +1417,24 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal bool MergeDuplicate(CatalogRow other)
+        internal void MergeDuplicate(CatalogRow other)
         {
-            if (Qualified != other.Qualified || EvidenceId != other.EvidenceId ||
-                !Object.ReferenceEquals(columns, other.columns))
+            // A whole page may have merged several observations before it
+            // meets a prior page. Never resolve a dispute by replaying a row.
+            if (other.IdentityConflict || Qualified != other.Qualified || EvidenceId != other.EvidenceId)
+            {
+                dispute = QualifiedEncounter || other.QualifiedEncounter ?
+                    Dispute.QualifiedSeen : Dispute.UnqualifiedOnly;
+                Conflict = true;
+                return;
+            }
+            if (other.Conflict || !MergeFacts(other))
+                Conflict = true;
+        }
+
+        private bool MergeFacts(CatalogRow other)
+        {
+            if (!Object.ReferenceEquals(columns, other.columns))
                 return false;
             bool hasLinks = Links != null || other.Links != null;
             if (hasLinks && (other.linksDisputed || Links == null || !Links.Equivalent(other.Links)))
@@ -1680,27 +1699,38 @@ namespace ADAnalyzer.Assessment
 
     public sealed class CatalogCoverage
     {
+        // RepeatedRows counts a replay of the same position, including a
+        // contradiction. IdentityConflicts counts disputed positions once.
+        public int AdmittedRows { get; private set; }
+        public int RepeatedRows { get; private set; }
+        public int IdentityConflicts { get; private set; }
+        public int UnqualifiedPositions { get; private set; }
         public int? Expected { get; private set; }
         public int Observed { get; private set; }
         public int? Matched { get; private set; }
+        public int? Missing { get { return Expected - Matched; } }
+        public int? Unexpected { get { return Observed - Matched; } }
         public string Reason { get; private set; }
         internal DateTimeOffset ValidUntil;
 
         internal CatalogCoverage(PopulationSnapshot reference, string status, string unverified, List<CatalogRow> rows,
-            int offset, CancellationToken cancellation)
+            int offset, int repeats, CancellationToken cancellation)
         {
+            RepeatedRows = repeats;
+            AdmittedRows = rows.Count - offset + repeats;
             // Rows already have unique position keys. Only dimensional observations
             // need extra tracking to count a subject once across several positions.
             HashSet<string> dimensional = null;
             int matches = 0;
-            bool disputed = false;
             for (int i = offset; i < rows.Count; i++)
             {
                 cancellation.ThrowIfCancellationRequested();
                 var row = rows[i];
-                if (!row.Qualified || row.IdentityConflict)
+                if (row.IdentityConflict)
+                    IdentityConflicts++;
+                if (!row.QualifiedEncounter)
                 {
-                    disputed = true;
+                    UnqualifiedPositions++;
                     continue;
                 }
                 if (row.Dimensions.Count != 0)
@@ -1720,7 +1750,7 @@ namespace ADAnalyzer.Assessment
                 {
                     cancellation.ThrowIfCancellationRequested();
                     var row = rows[i];
-                    if (row.Dimensions.Count == 0 && row.Qualified && !row.IdentityConflict &&
+                    if (row.Dimensions.Count == 0 && row.QualifiedEncounter &&
                         dimensional.Remove(row.Subject))
                     {
                         Observed--;
@@ -1737,7 +1767,7 @@ namespace ADAnalyzer.Assessment
             }
             Reason = status != "Terminal" ? status :
                 reference == null ? unverified :
-                disputed ? "PopulationIdentityUnverified" :
+                IdentityConflicts != 0 || UnqualifiedPositions != 0 ? "PopulationIdentityUnverified" :
                 matches != Expected || matches != Observed ? "PopulationRosterMismatch" : "Complete";
         }
 
@@ -1958,6 +1988,7 @@ namespace ADAnalyzer.Assessment
                 // Reserve the first attempt of each remaining family.
                 int reserved = plan.Families.Count - status.Count - 1;
                 int offset = Rows.Count;
+                int priorRepeats = DuplicateObservations;
                 PopulationSnapshot reference;
                 references.TryGetValue(family, out reference);
                 if (reference != null && cohorts[reference.Source] == null)
@@ -1970,7 +2001,8 @@ namespace ADAnalyzer.Assessment
                     string gap;
                     if (!gaps.TryGetValue(family, out gap))
                         gap = "PopulationCoverageUnverified";
-                    coverage.Add(family, new CatalogCoverage(reference, end, gap, Rows, offset, cancellation));
+                    coverage.Add(family, new CatalogCoverage(reference, end, gap, Rows, offset,
+                        DuplicateObservations - priorRepeats, cancellation));
                 }
             }
             if (policies != null || groups != null)
@@ -2053,8 +2085,6 @@ namespace ADAnalyzer.Assessment
                     return "InvalidPage";
                 if (reply.Failure != null)
                     return reply.Failure;
-                if (reference != null && (reply.Source != reference.Source || reply.Cohort != reference.Cohort))
-                    reference = null;
                 if (reply.Next != null && !continuations.Add(reply.Next))
                     return "RepeatedContinuation";
 
@@ -2089,6 +2119,9 @@ namespace ADAnalyzer.Assessment
                 }
                 if (deadline.Expired)
                     return "DeadlineExceeded";
+                // Only admitted pages can change the reference for the family.
+                if (reference != null && (reply.Source != reference.Source || reply.Cohort != reference.Cohort))
+                    reference = null;
                 if (policies != null)
                     policies.Admit(page.pagePolicies);
                 if (groups != null)
@@ -2185,14 +2218,11 @@ namespace ADAnalyzer.Assessment
             if (seen.TryGetValue(row.InstanceKey, out prior))
             {
                 DuplicateObservations++;
-                if (row.IdentityConflict || row.Qualified != prior.Qualified || row.EvidenceId != prior.EvidenceId)
-                    prior.IdentityConflict = true;
                 // Different policy or group observations on a duplicate can
                 // occupy page-local join tables until admission.
                 if (temporary && (pageGroups != null || pagePolicies != null))
                     Charge(row, true);
-                if (row.Conflict || !prior.MergeDuplicate(row))
-                    prior.Conflict = true;
+                prior.MergeDuplicate(row);
                 return;
             }
             Charge(row, temporary);
