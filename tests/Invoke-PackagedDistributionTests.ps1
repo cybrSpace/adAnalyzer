@@ -493,6 +493,11 @@ try {
                 if ($childExit -ne 0 -or $matched.Count -ne 1) {
                     throw ('The unpacked account assessment {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
                 }
+                if ($scopeCase -ceq 'PasswordExpiryPackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq ('PASS unpacked package retained issued account result via ' + $case)
+                        }).Count -ne 1) {
+                    throw ('The issued account immutability check via ' + $case + ' did not execute.')
+                }
                 if ($windows -and $scopeCase -ceq 'PairedOriginPackaged' -and @($childOutput | Where-Object {
                             $_ -ceq 'PASS direct approved Limited original selection and scoped linkage'
                         }).Count -ne 1) {
@@ -689,6 +694,7 @@ try {
                 "PASS packaged Domain catalog family coverage via $case"
                 "PASS packaged Domain phase reservations before evaluation via $case"
                 "PASS packaged Domain mixed direct collection and owner isolation via $case"
+                "PASS packaged Domain captured page resisted input and synchronization root changes via $case"
                 "PASS packaged Domain detached mixed object report and README via $case"
                 "PASS packaged Domain incremental object streams via $case"
                 "PASS packaged Domain four catalog checks and sealed evaluation via $case"
@@ -716,6 +722,7 @@ try {
                 $domainMarkers += 'PASS packaged Domain worker four catalog checks over two pages and exact rebind'
                 $domainMarkers += 'PASS packaged Domain worker exact allocation and one-byte refusal'
                 $domainMarkers += 'PASS packaged Domain worker mixed population and decisions'
+                $domainMarkers += 'PASS packaged Domain worker retained captured row decisions after mutation'
                 $domainMarkers += 'PASS packaged Domain worker detached mixed object report and README'
                 $domainMarkers += 'PASS packaged Domain worker incremental object streams'
                 $domainMarkers += 'PASS packaged Domain worker catalog allocation before dispatch'

@@ -649,6 +649,17 @@ foreach ($probe in $probes) {
                 $scan.ObservedAt -gt $priorScan.ObservedAt) (
                 'Scoped clear requires a later explicit flag on the same eligible subject.'
             )
+            # A later decision for the same subject cannot replace the earlier issued result.
+            $root = [Collections.ICollection].GetProperty('SyncRoot').GetValue($priorScan.Results)
+            if ($root -is [Collections.IList] -and -not $root.IsReadOnly) {
+                $root[0] = $result
+            }
+            Assert-AccountFixture ([object]::ReferenceEquals($priorScan.Results[0], $priorResult) -and
+                $priorScan.Results[0].PasswordNeverExpires -eq $true -and
+                $scan.Results[0].PasswordNeverExpires -eq $false) (
+                'An earlier issued account result changed through its synchronization root.'
+            )
+            Write-Host ('PASS unpacked package retained issued account result via ' + $Loader)
         }
     }
     $script:AssessmentFixtureState.ObservedAt = $script:AssessmentFixtureState.ObservedAt.AddMinutes(5)

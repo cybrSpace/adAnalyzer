@@ -797,7 +797,7 @@ namespace ADAnalyzer.Assessment
         public UserPage(UserRecord[] rows, bool available, bool terminal,
             bool readerViewVerified, DateTimeOffset observedAt, string reason, DecisiveAccountObservation decisiveObservation)
         {
-            Rows = Array.AsReadOnly(rows == null ? new UserRecord[0] : (UserRecord[])rows.Clone());
+            Rows = Plan.Freeze(rows ?? new UserRecord[0]);
             Available = available;
             Denied = !available && reason == "DirectoryReadDenied";
             Terminal = terminal;
@@ -1021,7 +1021,7 @@ namespace ADAnalyzer.Assessment
         {
             Plan = plan;
             Status = status;
-            Results = new List<AccountResult>(results).AsReadOnly();
+            Results = Plan.Freeze(results);
             ObservedAt = observedAt;
             Collection = evidence == null ? collection : evidence.Collection;
             if (evidence != null || Collection != null)

@@ -39,7 +39,15 @@ public static class DomainAssessmentFixture
     public static object GroupReceipt { get; set; }
     public static Guid MixedCollectionId { get; set; }
     public static object MixedReceipt { get; set; }
+    public static uint? CapturedControl { get; set; }
     public static object GpoReceipt { get; set; }
+
+    public static void TryReplaceCapturedRow(System.Collections.ICollection rows, object replacement)
+    {
+        var root = rows.SyncRoot as System.Collections.IList;
+        if (root != null && !root.IsReadOnly)
+            root[0] = replacement;
+    }
 
     // Exercise the actual lazy source. foreach disposes the enumerator on
     // early break and normal completion. Keep only the current object.
@@ -75,6 +83,7 @@ public static class DomainAssessmentFixture
         EarlierLinks = null;
         GroupReceipt = null;
         MixedCollectionId = Guid.Empty;
+        CapturedControl = null;
         GpoReceipt = null;
         PageHeld.Reset();
         ReleasePage.Set();
@@ -558,6 +567,12 @@ function Assert-MixedDomainResult($Scan, $Plan, $Expected, $Mode) {
             if (-not $left.Remove($key)) { $extra.Add($key) }
             $actual.Add((@($key, $result.Outcome, $result.Reason, $result.Enabled, $result.PasswordNeverExpires) -join '|'))
         }
+    }
+    if ($Mode -ceq 'MixedShort') {
+        $control = [DomainAssessmentFixture]::CapturedControl
+        Assert-DomainFixture ($control -eq 0x10200) (
+            "The first captured User row changed before admission. Account control '$control', strict result '$($actual[0])'."
+        )
     }
     Assert-DomainFixture (($actual -join ';') -ceq ($Expected.Issued -join ';')) "Unexpected result, reason or evidence in $Mode."
     if ($Mode -ne 'MixedBudget') {
@@ -1802,7 +1817,20 @@ function Read-MixedFixturePage($Request, [pscredential]$Credential, [switch]$Dir
         if ($mode -ceq 'MixedWrongSource') { $source = 'other-fixture-source' }
         if ($mode -ceq 'MixedFuture') { $at = $at.AddSeconds(30) }
     }
+    $probe = $mode -ceq 'MixedShort' -and -not $computer -and $offset -eq 0
+    # Pass the actual typed input array so conversion at the PowerShell boundary cannot hide aliasing.
+    if ($probe) { $rows = [ADAnalyzer.Assessment.UserRecord[]]$rows }
     $page = $Request.CaptureDomainPage($rows, $end -eq $limit, $verified, $at, $next, $source, $cohort)
+    if ($probe) {
+        $rows[0] = $null
+        if ($page.Rows[0].UserAccountControl -ne 0x10200) { throw 'The captured page retained the input array.' }
+        # Same GUID, DN and class. Only the never-expires bit changes, after capture and before return.
+        $replacement = [ADAnalyzer.Assessment.UserRecord]::new(
+            [guid]'10000000-0000-4000-8000-000000000001', 'CN=U1,OU=People,DC=domain,DC=fixture,DC=invalid',
+            [string[]]@('top', 'person', 'user'), 'Person', 0x200)
+        [DomainAssessmentFixture]::TryReplaceCapturedRow($page.Rows, $replacement)
+        [DomainAssessmentFixture]::CapturedControl = $page.Rows[0].UserAccountControl
+    }
     if ($mode -ceq 'MixedReplay' -and $computer) { $script:MixedFirstPage = $page }
     $page
 }
@@ -2345,6 +2373,8 @@ function Read-ADAnalyzerGpoPage {
         'PASS packaged Domain phase reservations before evaluation via ' + $Loader
         'PASS packaged Domain mixed direct collection and owner isolation via ' + $Loader
         Assert-DomainFixture ($script:MixedReportModes.Count -eq 10) 'Missing direct mixed report cases.'
+        Assert-DomainFixture ($script:MixedReportModes.Contains('MixedShort')) 'Missing direct page mutation probe.'
+        'PASS packaged Domain captured page resisted input and synchronization root changes via ' + $Loader
         'PASS packaged Domain detached mixed object report and README via ' + $Loader
         $script:MixedReportModes.Clear()
         [DomainAssessmentFixture]::Reset('SplitPage', 1)
@@ -4228,6 +4258,8 @@ function Read-ADAnalyzerGpoPage {
         'PASS packaged Domain worker exact allocation and one-byte refusal'
         'PASS packaged Domain worker mixed population and decisions'
         Assert-DomainFixture ($script:MixedReportModes.Count -eq 27) 'Missing worker mixed report cases.'
+        Assert-DomainFixture ($script:MixedReportModes.Contains('MixedShort')) 'Missing worker page mutation probe.'
+        'PASS packaged Domain worker retained captured row decisions after mutation'
         'PASS packaged Domain worker detached mixed object report and README'
         Test-MixedReportStreams $module $credential
         'PASS packaged Domain worker incremental object streams'
