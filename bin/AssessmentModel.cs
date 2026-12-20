@@ -103,7 +103,7 @@ namespace ADAnalyzer.Assessment
                 if (!DomainSettings.IsRequested(definition))
                     throw new ArgumentException("The Domain profile requires a bounded native map.", "definition");
                 fields.Remove("Scope");
-                Domain = new DomainSettings(fields);
+                Domain = new DomainSettings(fields, this);
                 if (fields.Count != 0)
                     throw new ArgumentException("The Domain profile contains unsupported fields.");
                 if (Uri.CheckHostName(Server) != UriHostNameType.Dns || Server.IndexOf('.') < 0)
@@ -495,6 +495,14 @@ namespace ADAnalyzer.Assessment
             return UserPage.Capture(this, rows, terminal, readerViewVerified, observedAt, nextToken);
         }
 
+        public UserPage CaptureDomainPage(UserRecord[] rows, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, string nextToken, string sourceId, string cohortId)
+        {
+            var page = CaptureDomainPage(rows, terminal, readerViewVerified, observedAt, nextToken);
+            page.BindSource(sourceId, cohortId);
+            return page;
+        }
+
         public UserPage RefuseDomainPage(bool denied)
         {
             RequireDomainPageRequest();
@@ -707,6 +715,15 @@ namespace ADAnalyzer.Assessment
 
         internal PopulationRoster Roster { get; private set; }
 
+        internal string SourceId { get; private set; }
+        internal string CohortId { get; private set; }
+
+        internal void BindSource(string sourceId, string cohortId)
+        {
+            SourceId = CatalogInput.Name(sourceId);
+            CohortId = CatalogInput.Name(cohortId);
+        }
+
         internal void BindPopulation(bool verified, PopulationEvidence evidence, PopulationRoster roster)
         {
             Roster = roster;
@@ -833,9 +850,13 @@ namespace ADAnalyzer.Assessment
             return Domain;
         }
 
+        private readonly object issuer;
+
         internal DirectoryEvidence(Plan plan, DomainCollection domain)
         {
             Profile = plan.Profile;
+            if (plan.Domain.Population != null)
+                issuer = plan.Owner;
             Domain = domain;
         }
 
@@ -895,7 +916,8 @@ namespace ADAnalyzer.Assessment
 
         internal bool Matches(Plan plan)
         {
-            return AuthorizedRead == plan.AuthorizedRead && SubjectGuid == plan.SubjectGuid &&
+            return (issuer == null || ReferenceEquals(issuer, plan.Owner)) &&
+                AuthorizedRead == plan.AuthorizedRead && SubjectGuid == plan.SubjectGuid &&
                 OriginalSubjectGuid == plan.OriginalSubjectGuid && Profile.Matches(plan.Profile);
         }
     }

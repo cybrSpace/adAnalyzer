@@ -1700,11 +1700,38 @@ namespace ADAnalyzer.Assessment
         public Guid CollectionId { get; private set; }
         public CancellationToken CancellationToken { get; private set; }
 
+        public string ProfileId { get; private set; }
+        public string ReaderViewId { get; private set; }
+        public string ScopeId { get; private set; }
+        internal readonly PopulationBinding Binding;
+
+        public string SourceId { get { return Binding.SourceId; } }
+        public string AuthorityId { get { return Binding.AuthorityId; } }
+        public string NamingContext { get; private set; }
+
+        internal CatalogPopulationRequest(Profile profile, string family, Guid collection,
+            long availableBytes, CatalogDeadline deadline)
+        {
+            this.deadline = deadline;
+            ProfileId = profile.ProfileId;
+            ReaderViewId = profile.ReaderViewId;
+            ScopeId = profile.ScopeId;
+            Binding = profile.Domain.Population;
+            NamingContext = profile.NamingContext;
+            Family = family;
+            CollectionId = collection;
+            available = availableBytes;
+        }
+
         internal CatalogPopulationRequest(CatalogPlan plan, string family, Guid collection,
             long availableBytes, CancellationToken cancellation, CatalogDeadline deadline)
         {
             this.deadline = deadline;
             Plan = plan;
+            ProfileId = plan.ProfileId;
+            ReaderViewId = plan.ReaderViewId;
+            ScopeId = plan.ScopeId;
+            Binding = plan.PopulationBindings[family];
             Family = family;
             CollectionId = collection;
             available = availableBytes;
@@ -1838,6 +1865,7 @@ namespace ADAnalyzer.Assessment
     internal sealed class PopulationSnapshot
     {
         internal readonly string Source, Cohort;
+        internal readonly DateTimeOffset From;
         internal readonly DateTimeOffset Until;
         internal readonly bool InventoryExpired;
         internal readonly string[] Subjects;
@@ -1850,9 +1878,9 @@ namespace ADAnalyzer.Assessment
             var fields = CatalogInput.Map(reference, 12);
             var plan = request.Plan;
             if (!request.CollectionId.Equals(CatalogInput.Require(fields, "CollectionId")) ||
-                !plan.ProfileId.Equals(CatalogInput.Require(fields, "ProfileId")) ||
-                !plan.ReaderViewId.Equals(CatalogInput.Require(fields, "ReaderViewId")) ||
-                !plan.ScopeId.Equals(CatalogInput.Require(fields, "ScopeId")) ||
+                !request.ProfileId.Equals(CatalogInput.Require(fields, "ProfileId")) ||
+                !request.ReaderViewId.Equals(CatalogInput.Require(fields, "ReaderViewId")) ||
+                !request.ScopeId.Equals(CatalogInput.Require(fields, "ScopeId")) ||
                 !request.Family.Equals(CatalogInput.Require(fields, "Family")))
                 throw CatalogInput.Invalid();
 
@@ -1863,15 +1891,16 @@ namespace ADAnalyzer.Assessment
             var until = CatalogInput.Require(fields, "ValidUntil");
             var subjects = CatalogInput.Require(fields, "SubjectIds") as object[];
             var now = DateTimeOffset.UtcNow;
-            var approved = plan.PopulationBindings[request.Family];
+            var approved = request.Binding;
             if (fields.Count > 11 && (!fields.ContainsKey("PositionContexts") || approved.PositionChecks.Count == 0))
                 throw CatalogInput.Invalid();
             if (issuer != approved.AuthorityId || Source != approved.SourceId ||
                 !(from is DateTimeOffset) || !(until is DateTimeOffset) ||
                 (DateTimeOffset)from > now || (DateTimeOffset)until <= now || subjects == null)
                 throw CatalogInput.Invalid();
+            From = (DateTimeOffset)from;
             Until = (DateTimeOffset)until;
-            InventoryExpired = plan.Domain != null && now >= plan.Domain.Inventory.ExpiresUtc;
+            InventoryExpired = plan != null && plan.Domain != null && now >= plan.Domain.Inventory.ExpiresUtc;
 
             long charge = 2048L + 48L * subjects.Length;
             if (charge > available)
@@ -1882,6 +1911,13 @@ namespace ADAnalyzer.Assessment
             {
                 request.CancellationToken.ThrowIfCancellationRequested();
                 string id = CatalogInput.Name(subjects[i], 256);
+                if (plan == null)
+                {
+                    Guid subject;
+                    if (!Guid.TryParseExact(id, "D", out subject) || subject == Guid.Empty)
+                        throw CatalogInput.Invalid();
+                    id = subject.ToString("D");
+                }
                 charge += 2L * id.Length;
                 if (charge > available)
                     throw new InvalidOperationException("Population reference exceeds the collection budget.");
@@ -1968,6 +2004,60 @@ namespace ADAnalyzer.Assessment
         internal CatalogPositionReference Positions;
         internal string PositionFailure = "PositionCoverageUnverified";
 
+        // Count a qualified encounter once, independently of rule sufficiency.
+        private bool Observe(PopulationSnapshot reference, string subject)
+        {
+            Observed++;
+            return reference != null && Array.BinarySearch(reference.Subjects, subject, StringComparer.Ordinal) >= 0;
+        }
+
+        internal CatalogCoverage(PopulationSnapshot reference, DomainFamilyEvidence family,
+            List<DomainRow> rows, HashSet<Guid> disputed, string unavailable)
+        {
+            int matches = 0;
+            AdmittedRows = family.ObservedRowCount;
+            Dictionary<Guid, DomainAccountRow> conflicts = null;
+            int end = family.FirstRowIndex + family.ObservedRowCount;
+            for (int i = family.FirstRowIndex; i < end; i++)
+            {
+                var row = (DomainAccountRow)rows[i];
+                Guid subject = row.ObjectGuid.Value;
+                bool visible = row.ReaderViewVerified;
+                if (disputed.Contains(subject))
+                {
+                    // Keep one position in encounter order. A later verified copy
+                    // can establish identity, never the disputed decision.
+                    if (conflicts == null)
+                        conflicts = new Dictionary<Guid, DomainAccountRow>();
+                    DomainAccountRow first;
+                    if (conflicts.TryGetValue(subject, out first))
+                    {
+                        row.Replayed = true;
+                        RepeatedRows++;
+                        if (first.Counted || !visible)
+                            continue;
+                        UnqualifiedPositions--;
+                        row = first;
+                    }
+                    else
+                    {
+                        conflicts.Add(subject, row);
+                        IdentityConflicts++;
+                    }
+                }
+                if (!visible)
+                {
+                    UnqualifiedPositions++;
+                    continue;
+                }
+                row.Counted = true;
+                row.Matched = Observe(reference, subject.ToString("D"));
+                if (row.Matched)
+                    matches++;
+            }
+            Reconcile(reference, family.Reason ?? "Terminal", unavailable, matches, CancellationToken.None);
+        }
+
         internal CatalogCoverage(PopulationSnapshot reference, string status, string unverified, List<CatalogRow> rows,
             int offset, int repeats, CancellationToken cancellation)
         {
@@ -1997,8 +2087,7 @@ namespace ADAnalyzer.Assessment
                     if (!dimensional.Add(row.Subject))
                         continue;
                 }
-                Observed++;
-                if (reference != null && Array.BinarySearch(reference.Subjects, row.Subject, StringComparer.Ordinal) >= 0)
+                if (Observe(reference, row.Subject))
                     matches++;
             }
             if (dimensional != null)
@@ -2016,6 +2105,12 @@ namespace ADAnalyzer.Assessment
                     }
                 }
             }
+            Reconcile(reference, status, unverified, matches, cancellation);
+        }
+
+        private void Reconcile(PopulationSnapshot reference, string status, string unverified,
+            int matches, CancellationToken cancellation)
+        {
             if (reference != null)
             {
                 Expected = reference.Subjects.Length;
@@ -2678,6 +2773,14 @@ namespace ADAnalyzer.Assessment
         public long? Missing { get { return Expected - Matched; } }
         public long? Unexpected { get { return Observed - Matched; } }
         public long Replayed { get; private set; }
+
+        internal CatalogPositionCoverage(CatalogCoverage population)
+        {
+            Expected = population.Expected;
+            if (Expected.HasValue)
+                Matched = 0L;
+            Reason = population.Reason == "PopulationRosterMismatch" ? "Complete" : population.Reason;
+        }
 
         internal CatalogPositionCoverage(CatalogEvidence evidence, CatalogRule rule, string blocked)
         {

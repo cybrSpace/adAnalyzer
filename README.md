@@ -322,6 +322,8 @@ A qualified typed page provider admits each reply through the active request, wh
 
 The package includes an internal LDAP paging adapter. The synthetic fixture compiles it with a raw provider and uses the packaged scan worker. There is no production connection setting. A successful page alone leaves reader visibility unverified.
 
+**Independent account inventory.** For a subtree Domain profile with explicit Users or Computers families and only account catalog checks, set `PopulationAuthorityId` to the independent inventory authority configured for that source. The host must supply a trusted inventory reader. Without one, coverage stays Limited. Each family needs its own request-bound snapshot for the same source, scope, reader view and collection period. The scanner compares stable identities after paging. Equal counts alone cannot establish coverage. Inspect `GetPopulation()` on each family and `GetCoverage()` on each check separately from individual findings. An Unknown decision still needs investigation even when every expected object was observed.
+
 **Controlled OU population scan.** With the synthetic provider, use the Domain profile above with an explicit Users selection, an approved OU immediately below or nested in the naming context, and the Password never expires check. The example requires the Windows manifest worker. It only creates a Plan.
 
 ```powershell

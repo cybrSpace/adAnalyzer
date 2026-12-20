@@ -388,9 +388,22 @@ function New-ADAnalyzerAssessmentInstance {
             $Configuration, $reader, $identity, $users, $groups, $gpos, $manifest, $observeCaller, $emit, $emitInformation
         )
     }
+    $population = [Func[ADAnalyzer.Assessment.CatalogPopulationRequest, ADAnalyzer.Assessment.CatalogPopulation]] {
+        param($Request)
+
+        Read-ADAnalyzerDomainPopulation -Request $Request
+    }
     [ADAnalyzer.Assessment.Analyzer]::CreateWithInventoryReaders(
-        $Configuration, $reader, $identity, $users, $groups, $gpos
+        $Configuration, $reader, $identity, $users, $groups, $gpos, $population
     )
+}
+
+function Read-ADAnalyzerDomainPopulation {
+    param($Request)
+
+    # The default directory adapter has no independent inventory authority.
+    # A successful directory read must never certify its own population.
+    return $null
 }
 
 function Get-ADAnalyzerDirectoryCommand {

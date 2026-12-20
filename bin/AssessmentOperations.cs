@@ -281,10 +281,14 @@ namespace ADAnalyzer.Assessment
         private readonly Func<DirectoryRequest, object, GpoPage> readGpos;
         private readonly Func<DateTimeOffset> readTime;
 
+        private readonly Func<CatalogPopulationRequest, CatalogPopulation> population;
+
         internal DirectoryCollector(Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
             Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime,
-            Func<DirectoryRequest, object, GroupPage> readGroups, Func<DirectoryRequest, object, GpoPage> readGpos)
+            Func<DirectoryRequest, object, GroupPage> readGroups, Func<DirectoryRequest, object, GpoPage> readGpos,
+            Func<CatalogPopulationRequest, CatalogPopulation> population = null)
         {
+            this.population = population;
             if (readIdentity == null)
                 throw new ArgumentNullException("readIdentity");
             if (readUsers == null)
@@ -312,7 +316,7 @@ namespace ADAnalyzer.Assessment
                 StringComparer.OrdinalIgnoreCase.Equals(identity.NamingContext, profile.NamingContext);
             if (plan.Domain != null)
                 return new DirectoryEvidence(plan, DomainCollection.Capture(plan, credential, readUsers, readGroups,
-                    readGpos, identity, sourceMatches, execution, budget));
+                    readGpos, identity, sourceMatches, execution, budget, population));
 
             UserPage page = null;
             QualifiedAccountObservation original = null;
@@ -396,13 +400,23 @@ namespace ADAnalyzer.Assessment
             return new Analyzer(profile, readerIdentity, readIdentity, readUsers, readGroups, readGpos);
         }
 
+        public static Analyzer CreateWithInventoryReaders(Profile profile, Func<object, string> readerIdentity,
+            Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
+            Func<DirectoryRequest, object, UserPage> readUsers, Func<DirectoryRequest, object, GroupPage> readGroups,
+            Func<DirectoryRequest, object, GpoPage> readGpos,
+            Func<CatalogPopulationRequest, CatalogPopulation> population)
+        {
+            return new Analyzer(profile, readerIdentity, readIdentity, readUsers, readGroups, readGpos, population);
+        }
+
         private Analyzer(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
             Func<DirectoryRequest, object, UserPage> readUsers, Func<DirectoryRequest, object, GroupPage> readGroups,
-            Func<DirectoryRequest, object, GpoPage> readGpos)
+            Func<DirectoryRequest, object, GpoPage> readGpos,
+            Func<CatalogPopulationRequest, CatalogPopulation> population = null)
         {
             Assessment = new Operations(profile, readerIdentity, readIdentity, readUsers, () => DateTimeOffset.UtcNow,
-                readGroups: readGroups, readGpos: readGpos);
+                readGroups: readGroups, readGpos: readGpos, population: population);
         }
 
         public static Analyzer CreateAuthorizedReader(Profile profile, Func<object, string> readerIdentity,
@@ -481,7 +495,8 @@ namespace ADAnalyzer.Assessment
         internal Operations(Profile profile, Func<object, string> readerIdentity,
             Func<DirectoryRequest, object, DirectoryIdentity> readIdentity,
             Func<DirectoryRequest, object, UserPage> readUsers, Func<DateTimeOffset> readTime, ScanWorker worker = null,
-            Func<DirectoryRequest, object, GroupPage> readGroups = null, Func<DirectoryRequest, object, GpoPage> readGpos = null)
+            Func<DirectoryRequest, object, GroupPage> readGroups = null, Func<DirectoryRequest, object, GpoPage> readGpos = null,
+            Func<CatalogPopulationRequest, CatalogPopulation> population = null)
             : this(profile, readerIdentity)
         {
             if (profile.AccountRule.TargetsComputer)
@@ -490,7 +505,7 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("The selected Group inventory requires a bounded Group reader.", "readGroups");
             if (profile.Domain != null && profile.Domain.IncludesGpos && readGpos == null)
                 throw new ArgumentException("The selected GPO inventory requires a bounded GPO reader.", "readGpos");
-            collector = new DirectoryCollector(readIdentity, readUsers, readTime, readGroups, readGpos);
+            collector = new DirectoryCollector(readIdentity, readUsers, readTime, readGroups, readGpos, population);
             if (readTime == null)
                 throw new ArgumentNullException("readTime");
             this.readTime = readTime;

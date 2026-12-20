@@ -889,9 +889,17 @@ namespace ADAnalyzer.Assessment
                     {
                         // Preserve the exact bytes of previously admitted implicit Domain requests.
                         var families = domain.ExplicitFamilies;
-                        writer.Write(families == null
-                            ? "ADAnalyzer.CoordinatorRoute.Domain.v1"
-                            : "ADAnalyzer.CoordinatorRoute.Domain.Families.v1");
+                        if (domain.Population != null)
+                        {
+                            writer.Write("ADAnalyzer.CoordinatorRoute.Domain.Population.v1");
+                            writer.Write(domain.Population.AuthorityId);
+                        }
+                        else
+                        {
+                            writer.Write(families == null
+                                ? "ADAnalyzer.CoordinatorRoute.Domain.v1"
+                                : "ADAnalyzer.CoordinatorRoute.Domain.Families.v1");
+                        }
                         writer.Write(profile.ProfileId);
                         WriteOptionalText(writer, profile.CheckId);
                         WriteOptionalText(writer, profile.RuleId);
