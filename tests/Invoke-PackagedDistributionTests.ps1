@@ -676,6 +676,7 @@ try {
                 "PASS packaged Domain declared policy and disabled checks via $case"
                 "PASS packaged Domain catalog definitions via $case"
                 "PASS packaged Domain catalog family coverage via $case"
+                "PASS packaged Domain four catalog checks and sealed evaluation via $case"
                 "PASS packaged Domain configured settings and dependent facts via $case"
                 "PASS packaged Domain standalone Collect and Evaluate via $case"
                 "PASS packaged Domain retained accepted reader and terminal metadata via $case"
@@ -697,6 +698,8 @@ try {
                 $domainMarkers += 'PASS packaged Domain configured worker frozen settings and refused rebind'
                 $domainMarkers += 'PASS packaged Domain declared worker and coordinator intent'
                 $domainMarkers += 'PASS packaged Domain catalog worker rebind'
+                $domainMarkers += 'PASS packaged Domain worker four catalog checks over two pages and exact rebind'
+                $domainMarkers += 'PASS packaged Domain worker catalog allocation before dispatch'
                 $domainMarkers += 'PASS packaged Domain worker stopped at its admitted attempt budget'
                 $domainMarkers += 'PASS packaged Domain cancellation retained the last admitted send'
                 $domainMarkers += 'PASS packaged Domain worker preserves the approved membership target'
@@ -732,6 +735,12 @@ try {
                 throw ('Missing or repeated membership evaluator proof via ' + $case)
             }
             Write-Host $membershipMarker
+
+            $catalogMarker = 'PASS actual Domain four-check catalog evaluator inputs via ' + $case
+            if (@($observed | Where-Object { $_ -ceq $catalogMarker }).Count -ne 1) {
+                throw ('Missing or repeated catalog evaluator proof via ' + $case)
+            }
+            Write-Host $catalogMarker
 
             if ($windows) {
                 $copiedFileArguments = @(

@@ -975,6 +975,7 @@ namespace ADAnalyzer.Assessment
         public int MaximumPageAttempts { get; private set; }
         public int MaximumRetainedBytes { get; private set; }
         internal const int DefaultRetainedBytes = 512 * 1024 * 1024;
+        internal const int MaximumDeclarations = 4096;
 
         internal readonly DomainPolicy Domain;
         public string DomainId { get { return Domain == null ? null : Domain.DomainId; } }
@@ -1008,7 +1009,7 @@ namespace ADAnalyzer.Assessment
             ScopeId = CatalogInput.Name(scope);
             ReaderViewId = CatalogInput.Name(view);
             if (families == null || families.Length == 0 || families.Length > 128 ||
-                declarations == null || declarations.Length > 4096)
+                declarations == null || declarations.Length > MaximumDeclarations)
                 throw CatalogInput.Invalid();
             if (maximumPageAttempts < families.Length)
                 throw CatalogInput.Invalid();
