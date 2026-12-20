@@ -700,6 +700,7 @@ try {
                 "PASS packaged Domain four catalog checks and sealed evaluation via $case"
                 "PASS packaged Domain configured settings and dependent facts via $case"
                 "PASS packaged Domain standalone Collect and Evaluate via $case"
+                "PASS packaged Domain distinguished name boundaries and retained peer evidence via $case"
                 "PASS packaged Domain retained accepted reader and terminal metadata via $case"
                 "PASS packaged Domain bounded partial and refused acquisition via $case"
                 "PASS packaged Domain request-bound admission and selector coverage via $case"
@@ -725,6 +726,7 @@ try {
                 $domainMarkers += 'PASS packaged Domain worker retained captured row decisions after mutation'
                 $domainMarkers += 'PASS packaged Domain worker detached mixed object report and README'
                 $domainMarkers += 'PASS packaged Domain worker incremental object streams'
+                $domainMarkers += 'PASS packaged Domain worker distinguished name boundaries and retained peer evidence'
                 $domainMarkers += 'PASS packaged Domain worker catalog allocation before dispatch'
                 $domainMarkers += 'PASS packaged Domain worker stopped at its admitted attempt budget'
                 $domainMarkers += 'PASS packaged Domain cancellation retained the last admitted send'

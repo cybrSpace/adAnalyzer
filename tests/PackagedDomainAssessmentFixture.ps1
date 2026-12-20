@@ -31,6 +31,7 @@ public static class DomainAssessmentFixture
     public static readonly ConcurrentQueue<Guid> ProviderRunspaces = new ConcurrentQueue<Guid>();
     public static string Scenario { get; private set; }
     public static int ExpectedPageSize { get; private set; }
+    public static string CandidateUserName { get; set; }
     public static object ReplacementProfile { get; set; }
     public static bool ReplacementUsed { get; set; }
     public static int ComputedReads { get; set; }
@@ -76,6 +77,7 @@ public static class DomainAssessmentFixture
         while (ProviderRunspaces.TryDequeue(out previous)) { }
         Scenario = scenario;
         ExpectedPageSize = pageSize;
+        CandidateUserName = null;
         ProviderRunspace = Guid.Empty;
         ReplacementProfile = null;
         ReplacementUsed = false;
@@ -754,6 +756,38 @@ function Assert-MixedReportStreams($Scan, [string]$Mode) {
     Assert-DomainFixture ([object]::ReferenceEquals($summary,$report.GetSummary())) 'Reading a stream replaced the summary.'
 }
 
+function Invoke-MixedFixtureScan($Module, $Credential, [scriptblock]$Create, $Selected, $Trace, $Mode) {
+    if ($Create) {
+        $profile = [ADAnalyzer.Assessment.Profile]::new($selected)
+        $owners = if ($Module) { & $Module $Create $profile } else { & $Create $profile }
+        $plan = $owners[0].Plan()
+        Assert-DomainAttempts ''
+        $capture = $owners[0].Collect($plan,$Credential)
+        $scan = $owners[0].Evaluate($plan,$capture)
+    }
+    else {
+        $worker = (New-ADAnalyzer -UseScanWorker -WorkerProfile $selected).Assessment
+        $plan = $worker.Plan()
+        Assert-DomainAttempts ''
+        $operation = $worker.Start($plan,$Credential)
+        try {
+            $scan = $worker.GetResult($operation)
+            $progress = $worker.Status($operation)
+            $attempts = $trace.Split('|').Length
+            Assert-CatalogWorkerReads $attempts
+            Assert-DomainFixture ($progress.Settled -and $progress.CleanupState -ceq 'Complete' -and
+                $progress.Admissions -eq 1 -and $progress.DirectoryReadAttempts -eq $attempts
+            ) "Worker settlement changed in $mode."
+        }
+        finally {
+            $null = $worker.Shutdown($operation,[timespan]::FromSeconds(25))
+            if ($worker.Status($operation).Settled) { $operation.Dispose() }
+        }
+    }
+    Assert-DomainAttempts $trace
+    return $scan
+}
+
 function Test-MixedReportStreams($Module,$Credential,[scriptblock]$Create) {
     foreach ($mode in 'MixedReportMany','MixedReportHiddenUser','MixedReportConflict','MixedReportReversed','MixedReportNoIdentity') {
         $selected = New-MixedWorkerProfile $mode
@@ -772,37 +806,99 @@ function Test-MixedReportStreams($Module,$Credential,[scriptblock]$Create) {
         }
         elseif ($mode -ceq 'MixedReportNoIdentity') { $trace = 'Identity' }
         [DomainAssessmentFixture]::Reset($mode,$selected.PageSize)
-        if ($Create) {
-            $profile = [ADAnalyzer.Assessment.Profile]::new($selected)
-            $owners = if ($Module) { & $Module $Create $profile } else { & $Create $profile }
-            $plan = $owners[0].Plan()
-            Assert-DomainAttempts ''
-            $capture = $owners[0].Collect($plan,$Credential)
-            $scan = $owners[0].Evaluate($plan,$capture)
-        }
-        else {
-            $worker = (New-ADAnalyzer -UseScanWorker -WorkerProfile $selected).Assessment
-            $plan = $worker.Plan()
-            Assert-DomainAttempts ''
-            $operation = $worker.Start($plan,$Credential)
-            try {
-                $scan = $worker.GetResult($operation)
-                $progress = $worker.Status($operation)
-                $attempts = $trace.Split('|').Length
-                Assert-CatalogWorkerReads $attempts
-                Assert-DomainFixture ($progress.Settled -and $progress.CleanupState -ceq 'Complete' -and
-                    $progress.Admissions -eq 1 -and $progress.DirectoryReadAttempts -eq $attempts
-                ) "Worker settlement changed in $mode."
-            }
-            finally {
-                $null = $worker.Shutdown($operation,[timespan]::FromSeconds(25))
-                if ($worker.Status($operation).Settled) { $operation.Dispose() }
-            }
-        }
-        Assert-DomainAttempts $trace
+        $scan = Invoke-MixedFixtureScan $Module $Credential $Create $selected $trace $mode
         Assert-MixedReportStreams $scan $mode
         Assert-DomainAttempts $trace
     }
+}
+
+function Test-MixedDirectoryNames($Module, $Credential, [scriptblock]$Create) {
+    $tested = 0
+    $first = '10000000-0000-4000-8000-000000000001'
+    $second = '10000000-0000-4000-8000-000000000002'
+    # Single-quoted data preserves each backslash. Change only the selected User DN.
+    foreach ($case in @(
+            @{ Prefix = 'CN=U1,OU=People'; Users = 2 }
+            @{ Prefix = 'CN=U1,OU=People\;DC=branch'; Worker = $true; Users = 2 }
+            @{ Prefix = 'CN=U\,1,OU=People=West'; Users = 2 }
+            @{ Prefix = 'CN=U\+1,OU=People'; Users = 2 }
+            @{ Prefix = 'CN=U\<1\>,OU=People'; Users = 2 }
+            @{ Prefix = 'CN=U\"1,OU=People'; Users = 2 }
+            @{ Prefix = 'CN=U\#1\/2,OU=People'; Users = 2 }
+            @{ Prefix = 'CN=U\C3\a91,OU=People'; Users = 2 }
+            @{ Prefix = 'CN=U1<,OU=People'; Users = 0 }
+            @{ Prefix = 'CN=U1>,OU=People'; Users = 0 }
+            @{ Prefix = 'CN=U\2C1,OU=People\3bDC=branch'; Users = 2 }
+            @{ Prefix = 'CN=U1\\,OU=People'; Users = 2 }
+            @{ Prefix = 'CN=U1\\\;DC=branch,OU=People'; Users = 2 }
+            @{ Prefix = 'CN=U1,OU=People,DC=branch'; Users = 0 }
+            @{ Prefix = 'CN=U1,,OU=People'; Users = 0 }
+            @{ Prefix = 'CN=U+1,OU=People'; Users = 0 }
+            @{ Prefix = 'CN=U1,OU=People;DC=branch'; Worker = $true; Users = 0 }
+            @{ Prefix = 'CN=U1;DC=branch,OU=People'; Users = 0 }
+            @{ Prefix = 'CN=U1\\;DC=branch,OU=People'; Users = 0 }
+            @{ Prefix = 'CN=U1\ZZ,OU=People'; Worker = $true; Users = 0 }
+            @{ Prefix = 'CN=U1\2,OU=People'; Users = 0 }
+            @{ Prefix = 'CN=U1\2G,OU=People'; Users = 0 }
+            @{ Prefix = 'CN=U2,OU=People;DC=branch'; Worker = $true; Users = 1; Tail = $true }
+        )) {
+        if (-not $Create -and -not $case.ContainsKey('Worker')) { continue }
+        $tested++
+        $mode = if ($case.ContainsKey('Tail')) { 'MixedName2' } else { 'MixedName1' }
+        $selected = New-MixedWorkerProfile $mode
+        [DomainAssessmentFixture]::Reset($mode, $selected.PageSize)
+        [DomainAssessmentFixture]::CandidateUserName = $case.Prefix + ',DC=domain,DC=fixture,DC=invalid'
+        $users = $case.Users
+        $trace = 'Identity|Proof/User|Proof/Computer|Users/'
+        if ($users) { $trace += '|Users/tail' }
+        $trace += '|Computers/|Computers/tail'
+        $status = if ($users -eq 2) { 'Complete' } else { 'Limited' }
+        $reason = if ($users -lt 2) { 'DomainFamilyEvidenceUnverified' }
+        $calls = 3 + [int]($users -gt 0)
+        $scan = Invoke-MixedFixtureScan $Module $Credential $Create $selected $trace $mode
+        Assert-DomainCollection $scan $status $calls ($users + 2) ($users + 2) $status 3
+        $evaluation = $scan.GetDomainEvaluation()
+        $family = $evaluation.Collection.GetFamilyEvidence()
+        $checks = $evaluation.Checks
+        Assert-DomainFixture ($evaluation.Collection.GetBudgetUsage().ProviderAttempts -eq ($calls + 3) -and
+            $evaluation.Collection.Reason -ceq $reason -and ($family.ObjectFamily -join '|') -ceq 'Users|Computers' -and
+            $family[0].Reason -ceq $reason -and $family[0].TerminalPage -eq ($users -eq 2) -and
+            $family[0].ObservedRowCount -eq $users -and $family[0].AcceptedBatchCount -eq $users -and
+            $family[1].Coverage -ceq 'Complete' -and $family[1].TerminalPage -and $family[1].AcceptedBatchCount -eq 2
+        ) "Wrong family admission for $($case.Prefix)."
+        foreach ($proof in $family[0].GetPopulation(), $checks[0].GetCoverage(), $checks[1].GetCoverage()) {
+            Assert-DomainFixture ($proof.Expected -eq 2 -and $proof.Matched -eq $users -and
+                $proof.Observed -eq $users -and $proof.Missing -eq (2 - $users) -and $proof.Unexpected -eq 0
+            ) "Wrong User coverage for $($case.Prefix)."
+        }
+        $expected = @(
+            if ($users) { "strict/$first/Finding/ConditionMet" }
+            if ($users -eq 2) {
+                "strict/$second/ScopedNonfinding/ConditionNotMet"
+                "allow/$first/ScopedNonfinding/ConditionNotMet"
+                "allow/$second/ScopedNonfinding/ConditionNotMet"
+            }
+            if ($users -eq 1) { "allow/$first/Unknown/PageIncomplete" }
+            'computer.disabled.flag/20000000-0000-4000-8000-000000000001/Observed/ConditionMet'
+            'computer.disabled.flag/20000000-0000-4000-8000-000000000002/NotObserved/ConditionNotMet'
+        )
+        $actual = foreach ($check in $checks) {
+            foreach ($item in $check.Results) {
+                @($check.CheckId, $item.ObjectGuid, $item.Outcome, $item.Reason) -join '/'
+            }
+        }
+        $report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)
+        $summary = $report.GetSummary()
+        Assert-DomainFixture (($actual -join '|') -ceq ($expected -join '|') -and
+            $summary.Issued -eq $expected.Count -and $summary.VisibleObjects -eq ($users + 2) -and
+            $summary.WithheldObjects -eq 0 -and $summary.Unknown -eq [int]($users -eq 1) -and
+            ($null -ne $report.GetObject([guid]$first)) -eq ($users -gt 0) -and
+            ($null -ne $report.GetObject([guid]$second)) -eq ($users -eq 2)
+        ) "A rejected name produced an answer or displaced retained evidence for $($case.Prefix)."
+        Assert-DomainAttempts $trace
+    }
+    $expectedCount = if ($Create) { 23 } else { 4 }
+    Assert-DomainFixture ($tested -eq $expectedCount) 'Missing directory name cases.'
 }
 
 # The same frozen profile and readers must not make evidence transferable between analyzers.
@@ -859,6 +955,8 @@ function Test-MixedDirectCollection($Module, $Credential) {
         Assert-MixedDomainResult $initial $plan $expected $mode
         Assert-DomainAttempts $expected.Trace
     }
+    Test-MixedDirectoryNames $Module $Credential $create
+    'PASS packaged Domain distinguished name boundaries and retained peer evidence via ' + $Loader
     Test-MixedReportStreams $Module $Credential $create
     'PASS packaged Domain incremental object streams via ' + $Loader
 }
@@ -1788,8 +1886,10 @@ function Read-MixedFixturePage($Request, [pscredential]$Credential, [switch]$Dir
                 if ($mode -ceq 'MixedReportMany') {
                     $uac = if ($n -eq 1) { 0x10220 } else { 0x10200 }
                 }
+                $dn = if ($mode -ceq "MixedName$n") { [DomainAssessmentFixture]::CandidateUserName }
+                    else { "CN=U$n,OU=People,DC=domain,DC=fixture,DC=invalid" }
                 [ADAnalyzer.Assessment.UserRecord]::new(
-                    $guid, "CN=U$n,OU=People,DC=domain,DC=fixture,DC=invalid", [string[]]@('top', 'person', 'user'), 'Person', $uac)
+                    $guid, $dn, [string[]]@('top', 'person', 'user'), 'Person', $uac)
             }
         }
     )
@@ -4262,6 +4362,8 @@ function Read-ADAnalyzerGpoPage {
         'PASS packaged Domain worker retained captured row decisions after mutation'
         'PASS packaged Domain worker detached mixed object report and README'
         Test-MixedReportStreams $module $credential
+        Test-MixedDirectoryNames $module $credential
+        'PASS packaged Domain worker distinguished name boundaries and retained peer evidence'
         'PASS packaged Domain worker incremental object streams'
 
         [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)

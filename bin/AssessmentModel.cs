@@ -1173,23 +1173,24 @@ namespace ADAnalyzer.Assessment
 
             var parts = new List<string>();
             int start = 0;
-            bool escaped = false;
             for (int i = 0; i < name.Length; i++)
             {
                 char c = name[i];
-                if (char.IsControl(c))
-                    return null;
-                if (escaped)
-                {
-                    escaped = false;
-                    continue;
-                }
                 if (c == '\\')
                 {
-                    escaped = true;
+                    // Consume one escaped literal or a full hex pair before looking for separators.
+                    if (++i == name.Length)
+                        return null;
+                    if (Uri.IsHexDigit(name[i]))
+                    {
+                        if (++i == name.Length || !Uri.IsHexDigit(name[i]))
+                            return null;
+                    }
+                    else if (" ,=+<>#;\"\\/".IndexOf(name[i]) < 0)
+                        return null;
                     continue;
                 }
-                if (c == '"' || c == '+')
+                if (char.IsControl(c) || c == '"' || c == '+' || c == ';' || c == '<' || c == '>')
                     return null;
                 if (c == ',')
                 {
@@ -1198,7 +1199,7 @@ namespace ADAnalyzer.Assessment
                     start = i + 1;
                 }
             }
-            return !escaped && AddRdn(parts, name.Substring(start)) ? parts : null;
+            return AddRdn(parts, name.Substring(start)) ? parts : null;
         }
 
         private static bool AddRdn(ICollection<string> parts, string rdn)
