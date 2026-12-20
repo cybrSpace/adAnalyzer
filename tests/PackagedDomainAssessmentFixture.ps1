@@ -28,6 +28,7 @@ public static class DomainAssessmentFixture
     public static readonly ManualResetEventSlim ReleasePage = new ManualResetEventSlim(true);
     public static Guid CallerRunspace { get; set; }
     public static Guid ProviderRunspace { get; set; }
+    public static readonly ConcurrentQueue<Guid> ProviderRunspaces = new ConcurrentQueue<Guid>();
     public static string Scenario { get; private set; }
     public static int ExpectedPageSize { get; private set; }
     public static object ReplacementProfile { get; set; }
@@ -42,6 +43,8 @@ public static class DomainAssessmentFixture
     {
         string discarded;
         while (Attempts.TryDequeue(out discarded)) { }
+        Guid previous;
+        while (ProviderRunspaces.TryDequeue(out previous)) { }
         Scenario = scenario;
         ExpectedPageSize = pageSize;
         ProviderRunspace = Guid.Empty;
@@ -62,6 +65,18 @@ public static class DomainAssessmentFixture
 function Assert-DomainAttempts([string]$Expected) {
     $actual = [DomainAssessmentFixture]::Attempts.ToArray() -join '|'
     Assert-DomainFixture ($actual -ceq $Expected) "Unexpected synthetic provider trace. Expected '$Expected', observed '$actual'."
+}
+
+function Assert-CatalogWorkerReads([int]$Count) {
+    $worker = [DomainAssessmentFixture]::ProviderRunspace
+    $reads = [DomainAssessmentFixture]::ProviderRunspaces.ToArray()
+    Assert-DomainFixture (
+        $worker -ne [guid]::Empty -and $worker -ne [DomainAssessmentFixture]::CallerRunspace -and
+        $reads.Length -eq $Count
+    ) 'Missing or unexpected catalog worker reads.'
+    foreach ($read in $reads) {
+        Assert-DomainFixture ($read -eq $worker) 'The catalog identity and pages must use the same worker.'
+    }
 }
 
 function New-DomainFixtureProfile([int]$PageSize = 1, [int]$MaximumPages = 2) {
@@ -175,6 +190,84 @@ function New-CatalogDomainProfile([string]$ThirdCheck, [bool]$AllowExpiry = $fal
         $profile.PageSize = 2
     }
     $profile
+}
+
+function New-FourCheckCatalogProfile {
+    $profile = New-CatalogDomainProfile 'playbook.hygiene.disabled.user'
+    $allowed = $domainCatalog['account.expiry.flag'].Clone()
+    $allowed.configuredCheckId = 'catalog-expiry-allowed'
+    $allowed.parameters = @{ allowNeverExpires = $true }
+    $profile.Checks += $allowed
+    $profile
+}
+
+function Assert-FourCheckCatalogPlan($Plan) {
+    $settings = $Plan.GetDomainSettings()
+    $declared = $settings.GetDeclaredChecks()
+    $ids = 'catalog-expiry|playbook.attributes.password.not.required|playbook.hygiene.disabled.user|catalog-expiry-allowed'
+    $rules = 'account.expiry.flag|playbook.attributes.password.not.required|playbook.hygiene.disabled.user|account.expiry.flag'
+    Assert-DomainFixture (
+        ($declared.CheckId -join '|') -ceq $ids -and ($settings.Checks.CheckId -join '|') -ceq $ids -and
+        ($declared.RuleId -join '|') -ceq $rules -and ($settings.Checks.RuleId -join '|') -ceq $rules -and
+        $declared[0].Expected -eq $false -and $declared[3].Expected -eq $true -and
+        ($settings.GetObjectFamilies() -join '|') -ceq 'Users' -and $Plan.GetDomainRequests().Count -eq 1 -and
+        $Plan.UserRequest.PageSize -eq 1 -and $Plan.UserRequest.SearchScope -ceq 'Subtree' -and
+        ($Plan.UserRequest.Properties -join '|') -ceq 'objectGUID|userAccountControl|objectClass|objectCategory|distinguishedName'
+    ) 'The four catalog declarations, settings or field selection changed before dispatch.'
+    Assert-DomainAttempts ''
+}
+
+function Assert-FourCheckCatalogResult($Scan) {
+    $firstId = [guid]'7625a91e-510d-4083-813b-210dfa6eda0c'
+    $secondId = [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77'
+    $password = 'playbook.attributes.password.not.required'
+    $disabled = 'playbook.hygiene.disabled.user'
+    $evaluation = $Scan.GetDomainEvaluation()
+    $checks = $evaluation.Checks
+    $usage = $evaluation.Collection.GetBudgetUsage()
+    Assert-DomainCollection $Scan 'Complete' 2 2 2 'Complete' 4
+    Assert-DomainBatches $Scan @(1, 1)
+    Assert-DomainFixture (
+        ($checks.CheckId -join '|') -ceq ($Scan.Plan.GetDomainSettings().Checks.CheckId -join '|') -and
+        ($checks.RuleId -join '|') -ceq ($Scan.Plan.GetDomainSettings().Checks.RuleId -join '|') -and
+        $usage.ProviderAttempts -eq 3 -and $usage.RetainedBytes -gt (8 * 512) -and
+        $usage.PeakReservedBytes -gt (272KB + 4 * 512)
+    ) 'The catalog results lost a configured ID or the implicit operation budget.'
+    foreach ($check in $checks) {
+        Assert-DomainFixture (
+            $check.Results.Count -eq 2 -and $check.Results[0].ObjectGuid -eq $firstId -and
+            $check.Results[1].ObjectGuid -eq $secondId
+        ) 'A configured catalog check lost or repeated a subject.'
+        foreach ($row in $check.Results) {
+            $isFirst = $row.ObjectGuid -eq $firstId
+            if ($check.RuleId -ceq 'account.expiry.flag') {
+                Assert-DomainFixture ($row.Enabled -eq $isFirst -and $row.PasswordNeverExpires -eq $isFirst) (
+                    'The shared expiry facts changed between configured checks.'
+                )
+            }
+            elseif ($check.CheckId -ceq $password) {
+                Assert-DomainFixture ($null -eq $row.Enabled -and $null -eq $row.PasswordNeverExpires) (
+                    'The password-required decision exposed unrelated facts.'
+                )
+            }
+            else {
+                Assert-DomainFixture ($row.Enabled -eq $isFirst -and $null -eq $row.PasswordNeverExpires) (
+                    'The disabled-state observation included the expiry flag or lost its own fact.'
+                )
+            }
+        }
+    }
+    Assert-DomainDecision $Scan 'catalog-expiry' $firstId 'Finding' 'ConditionMet'
+    Assert-DomainDecision $Scan 'catalog-expiry-allowed' $firstId 'ScopedNonfinding' 'ConditionNotMet'
+    foreach ($id in 'catalog-expiry', 'catalog-expiry-allowed') {
+        Assert-DomainDecision $Scan $id $secondId 'NotApplicable' 'OutsideRuleScope'
+    }
+    Assert-DomainDecision $Scan $password $firstId 'ScopedNonfinding' 'ConditionNotMet'
+    Assert-DomainDecision $Scan $password $secondId 'Finding' 'ConditionMet'
+    Assert-DomainDecision $Scan $disabled $firstId 'NotObserved' 'ConditionNotMet'
+    Assert-DomainDecision $Scan $disabled $secondId 'Observed' 'ConditionMet'
+    Assert-DomainReport $Scan 'Identity|Page:initial|Page:fixture-page-two'
+    Assert-DomainGuidance $Scan 'Identity|Page:initial|Page:fixture-page-two' @()
 }
 
 function Assert-CatalogDomainUsers($Scan, [string]$Scenario) {
@@ -589,7 +682,74 @@ function Install-InputObserver([string]$Source) {
     $trace = 'var trace = AppDomain.CurrentDomain.GetData("ADAnalyzerFixture.Inputs") as System.Collections.Concurrent.ConcurrentQueue<string>;' +
         'if (trace != null) trace.Enqueue("Membership|" + subject.ToString("D"));'
     $code = $code.Insert($bindings[0].Index + $bindings[0].Length, $trace)
+    # Capture the actual facts sent to the rule, including any unapproved additions.
+    $boundary = 'var result = Definition.Decide(observation);'
+    Assert-DomainFixture ($code.Split([string[]]@($boundary), [StringSplitOptions]::None).Length -eq 2) (
+        'The catalog input observer needs rebinding.'
+    )
+    $catalogTrace = @'
+var observed = AppDomain.CurrentDomain.GetData("ADAnalyzerFixture.Inputs") as System.Collections.Concurrent.ConcurrentQueue<string>;
+if (observed != null)
+{
+    var supplied = new List<string>();
+    foreach (var fact in facts)
+        supplied.Add(fact.Key + "=" + fact.Value);
+    supplied.Sort(StringComparer.Ordinal);
+    observed.Enqueue(Definition.CheckId + "|" + AllowExpiry + "|" + observation.Subject + "|" +
+        string.Join(",", supplied) + "|" + System.Management.Automation.Runspaces.Runspace.DefaultRunspace.InstanceId);
+}
+'@
+    $code = $code.Replace($boundary, $catalogTrace + [Environment]::NewLine + $boundary)
     [IO.File]::WriteAllText($domain, $code, [Text.UTF8Encoding]::new($false))
+
+    # CatalogRule rebuilds the adapter's facts and binds settings separately.
+    # In this disposable compile, inspect both maps at the two predicate calls.
+    $catalog = Join-Path ([IO.Path]::GetDirectoryName($Source)) 'CatalogProfile.cs'
+    $code = [IO.File]::ReadAllText($catalog)
+    $predicateTrace = @'
+{
+    var trace = AppDomain.CurrentDomain.GetData("ADAnalyzerFixture.Inputs") as System.Collections.Concurrent.ConcurrentQueue<string>;
+    if (trace != null)
+    {
+        Func<Dictionary<string, object>, string> snapshot = map =>
+        {
+            var values = new List<string>();
+            foreach (var entry in map)
+            {
+                if (!(entry.Value is bool)) throw new InvalidOperationException("Expected Boolean catalog inputs.");
+                values.Add(entry.Key + "=" + entry.Value);
+            }
+            values.Sort(StringComparer.Ordinal);
+            return string.Join(",", values);
+        };
+        trace.Enqueue("STAGE|" + CheckId + "|" + row.Subject + "|" + snapshot(facts) + "|" + snapshot(parameters) +
+            "|" + System.Management.Automation.Runspaces.Runspace.DefaultRunspace.InstanceId);
+    }
+}
+'@
+    $calls = @{
+        applies = 'bool? applicable = applies.Test(facts, parameters);'
+        when = 'bool? match = when.Test(facts, parameters);'
+    }
+    foreach ($stage in $calls.Keys) {
+        $boundary = $calls[$stage]
+        Assert-DomainFixture ($code.Split([string[]]@($boundary), [StringSplitOptions]::None).Length -eq 2) (
+            "The catalog $stage observer needs rebinding."
+        )
+        $observer = $predicateTrace.Replace('STAGE', $stage)
+        $code = $code.Replace($boundary, $observer + [Environment]::NewLine + $boundary)
+    }
+    [IO.File]::WriteAllText($catalog, $code, [Text.UTF8Encoding]::new($false))
+}
+
+function Get-ExpectedCatalogInputs([string]$Check, [guid]$Subject, [string]$Facts, [guid]$Runspace,
+    [Nullable[bool]]$AllowExpiry = $null, [switch]$OutsideScope) {
+    $policy = if ($null -eq $AllowExpiry) { '' } else { "allowNeverExpires=$AllowExpiry" }
+    "$Check|$([bool]$AllowExpiry)|$Subject|$Facts|$Runspace"
+    "applies|$Check|$Subject|$Facts|$policy|$Runspace"
+    if (-not $OutsideScope) {
+        "when|$Check|$Subject|$Facts|$policy|$Runspace"
+    }
 }
 
 function Assert-DecisionInputs($Trace, [string]$Scenario) {
@@ -669,6 +829,7 @@ function Assert-DomainProviderEnvelope($Request, [pscredential]$Credential) {
         throw 'The synthetic provider did not receive the approved directory or reader.'
     }
     [DomainAssessmentFixture]::ProviderRunspace = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
+    [DomainAssessmentFixture]::ProviderRunspaces.Enqueue([DomainAssessmentFixture]::ProviderRunspace)
 }
 
 function Read-ADAnalyzerDirectoryIdentity {
@@ -1229,15 +1390,15 @@ function Read-ADAnalyzerGpoPage {
     $splitTrace = 'Identity|Page:initial|Page:fixture-page-two'
     $first = [guid]'7625a91e-510d-4083-813b-210dfa6eda0c'
     $second = [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77'
-    if (-not $ObserveInputs) {
-        # Exercise the first factory call with exact templates from the packaged profiles.
-        $domainCatalog = @{}
-        foreach ($shard in 'ResultantPolicy-01', 'HardeningPlaybook-06', 'HardeningPlaybook-07') {
-            $path = Join-Path $temporary "profiles/Catalog-$shard.psd1"
-            foreach ($rule in (Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $path).Rules) {
-                $domainCatalog.Add($rule.id, $rule)
-            }
+    # Exercise the first factory call with exact templates from the packaged profiles.
+    $domainCatalog = @{}
+    foreach ($shard in 'ResultantPolicy-01', 'HardeningPlaybook-06', 'HardeningPlaybook-07') {
+        $path = Join-Path $temporary "profiles/Catalog-$shard.psd1"
+        foreach ($rule in (Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $path).Rules) {
+            $domainCatalog.Add($rule.id, $rule)
         }
+    }
+    if (-not $ObserveInputs) {
         [DomainAssessmentFixture]::Reset('SplitPage', 1)
         Assert-DomainFixture (-not ('ADAnalyzer.Assessment.Analyzer' -as [type])) 'Expected a fresh packaged loader.'
         $inputProfile = New-CatalogDomainProfile
@@ -1353,6 +1514,52 @@ function Read-ADAnalyzerGpoPage {
         }
         Assert-DomainAttempts ''
         'PASS packaged Domain catalog definitions via ' + $Loader
+
+        [DomainAssessmentFixture]::Reset('CatalogDisabledUser', 1)
+        $reader = (New-ADAnalyzer -DirectoryProfile (New-FourCheckCatalogProfile)).Assessment
+        $issued = $reader.Plan()
+        Assert-FourCheckCatalogPlan $issued
+        $capture = $reader.Collect($issued, $credential)
+        Assert-DomainAttempts $splitTrace
+        $replayed = $reader.Evaluate($issued, $capture)
+        Assert-FourCheckCatalogResult $replayed
+        Assert-DomainFixture ([object]::ReferenceEquals(
+            $replayed.GetDomainEvaluation().Collection, $capture.GetDomainCollection()
+        )) 'Four-check evaluation replaced the sealed evidence.'
+
+        [DomainAssessmentFixture]::Reset('CatalogDisabledUser', 1)
+        foreach ($mismatch in 'Legacy', 'Mixed', 'DuplicateId', 'DuplicateSetting', 'Descriptor', 'OverLimit') {
+            $bad = New-FourCheckCatalogProfile
+            switch ($mismatch) {
+                'Legacy' {
+                    $bad = New-ConfiguredDomainProfile
+                    $bad.Checks += (New-DomainFixtureProfile).Checks[1]
+                }
+                'Mixed' { $bad.Checks[3] = (New-DomainFixtureProfile).Checks[1] }
+                'DuplicateId' { $bad.Checks[3].configuredCheckId = 'CATALOG-EXPIRY' }
+                'DuplicateSetting' { $bad.Checks[3].parameters.allowNeverExpires = $false }
+                'Descriptor' { $bad.Checks[3].guidance = 'Unapproved fourth descriptor.' }
+                'OverLimit' { $bad.Checks = [object[]]::new(4097) }
+            }
+            $refusal = $null
+            try {
+                if ($Loader -ceq 'Command') {
+                    $null = (New-ADAnalyzer -UseScanWorker -WorkerProfile $bad).Assessment.Plan()
+                }
+                else {
+                    $null = (New-ADAnalyzer -DirectoryProfile $bad).Assessment.Plan()
+                }
+            }
+            catch { $refusal = $_.Exception.GetBaseException() }
+            Assert-DomainFixture (
+                $refusal -is [ArgumentException] -and -not [DomainAssessmentFixture]::WorkerReady.IsSet -and
+                ($mismatch -cne 'OverLimit' -or $refusal.ParamName -ceq 'Checks')
+            ) (
+                "Invalid catalog selection admitted or processed before its length check for $mismatch."
+            )
+        }
+        Assert-DomainAttempts ''
+        'PASS packaged Domain four catalog checks and sealed evaluation via ' + $Loader
     }
 
     [DomainAssessmentFixture]::Reset('SplitPage', 1)
@@ -1601,6 +1808,48 @@ function Read-ADAnalyzerGpoPage {
             )
         }
         [AppDomain]::CurrentDomain.SetData('ADAnalyzerFixture.Inputs', $null)
+        [DomainAssessmentFixture]::Reset('CatalogDisabledUser', 1)
+        $trace = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+        [AppDomain]::CurrentDomain.SetData('ADAnalyzerFixture.Inputs', $trace)
+        if ($Loader -ceq 'Command') {
+            $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile (New-FourCheckCatalogProfile)).Assessment
+            $workPlan = $workerAssessment.Plan()
+            Assert-FourCheckCatalogPlan $workPlan
+            Assert-DomainFixture $trace.IsEmpty 'Plan invoked a catalog decision.'
+            $workerOperation = $workerAssessment.Start($workPlan, $credential)
+            $result = $workerAssessment.GetResult($workerOperation)
+            Assert-CatalogWorkerReads 3
+            $runspaceId = [DomainAssessmentFixture]::ProviderRunspace
+            $workerOperation.Dispose()
+            $workerOperation = $null
+        }
+        else {
+            $reader = (New-ADAnalyzer -DirectoryProfile (New-FourCheckCatalogProfile)).Assessment
+            $issued = $reader.Plan()
+            Assert-FourCheckCatalogPlan $issued
+            $sealed = $reader.Collect($issued, $credential)
+            Assert-DomainFixture $trace.IsEmpty 'Collect invoked a catalog decision.'
+            $result = $reader.Evaluate($issued, $sealed)
+            $runspaceId = [DomainAssessmentFixture]::CallerRunspace
+        }
+        Assert-FourCheckCatalogResult $result
+        $firstExpiry = 'enabled=True,passwordNeverExpires=True'
+        $secondExpiry = 'enabled=False,passwordNeverExpires=False'
+        $expected = @(
+            Get-ExpectedCatalogInputs 'catalog-expiry' $first $firstExpiry $runspaceId $false
+            Get-ExpectedCatalogInputs 'catalog-expiry' $second $secondExpiry $runspaceId $false -OutsideScope
+            Get-ExpectedCatalogInputs 'playbook.attributes.password.not.required' $first 'passwordNotRequired=False' $runspaceId
+            Get-ExpectedCatalogInputs 'playbook.attributes.password.not.required' $second 'passwordNotRequired=True' $runspaceId
+            Get-ExpectedCatalogInputs 'playbook.hygiene.disabled.user' $first 'enabled=True' $runspaceId
+            Get-ExpectedCatalogInputs 'playbook.hygiene.disabled.user' $second 'enabled=False' $runspaceId
+            Get-ExpectedCatalogInputs 'catalog-expiry-allowed' $first $firstExpiry $runspaceId $true
+            Get-ExpectedCatalogInputs 'catalog-expiry-allowed' $second $secondExpiry $runspaceId $true -OutsideScope
+        )
+        Assert-DomainFixture (($trace.ToArray() -join ';') -ceq ($expected -join ';')) (
+            'Unexpected catalog inputs, evaluator count, order or executing runspace.'
+        )
+        [AppDomain]::CurrentDomain.SetData('ADAnalyzerFixture.Inputs', $null)
+        'PASS actual Domain four-check catalog evaluator inputs via ' + $Loader
         'PASS actual Domain membership evaluator invocations via ' + $Loader
         'PASS actual Domain evaluator inputs via ' + $Loader
         return
@@ -2919,6 +3168,139 @@ function Read-ADAnalyzerGpoPage {
         $workerOperation.Dispose()
         $workerOperation = $null
         'PASS packaged Domain catalog worker rebind'
+
+        [DomainAssessmentFixture]::Reset('CatalogDisabledUser', 1)
+        $submitted = New-FourCheckCatalogProfile
+        $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $submitted).Assessment
+        $workPlan = $workerAssessment.Plan()
+        Assert-FourCheckCatalogPlan $workPlan
+        [DomainAssessmentFixture]::ReleaseWorker.Reset()
+        $workerOperation = $workerAssessment.Start($workPlan, $credential)
+        try {
+            Assert-DomainFixture ([DomainAssessmentFixture]::WorkerReady.Wait([timespan]::FromSeconds(20))) (
+                'The four-check worker did not reach the preparation barrier.'
+            )
+            $submitted.Checks[0].parameters.allowNeverExpires = $true
+            $submitted.Checks[3].parameters.allowNeverExpires = $false
+            $submitted.Checks[3].configuredCheckId = 'changed-after-admission'
+            $submitted.Checks = $submitted.Checks[2, 1, 0]
+            Assert-FourCheckCatalogPlan $workPlan
+        }
+        finally {
+            [DomainAssessmentFixture]::ReleaseWorker.Set()
+        }
+        $result = $workerAssessment.GetResult($workerOperation)
+        Assert-FourCheckCatalogResult $result
+        Assert-CatalogWorkerReads 3
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture (
+            [object]::ReferenceEquals($result.Plan, $workPlan) -and
+            $result.GetDomainEvaluation().Collection.RunId -eq $workerOperation.Id -and
+            $progress.Admissions -eq 1 -and $progress.DirectoryReadAttempts -eq 3 -and
+            $progress.Settled -and $progress.CleanupState -ceq 'Complete'
+        ) 'The four-check scan lost worker ownership, exceeded its reads or did not settle.'
+        $workerOperation.Dispose()
+        $workerOperation = $null
+
+        # Semantic intent and coordinator equality must bind the fourth check independently of profile identity.
+        [DomainAssessmentFixture]::Reset('CatalogDisabledUser', 1)
+        $approved = [Convert]::ToBase64String($fingerprint.Invoke($null, [object[]]@($workPlan)))
+        foreach ($change in 'Same', 'Order', 'Disabled', 'Omitted', 'Limit', 'FourthId', 'Settings') {
+            $candidate = New-FourCheckCatalogProfile
+            switch ($change) {
+                'Order' { $candidate.Checks = $candidate.Checks[0, 1, 3, 2] }
+                'Disabled' { $candidate.Checks[3].enabled = $false }
+                'Omitted' { $candidate.Checks = $candidate.Checks[0, 1, 2] }
+                'Limit' { $candidate.Limits = @{ MaximumAllocationBytes = 524288 } }
+                'FourthId' { $candidate.Checks[3].configuredCheckId = 'replacement-id' }
+                'Settings' {
+                    $swapped = $candidate
+                    $candidate.Checks[0].parameters.allowNeverExpires = $true
+                    $candidate.Checks[3].parameters.allowNeverExpires = $false
+                }
+            }
+            $otherPlan = (New-ADAnalyzer -DirectoryProfile $candidate).Assessment.Plan()
+            $otherKey = [Convert]::ToBase64String($fingerprint.Invoke($null, [object[]]@($otherPlan)))
+            $same = $change -ceq 'Same'
+            Assert-DomainFixture (
+                $intentMethod.Invoke($workPlan, [object[]]@($otherPlan)) -eq $same -and
+                ($approved -ceq $otherKey) -eq $same
+            ) "Catalog worker or coordinator intent missed $change."
+        }
+        Assert-DomainAttempts ''
+        [DomainAssessmentFixture]::ReplacementProfile = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($swapped)
+        $workerOperation = $workerAssessment.Start($workPlan, $credential)
+        $failure = $null
+        try { $null = $workerAssessment.GetResult($workerOperation) }
+        catch { $failure = $_.Exception.GetBaseException() }
+        $progress = $workerAssessment.Status($workerOperation)
+        Assert-DomainFixture (
+            $failure -is [ArgumentException] -and $failure.ParamName -ceq 'expected' -and
+            [DomainAssessmentFixture]::ReplacementUsed -and $progress.Settled -and
+            $progress.DirectoryReadAttempts -eq 0 -and -not $progress.ResultAvailable
+        ) 'Swapped catalog settings crossed the worker boundary.'
+        Assert-DomainAttempts ''
+        $workerOperation.Dispose()
+        $workerOperation = $null
+        'PASS packaged Domain worker four catalog checks over two pages and exact rebind'
+
+        # Full first page, one requested user. The identity, scratch and evidence
+        # envelopes total 272 KiB before adding the active configured decisions.
+        $exact = [int](272KB + 4 * 512)
+        foreach ($case in @(
+            @{ Active = 4; Limit = $exact - 1; Pages = 0 }
+            @{ Active = 4; Limit = $exact;     Pages = 1 }
+            @{ Active = 3; Limit = $exact - 1; Pages = 1 }
+        )) {
+            [DomainAssessmentFixture]::Reset('CatalogDisabledUser', 1)
+            $submitted = New-FourCheckCatalogProfile
+            $active = $case.Active
+            $submitted.Checks[3].enabled = $active -eq 4
+            $submitted.Limits = @{ MaximumAllocationBytes = $case.Limit }
+            $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $submitted).Assessment
+            $workPlan = $workerAssessment.Plan()
+            Assert-DomainAttempts ''
+            $workerOperation = $workerAssessment.Start($workPlan, $credential)
+            $result = $workerAssessment.GetResult($workerOperation)
+            $collection = $result.GetDomainEvaluation().Collection
+            $usage = $collection.GetBudgetUsage()
+            $progress = $workerAssessment.Status($workerOperation)
+            $pages = $case.Pages
+            Assert-DomainCollection $result 'Limited' $pages $pages $pages 'Limited' $active
+            Assert-CatalogWorkerReads (1 + $pages)
+            Assert-DomainFixture (
+                $collection.Reason -ceq 'AllocationBudgetExhausted' -and
+                $usage.ProviderAttempts -eq (1 + $pages) -and $progress.DirectoryReadAttempts -eq (1 + $pages) -and
+                $progress.Settled -and $progress.CleanupState -ceq 'Complete'
+            ) 'Catalog allocation refusal occurred after dispatch or lost the operation receipt.'
+            if ($pages -eq 0) {
+                Assert-DomainFixture ($usage.PeakReservedBytes -eq 128KB -and $usage.RetainedBytes -eq 0) (
+                    'A refused catalog page consumed a reservation.'
+                )
+                Assert-DomainReport $result 'Identity'
+            }
+            else {
+                Assert-DomainFixture ($usage.PeakReservedBytes -eq (272KB + $active * 512) -and $usage.RetainedBytes -gt 0) (
+                    'The catalog page reservation must charge each active check exactly once.'
+                )
+                Assert-DomainDecision $result 'catalog-expiry' $first 'Finding' 'ConditionMet'
+                Assert-DomainDecision $result 'playbook.attributes.password.not.required' $first 'Unknown' 'PageIncomplete'
+                Assert-DomainDecision $result 'playbook.hygiene.disabled.user' $first 'Unknown' 'PageIncomplete'
+                if ($active -eq 4) {
+                    Assert-DomainDecision $result 'catalog-expiry-allowed' $first 'Unknown' 'PageIncomplete'
+                    $fourCheckBytes = $usage.RetainedBytes
+                }
+                else {
+                    Assert-DomainFixture (($fourCheckBytes - $usage.RetainedBytes) -eq 512) (
+                        'The fourth active decision must add exactly 512 retained bytes for one row.'
+                    )
+                }
+                Assert-DomainReport $result 'Identity|Page:initial'
+            }
+            $workerOperation.Dispose()
+            $workerOperation = $null
+        }
+        'PASS packaged Domain worker catalog allocation before dispatch'
 
         [DomainAssessmentFixture]::Reset('FamiliesComplete', 2)
         $budgetProfile = New-BudgetProfile @{ MaximumProviderAttempts = 3 }

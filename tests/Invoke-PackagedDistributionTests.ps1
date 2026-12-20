@@ -613,6 +613,7 @@ try {
                 "PASS domain inventory admission and check isolation via $case"
                 "PASS separate domain profiles and effective assignments via $case"
                 "PASS domain role selection and pre-read conflict detection via $case"
+                "PASS catalog role paths via $case, GUID and SID disputes, 2 page orders, 24 evaluations, exact and rejected page limits"
                 "PASS domain lifecycle and managed identity evidence via $case"
                 "PASS current inventory and unambiguous approvals via $case"
                 "PASS domain exception scope and retained findings via $case"
@@ -622,6 +623,7 @@ try {
                 "PASS domain privilege authority and conflicting age bounds via $case"
                 "PASS CatalogPolicy $case 62 subjects, 248 decisions, 3 pages, no per-user lookups"
                 "PASS catalog policy version reservations via $case"
+                "PASS catalog scratch for a repeated policy version via $case"
                 "PASS CatalogStoredLockout $case 2 families, 40 settings, 80 decisions"
                 "PASS CatalogPolicyDisputes $case 2 page orders, 36 decisions, replay, candidate rank and tier default"
                 "PASS CatalogAuthority $case 20 rules, 66 oracle cases, 2 default controls"
@@ -634,7 +636,24 @@ try {
                 "PASS profile-derived expiration and unclassified accounts via $case"
                 "PASS catalog membership closure and protected observations via $case"
                 "PASS catalog observed identities, omission and substitution via $case"
+                "PASS catalog independent population closure via $case"
+                "PASS catalog population cohorts and qualified identities via $case"
+                "PASS catalog mixed roster and direct group coverage via $case"
+                "PASS catalog position approval isolation, 51 evaluations via $case"
+                "PASS catalog independent positions after approval expiry via $case"
+                "PASS catalog unverified selector gap via $case"
+                "PASS catalog unapproved list selector via $case"
+                "PASS catalog scalar positions, 8 evaluations via $case"
+                "PASS catalog independent position coverage, 96 evaluations via $case"
+                "PASS catalog 52 independent family rosters and inventory gaps via $case"
+                "PASS catalog admitted identity counts and rejected pages via $case"
+                "PASS catalog same-label scopes and crossed pages via $case"
+                "PASS catalog population boundaries 127-129 and 255-257 via $case"
+                "PASS catalog collection and result reserves via $case"
+                "PASS catalog authority, page and continuation limits via $case"
+                "PASS catalog discarded page peak via $case"
                 "PASS catalog paged oracle via $case 909 decisions, 909 page reads"
+                "PASS catalog demand-driven paging and explicit limits via $case"
                 "PASS catalog page budgets and cancellation via $case"
                 "PASS catalog paged profile $case 8 then 9 conclusive, 13 after discovery"
                 "PASS CatalogPages $case 52 families, 264 active checks, split collection and rejected page controls"
@@ -667,6 +686,7 @@ try {
                 "PASS packaged Domain declared policy and disabled checks via $case"
                 "PASS packaged Domain catalog definitions via $case"
                 "PASS packaged Domain catalog family coverage via $case"
+                "PASS packaged Domain four catalog checks and sealed evaluation via $case"
                 "PASS packaged Domain configured settings and dependent facts via $case"
                 "PASS packaged Domain standalone Collect and Evaluate via $case"
                 "PASS packaged Domain retained accepted reader and terminal metadata via $case"
@@ -688,6 +708,8 @@ try {
                 $domainMarkers += 'PASS packaged Domain configured worker frozen settings and refused rebind'
                 $domainMarkers += 'PASS packaged Domain declared worker and coordinator intent'
                 $domainMarkers += 'PASS packaged Domain catalog worker rebind'
+                $domainMarkers += 'PASS packaged Domain worker four catalog checks over two pages and exact rebind'
+                $domainMarkers += 'PASS packaged Domain worker catalog allocation before dispatch'
                 $domainMarkers += 'PASS packaged Domain worker stopped at its admitted attempt budget'
                 $domainMarkers += 'PASS packaged Domain cancellation retained the last admitted send'
                 $domainMarkers += 'PASS packaged Domain worker preserves the approved membership target'
@@ -723,6 +745,12 @@ try {
                 throw ('Missing or repeated membership evaluator proof via ' + $case)
             }
             Write-Host $membershipMarker
+
+            $catalogMarker = 'PASS actual Domain four-check catalog evaluator inputs via ' + $case
+            if (@($observed | Where-Object { $_ -ceq $catalogMarker }).Count -ne 1) {
+                throw ('Missing or repeated catalog evaluator proof via ' + $case)
+            }
+            Write-Host $catalogMarker
 
             if ($windows) {
                 $copiedFileArguments = @(

@@ -147,17 +147,17 @@ namespace ADAnalyzer.Assessment
 
         internal void BeforeDirectoryRead()
         {
-            TryBeginRead(null, 0);
+            TryBeginRead(null, 0, 0);
         }
 
-        internal bool TryBeginRead(DomainBudget budget, int pageSize)
+        internal bool TryBeginRead(DomainBudget budget, int pageSize, int checks)
         {
             lock (gate)
             {
                 // The committed handoff may finish after cancellation. No later handoff can win.
                 RequireActive();
                 RequirePopulationAuthority();
-                if (budget != null && !budget.TryBeginRead(pageSize))
+                if (budget != null && !budget.TryBeginRead(pageSize, checks))
                     return false;
                 phase = "Collecting";
                 attempts++;

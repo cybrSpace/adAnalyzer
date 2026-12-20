@@ -399,6 +399,8 @@ namespace ADAnalyzer.Assessment
         internal int MaximumRows { get; private set; }
         internal ReadOnlyCollection<string> ExplicitFamilies { get; private set; }
         internal bool ReadsMembership { get; private set; }
+        // Earlier profiles retain their original envelope and opt-in budget receipts.
+        internal bool ExpandedCatalog { get { return declarations.Count > 3; } }
         internal bool IncludesGroups { get { return ExplicitFamilies != null && ExplicitFamilies.Contains("Groups"); } }
         internal bool IncludesGpos { get { return ExplicitFamilies != null && ExplicitFamilies.Contains("GPOs"); } }
 
@@ -445,8 +447,10 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("Select two distinct supported Domain checks.", "Checks");
             bool inventoryOnly = ExplicitFamilies != null &&
                 System.Linq.Enumerable.All(ExplicitFamilies, IsInventoryFamily);
-            if (ExplicitFamilies != null && ((!inventoryOnly && definitions.Length < 1) || definitions.Length > 3))
+            if (ExplicitFamilies != null && !inventoryOnly && definitions.Length < 1)
                 throw new ArgumentException("Select one to three checks for the requested object families.", "Checks");
+            if (definitions.Length > CatalogPlan.MaximumDeclarations)
+                throw new ArgumentException("Too many Domain check declarations.", "Checks");
 
             var declared = new List<RuleDefinition>(definitions.Length);
             var checks = new List<DomainCheck>(definitions.Length);
@@ -455,6 +459,8 @@ namespace ADAnalyzer.Assessment
             foreach (object definition in definitions)
             {
                 var declaration = new RuleDefinition(definition, ExplicitFamilies != null);
+                if (declaration.Check.Catalog == null && definitions.Length > 3)
+                    throw new ArgumentException("Select one to three checks for the requested object families.", "Checks");
                 if (declared.Count != 0 && (declared[0].DefinitionVersion != declaration.DefinitionVersion ||
                     (declared[0].Check.Catalog == null) != (declaration.Check.Catalog == null)))
                     throw new ArgumentException("Use one check definition format per Domain profile.", "Checks");
@@ -1234,7 +1240,10 @@ namespace ADAnalyzer.Assessment
     // One owner per operation. The published receipt contains only logical byte reservations.
     internal sealed class DomainBudget
     {
+        private const long DecisionBytes = 512L;
         private readonly DomainLimits limits;
+        private readonly bool expandedCatalog;
+        private readonly int? allocationLimit;
         private readonly System.Diagnostics.Stopwatch clock;
         private int attempts;
         private long retained;
@@ -1242,19 +1251,26 @@ namespace ADAnalyzer.Assessment
         private long peakScratch;
         private long peakReserved;
         private long reservedPage;
+        private long decisionsPerRowBytes;
 
         internal string Refusal { get; private set; }
 
-        private DomainBudget(DomainLimits limits)
+        private DomainBudget(DomainSettings settings)
         {
-            this.limits = limits;
-            if (limits.DeadlineMilliseconds.HasValue)
+            limits = settings.GetLimits();
+            expandedCatalog = settings.ExpandedCatalog;
+            allocationLimit = limits == null ? (int?)null : limits.MaximumAllocationBytes;
+            // Catalog decisions must fit even when only an attempt or page limit was supplied.
+            if (expandedCatalog && !allocationLimit.HasValue)
+                allocationLimit = CatalogPlan.DefaultRetainedBytes;
+            if (limits != null && limits.DeadlineMilliseconds.HasValue)
                 clock = System.Diagnostics.Stopwatch.StartNew();
         }
 
         internal static DomainBudget Start(DomainSettings settings)
         {
-            return settings == null || settings.GetLimits() == null ? null : new DomainBudget(settings.GetLimits());
+            return settings == null || (!settings.ExpandedCatalog && settings.GetLimits() == null)
+                ? null : new DomainBudget(settings);
         }
 
         internal bool CheckDeadline()
@@ -1264,29 +1280,31 @@ namespace ADAnalyzer.Assessment
             return Refusal == null;
         }
 
-        internal static bool TryDispatch(ScanOperation execution, DomainBudget budget, int pageSize)
+        internal static bool TryDispatch(ScanOperation execution, DomainBudget budget, int pageSize, int checks = 0)
         {
-            return execution == null ? budget == null || budget.TryBeginRead(pageSize)
-                : execution.TryBeginRead(budget, pageSize);
+            return execution == null ? budget == null || budget.TryBeginRead(pageSize, checks)
+                : execution.TryBeginRead(budget, pageSize, checks);
         }
 
-        internal bool TryBeginRead(int pageSize)
+        internal bool TryBeginRead(int pageSize, int checks)
         {
             if (!CheckDeadline())
                 return false;
-            if (limits.MaximumProviderAttempts.HasValue && attempts >= limits.MaximumProviderAttempts.Value)
+            if (limits != null && limits.MaximumProviderAttempts.HasValue && attempts >= limits.MaximumProviderAttempts.Value)
             {
                 Refusal = "ProviderAttemptLimitExceeded";
                 return false;
             }
 
-            // Identity uses the fixed envelope. For pages reserve the full requested size,
-            // even for a short response. Per row: provider 64 KiB, decoded 32 KiB, retained
-            // 32 KiB including up to three decisions, guidance, joins and report projections.
+            // Reserve for a full page before dispatch. The legacy 32 KiB row envelope
+            // includes its bounded checks. Expanded profiles charge one result and possible
+            // guidance per active family check, including distinct settings of one rule.
             long scratch = indexScratch + 128 * 1024 + 96L * 1024 * pageSize;
-            reservedPage = pageSize == 0 ? 0 : 16384 + 32L * 1024 * pageSize;
+            decisionsPerRowBytes = DecisionBytes * checks;
+            long retainedPerRow = 32L * 1024 + (expandedCatalog ? decisionsPerRowBytes : 0L);
+            reservedPage = pageSize == 0 ? 0 : 16384L + retainedPerRow * pageSize;
             long reservation = retained + scratch + reservedPage;
-            if (limits.MaximumAllocationBytes.HasValue && reservation > limits.MaximumAllocationBytes.Value)
+            if (allocationLimit.HasValue && reservation > allocationLimit.Value)
             {
                 Refusal = "AllocationBudgetExhausted";
                 return false;
@@ -1303,14 +1321,14 @@ namespace ADAnalyzer.Assessment
             Refusal = "EvidenceBudgetExhausted";
         }
 
-        internal bool TryCommit(long evidenceBytes, int rows, int checks)
+        internal bool TryCommit(long evidenceBytes, int rows)
         {
             if (!CheckDeadline())
                 return false;
 
             // Include each decision and possible guidance even for Collect, since the
             // sealed evidence can be evaluated and reported later.
-            long kept = evidenceBytes + (256L + 512L * checks) * rows;
+            long kept = evidenceBytes + (256L + decisionsPerRowBytes) * rows;
             long scratch = 512L * rows;
             if (kept + scratch > reservedPage)
             {
@@ -1583,7 +1601,7 @@ namespace ADAnalyzer.Assessment
             int emptyPages = 0;
             while (requested.UsesAutomaticPaging() || calls < pageLimit)
             {
-                if (!DomainBudget.TryDispatch(execution, budget, issuedRequest.PageSize))
+                if (!DomainBudget.TryDispatch(execution, budget, issuedRequest.PageSize, checkCount))
                 {
                     reason = budget.Refusal;
                     break;
@@ -1650,7 +1668,7 @@ namespace ADAnalyzer.Assessment
                         reason = "EvidenceBudgetExhausted";
                         break;
                     }
-                    if (budget != null && !budget.TryCommit(charge, page.RowCount, checkCount))
+                    if (budget != null && !budget.TryCommit(charge, page.RowCount))
                     {
                         reason = budget.Refusal;
                         break;
