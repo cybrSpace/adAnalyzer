@@ -2549,6 +2549,698 @@ foreach ($rule in $templates) {
     "PASS catalog dimension and policy isolation via $Loader"
 } $lookup $Loader
 
+# A synthetic inventory supplies configured protocols. Separate protocol
+# observations may have their own approval or a fixed catalog policy.
+& {
+    param([hashtable]$Lookup, [string]$Loader)
+    Set-StrictMode -Version 3.0
+    $ErrorActionPreference = 'Stop'
+    $PSModuleAutoLoadingPreference = 'None'
+    $effects = [Collections.Generic.List[string]]::new()
+    function Stop-ApprovalFixtureEffect {
+        $effects.Add($MyInvocation.InvocationName)
+        throw 'Unexpected ambient operation during position approval checks.'
+    }
+    foreach ($name in 'Get-ADAnalyzerDirectoryCommand', 'Invoke-ADAnalyzerAuthorizedDirectoryRead',
+        'Open-ADAnalyzerPopulationSession', 'Get-ADObject', 'Get-ADUser', 'Get-ADGroup', 'Get-ADComputer',
+        'Get-ADRootDSE', 'Get-GPO', 'Get-CimInstance', 'Resolve-DnsName', 'New-PSDrive', 'Invoke-WebRequest',
+        'Invoke-RestMethod', 'Start-Process', 'Import-Module', 'Get-Content', 'Resolve-Path',
+        'Get-ADPrincipalGroupMembership', 'Get-ADUserResultantPasswordPolicy', 'Get-ADDefaultDomainPasswordPolicy') {
+        Set-Alias -Name $name -Value Stop-ApprovalFixtureEffect -Scope Local -Force
+    }
+    try { Get-ADObject } catch { }
+    try { Resolve-Path 'approval-probe:blocked' } catch { }
+    if (($effects -join '|') -cne 'Get-ADObject|Resolve-Path') { throw 'Approval guard failed.' }
+    $effects.Clear()
+    $configured = 'playbook.legacy.configured.availability'
+    $ssl = 'playbook.legacy.ssl'
+    $tls = 'playbook.legacy.tls10.11'
+    $trace = [Collections.Generic.List[string]]::new()
+    $collections = [Collections.Generic.HashSet[guid]]::new()
+    $checked = 0
+    $cases = @(
+        @{ Mode = 'both-approved'; Peer = $ssl }
+        @{ Mode = 'missing-check'; Peer = $ssl; Block = 'InventoryCheckMissing' }
+        @{ Mode = 'bad-check'; Peer = $ssl; Block = 'InventoryCheckInvalid' }
+        @{ Mode = 'expired-at-plan'; Peer = $tls; Block = 'InventoryExpired' }
+        @{ Mode = 'unapproved'; Peer = $tls; Block = 'InventoryUnapproved' }
+        @{ Mode = 'wrong-version'; Peer = $tls; Block = 'InventoryVersionMismatch' }
+        @{ Mode = 'disabled'; Peer = $tls }
+        # All of these use the same blocked check and approved SSL peer.
+        foreach ($shape in 'stale-subject', 'stale-version', 'no-payload', 'at-limit', 'over-limit',
+            'unbound-id', 'case-id', 'invalid-id', 'missing-id', 'peer-subject', 'peer-version', 'cancel') {
+            @{ Mode = $shape; Peer = $ssl; Block = 'InventoryCheckMissing' }
+        }
+    )
+    foreach ($sample in $cases) {
+        $trace.Clear()
+        $mode = $sample.Mode
+        $peer = $sample.Peer
+        $definition = New-ADAnalyzerDomainProfile -ProfileId 'position-approval' -ScopeId 'test.invalid' -ReaderViewId 'reader' -Templates @(
+            $Lookup[$configured], $Lookup[$peer]
+        )
+        $definition.DomainPolicy.InventorySourceId = 'fixture-inventory'
+        $definition.DomainPolicy.InventoryVersion = 3
+        $inventory = @{
+            SourceId = 'fixture-inventory'
+            DomainId = 'test.invalid'
+            ScopeId = 'test.invalid'
+            Version = 3
+            Approved = $true
+            ApprovalId = 'synthetic-fixture-only'
+            ExpiresUtc = [datetimeoffset]::UtcNow.AddMinutes(5)
+            Checks = @{}
+        }
+        if ($peer -ceq $ssl) {
+            $variants = @('SSL3')
+            $inventory.Checks[$ssl] = @{ Parameters = @{ disallowedVariants = @('SSL3') } }
+        }
+        else { $variants = @('TLS1.0', 'TLS1.1') }
+        $inventory.Checks[$configured] = @{ Parameters = @{ disallowedVariants = $variants.Clone() } }
+        if ($sample['Block'] -ceq 'InventoryCheckMissing') { $inventory.Checks.Remove($configured) }
+        if ($mode -cin 'at-limit', 'over-limit') {
+            # Two check summaries and one subject leave 64 context base charges.
+            $definition.MaximumRetainedBytes = 2 * 4096 + 2048 + 48 + 2 * 'endpoint'.Length + 64 * 3072
+        }
+        switch ($mode) {
+            'bad-check' { $inventory.Checks[$configured].Parameters.disallowedVariants = @() }
+            'expired-at-plan' { $inventory.ExpiresUtc = [datetimeoffset]::UtcNow.AddMinutes(-1) }
+            'unapproved' { $inventory.Approved = $false }
+            'wrong-version' { $inventory.Version = 4 }
+            'disabled' { $definition.Rules[0].enabled = $false }
+        }
+        $projection = if ($sample['Block']) { 'observedProtocols,selectedVariant' }
+            else { 'configuredProtocols,observedProtocols,selectedVariant' }
+        $state = @{ Collection = $null }
+        $issuer = {
+            param($request)
+            $trace.Add('proof')
+            if ($request.Family -cne 'ServiceEndpoint' -or $trace.Count -ne 1 -or
+                -not $collections.Add($request.CollectionId)) { throw 'Position proof reused or acquired late.' }
+            $state.Collection = $request.CollectionId
+            $now = [datetimeoffset]::UtcNow
+            # An approved subject and role alone cannot grant inventory approval.
+            $grant = @{
+                CollectionId = $request.CollectionId
+                ProfileId = 'position-approval'
+                Family = 'ServiceEndpoint'
+                ScopeId = 'test.invalid'
+                ReaderViewId = 'reader'
+                SourceId = 'synthetic-pages'
+                AuthorityId = 'synthetic-contexts'
+                CohortId = 'fixture'
+                ValidFrom = $now.AddMinutes(-1)
+                ValidUntil = $now.AddMinutes(5)
+                SubjectIds = @('endpoint')
+                PositionContexts = @(
+                    @{ SubjectId = 'endpoint'; CheckId = $configured; DefinitionVersion = 1; Context = @{ role = 'listener' } }
+                    @{ SubjectId = 'endpoint'; CheckId = $peer; DefinitionVersion = 1; Context = @{ role = 'listener'; observationWindow = 'fixture' } }
+                )
+            }
+            $first = $grant.PositionContexts[0]
+            $second = $grant.PositionContexts[1]
+            switch ($mode) {
+                'stale-subject' { $first.SubjectId = 'outside' }
+                'stale-version' { $first.DefinitionVersion = 2; [array]::Reverse($grant.PositionContexts) }
+                'no-payload' { $grant.PositionContexts[0] = @{ CheckId = $configured } }
+                'unbound-id' { $first.CheckId = $tls; [array]::Reverse($grant.PositionContexts) }
+                'case-id' { $first.CheckId = $configured.ToUpperInvariant() }
+                'invalid-id' { $first.CheckId = ' ' + $configured }
+                'missing-id' { $first.Remove('CheckId') }
+                'peer-subject' { $second.SubjectId = 'outside' }
+                'peer-version' { $second.DefinitionVersion = 2 }
+            }
+            if ($mode -cin 'at-limit', 'over-limit') {
+                $grant.PositionContexts = @($second) + @($first) * (64 + [int]($mode -ceq 'over-limit'))
+            }
+            $receipt = $request.Seal($grant)
+            if ($mode -ceq 'cancel') { $state.Stop.Cancel() }
+            return $receipt
+        }.GetNewClosure()
+        $pages = {
+            param($request)
+            $trace.Add('read/' + $request.ContinuationToken)
+            if ($state.Collection -ne $request.CollectionId -or $request.Family -cne 'ServiceEndpoint' -or
+                $request.ScopeId -cne 'test.invalid' -or $request.ReaderViewId -cne 'reader' -or
+                ($request.RequiredFacts -join ',') -cne $projection) { throw 'Unexpected position projection.' }
+            $slot = [int]($null -ne $request.ContinuationToken)
+            if ($slot -and $request.ContinuationToken -cne 'second') { throw 'Changed cursor.' }
+            $variant = $variants[$slot]
+            $facts = @{ selectedVariant = $variant; observedProtocols = @($variants[-1]) }
+            if ($request.RequiredFacts.Contains('configuredProtocols')) { $facts.configuredProtocols = @($variants[0]) }
+            $row = @{
+                Family = 'ServiceEndpoint'
+                ScopeId = 'test.invalid'
+                ReaderViewId = 'reader'
+                SubjectId = 'endpoint'
+                EvidenceId = "observed-$variant"
+                Qualified = $true
+                Dimensions = @{ role = 'listener'; observationWindow = 'fixture'; disallowedVariants = $variant }
+                Facts = $facts
+            }
+            if ($slot -eq 0 -and $variants.Count -eq 2) {
+                return $request.ContinueFrom(@($row), 'second', 'synthetic-pages', 'fixture')
+            }
+            return $request.CompleteFrom(@($row), 'synthetic-pages', 'fixture')
+        }.GetNewClosure()
+        $options = @{
+            CatalogProfile = $definition
+            ApprovedInventory = $inventory
+            PopulationBindings = @{ ServiceEndpoint = @{
+                SourceId = 'synthetic-pages'; AuthorityId = 'synthetic-contexts'; PositionChecks = @($configured, $peer)
+            } }
+            PageSource = $pages
+            PopulationSource = $issuer
+        }
+        if ($mode -ceq 'disabled') {
+            $rejected = $false
+            try { $null = (New-ADAnalyzer @options).Assessment.Plan() }
+            catch {
+                if ($_.Exception.Message -notmatch 'unbound catalog') { throw }
+                $rejected = $true
+            }
+            if (-not $rejected -or $trace.Count -or $effects.Count) { throw 'Disabled check reached collection.' }
+            continue
+        }
+        if ($mode -ceq 'cancel') {
+            $state.Stop = [Threading.CancellationTokenSource]::new()
+            try {
+                $options.PageCancellationToken = $state.Stop.Token
+                $cancelled = $false
+                try { $null = (New-ADAnalyzer @options).Assessment.ScanReport() }
+                catch {
+                    if ($_.Exception.GetBaseException() -isnot [OperationCanceledException]) { throw }
+                    $cancelled = $true
+                }
+                if (-not $cancelled -or ($trace -join '|') -cne 'proof' -or $effects.Count) {
+                    throw 'Cancelled approval proof reached collection.'
+                }
+            }
+            finally { $state.Stop.Dispose() }
+            continue
+        }
+        $owner = (New-ADAnalyzer @options).Assessment
+        $plan = $owner.Plan()
+        if ($trace.Count -or $effects.Count -or ($plan.ActiveChecks -join '|') -cne "$configured|$peer" -or
+            ($plan.RequiredFacts('ServiceEndpoint') -join ',') -cne $projection) {
+            throw "Blocked fields or approval selection changed during planning in $mode."
+        }
+        # Mutating the caller's approval map cannot change the bound plan.
+        $inventory.ExpiresUtc = [datetimeoffset]::UtcNow.AddDays(1)
+        $inventory.Checks.Clear()
+        $inventory.Approved = $true
+        $inventory.Version = 3
+        $expectedTrace = if ($peer -ceq $ssl) { 'proof|read/' } else { 'proof|read/|read/second' }
+        $peerFailure = if ($mode -cin 'unbound-id', 'case-id', 'invalid-id', 'missing-id', 'peer-subject', 'peer-version') {
+            'PositionCoverageUnverified'
+        } elseif ($mode -ceq 'over-limit') { 'PositionBudgetExhausted' }
+        foreach ($route in 'ScanReport', 'Collect', 'Replay') {
+            $reason = $sample['Block']
+            if ($route -cne 'Replay') { $trace.Clear() }
+            if ($route -ceq 'ScanReport') { $report = $owner.ScanReport() }
+            else {
+                if ($route -ceq 'Collect') { $sealed = $owner.Collect($plan) }
+                $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($owner.Evaluate($plan, $sealed))
+            }
+            $result = $report.Evaluation
+            $count = $variants.Count
+            $blocked = $null -ne $reason
+            $status = if ($blocked) { 'Limited' } else { 'Complete' }
+            if ($effects.Count -or ($trace -join '|') -cne $expectedTrace -or
+                $result.Evidence.CollectionId -ne $state.Collection -or $result.Evidence.PagesAttempted -ne $count -or
+                $result.Evidence.Observed -ne $count -or $result.PopulationCoverage -cne 'Complete' -or
+                $result.Evidence.FamilyStatus['ServiceEndpoint'] -cne 'Terminal' -or
+                $result.Evidence.EstimatedBytes -gt $result.Evidence.RetainedByteLimit -or
+                $result.Evidence.Population['ServiceEndpoint'].Matched -ne 1 -or $result.Status -cne $status -or
+                $result.Decisions.Count -ne (2 * $count) -or $result.PositionCoverage.Count -ne 2 -or
+                $result.BlockedChecks.Count -ne [int]$blocked -or $result.DimensionGaps.Count -or
+                $report.FindingsByObject.Count -ne 1 -or $report.FindingsByObject[0].Findings.Count -ne (2 - [int]$blocked)) {
+                throw "Approval result or acquisition changed in $mode/$route."
+            }
+            foreach ($key in $configured, $peer) {
+                $proof = $result.PositionCoverage[$key]
+                $affected = $blocked -and $key -ceq $configured
+                if ($proof.Observed -ne $count -or $proof.Replayed -ne 0) { throw "Wrong positions $mode/$route/$key." }
+                if ($affected -or $peerFailure) {
+                    $expectedReason = if ($affected) { $reason } else { $peerFailure }
+                    if (($affected -and $result.BlockedChecks[$key] -cne $reason) -or $proof.Reason -cne $expectedReason -or
+                        $null -ne $proof.Expected -or $null -ne $proof.Matched -or
+                        $null -ne $proof.Missing -or $null -ne $proof.Unexpected) {
+                        throw "Invalid proof disposition in $mode/$route/$key ($($proof.Reason))."
+                    }
+                }
+                elseif ($proof.Reason -cne 'Complete' -or $proof.Expected -ne $count -or
+                    $proof.Matched -ne $count -or $proof.Missing -ne 0 -or $proof.Unexpected -ne 0) {
+                    throw "Approved peer lost coverage in $mode/$route ($($proof.Reason))."
+                }
+                for ($i = 0; $i -lt $count; $i++) {
+                    $decision = $result.Decisions[2 * $i + [int]($key -ceq $peer)]
+                    $hit = if ($key -ceq $configured) { $i -eq 0 } else { $i -eq $count - 1 }
+                    $verdict = if ($affected) { 'Unknown' } elseif ($hit) { 'Finding' } else { 'ScopedNonfinding' }
+                    if ($decision.CheckId -cne $key -or $decision.SubjectId -cne 'endpoint' -or
+                        $decision.DefinitionVersion -ne 1 -or $decision.Outcome -cne $verdict -or
+                        $decision.Dimensions['disallowedVariants'] -cne $variants[$i] -or
+                        $decision.Dimensions['role'] -cne 'listener' -or
+                        ($affected -and ($decision.Reason -cne $reason -or $null -ne $decision.EvidenceId)) -or
+                        (-not $affected -and $decision.EvidenceId -cne ('observed-' + $variants[$i]))) {
+                        throw "Wrong approval decision in $mode/$route/$key/$i."
+                    }
+                }
+            }
+            if ($mode -ceq 'missing-check') { $single = $result.Evidence.EstimatedResultBytes }
+            if ($mode -cin 'stale-subject', 'stale-version', 'no-payload', 'at-limit' -and
+                $result.Evidence.EstimatedResultBytes -ne $single) { throw "Blocked context was retained in $mode." }
+            if ($peerFailure) {
+                $peerBytes = 3072 + 8 * ($peer.Length + 'endpoint'.Length) + 1536 * 3
+                if ($result.Evidence.EstimatedResultBytes -ne ($single - $peerBytes)) {
+                    throw "Rejected position proof retained a partial context in $mode."
+                }
+            }
+            if ($route -ceq 'Collect') { $fresh = $result }
+            if ($route -ceq 'Replay' -and (-not [object]::ReferenceEquals($fresh.Evidence, $result.Evidence) -or
+                $fresh.PositionCoverage[$peer].Reason -cne $result.PositionCoverage[$peer].Reason -or
+                $fresh.Decisions[1].EvidenceId -cne $result.Decisions[1].EvidenceId)) {
+                throw 'Replay replaced the sealed evidence or rewrote the original result.'
+            }
+            $checked++
+        }
+    }
+    if ($checked -ne 51 -or $collections.Count -ne 35 -or $effects.Count) { throw 'Incomplete position approval controls.' }
+    Write-Host "PASS catalog position approval isolation, 51 evaluations via $Loader"
+} $lookup $Loader
+
+# Compare independently approved service contexts with the sealed scan, including an absent role.
+& {
+    param([hashtable]$Lookup, [string]$Loader)
+    Set-StrictMode -Version 3.0
+    $ErrorActionPreference = 'Stop'
+    $PSModuleAutoLoadingPreference = 'None'
+    $effects = [Collections.Generic.List[string]]::new()
+    function Stop-CatalogPositionEffect {
+        $effects.Add($MyInvocation.InvocationName)
+        throw 'Unexpected ambient operation during position reconciliation.'
+    }
+    foreach ($name in 'Get-ADAnalyzerDirectoryCommand', 'Invoke-ADAnalyzerAuthorizedDirectoryRead',
+        'Open-ADAnalyzerPopulationSession', 'Get-ADObject', 'Get-ADUser', 'Get-ADGroup', 'Get-ADComputer',
+        'Get-ADRootDSE', 'Get-GPO', 'Get-CimInstance', 'Resolve-DnsName', 'New-PSDrive', 'Invoke-WebRequest',
+        'Invoke-RestMethod', 'Start-Process', 'Import-Module', 'Get-Content', 'Resolve-Path') {
+        Set-Alias -Name $name -Value Stop-CatalogPositionEffect -Scope Local -Force
+    }
+    try { Get-ADObject } catch { }
+    try { Resolve-Path 'position-probe:blocked' } catch { }
+    if (($effects -join '|') -cne 'Get-ADObject|Resolve-Path') { throw 'Position guard failed.' }
+    $effects.Clear()
+
+    $id = 'playbook.weak.cipher.configured.availability'
+    $profile = @{
+        ProfileId = 'positions'
+        ScopeId = 'approved'
+        ReaderViewId = 'reader'
+        Families = @('ServiceEndpoint')
+        Rules = @($Lookup[$id])
+    }
+    $plain = (New-ADAnalyzer -CatalogProfile $profile).Assessment
+    $plainPlan = $plain.Plan()
+    $state = @{
+        Id = $id
+        Projection = $plainPlan.RequiredFacts('ServiceEndpoint') -join ','
+        Trace = [Collections.Generic.List[string]]::new()
+        Collections = [Collections.Generic.HashSet[guid]]::new()
+        Collection = $null
+        Mode = 'initial'
+    }
+    # Both closures capture this block's state explicitly. The issuer never examines the pages.
+    $issuer = {
+        param($request)
+        $state.Trace.Add('proof')
+        if ($state.Trace.Count -ne 1 -or $request.Family -cne 'ServiceEndpoint' -or
+            -not $state.Collections.Add($request.CollectionId)) { throw 'Late, repeated or wrong position request.' }
+        $state.Collection = $request.CollectionId
+        $now = [datetimeoffset]::UtcNow
+        $grant = @{
+            CollectionId = $request.CollectionId
+            ProfileId = 'positions'
+            Family = 'ServiceEndpoint'
+            ScopeId = 'approved'
+            ReaderViewId = 'reader'
+            SourceId = 'source'
+            AuthorityId = 'issuer'
+            CohortId = 'snapshot'
+            ValidFrom = $now.AddMinutes(-1)
+            ValidUntil = $now.AddMinutes(5)
+            SubjectIds = @('S')
+            PositionContexts = @(
+                @{SubjectId = 'S'; CheckId = $state.Id; DefinitionVersion = 1; Context = @{role = 'A'; protocol = 'P'}}
+                @{SubjectId = 'S'; CheckId = $state.Id; DefinitionVersion = 1; Context = @{protocol = 'P'; role = 'B'}}
+            )
+        }
+        switch ($state.Mode) {
+            'omitted' { $grant.Remove('PositionContexts') }
+            'null' { $grant.PositionContexts = $null }
+            'duplicate' { $grant.PositionContexts[1].Context.role = 'A' }
+            'wrongCheck' { $grant.PositionContexts[1].CheckId = 'not-active' }
+            'wrongVersion' { $grant.PositionContexts[1].DefinitionVersion = 2 }
+            'wrongSubject' { $grant.PositionContexts[1].SubjectId = 'outside' }
+            'extraAxis' { $grant.PositionContexts[1].Context.disallowedVariants = 'DES' }
+            'missingAxis' { $grant.PositionContexts[1].Context.Remove('protocol') }
+            'expired' { $grant.ValidUntil = $now.AddSeconds(-1) }
+            'hidden' { $grant.SubjectIds += 'hidden'; $grant.PositionContexts[1].SubjectId = 'hidden' }
+            'emptySet' { $grant.PositionContexts = @() }
+            'emptyRoster' { $grant.SubjectIds = @(); $grant.PositionContexts = @() }
+            'duplicateRoster' { $grant.SubjectIds = @('S', 'S') }
+        }
+        $receipt = $request.Seal($grant)
+        if ($state.Mode -ceq '20') { $state.OldReceipt = $receipt }
+        if ($state.Mode -ceq 'discarded') { return $null }
+        if ($state.Mode -ceq 'staleReceipt') { return $state.OldReceipt }
+        if ($state.Mode -ceq 'afterSeal') { throw 'Synthetic issuer failure after capture.' }
+        if ($null -ne $grant['PositionContexts'] -and $grant['PositionContexts'].Count -gt 1) {
+            $grant.PositionContexts[1].Context.role = 'C'
+            $grant.PositionContexts[0].SubjectId = 'changed'
+            $grant.PositionContexts[1] = $null
+        }
+        if ($state.Mode -ceq 'cancel') { $state.Stop.Cancel() }
+        return $receipt
+    }.GetNewClosure()
+    $reader = {
+        param($request)
+        $state.Trace.Add('page/' + $request.ContinuationToken)
+        if ($request.CollectionId -ne $state.Collection -or $request.Family -cne 'ServiceEndpoint' -or
+            $request.ScopeId -cne 'approved' -or $request.ReaderViewId -cne 'reader' -or
+            ($request.RequiredFacts -join ',') -cne $state.Projection) {
+            throw 'Position proof changed the provider request.'
+        }
+        if ($null -eq $request.ContinuationToken) {
+            if ($state.Split) { return $request.ContinueFrom($state.First, 'tail', 'source', 'snapshot') }
+            return $request.CompleteFrom($state.First, 'source', 'snapshot')
+        }
+        if ($request.ContinuationToken -cne 'tail' -or -not $state.Split) { throw 'Unexpected position cursor.' }
+        if ($state.Mode -ceq 'deny') { return $request.Denied() }
+        if ($state.Mode -ceq 'cohort') { return $request.CompleteFrom($state.Last, 'source', 'changed') }
+        return $request.CompleteFrom($state.Last, 'source', 'snapshot')
+    }.GetNewClosure()
+
+    $rows = @{}
+    foreach ($role in 'A', 'B', 'C') {
+        $rows[$role] = @(foreach ($variant in 'DES', '3DES', 'RC4') {
+            @{
+                Family = 'ServiceEndpoint'
+                SubjectId = 'S'
+                ScopeId = 'approved'
+                ReaderViewId = 'reader'
+                Qualified = $true
+                EvidenceId = "$role/P/$variant"
+                Dimensions = @{role = $role; protocol = 'P'; disallowedVariants = $variant}
+                Facts = @{configuredCiphers = @('DES'); selectedVariant = $variant}
+            }
+        })
+    }
+    $both = $rows.A + $rows.B
+    $reverse = $both.Clone()
+    [array]::Reverse($reverse)
+    $unknown = $both.Clone()
+    $unknown[0] = $both[0].Clone()
+    $unknown[0].Facts = @{selectedVariant = 'DES'}
+    $partial = $both.Clone()
+    $partial[5] = $both[5].Clone()
+    $partial[5].Dimensions = @{role = 'B'; protocol = 'P'}
+    $aliasRow = $both[0].Clone()
+    $aliasRow.Dimensions = $both[0].Dimensions.Clone()
+    $aliasRow.Dimensions.other = 'same-projected-position'
+
+    $cases = @(
+        @{Mode = '20'; Rows = $rows.A; Missing = 3}
+        @{Mode = '21'; Rows = $both; Split = 3}
+        @{Mode = '22'; Rows = $rows.A; Split = 1; Missing = 3}
+        @{Mode = '23'; Rows = $rows.A + $rows.C; Split = 3; Missing = 3; Extra = 3}
+        @{Mode = '24'; Rows = $rows.A + $rows.A; Split = 3; Missing = 3; Replay = 3}
+        @{Mode = '25'; Rows = $reverse}
+        @{Mode = 'local'; Rows = $rows.A + $rows.A; Missing = 3; Replay = 3}
+        @{Mode = 'projected'; Rows = $both + @($aliasRow); Split = 6; Replay = 1}
+        @{Mode = 'unknown'; Rows = $unknown}
+        @{Mode = 'partial'; Rows = $partial; Missing = 1}
+        @{Mode = 'hidden'; Rows = $rows.A; Missing = 3}
+        @{Mode = 'noRows'; Rows = @(); Missing = 6}
+        @{Mode = 'emptySet'; Rows = $rows.A; Extra = 3}
+        @{Mode = 'emptyRoster'; Rows = @()}
+        @{Mode = 'deny'; Rows = $both; Split = 3; Missing = 3}
+        @{Mode = 'exact'; Rows = $both; Split = 3}
+        @{Mode = 'short'; Rows = $both; Split = 3; Missing = 3}
+        @{Mode = 'proofShort'; Rows = @()}
+        foreach ($rejection in 'discarded', 'staleReceipt', 'afterSeal', 'duplicateRoster') {
+            # Empty pages isolate the cost of the captured but rejected proof.
+            @{Mode = $rejection; Rows = @(); Unverified = $true; Rejected = $true}
+        }
+        foreach ($invalid in 'omitted', 'null', 'duplicate', 'wrongCheck', 'wrongVersion',
+            'wrongSubject', 'extraAxis', 'missingAxis', 'expired', 'cohort') {
+            @{Mode = $invalid; Rows = $both; Unverified = $true; Split = 3}
+        }
+    )
+    $contextBytes = 3072 + 8 * ($id.Length + 1) + 1536 * 3
+    $ceiling = 0
+    $checks = 0
+    foreach ($shape in $cases) {
+        $mode = $shape.Mode
+        $state.Mode = $mode
+        $state.Trace.Clear()
+        $state.First = $shape.Rows
+        $state.Last = @()
+        $take = [int]$shape['Split']
+        $state.Split = $take -gt 0
+        if ($take) {
+            $state.First = [object[]]$shape.Rows[0..($take - 1)]
+            $state.Last = [object[]]$shape.Rows[$take..($shape.Rows.Count - 1)]
+        }
+        $settings = @{
+            CatalogProfile = $profile.Clone()
+            PopulationBindings = @{ServiceEndpoint = @{SourceId = 'source'; AuthorityId = 'issuer'; PositionChecks = @($id)}}
+            PopulationSource = $issuer
+            PageSource = $reader
+        }
+        if ($mode -cin 'exact', 'short') {
+            if (-not $ceiling) { throw 'Missing position budget control.' }
+            $settings.CatalogProfile.MaximumRetainedBytes = [int]($ceiling - [int]($mode -ceq 'short'))
+        }
+        if ($mode -ceq 'proofShort') {
+            # Fixed check, summary and subject S. The second context is one byte too large.
+            $settings.CatalogProfile.MaximumRetainedBytes = 4096 + 2048 + 50 + 2 * $contextBytes - 1
+        }
+        $owner = (New-ADAnalyzer @settings).Assessment
+        $plan = $owner.Plan()
+        $settings.PopulationBindings.ServiceEndpoint.PositionChecks[0] = 'changed-after-plan'
+        if ($state.Trace.Count -or $plan.PopulationBindings['ServiceEndpoint'].PositionChecks[0] -cne $id) {
+            throw 'Position planning dispatched or retained the input binding.'
+        }
+        $end = switch ($mode) {
+            'deny' { 'Denied' }
+            'short' { 'AllocationBudgetExhausted' }
+            default { 'Terminal' }
+        }
+        $accepted = $shape.Rows
+        if ($end -cne 'Terminal') { $accepted = $state.First }
+        $control = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($plain.Scan($plainPlan, $accepted))
+        if ($mode -cmatch '^2[0-5]$' -and ($control.Evaluation.Status -cne 'Complete' -or
+            $control.Evaluation.DimensionGaps.Count -ne 0 -or $control.Evaluation.PopulationCoverage -cne 'Limited')) {
+            throw "Unbound control drift in position case $mode."
+        }
+        $missing = [int]$shape['Missing']
+        $extra = [int]$shape['Extra']
+        $replay = [int]$shape['Replay']
+        $expected = if ($mode -cin 'emptySet', 'emptyRoster') { 0 } else { 6 }
+        $observed = $accepted.Count - $replay - [int]($mode -ceq 'partial')
+        $duplicates = if ($mode -ceq 'projected') { 0 } else { $replay }
+        $trace = if ($take) { 'proof|page/|page/tail' } else { 'proof|page/' }
+        $population = if ($shape['Rejected'] -or
+            $mode -cin 'expired', 'cohort', 'hidden', 'noRows', 'deny', 'short', 'proofShort') {
+            'Limited'
+        } else { 'Complete' }
+        $reason = if ($shape['Unverified']) { 'PositionCoverageUnverified' }
+            elseif ($mode -ceq 'proofShort') { 'PositionBudgetExhausted' }
+            elseif ($end -cne 'Terminal') { $end }
+            elseif ($missing -or $extra) { 'PositionMismatch' }
+            else { 'Complete' }
+        $status = if ($mode -cin '21', '25', 'projected', 'exact') { 'Complete' } else { 'Limited' }
+        $gaps = [int]($missing -gt 0 -and $mode -cnotin 'hidden', 'noRows')
+        foreach ($route in 'ScanReport', 'Collect', 'Reevaluate') {
+            if ($route -cne 'Reevaluate') { $state.Trace.Clear() }
+            if ($route -ceq 'ScanReport') {
+                $report = $owner.ScanReport()
+            }
+            else {
+                if ($route -ceq 'Collect') { $sealed = $owner.Collect($plan) }
+                $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($owner.Evaluate($plan, $sealed))
+            }
+            $result = $report.Evaluation
+            $evidence = $result.Evidence
+            $proof = $result.PositionCoverage[$id]
+            if ($effects.Count -or ($state.Trace -join '|') -cne $trace -or
+                $evidence.CollectionId -ne $state.Collection -or $evidence.PagesAttempted -ne (1 + [int]$state.Split) -or
+                $evidence.FamilyStatus['ServiceEndpoint'] -cne $end -or $result.PopulationCoverage -cne $population -or
+                $result.Status -cne $status -or $result.PositionCoverage.Count -ne 1 -or $proof.Reason -cne $reason -or
+                $proof.Observed -ne $observed -or $proof.Replayed -ne $replay -or
+                $evidence.DuplicateObservations -ne $duplicates -or $evidence.Observed -ne ($accepted.Count - $duplicates) -or
+                $evidence.EstimatedBytes -gt $evidence.RetainedByteLimit -or $result.DimensionGaps.Count -ne $gaps) {
+                throw "Position coverage changed in $mode/$route ($($proof.Reason), $($result.Status), $($evidence.Observed))."
+            }
+            if ($shape['Unverified'] -or $mode -ceq 'proofShort') {
+                if ($null -ne $proof.Expected -or $null -ne $proof.Matched -or
+                    $null -ne $proof.Missing -or $null -ne $proof.Unexpected) {
+                    throw "Unverified position denominator in $mode/$route."
+                }
+                if ($shape['Rejected']) {
+                    $peak = 4096 + 2048 + 50 + 2 * $contextBytes
+                    if ($mode -ceq 'duplicateRoster') { $peak = 4096 + 2048 + 2 * 50 }
+                    if ($null -ne $evidence.Population['ServiceEndpoint'].Expected -or
+                        $evidence.EstimatedResultBytes -ne 4096 -or
+                        $evidence.EstimatedCollectionPeakBytes -ne $peak -or
+                        $evidence.EstimatedBytes -ne $evidence.EstimatedCollectionPeakBytes) {
+                        throw "The discarded proof was retained or its peak vanished in $mode/$route."
+                    }
+                }
+            }
+            elseif ($proof.Expected -ne $expected -or $proof.Matched -ne ($expected - $missing) -or
+                $proof.Missing -ne $missing -or $proof.Unexpected -ne $extra) {
+                throw "Wrong position difference in $mode/$route."
+            }
+            if ($gaps) {
+                $gap = $result.DimensionGaps[0]
+                if ($gap.Family -cne 'ServiceEndpoint' -or $gap.SubjectId -cne 'S' -or $gap.CheckId -cne $id -or
+                    $gap.Context.Count -ne 2 -or $gap.Context['role'] -cne 'B' -or $gap.Context['protocol'] -cne 'P' -or
+                    $gap.ExpectedPositions -ne 3 -or $gap.ObservedPositions -ne (3 - $missing) -or
+                    $gap.MissingPositions -ne $missing) { throw "Wrong missing context in $mode/$route." }
+            }
+            if ($control.Evaluation.PositionCoverage.Count -or $result.Decisions.Count -ne ($accepted.Count - $replay) -or
+                $result.Decisions.Count -ne $control.Evaluation.Decisions.Count -or $report.Totals.Count -ne $control.Totals.Count -or
+                $report.FindingsByObject.Count -ne $control.FindingsByObject.Count) {
+                throw "Position accounting changed the observed report in $mode/$route."
+            }
+            foreach ($key in $control.Totals.Keys) {
+                if ($report.Totals[$key] -ne $control.Totals[$key]) { throw "Changed $key count in $mode/$route." }
+            }
+            for ($i = 0; $i -lt $result.Decisions.Count; $i++) {
+                $actual = $result.Decisions[$i]
+                $prior = $control.Evaluation.Decisions[$i]
+                $sourceRow = $accepted[$i]
+                if ($actual.Family -cne 'ServiceEndpoint' -or $actual.SubjectId -cne 'S' -or
+                    $actual.CheckId -cne $id -or $actual.DefinitionVersion -ne 1 -or
+                    $actual.Outcome -cne $prior.Outcome -or $actual.Reason -cne $prior.Reason -or
+                    $actual.EvidenceId -cne $prior.EvidenceId -or $actual.Dimensions.Count -ne $prior.Dimensions.Count -or
+                    $actual.Dimensions['role'] -cne $sourceRow.Dimensions.role -or $actual.Dimensions['protocol'] -cne 'P' -or
+                    $actual.Dimensions.ContainsKey('disallowedVariants') -ne $sourceRow.Dimensions.ContainsKey('disallowedVariants') -or
+                    ($sourceRow.Dimensions.ContainsKey('disallowedVariants') -and
+                        $actual.Dimensions['disallowedVariants'] -cne $sourceRow.Dimensions['disallowedVariants'])) {
+                    throw "Wrong projected decision in $mode/$route at $i."
+                }
+            }
+            if ($report.FindingsByObject.Count -and
+                ($report.FindingsByObject[0].SubjectId -cne 'S' -or
+                 ($report.FindingsByObject[0].Findings.EvidenceId -join '|') -cne
+                    ($control.FindingsByObject[0].Findings.EvidenceId -join '|'))) {
+                throw "Position proof changed grouped findings in $mode/$route."
+            }
+            if ($mode -ceq 'unknown' -and ($result.Decisions[0].Outcome -cne 'Unknown' -or $proof.Matched -ne 6)) {
+                throw 'A missing fact erased its position.'
+            }
+            if ($mode -ceq '21') { $ceiling = [int]$evidence.EstimatedBytes }
+            if ($mode -ceq 'exact' -and $evidence.EstimatedBytes -ne $ceiling) { throw 'Position budget drift.' }
+            if ($mode -ceq 'omitted' -and ($ceiling - $evidence.EstimatedBytes) -ne (2 * $contextBytes)) {
+                throw 'Sparse position contexts were retained without a reservation.'
+            }
+            $checks++
+        }
+    }
+
+    $state.Trace.Clear()
+    $bare = $owner.Scan($plan, $both)
+    if ($state.Trace.Count -or $bare.Status -cne 'Limited' -or $bare.Decisions.Count -ne 6 -or
+        $bare.PositionCoverage[$id].Reason -cne 'PositionCoverageUnverified' -or
+        $null -ne $bare.PositionCoverage[$id].Expected) { throw 'Bare input acquired a position claim.' }
+
+    $settings.PopulationBindings.ServiceEndpoint.PositionChecks = @('not-active')
+    $rejected = $false
+    try { $null = (New-ADAnalyzer @settings).Assessment.Plan() }
+    catch {
+        if ($_.Exception.Message -notmatch 'unbound catalog') { throw }
+        $rejected = $true
+    }
+    if (-not $rejected -or $state.Trace.Count) { throw 'An inactive position check reached collection.' }
+    $settings.PopulationBindings.ServiceEndpoint.PositionChecks = @($id)
+    $state.Mode = 'cancel'
+    $state.Stop = [Threading.CancellationTokenSource]::new()
+    try {
+        $settings.PageCancellationToken = $state.Stop.Token
+        $aborted = (New-ADAnalyzer @settings).Assessment
+        $cancelled = $false
+        try { $null = $aborted.ScanReport() }
+        catch {
+            if ($_.Exception.GetBaseException() -isnot [OperationCanceledException]) { throw }
+            $cancelled = $true
+        }
+        if (-not $cancelled -or ($state.Trace -join '|') -cne 'proof') {
+            throw 'Cancellation after sealing the position proof dispatched a page.'
+        }
+    }
+    finally { $state.Stop.Dispose() }
+    if ($effects.Count -or $checks -ne 96 -or $state.Collections.Count -ne 65) {
+        throw 'Incomplete or effectful position proof.'
+    }
+    Write-Host "PASS catalog independent position coverage, 96 evaluations via $Loader"
+
+    # One populated variant can imply a legacy gap. An unverified binding cannot
+    # establish that denominator, even when the subject roster is independently complete.
+    $state.Trace.Clear()
+    $settings = @{
+        CatalogProfile = $profile.Clone()
+        PopulationBindings = @{ServiceEndpoint = @{SourceId = 'source'; AuthorityId = 'issuer'; PositionChecks = @($id)}}
+        PopulationSource = $issuer
+        PageSource = $reader
+    }
+    $owner = (New-ADAnalyzer @settings).Assessment
+    $plan = $owner.Plan()
+    $state.Mode = 'omitted'
+    $state.First = @($rows.A[0])
+    $state.Split = $false
+    $legacy = $plain.Scan($plainPlan, $state.First)
+    if ($legacy.PositionCoverage.Count -or $legacy.DimensionGaps.Count -ne 1 -or
+        $legacy.DimensionGaps[0].ExpectedPositions -ne 3 -or $legacy.DimensionGaps[0].ObservedPositions -ne 1 -or
+        $legacy.DimensionGaps[0].MissingPositions -ne 2) { throw 'Legacy selector gap changed.' }
+    $bare = $owner.Scan($plan, $state.First)
+    $paged = $owner.ScanReport().Evaluation
+    if ($effects.Count -or ($state.Trace -join '|') -cne 'proof|page/' -or $paged.PopulationCoverage -cne 'Complete') {
+        throw 'Unexpected position proof dispatch or subject coverage.'
+    }
+    foreach ($single in $bare, $paged) {
+        $proof = $single.PositionCoverage[$id]
+        if ($single.Status -cne 'Limited' -or $single.Decisions.Count -ne 1 -or
+            $single.Decisions[0].Outcome -cne 'Finding' -or $single.DimensionGaps.Count -or
+            $proof.Reason -cne 'PositionCoverageUnverified' -or $proof.Observed -ne 1 -or
+            $null -ne $proof.Expected -or $null -ne $proof.Matched -or
+            $null -ne $proof.Missing -or $null -ne $proof.Unexpected) {
+            throw 'An unverified position proof gained an inferred denominator.'
+        }
+    }
+    Write-Host "PASS catalog unverified selector gap via $Loader"
+
+    # A value outside an allowed list is still unexpected, including its replay.
+    $other = $rows.A[0].Clone()
+    $other.Dimensions = $other.Dimensions.Clone()
+    $other.Dimensions.disallowedVariants = 'unlisted'
+    $other.Facts = @{configuredCiphers = @('DES'); selectedVariant = 'unlisted'}
+    $state.Mode = 'unlisted'
+    $state.Trace.Clear()
+    $state.First = $both + @($other, $other)
+    $result = $owner.ScanReport().Evaluation
+    $proof = $result.PositionCoverage[$id]
+    if ($effects.Count -or ($state.Trace -join '|') -cne 'proof|page/' -or $result.PopulationCoverage -cne 'Complete' -or
+        $result.Status -cne 'Limited' -or $result.DimensionGaps.Count -or $result.Decisions.Count -ne 7 -or
+        $result.Decisions[6].Outcome -cne 'Unknown' -or $result.Decisions[6].Reason -cne 'UnapprovedDimension' -or
+        $proof.Reason -cne 'PositionMismatch' -or $proof.Expected -ne 6 -or $proof.Observed -ne 7 -or
+        $proof.Matched -ne 6 -or $proof.Missing -ne 0 -or $proof.Unexpected -ne 1 -or $proof.Replayed -ne 1) {
+        throw 'A list selector hid an unapproved observed variant.'
+    }
+    Write-Host "PASS catalog unapproved list selector via $Loader"
+} $lookup $Loader
+
 # Synthetic request-bound policy evidence. No directory trust or population closure is implied.
 & {
     param([hashtable]$Lookup, [string]$Loader)
@@ -2943,6 +3635,129 @@ foreach ($rule in $templates) {
         throw 'A contradictory selector qualified a decision at a different position.'
     }
     Write-Host "PASS catalog right and protocol selectors via $Loader"
+
+    Set-StrictMode -Version 3.0
+    $ErrorActionPreference = 'Stop'
+    $PSModuleAutoLoadingPreference = 'None'
+    $effects = [Collections.Generic.List[string]]::new()
+    function Stop-CatalogSelectorEffect {
+        $effects.Add($MyInvocation.InvocationName)
+        throw 'Unexpected ambient operation during position reconciliation.'
+    }
+    foreach ($name in 'Get-ADAnalyzerDirectoryCommand', 'Invoke-ADAnalyzerAuthorizedDirectoryRead',
+        'Open-ADAnalyzerPopulationSession', 'Get-ADObject', 'Get-ADUser', 'Get-ADGroup', 'Get-ADComputer',
+        'Get-ADRootDSE', 'Get-GPO', 'Get-CimInstance', 'Resolve-DnsName', 'New-PSDrive', 'Invoke-WebRequest',
+        'Invoke-RestMethod', 'Start-Process', 'Import-Module', 'Get-Content', 'Resolve-Path') {
+        Set-Alias -Name $name -Value Stop-CatalogSelectorEffect -Scope Local -Force
+    }
+    try { Get-ADObject } catch { }
+    try { Resolve-Path 'position-probe:blocked' } catch { }
+    if (($effects -join '|') -cne 'Get-ADObject|Resolve-Path') { throw 'Position guard failed.' }
+    $effects.Clear()
+
+    # Each rule selects a different scalar right for the same principal and naming context.
+    $family = 'NamingContextAuthorization'
+    $ids = @('playbook.attributes.repl.changes', 'playbook.attributes.repl.changes.all')
+    $axis = @{Trace = [Collections.Generic.List[string]]::new(); Collection = $null}
+    $authority = {
+        param($request)
+        $axis.Trace.Add('proof')
+        if ($request.Family -cne $family -or $axis.Trace.Count -ne 1) { throw 'Unexpected rights proof.' }
+        $axis.Collection = $request.CollectionId
+        $now = [DateTimeOffset]::UtcNow
+        return $request.Seal(@{
+            CollectionId = $request.CollectionId
+            ProfileId = 'selector-review'
+            Family = $family
+            ScopeId = 'test.invalid'
+            ReaderViewId = 'reviewed'
+            SourceId = 'source'
+            AuthorityId = 'issuer'
+            CohortId = 'snapshot'
+            ValidFrom = $now.AddMinutes(-1)
+            ValidUntil = $now.AddMinutes(5)
+            SubjectIds = @('scope-one')
+            PositionContexts = @(foreach ($check in $ids) {
+                @{SubjectId = 'scope-one'; CheckId = $check; DefinitionVersion = 1
+                    Context = @{principal = $principal; namingContext = 'scope-one'}}
+            })
+        })
+    }.GetNewClosure()
+    $source = {
+        param($request)
+        $axis.Trace.Add('page/' + $request.ContinuationToken)
+        if ($request.CollectionId -ne $axis.Collection -or $request.Family -cne $family -or
+            $request.ScopeId -cne 'test.invalid' -or $request.ReaderViewId -cne 'reviewed') {
+            throw 'Unexpected rights page.'
+        }
+        if ($null -eq $request.ContinuationToken) {
+            return $request.ContinueFrom($axis.First, 'tail', 'source', 'snapshot')
+        }
+        if ($request.ContinuationToken -cne 'tail') { throw 'Unexpected rights cursor.' }
+        return $request.CompleteFrom($axis.Last, 'source', 'snapshot')
+    }.GetNewClosure()
+    $scope = $definition.Clone()
+    $scope.Families = @($family)
+    $scope.Rules = @($changes, $all)
+    $binding = @{$family = @{SourceId = 'source'; AuthorityId = 'issuer'; PositionChecks = $ids}}
+    $owner = (New-ADAnalyzer -CatalogProfile $scope -PopulationBindings $binding -PopulationSource $authority -PageSource $source).Assessment
+    $plan = $owner.Plan()
+    if ($axis.Trace.Count) { throw 'Right selection dispatched during planning.' }
+    foreach ($index in 0, 1) {
+        $one = $rows[$index]
+        $projected = $one.Clone()
+        $projected.Dimensions = $one.Dimensions.Clone()
+        $projected.Dimensions.other = 'extra'
+        # Same-page and cross-page raw replays, then a projection-only replay.
+        $axis.First = @($one, $one, $rows[1 - $index])
+        $axis.Last = @($one, $projected)
+        $order = if ($index) { @(2, 3, 0, 1) } else { @(0, 1, 2, 3) }
+        foreach ($route in 'ScanReport', 'Collect', 'Reevaluate') {
+            if ($route -cne 'Reevaluate') { $axis.Trace.Clear() }
+            if ($route -ceq 'ScanReport') { $result = $owner.ScanReport().Evaluation }
+            else {
+                if ($route -ceq 'Collect') { $sealed = $owner.Collect($plan) }
+                $result = $owner.Evaluate($plan, $sealed)
+            }
+            if ($effects.Count -or ($axis.Trace -join '|') -cne 'proof|page/|page/tail' -or
+                $result.PopulationCoverage -cne 'Complete' -or $result.Status -cne 'Complete' -or
+                $result.Evidence.Observed -ne 3 -or $result.Evidence.DuplicateObservations -ne 2 -or
+                $result.DimensionGaps.Count -or $result.PositionCoverage.Count -ne 2 -or $result.Decisions.Count -ne 4) {
+                throw "A peer right contaminated coverage in $index/$route."
+            }
+            for ($i = 0; $i -lt 4; $i++) {
+                $prior = $aligned[$order[$i]]
+                $current = $result.Decisions[$i]
+                if ($current.CheckId -cne $prior.CheckId -or $current.Outcome -cne $prior.Outcome -or
+                    $current.Reason -cne $prior.Reason -or $current.EvidenceId -cne $prior.EvidenceId -or
+                    $current.Dimensions['right'] -cne $prior.Dimensions['right']) {
+                    throw "A scalar selector changed a decision in $index/$route."
+                }
+            }
+            foreach ($check in $ids) {
+                $proof = $result.PositionCoverage[$check]
+                $replayed = if ($check -ceq $ids[$index]) { 3 } else { 0 }
+                if ($proof.Expected -ne 1 -or $proof.Observed -ne 1 -or $proof.Matched -ne 1 -or
+                    $proof.Missing -ne 0 -or $proof.Unexpected -ne 0 -or $proof.Replayed -ne $replayed -or
+                    $proof.Reason -cne 'Complete') { throw "Wrong scalar counts in $index/$route for $check." }
+            }
+        }
+
+        $axis.Trace.Clear()
+        $axis.First = @($one, $one)
+        $result = $owner.ScanReport().Evaluation
+        $missing = $result.PositionCoverage[$ids[1 - $index]]
+        if ($effects.Count -or ($axis.Trace -join '|') -cne 'proof|page/|page/tail' -or
+            $result.Status -cne 'Limited' -or $result.PopulationCoverage -cne 'Complete' -or
+            $result.Decisions.Count -ne 2 -or $result.DimensionGaps.Count -ne 1 -or
+            $result.DimensionGaps[0].CheckId -cne $ids[1 - $index] -or $result.DimensionGaps[0].MissingPositions -ne 1 -or
+            $missing.Reason -cne 'PositionMismatch' -or $missing.Observed -ne 0 -or $missing.Missing -ne 1 -or
+            $missing.Unexpected -ne 0 -or $missing.Replayed -ne 0 -or
+            $result.PositionCoverage[$ids[$index]].Reason -cne 'Complete') {
+            throw 'A replay of one right obscured a missing peer right.'
+        }
+    }
+    Write-Host "PASS catalog scalar positions, 8 evaluations via $Loader"
 } $lookup $Loader
 
 & {

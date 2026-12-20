@@ -451,6 +451,16 @@ For paged catalogs, an optional positive integer `CollectionDeadlineMilliseconds
 
 Use `-PageCancellationToken` for cooperative cancellation. A synchronous reader must honor the token while it owns a call. This in-process interface does not start a managed worker, schedule a scan, retry a failed read, save state or authorize native access.
 
+#### Check for missing rule contexts
+
+One service can appear once for each combination of role, protocol and variant. Seeing the service proves nothing about a missing role. For example, two approved roles with three selected variants each require six results. Returning the first role twice or replacing the second with another role leaves three missing.
+
+For checks with these additional dimensions, the trusted host can list the enabled configured check IDs in `PositionChecks` on the corresponding population binding. This identifies the checks covered by the reference. The profile still chooses rules and settings. The independent supplier includes the complete `PositionContexts` array when sealing the roster. Each entry binds a roster `SubjectId`, configured `CheckId`, integer `DefinitionVersion` 1 and a `Context` map containing only dimensions the profile does not already select. Use an explicit empty array only when the authority confirms there are no contexts. Never build this list from returned observations.
+
+Inspect `Evaluation.PositionCoverage` by configured ID. Replays do not fill gaps. Check the reason and the expected, observed, matched, missing, unexpected and replayed counts alongside the family status. A missing or unusable reference leaves the expected count unknown for the affected check. Obtain a current reference for the same scope and reader before claiming coverage. Hidden subjects contribute to counts without gaining invented results. A complete set of positions can still include unknown decisions.
+
+An unlisted check has no independent position proof. For such checks the existing dimension gaps describe only contexts that were observed. Neither zero gaps nor a complete population proves that every applicable rule context was present.
+
 #### Check population coverage
 
 `PopulationCoverage` answers whether every authorized identity was observed. `Status` describes the evaluation of the rows that arrived. A complete population can still have findings or unknown decisions. A missing object has no invented result. Keep earlier findings when a later page is denied.
