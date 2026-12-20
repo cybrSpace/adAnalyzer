@@ -324,6 +324,33 @@ The package includes an internal LDAP paging adapter. The synthetic fixture comp
 
 **Independent account inventory.** For a subtree Domain profile with explicit Users or Computers families and only account catalog checks, set `PopulationAuthorityId` to the independent inventory authority configured for that source. The host must supply a trusted inventory reader. Without one, coverage stays Limited. Each family needs its own request-bound snapshot for the same source, scope, reader view and collection period. The scanner compares stable identities after paging. Equal counts alone cannot establish coverage. Inspect `GetPopulation()` on each family and `GetCoverage()` on each check separately from individual findings. An Unknown decision still needs investigation even when every expected object was observed.
 
+**Memory during a mixed scan.** The scanner reserves space for the next whole page before it reads it. Inventory references and temporary indexes are only needed during collection. The scanner budgets for the larger of that work and later evaluation. It retains enough space for admitted evidence and identity disputes throughout. A refused page leaves earlier observations available and the scan Limited. The allocation limit controls estimated working storage. It does not constrain actual process memory or the size of an array created by a report consumer.
+
+**Findings by object.** For an issued subtree scan with both Users and Computers and an independent inventory binding, reuse the result returned by the owning worker’s `GetResult($operation)` as `$scan` for both the summary and findings. These commands read issued answers without another directory request or rule evaluation.
+
+<!-- mixed-account-summary -->
+```powershell
+$report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)
+$summary = $report.GetSummary()
+$summary
+$report.GetFindingsByObject()
+```
+
+Use only the summary and object views when presenting these results. The original scan, report wrapper, evaluation and raw guidance can contain identifiers withheld from these views. Keep them private. Protect the visible findings and identifiers too.
+
+Check assessment status and population coverage separately. Inspect `$summary.Families` for missed identities and `$summary.Checks` for missed check positions. A blank expected count means the denominator is unknown. Zero means the approved population was empty. `Unknown` includes uncertain answers for withheld identities. `WithheldObjects` counts positions by family, so a disputed identity seen in both families counts twice. A visible object can be missing from the approved roster and still appear in the report. `FindingsBySeverity` counts findings only. `Affected` previews up to five visible objects with findings or uncertainty.
+
+For bulk inspection, stream `$report.GetObjects()` once. It includes visible objects with no findings. Repeated single-object lookups each search from the start of the report. To inspect a single object, set `$objectGuid` to its directory GUID and reuse the report.
+
+<!-- mixed-account-detail -->
+```powershell
+$object = $report.GetObject($objectGuid)
+$object
+if ($null -ne $object) { $object.Checks }
+```
+
+Each object's `CollectionId`, `BatchOrdinal`, `RowIndex` and `ObservedAt` identify its admitted evidence. Batch ordinals start at one. The row index starts at zero across the collection. A blank `ObservationId` means no individual observation reference was issued. Missing, unverified or disputed identities return no detail. Read each check's `Operator`, `Expected`, `Outcome` and `Reason` together. Follow `Guidance` for a finding or `NextSafeObservation` for an uncertain answer or coverage gap.
+
 **Controlled OU population scan.** With the synthetic provider, use the Domain profile above with an explicit Users selection, an approved OU immediately below or nested in the naming context, and the Password never expires check. The example requires the Windows manifest worker. It only creates a Plan.
 
 ```powershell

@@ -687,7 +687,10 @@ try {
                 "PASS packaged Domain declared policy and disabled checks via $case"
                 "PASS packaged Domain catalog definitions via $case"
                 "PASS packaged Domain catalog family coverage via $case"
+                "PASS packaged Domain phase reservations before evaluation via $case"
                 "PASS packaged Domain mixed direct collection and owner isolation via $case"
+                "PASS packaged Domain detached mixed object report and README via $case"
+                "PASS packaged Domain incremental object streams via $case"
                 "PASS packaged Domain four catalog checks and sealed evaluation via $case"
                 "PASS packaged Domain configured settings and dependent facts via $case"
                 "PASS packaged Domain standalone Collect and Evaluate via $case"
@@ -711,7 +714,10 @@ try {
                 $domainMarkers += 'PASS packaged Domain declared worker and coordinator intent'
                 $domainMarkers += 'PASS packaged Domain catalog worker rebind'
                 $domainMarkers += 'PASS packaged Domain worker four catalog checks over two pages and exact rebind'
+                $domainMarkers += 'PASS packaged Domain worker exact allocation and one-byte refusal'
                 $domainMarkers += 'PASS packaged Domain worker mixed population and decisions'
+                $domainMarkers += 'PASS packaged Domain worker detached mixed object report and README'
+                $domainMarkers += 'PASS packaged Domain worker incremental object streams'
                 $domainMarkers += 'PASS packaged Domain worker catalog allocation before dispatch'
                 $domainMarkers += 'PASS packaged Domain worker stopped at its admitted attempt budget'
                 $domainMarkers += 'PASS packaged Domain cancellation retained the last admitted send'
