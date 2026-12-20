@@ -217,13 +217,18 @@ namespace ADAnalyzer.Assessment
         internal readonly bool NeedsApproval;
         internal DomainRoles RoleOverrides;
 
+        internal bool RequiresCurrentInventory
+        {
+            get { return NeedsApproval || (RoleOverrides != null && RoleOverrides.NeedsInventory); }
+        }
+
         internal string ApprovalFailure(bool expired)
         {
             if (BlockReason != null)
                 return BlockReason;
             if (RoleOverrides != null && RoleOverrides.BlockReason != null)
                 return RoleOverrides.BlockReason;
-            if (expired && (NeedsApproval || (RoleOverrides != null && RoleOverrides.NeedsInventory)))
+            if (expired && RequiresCurrentInventory)
                 return "InventoryExpired";
             return null;
         }
@@ -1055,6 +1060,8 @@ namespace ADAnalyzer.Assessment
             new Dictionary<string, CatalogRule>(StringComparer.Ordinal);
         internal readonly Dictionary<string, List<CatalogRule>> Rules =
             new Dictionary<string, List<CatalogRule>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, ReadOnlyCollection<string>> independentFields =
+            new Dictionary<string, ReadOnlyCollection<string>>(StringComparer.Ordinal);
         private readonly Dictionary<string, ReadOnlyCollection<string>> projections =
             new Dictionary<string, ReadOnlyCollection<string>>(StringComparer.Ordinal);
         public string ProfileId { get; private set; }
@@ -1190,18 +1197,10 @@ namespace ADAnalyzer.Assessment
                     r.BlockReason == null || r.BlockReason == "PolicyAuthorityMissing"), domain != null);
                 DimensionChecks.Add(family.Key, family.Value.Count(item =>
                     item.ExpectedPositions != 0 || PositionChecks.ContainsKey(item.CheckId)));
-                var fields = new SortedSet<string>(StringComparer.Ordinal);
-                foreach (var rule in family.Value)
-                {
-                    if (rule.RoleOverrides != null && (rule.BlockReason != null || rule.RoleOverrides.BlockReason != null))
-                        continue;
-                    fields.UnionWith(rule.Fields);
-                    if (rule.RoleOverrides != null)
-                        fields.UnionWith(rule.RoleOverrides.Fields);
-                }
-                if (fields.Count > CatalogInput.MaximumFacts)
-                    throw CatalogInput.Invalid();
-                projections.Add(family.Key, Plan.Freeze(fields));
+                var fields = SelectFields(family.Value);
+                projections.Add(family.Key, fields);
+                if (domain != null && family.Value.Any(rule => rule.RequiresCurrentInventory))
+                    independentFields.Add(family.Key, SelectFields(family.Value.Where(rule => !rule.RequiresCurrentInventory)));
                 var positions = new Dictionary<string, int>(StringComparer.Ordinal);
                 foreach (string field in fields)
                     positions.Add(field, positions.Count);
@@ -1211,6 +1210,30 @@ namespace ADAnalyzer.Assessment
 
         private readonly Dictionary<string, Dictionary<string, int>> columns =
             new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
+
+        // Union still-eligible rules. Removing every field of an expired
+        // check would also remove shared inputs needed by an independent peer.
+        private static ReadOnlyCollection<string> SelectFields(IEnumerable<CatalogRule> rules)
+        {
+            var fields = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var rule in rules)
+            {
+                if (rule.RoleOverrides != null && (rule.BlockReason != null || rule.RoleOverrides.BlockReason != null))
+                    continue;
+                fields.UnionWith(rule.Fields);
+                if (rule.RoleOverrides != null)
+                    fields.UnionWith(rule.RoleOverrides.Fields);
+            }
+            if (fields.Count > CatalogInput.MaximumFacts)
+                throw CatalogInput.Invalid();
+            return Plan.Freeze(fields);
+        }
+
+        internal ReadOnlyCollection<string> FieldsForPage(string family, bool expired)
+        {
+            ReadOnlyCollection<string> subset;
+            return expired && independentFields.TryGetValue(family, out subset) ? subset : projections[family];
+        }
 
         internal Dictionary<string, int> Columns(string family)
         {
@@ -1343,11 +1366,12 @@ namespace ADAnalyzer.Assessment
                 input.TryGetValue("Membership", out links);
                 membershipSatisfied = plan.Membership.Project(request, this, links, observed, out Links);
             }
-            RequiresPolicy = plan.PolicyAuthority != null && plan.RequiredFacts(Family).Any(ResultantPolicy.IsField);
+            var requested = request == null ? plan.RequiredFacts(Family) : request.RequiredFacts;
+            RequiresPolicy = plan.PolicyAuthority != null && requested.Any(ResultantPolicy.IsField);
             if (RequiresPolicy)
             {
                 // Never use a caller's bare resultant scalars as a fallback for failed binding.
-                foreach (string key in plan.RequiredFacts(Family))
+                foreach (string key in requested)
                 {
                     if (ResultantPolicy.IsField(key))
                         observed.Remove(key);
@@ -1356,7 +1380,7 @@ namespace ADAnalyzer.Assessment
                 if (input.TryGetValue("Policy", out rawPolicy))
                     Policy = ResultantPolicy.Project(request, this, rawPolicy, observed, versions, membershipSatisfied);
             }
-            foreach (string key in plan.RequiredFacts(Family))
+            foreach (string key in requested)
             {
                 object value, secret;
                 if (!observed.TryGetValue(key, out value))
@@ -2179,18 +2203,21 @@ namespace ADAnalyzer.Assessment
         public Guid RequestId { get; private set; }
         public DateTimeOffset StartedAt { get; private set; }
         public string ContinuationToken { get; private set; }
-        public ReadOnlyCollection<string> RequiredFacts { get { return plan.RequiredFacts(Family); } }
+        public ReadOnlyCollection<string> RequiredFacts { get; private set; }
+        internal readonly bool InventoryExpired;
         public CancellationToken CancellationToken { get; private set; }
 
         internal CatalogPageRequest(CatalogPlan plan, string family, string token, CancellationToken cancellation,
-            Guid collection, int retainedByteLimit, CatalogDeadline deadline)
+            Guid collection, int retainedByteLimit, CatalogDeadline deadline, bool inventoryExpired)
         {
             this.deadline = deadline;
             RetainedByteLimit = retainedByteLimit;
             CollectionId = collection;
             RequestId = Guid.NewGuid();
             StartedAt = DateTimeOffset.UtcNow;
-            if (plan.Membership != null && family == "User" && plan.RequiredFacts(family).Any(CatalogMembership.IsField))
+            InventoryExpired = inventoryExpired || (plan.Domain != null && StartedAt >= plan.Domain.Inventory.ExpiresUtc);
+            RequiredFacts = plan.FieldsForPage(family, InventoryExpired);
+            if (plan.Membership != null && family == "User" && RequiredFacts.Any(CatalogMembership.IsField))
                 MembershipAuthority = plan.MembershipAuthority;
             this.plan = plan;
             Family = family;
@@ -2274,7 +2301,7 @@ namespace ADAnalyzer.Assessment
     public sealed class CatalogEvidence
     {
         internal readonly CatalogPlan Plan;
-        internal readonly bool InventoryExpired;
+        internal bool InventoryExpired { get; private set; }
         private readonly PolicyVersions pagePolicies;
         // Only the outer position-aware collector moves duplicate-detection
         // keys into the same collection-only charge as the subject index.
@@ -2422,6 +2449,7 @@ namespace ADAnalyzer.Assessment
             EstimatedResultBytes = EstimatedBytes;
             EstimatedBytes = Math.Max(EstimatedBytes, EstimatedCollectionPeakBytes);
             var sealedAt = DateTimeOffset.UtcNow;
+            InventoryExpired |= plan.Domain != null && sealedAt >= plan.Domain.Inventory.ExpiresUtc;
             foreach (var item in coverage.Values)
                 item.Seal(sealedAt);
             Population = coverage.Freeze();
@@ -2457,7 +2485,11 @@ namespace ADAnalyzer.Assessment
                     pageBudget = (int)(RetainedByteLimit - live);
                     EstimatedCollectionPeakBytes = Math.Max(EstimatedCollectionPeakBytes, live);
                 }
-                var request = new CatalogPageRequest(Plan, family, token, cancellation, CollectionId, pageBudget, deadline);
+                // Remember observed expiry for this capture, even if the clock
+                // moves back before a continuation or offline evaluation.
+                var request = new CatalogPageRequest(Plan, family, token, cancellation, CollectionId,
+                    pageBudget, deadline, InventoryExpired);
+                InventoryExpired = request.InventoryExpired;
                 if (deadline.Expired)
                     return "DeadlineExceeded";
                 CatalogPage reply = null;
