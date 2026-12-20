@@ -174,14 +174,15 @@ namespace ADAnalyzer.Assessment
             }
 
             // Never count an ancestor reachable solely through an ambiguous identity.
-            internal bool Recount(Bindings bindings, CatalogMembership membership, CancellationToken cancellation,
-                out int count, out int matches)
+            // A null result means the original projection still stands.
+            internal HashSet<Guid> Recount(Bindings bindings, CatalogMembership membership,
+                CancellationToken cancellation, out int matches)
             {
-                count = matches = 0;
+                matches = 0;
                 if (Groups.All(pair => bindings.Agrees(pair.Key, pair.Value)))
-                    return false;
+                    return null;
                 var pending = new Queue<Guid>();
-                var seen = new HashSet<Guid>();
+                var reachable = new HashSet<Guid>();
                 pending.Enqueue(Guid.Empty);
                 while (pending.Count > 0)
                 {
@@ -192,15 +193,14 @@ namespace ADAnalyzer.Assessment
                     foreach (var id in next)
                     {
                         string sid;
-                        if (!seen.Add(id) || !Groups.TryGetValue(id, out sid) || !bindings.Agrees(id, sid))
+                        if (!Groups.TryGetValue(id, out sid) || !bindings.Agrees(id, sid) || !reachable.Add(id))
                             continue;
-                        count++;
                         if (membership.privileged != null && membership.privileged.Contains(sid))
                             matches++;
                         pending.Enqueue(id);
                     }
                 }
-                return true;
+                return reachable;
             }
         }
 

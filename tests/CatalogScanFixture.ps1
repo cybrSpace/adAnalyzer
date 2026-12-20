@@ -5262,6 +5262,213 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
     Write-Host "PASS domain role selection and pre-read conflict detection via $Loader"
 } $lookup $Loader
 
+# A conflicting dependency cannot erase another route to a known role.
+& {
+    param([hashtable]$Lookup, [string]$Loader)
+    Set-StrictMode -Version 3.0
+    $ErrorActionPreference = 'Stop'
+    $PSModuleAutoLoadingPreference = 'None'
+    $attempts = [Collections.Generic.List[string]]::new()
+    function Stop-RolePathProbe {
+        $attempts.Add($MyInvocation.InvocationName)
+        throw 'Unexpected role path acquisition.'
+    }
+    foreach ($name in 'Get-ADUser', 'Get-ADGroup', 'Get-ADGroupMember', 'Get-ADPrincipalGroupMembership',
+        'Get-ADObject', 'Get-ADRootDSE', 'Get-ADUserResultantPasswordPolicy', 'Get-ADAnalyzerDirectoryCommand',
+        'Invoke-ADAnalyzerAuthorizedDirectoryRead', 'Get-CimInstance', 'New-PSDrive', 'Resolve-DnsName',
+        'Invoke-WebRequest', 'Invoke-RestMethod') {
+        Set-Alias -Name $name -Value Stop-RolePathProbe -Scope Local -Force
+        if ((Get-Command -Name $name -CommandType Alias).Definition -cne 'Stop-RolePathProbe') {
+            throw "No guard for $name."
+        }
+    }
+
+    $age = 'user.inactivity.logon'
+    $lockout = 'resultant.lockout.attempts'
+    $selected = @($Lookup[$age], $Lookup[$lockout])
+    $profile = New-ADAnalyzerDomainProfile -ProfileId 'role-paths' -ScopeId 'example.invalid' -ReaderViewId 'reader' -Templates $selected
+    $authority = @{DomainId = 'example.invalid'; ForestId = 'forest'; SourceId = 'source'}
+    $profile.MembershipAuthority = $authority
+    $profile.PolicyAuthority = $authority
+    $profile.DomainPolicy.InventorySourceId = 'approvals'
+    $profile.DomainPolicy.InventoryVersion = 1
+    $profile.DomainPolicy.Roles = @(
+        @{Id = 'Operator'; Family = 'User'; Selector = @{Group = $true}
+            Overrides = @(@{CheckId = $age; Parameter = 'Policy.UserInactivityDays'; Value = 10})}
+        @{Id = 'Staff'; Family = 'User'; Selector = @{NamePrefix = 'USR-'}
+            Overrides = @(@{CheckId = 'staff.member'; Membership = 'Require'; Target = 'Operator'})}
+    )
+    function New-RolePathNode([int]$Number, [object[]]$Parents = @()) {
+        @{
+            Id = [guid]('00000000-0000-0000-0000-{0:D12}' -f $Number)
+            Sid = "S-1-5-21-111-222-333-$Number"
+            Visible = $true
+            Ranges = @(@{Start = 0; Ids = $Parents; Terminal = $true})
+        }
+    }
+    $target = New-RolePathNode 7010
+    $bridge = New-RolePathNode 7011 @($target.Id)
+    $other = New-RolePathNode 7012 @($target.Id)
+    $inventory = @{
+        DomainId = 'example.invalid'; ScopeId = 'example.invalid'; SourceId = 'approvals'; Version = 1
+        Approved = $true; ApprovalId = 'review'; ExpiresUtc = [DateTimeOffset]::UtcNow.AddHours(1)
+        Roles = @{Operator = @{Group = $target.Id.ToString('D')}}
+    }
+    $state = @{Trace = [Collections.Generic.List[string]]::new(); Reverse = $false}
+    $issuer = {
+        param($request)
+        $state.Trace.Add('proof')
+        $state.Collection = $request.CollectionId
+        $at = [DateTimeOffset]::UtcNow
+        return $request.Seal(@{
+            CollectionId = $request.CollectionId; ProfileId = 'role-paths'; Family = 'User'; ScopeId = 'example.invalid'
+            ReaderViewId = 'reader'; AuthorityId = 'issuer'; SourceId = 'source'; CohortId = 'stable'
+            ValidFrom = $at.AddMinutes(-1); ValidUntil = $at.AddMinutes(5)
+            SubjectIds = @('direct', 'alternate', 'inherited', 'assigned', 'clean', 'alias')
+        })
+    }.GetNewClosure()
+    $pages = {
+        param($request)
+        $state.Trace.Add('page/' + $request.ContinuationToken)
+        $last = $null -ne $request.ContinuationToken
+        if ($request.Family -cne 'User' -or $request.CollectionId -ne $state.Collection -or
+            $request.MembershipAuthority.SourceId -cne 'source' -or $request.PolicyAuthority.SourceId -cne 'source' -or
+            ($last -and $request.ContinuationToken -cne 'tail')) { throw 'Unexpected role request.' }
+        $names = if ($last -eq $state.Reverse) { 'direct', 'alternate', 'inherited', 'assigned', 'clean' } else { 'alias' }
+        $batch = @(foreach ($subject in $names) {
+            $header = @{
+                Family = 'User'; SubjectId = $subject; EvidenceId = "row-$subject"
+                ScopeId = 'example.invalid'; ReaderViewId = 'reader'
+            }
+            $proof = $header + $authority + @{
+                RequestId = $request.RequestId; CollectionId = $request.CollectionId
+                ObservedFrom = $request.StartedAt; ObservedThrough = [DateTimeOffset]::UtcNow
+                Eligible = $true; Visible = $true
+            }
+            $roots = @($bridge.Id)
+            $nodes = @($bridge, $target)
+            $kind = 'Default'
+            switch ($subject) {
+                'direct' { $roots += $target.Id; $kind = 'Group' }
+                'alternate' { $roots += $other.Id; $nodes += $other }
+                'assigned' { $kind = 'Direct' }
+                'clean' { $roots = @(); $nodes = @() }
+                'alias' { $roots = @($state.Alias.Id); $nodes = @($state.Alias) }
+            }
+            $header.Qualified = $true
+            $header.Facts = @{
+                enabled = $true; wellKnownSid = $false; acctType = 'personal'
+                'days.whenCreated' = 200; 'days.lastlogon' = 25; 'range.lastlogon' = 'known'
+                'role.name' = "USR-$subject"; 'role.groupIds' = @($target.Id.ToString('D')); 'role.groupsComplete' = $true
+            }
+            $header.Membership = $proof + @{
+                PrimaryComplete = $true; PrimaryId = $null; Nodes = $nodes
+                Ranges = @(@{Start = 0; Ids = $roots; Terminal = $true})
+            }
+            $policyId = switch ($kind) {
+                'Group' { [guid]'00000000-0000-0000-0000-000000009901' }
+                'Direct' { [guid]'00000000-0000-0000-0000-000000009902' }
+                default { [guid]'00000000-0000-0000-0000-000000009900' }
+            }
+            $header.Policy = $proof + @{
+                CandidatesComplete = $true; MembershipComplete = $true; DefaultProven = ($kind -ceq 'Default')
+                Candidates = @(@{
+                    Kind = $kind; PolicyId = $policyId
+                    Version = 1; Precedence = 1; Visible = $true; Values = @{'resultant.lockoutThreshold' = 4}
+                })
+            }
+            $header
+        })
+        if ($last) { return $request.CompleteFrom($batch, 'source', 'stable') }
+        return $request.ContinueFrom($batch, 'tail', 'source', 'stable')
+    }.GetNewClosure()
+    $mismatches = [Collections.Generic.List[string]]::new()
+    $checked = 0
+    foreach ($scenario in 'guid-first', 'guid-last', 'sid-first', 'sid-last') {
+        $reverse = $scenario.EndsWith('first', [StringComparison]::Ordinal)
+        if ($scenario.StartsWith('guid', [StringComparison]::Ordinal)) {
+            $state.Alias = New-RolePathNode 7011
+            $state.Alias.Sid = 'S-1-5-21-111-222-333-7111'
+        }
+        else {
+            $state.Alias = New-RolePathNode 7013
+            $state.Alias.Sid = $bridge.Sid
+        }
+        $state.Reverse = $reverse
+        foreach ($limit in 'measure', 'exact', 'short') {
+            $state.Trace.Clear()
+            $selection = $profile.Clone()
+            if ($limit -cne 'measure') { $selection.MaximumRetainedBytes = [int]($bytes - [int]($limit -ceq 'short')) }
+            $settings = @{
+                CatalogProfile = $selection; ApprovedInventory = $inventory; PageSource = $pages
+                PopulationBindings = @{User = @{SourceId = 'source'; AuthorityId = 'issuer'}}; PopulationSource = $issuer
+            }
+            $owner = (New-ADAnalyzer @settings).Assessment
+            $plan = $owner.Plan()
+            if ($state.Trace.Count) { throw 'Role plan acquired evidence.' }
+            foreach ($route in 'ScanReport', 'Collect') {
+                $state.Trace.Clear()
+                if ($route -ceq 'ScanReport') { $report = $owner.ScanReport() }
+                else {
+                    $capture = $owner.Collect($plan)
+                    $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($owner.Evaluate($plan, $capture))
+                }
+                $result = $report.Evaluation
+                $evidence = $result.Evidence
+                $short = $limit -ceq 'short'
+                $subjects = @('direct', 'alternate', 'inherited', 'assigned', 'clean', 'alias')
+                if ($short -and $reverse) { $subjects = @('alias') }
+                elseif ($short) { $subjects = $subjects[0..4] }
+                $end = if ($short) { 'AllocationBudgetExhausted' } else { 'Terminal' }
+                $coverage = if ($short) { 'Limited' } else { 'Complete' }
+                if ($attempts.Count -or ($state.Trace -join '|') -cne 'proof|page/|page/tail' -or
+                    $result.PopulationCoverage -cne $coverage -or $result.Status -cne 'Limited' -or
+                    $evidence.FamilyStatus['User'] -cne $end -or $evidence.Observed -ne $subjects.Count -or
+                    $result.Decisions.Count -ne (3 * $subjects.Count) -or $evidence.EstimatedBytes -gt $evidence.RetainedByteLimit) {
+                    throw "Role path admission failed at $scenario/$limit/$route ($($evidence.FamilyStatus['User']), $($result.Status), $($evidence.Observed))."
+                }
+                if ($limit -ceq 'measure') { $bytes = $evidence.EstimatedBytes }
+                if ($limit -ceq 'exact' -and $evidence.EstimatedBytes -ne $bytes) { throw 'Role reservation changed.' }
+                $findingCount = if ($short) { $subjects.Count } else { 3 }
+                if ($report.Totals['Finding'] -ne $findingCount -or $report.FindingsByObject.Count -ne $findingCount) {
+                    $mismatches.Add("$scenario/$limit/$route/findings=$($report.FindingsByObject.Count)")
+                }
+                foreach ($subject in $subjects) {
+                    $items = @($result.Decisions | Where-Object SubjectId -CEQ $subject)
+                    $ageResult = 'Unknown'
+                    $memberResult = 'Unknown'
+                    $policyResult = 'Unknown'
+                    if ($subject -cin 'direct', 'alternate' -or ($short -and $subject -cin 'inherited', 'assigned')) {
+                        $ageResult = 'Finding'
+                        $memberResult = 'ScopedNonfinding'
+                    }
+                    if ($subject -ceq 'clean' -or ($short -and $subject -ceq 'alias')) {
+                        $ageResult = 'ScopedNonfinding'
+                        $memberResult = 'Finding'
+                    }
+                    if ($short -or $subject -cin 'clean', 'assigned') { $policyResult = 'ScopedNonfinding' }
+                    if (($items.CheckId -join '|') -cne "$age|$lockout|staff.member" -or
+                        ($items.Outcome -join '|') -cne "$ageResult|$policyResult|$memberResult" -or
+                        ($policyResult -ceq 'Unknown' -and $null -ne $items[1].Policy) -or
+                        ($policyResult -cne 'Unknown' -and $null -eq $items[1].Policy)) {
+                        $mismatches.Add("$scenario/$limit/$route/$subject=$($items.Outcome -join '|')")
+                    }
+                    foreach ($item in $items) {
+                        if (($item.Outcome -ceq 'Unknown' -and $null -ne $item.EvidenceId) -or
+                            ($item.Outcome -cne 'Unknown' -and $item.EvidenceId -cne "row-$subject")) {
+                            throw "Role evidence drift for $subject."
+                        }
+                    }
+                }
+                $checked++
+            }
+        }
+    }
+    if ($mismatches.Count) { throw "Lost independent role evidence. $($mismatches -join ', ')" }
+    if ($checked -ne 24) { throw 'Missing role path evaluation.' }
+    Write-Host "PASS catalog role paths via $Loader, GUID and SID disputes, 2 page orders, 24 evaluations, exact and rejected page limits"
+} $lookup $Loader
+
 & {
     param($Lookup, $Loader)
 

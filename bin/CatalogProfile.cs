@@ -1360,11 +1360,11 @@ namespace ADAnalyzer.Assessment
         internal void SealMembership(CatalogMembership.Bindings bindings, CatalogMembership membership,
             CancellationToken cancellation)
         {
-            int count = 0, matches = 0;
-            bool affected = linksDisputed || (Links != null &&
-                Links.Recount(bindings, membership, cancellation, out count, out matches));
+            int matches = 0;
+            var reachable = linksDisputed || Links == null ? null :
+                Links.Recount(bindings, membership, cancellation, out matches);
             Links = null;
-            if (!affected)
+            if (!linksDisputed && reachable == null)
                 return;
             if (Policy != null && (Policy.Basis == "Group" || Policy.Basis == "Default"))
                 UnbindPolicy();
@@ -1379,12 +1379,21 @@ namespace ADAnalyzer.Assessment
                 }
                 switch (entry.Key)
                 {
-                    // Do not rely on a path through a disputed identity for a role.
+                    // Only the independently reachable subset can prove a role.
+                    // Reuse the already charged, ordered GUID strings, never a scalar fallback.
                     case DomainRoles.Groups:
-                    case DomainRoles.Complete:
-                        cells[entry.Value] = null;
+                        var retained = new string[reachable.Count];
+                        int next = 0;
+                        foreach (string value in (string[])cells[entry.Value])
+                        {
+                            cancellation.ThrowIfCancellationRequested();
+                            if (reachable.Contains(new Guid(value)))
+                                retained[next++] = value;
+                        }
+                        cells[entry.Value] = retained;
                         break;
-                    case "distinctQualifyingGroupLowerBound": cells[entry.Value] = count; break;
+                    case DomainRoles.Complete: cells[entry.Value] = false; break;
+                    case "distinctQualifyingGroupLowerBound": cells[entry.Value] = reachable.Count; break;
                     case "membershipComplete": cells[entry.Value] = false; break;
                     case "privilegedGroup.count": cells[entry.Value] = matches; break;
                     case "privilegeResolution": cells[entry.Value] = "Incomplete"; break;
