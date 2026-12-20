@@ -652,6 +652,7 @@ try {
                 "PASS catalog authority, page and continuation limits via $case"
                 "PASS catalog discarded page peak via $case"
                 "PASS catalog paged oracle via $case 909 decisions, 909 page reads"
+                "PASS catalog demand-driven paging and explicit limits via $case"
                 "PASS catalog page budgets and cancellation via $case"
                 "PASS catalog paged profile $case 8 then 9 conclusive, 13 after discovery"
                 "PASS CatalogPages $case 52 families, 264 active checks, split collection and rejected page controls"

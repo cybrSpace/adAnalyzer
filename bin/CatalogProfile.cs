@@ -1058,6 +1058,11 @@ namespace ADAnalyzer.Assessment
         internal readonly CatalogMembership Membership;
         public ReadOnlyDictionary<string, PopulationBinding> PopulationBindings { get; private set; }
         public int MaximumPageAttempts { get; private set; }
+
+        public bool UsesAutomaticPaging()
+        {
+            return MaximumPageAttempts == 0;
+        }
         public int MaximumRetainedBytes { get; private set; }
         internal const int DefaultRetainedBytes = 512 * 1024 * 1024;
         internal const int MaximumDeclarations = 4096;
@@ -1069,7 +1074,7 @@ namespace ADAnalyzer.Assessment
         public int? LifecycleVersion { get; private set; }
 
         internal CatalogPlan(string profile, string scope, string view, string[] families, object[] declarations,
-            int maximumPageAttempts = 8192, int maximumRetainedBytes = DefaultRetainedBytes,
+            int? maximumPageAttempts = null, int maximumRetainedBytes = DefaultRetainedBytes,
             PolicyAuthority policyAuthority = null, PolicyAuthority membershipAuthority = null,
             DomainPolicy domain = null, object bindings = null)
         {
@@ -1087,16 +1092,15 @@ namespace ADAnalyzer.Assessment
             if (maximumRetainedBytes < 1)
                 throw CatalogInput.Invalid();
             MaximumRetainedBytes = maximumRetainedBytes;
-            if (maximumPageAttempts < 1 || maximumPageAttempts > 8192)
-                throw CatalogInput.Invalid();
-            MaximumPageAttempts = maximumPageAttempts;
+            // As on the Domain plan, zero represents an omitted total only.
+            MaximumPageAttempts = maximumPageAttempts.GetValueOrDefault();
             ProfileId = CatalogInput.Name(profile);
             ScopeId = CatalogInput.Name(scope);
             ReaderViewId = CatalogInput.Name(view);
             if (families == null || families.Length == 0 || families.Length > 128 ||
                 declarations == null || declarations.Length > MaximumDeclarations)
                 throw CatalogInput.Invalid();
-            if (maximumPageAttempts < families.Length)
+            if (maximumPageAttempts.HasValue && maximumPageAttempts.Value < families.Length)
                 throw CatalogInput.Invalid();
             Families = Plan.Freeze(families);
             var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2323,7 +2327,8 @@ namespace ADAnalyzer.Assessment
             var continuations = new HashSet<string>(StringComparer.Ordinal);
             string token = null;
             int emptyPages = 0;
-            while (PagesAttempted < Plan.MaximumPageAttempts - reserved)
+            const long cursorBytes = 2304L;
+            while (Plan.UsesAutomaticPaging() || PagesAttempted < Plan.MaximumPageAttempts - reserved)
             {
                 cancellation.ThrowIfCancellationRequested();
                 if (deadline.Expired)
@@ -2335,7 +2340,7 @@ namespace ADAnalyzer.Assessment
                     // Account for the index, continuations and current request even
                     // when the next response is a replay or an empty final page.
                     live = EstimatedBytes - futureDecisions + snapshotBytes +
-                        128L * seen.Count + 2304L * continuations.Count + 2048L;
+                        128L * seen.Count + cursorBytes * continuations.Count + 2048L;
                     if (live > RetainedByteLimit)
                         return "AllocationBudgetExhausted";
                     pageBudget = (int)(RetainedByteLimit - live);
@@ -2386,14 +2391,25 @@ namespace ADAnalyzer.Assessment
                     return "EmptyPageLimitExceeded";
                 long required = 0;
                 int flatRows = 0;
+                int repeats = page.DuplicateObservations;
                 foreach (CatalogRow row in page.Rows)
                 {
                     if (seen.ContainsKey(row.InstanceKey))
+                    {
+                        repeats++;
                         continue;
+                    }
                     required += row.Estimate(Plan) - CollectionKeyBytes(row);
                     if (row.Dimensions.Count == 0)
                         flatRows++;
                 }
+                // Replays and markers can accumulate without adding retained rows.
+                // Preserve the public Int32 counts and reject the whole page before overflow.
+                if (page.Excluded > Int32.MaxValue - Excluded ||
+                    page.Dependencies > Int32.MaxValue - Dependencies ||
+                    repeats > Int32.MaxValue - DuplicateObservations)
+                    return "ObservationCountExceeded";
+
                 long reserve = policies == null ? 0L : policies.Reservation(page.pagePolicies);
                 if (groups != null)
                     reserve += groups.Reservation(page.pageGroups);
@@ -2402,11 +2418,17 @@ namespace ADAnalyzer.Assessment
                 if (Plan.PopulationBindings.Count != 0)
                 {
                     long duringRead = live + page.EstimatedBytes + reserve +
-                        128L * page.Observed + (reply.Next == null ? 0L : 2304L);
+                        128L * page.Observed + (reply.Next == null ? 0L : cursorBytes);
                     if (duringRead > RetainedByteLimit)
                         return "AllocationBudgetExhausted";
                     EstimatedCollectionPeakBytes = Math.Max(EstimatedCollectionPeakBytes, duringRead);
                     futureDecisions += flatRows * CatalogRow.FlatDecisionBytes * Plan.Rules[family].Count;
+                }
+                else if (reply.Next != null && cursorBytes * (continuations.Count + 1L) > RetainedByteLimit)
+                {
+                    // Without a roster, retained rows and per-family cursor history
+                    // have separate bounds. Replays must not grow the latter forever.
+                    return "AllocationBudgetExhausted";
                 }
                 if (deadline.Expired)
                     return "DeadlineExceeded";
@@ -2891,7 +2913,8 @@ namespace ADAnalyzer.Assessment
                 if (source == null || duration < 1)
                     throw CatalogInput.Invalid();
             }
-            int attempts = Limit(fields, "MaximumPageAttempts", 8192);
+            int? attempts = fields.ContainsKey("MaximumPageAttempts")
+                ? (int?)Limit(fields, "MaximumPageAttempts", 0) : null;
             int bytes = Limit(fields, "MaximumRetainedBytes",
                 source == null ? CatalogPlan.DefaultRetainedBytes : Int32.MaxValue);
             if (source == null && bytes > CatalogPlan.DefaultRetainedBytes)
@@ -3003,7 +3026,7 @@ namespace ADAnalyzer.Assessment
 
         internal CatalogProfile(string profileId, string scopeId, string readerViewId,
             string[] families, object[] definitions, Func<CatalogPageRequest, CatalogPage> source,
-            CancellationToken cancellation, int maximumPageAttempts, int maximumRetainedBytes,
+            CancellationToken cancellation, int? maximumPageAttempts, int maximumRetainedBytes,
             PolicyAuthority authority, PolicyAuthority membership, DomainPolicy domain,
             Func<CatalogPopulationRequest, CatalogPopulation> populationSource, object bindings,
             int? deadlineMilliseconds)

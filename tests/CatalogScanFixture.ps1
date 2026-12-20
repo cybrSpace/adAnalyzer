@@ -815,7 +815,7 @@ foreach ($rule in $templates) {
     }.GetNewClosure()
     $paged = (New-ADAnalyzer -CatalogProfile $pageDefinition -PageSource $everyFamily).Assessment
     $intent = $paged.Plan()
-    if ($intent.PageSize -ne 256 -or $intent.MaximumPageAttempts -ne 8192) {
+    if ($intent.PageSize -ne 256 -or -not $intent.UsesAutomaticPaging() -or $intent.MaximumPageAttempts -ne 0) {
         throw 'Page size or maximum attempts changed.'
     }
     Assert-CatalogRefusal { $paged.Scan($combined) } 'another page owner'
@@ -2169,7 +2169,7 @@ foreach ($rule in $templates) {
     }
     $trace.Clear()
     $limitedProfile = $single.Clone()
-    foreach ($invalidLimit in 0, -1, 8193, '2', $true, 1.5) {
+    foreach ($invalidLimit in 0, -1, ([long]2147483648), '2', $true, 1.5) {
         $limitedProfile.MaximumPageAttempts = $invalidLimit
         Assert-CatalogRefusal {
             New-ADAnalyzer -CatalogProfile $limitedProfile -PageSource $severalPages
@@ -2383,6 +2383,115 @@ foreach ($rule in $templates) {
         if (($abortTrace -join ',') -cne 'User') { throw 'A continuation escaped cancellation.' }
     }
     finally { $abortPages.Dispose() }
+    # One row per reply forces another productive page past the former
+    # default. The independent roster never controls the next request.
+    $sourceIds = [object[]]@(1..8193 | ForEach-Object { "entry-$_" })
+    foreach ($example in 'Automatic', 'Explicit', 'AbovePreviousLimit', 'Repeated', 'Dependency') {
+        $demand = $single.Clone()
+        if ($example -ceq 'Explicit') { $demand.MaximumPageAttempts = 8192 }
+        if ($example -ceq 'AbovePreviousLimit') { $demand.MaximumPageAttempts = 8193 }
+        $cursorOnly = $example -cin 'Repeated', 'Dependency'
+        if ($cursorOnly) { $demand.MaximumRetainedBytes = 4608 }
+        $flow = @{ Kind = $example; Calls = 0; Proofs = 0; Collection = $null }
+        $roster = {
+            param($request)
+            $flow.Proofs++
+            $flow.Collection = $request.CollectionId
+            $now = [datetimeoffset]::UtcNow
+            return $request.Seal(@{
+                CollectionId = $request.CollectionId
+                ProfileId = 'pair'
+                Family = 'User'
+                ScopeId = 'approved'
+                ReaderViewId = 'reader'
+                AuthorityId = 'issuer'
+                SourceId = 'source'
+                CohortId = 'current'
+                ValidFrom = $now.AddMinutes(-1)
+                ValidUntil = $now.AddHours(1)
+                SubjectIds = $sourceIds
+            })
+        }.GetNewClosure()
+        $supply = {
+            param($request)
+            $n = ++$flow.Calls
+            if ($n -eq 1 -and $null -eq $flow.Collection) { $flow.Collection = $request.CollectionId }
+            if ($request.CollectionId -ne $flow.Collection -or $request.Family -cne 'User' -or
+                $request.ScopeId -cne 'approved' -or $request.ReaderViewId -cne 'reader' -or
+                ($n -eq 1 -and $null -ne $request.ContinuationToken) -or
+                ($n -gt 1 -and $request.ContinuationToken -cne "next-$($n - 1)") -or $n -gt 8193) {
+                throw 'Unexpected catalog continuation.'
+            }
+            if ($flow.Kind -cin 'Repeated', 'Dependency') {
+                if ($n -gt 3) { throw 'Unbounded replay.' }
+                $item = if ($flow.Kind -ceq 'Repeated') { $firstUser }
+                    else { @{ Family = 'User'; ScopeId = 'approved'; ReaderViewId = 'reader'; Role = 'Dependency' } }
+                return $request.ContinueWith(@($item), "next-$n")
+            }
+            $item = $firstUser.Clone()
+            $item.SubjectId = "entry-$n"
+            $item.EvidenceId = "input-$n"
+            if ($flow.Kind -ceq 'AbovePreviousLimit') {
+                if ($n -eq 8193) { return $request.Complete(@($item)) }
+                return $request.ContinueWith(@($item), "next-$n")
+            }
+            if ($n -eq 8193) { return $request.CompleteFrom(@($item), 'source', 'current') }
+            return $request.ContinueFrom(@($item), "next-$n", 'source', 'current')
+        }.GetNewClosure()
+        $parameters = @{ CatalogProfile = $demand; PageSource = $supply }
+        $hasRoster = $example -cin 'Automatic', 'Explicit'
+        if ($hasRoster) {
+            $parameters.PopulationSource = $roster
+            $parameters.PopulationBindings = @{ User = $mixedBinding.User }
+        }
+        $scanOwner = (New-ADAnalyzer @parameters).Assessment
+        $approvedPlan = $scanOwner.Plan()
+        if ($flow.Calls -or $flow.Proofs) { throw 'Plan issued a request.' }
+        $demand.MaximumPageAttempts = 1
+        if ($example -ceq 'Automatic') {
+            $issued = $scanOwner.Scan($approvedPlan)
+        }
+        else {
+            $batch = $scanOwner.Collect($approvedPlan)
+            $issued = $scanOwner.Evaluate($approvedPlan, $batch)
+        }
+        $assessmentReport = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($issued)
+        $evidence = $assessmentReport.Evaluation.Evidence
+        $expectedCalls = if ($cursorOnly) { 3 } elseif ($example -ceq 'Explicit') { 8192 } else { 8193 }
+        $expectedRows = if ($cursorOnly) { [int]($example -ceq 'Repeated') } else { $expectedCalls }
+        $reason = if ($cursorOnly) { 'AllocationBudgetExhausted' }
+            elseif ($example -ceq 'Explicit') { 'PageAttemptLimitExceeded' } else { 'Terminal' }
+        $expectedPopulation = if ($example -ceq 'Automatic') { 'Complete' } else { 'Limited' }
+        if ($flow.Calls -ne $expectedCalls -or $flow.Proofs -ne [int]$hasRoster -or
+            $evidence.CollectionId -ne $flow.Collection -or $evidence.PagesAttempted -ne $expectedCalls -or
+            $evidence.FamilyStatus['User'] -cne $reason -or $issued.PopulationCoverage -cne $expectedPopulation -or
+            $evidence.Observed -ne $expectedRows -or $issued.Decisions.Count -ne $expectedRows -or
+            $evidence.DuplicateObservations -ne [int]($example -ceq 'Repeated') -or
+            $evidence.Dependencies -ne (2 * [int]($example -ceq 'Dependency')) -or
+            $evidence.EstimatedBytes -gt $evidence.RetainedByteLimit) {
+            throw "Paging mismatch $example calls=$($flow.Calls), status=$($evidence.FamilyStatus['User']), observed=$($evidence.Observed)"
+        }
+        if ($hasRoster -and ($evidence.Population['User'].Matched -ne $expectedRows -or
+            $evidence.Population['User'].Missing -ne (8193 - $expectedRows))) {
+            throw 'The final page did not reconcile against the independent roster.'
+        }
+        if (-not $cursorOnly) {
+            for ($k = 0; $k -lt $expectedRows; $k++) {
+                $result = $issued.Decisions[$k]
+                if ($result.SubjectId -cne $sourceIds[$k] -or $result.EvidenceId -cne "input-$($k + 1)" -or
+                    $result.Outcome -cne 'Finding' -or $result.CheckId -cne 'account.expiry.flag') {
+                    throw "Incorrect decision on page $($k + 1)."
+                }
+            }
+        }
+        if ($example -cin 'Explicit', 'AbovePreviousLimit') {
+            if ($approvedPlan.UsesAutomaticPaging() -or
+                $approvedPlan.MaximumPageAttempts -ne $expectedCalls) { throw 'Explicit ceiling changed.' }
+        }
+        elseif (-not $approvedPlan.UsesAutomaticPaging() -or $approvedPlan.MaximumPageAttempts -ne 0) { throw 'Unexpected page limit.' }
+    }
+    Write-Host "PASS catalog demand-driven paging and explicit limits via $Loader"
+
     Write-Host "PASS catalog page budgets and cancellation via $Loader"
     Write-Host "PASS CatalogPages $Loader 52 families, 264 active checks, split collection and rejected page controls"
     Write-Host "PASS CatalogControls $Loader 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
