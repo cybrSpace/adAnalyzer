@@ -1278,10 +1278,77 @@ function Invoke-CoordinatorUserReply {
         $resumed.Completed[1].SubjectGuid -eq $secondSubject -and $resumed.Completed[1].Coverage -ceq 'Limited') (
         'Explicit coordinator Resume did not retain the exact already accepted work and settle only its pending subject.'
     )
-    Assert-CoordinatorClientExit (Start-CoordinatorClient $b DomainComplete $pathB $pathA $domain.Id $requestDomain $requestA)
     $domainTrace = 'A.Identity|B.Identity|B.User|B.Identity|B.User|Domain.Identity|Domain.Page1|Domain.Page2'
+    # Reserve normally, then hold the real journal directory while the issued result awaits its receipt.
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $journal = $coordinator.GetType().GetField('journal', $instance).GetValue($coordinator)
+    $directory = $journal.GetType().GetField('directory', $instance).GetValue($journal)
+    $journalGate = $directory.GetType().GetField('gate', $instance).GetValue($directory)
+    $receipts = $journal.GetType().GetField('receipts', $instance)
+    $beforeDomain = $receipts.GetValue($journal)
+    $domainActive = Join-Path $storagePath 'coordinator.active'
+    $domainReceipt = Join-Path $storagePath ('complete-' + $requestDomain.ToString('N') + '.receipt')
+    $journalReady = [Threading.ManualResetEventSlim]::new()
+    $journalResume = [Threading.ManualResetEventSlim]::new()
+    $journalDelay = $null
+    $pageReleased = $false
+    [ScanCoordinatorFixtureState]::HoldNextDomainPage()
+    try {
+        Assert-CoordinatorClientExit (Start-CoordinatorClient $b DomainStart $pathB $pathA $domain.Id $requestDomain $requestA)
+        Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForHeldDomainPage()) 'Missing first Domain page.'
+        $reservation = [Convert]::ToBase64String([IO.File]::ReadAllBytes($domainActive))
+        $work = $coordinator.GetType().GetField('activeWork', $instance).GetValue($coordinator)
+        $operation = $work.GetType().GetField('Operation', $instance).GetValue($work)
+        $journalDelay = [ScanCoordinatorFixtureState]::HoldJournal($journalGate, $journalReady, $journalResume)
+        Assert-CoordinatorFixture ($journalReady.Wait(6000)) 'The journal barrier did not arm.'
+        [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage()
+        $pageReleased = $true
+        Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForSettlementOwner($coordinator, $requestDomain)) (
+            'The coordinator did not retain this request through its pending terminal write.'
+        )
+        $local = $domain.Assessment.Status($operation)
+        Assert-CoordinatorFixture ($local.Phase -ceq 'Completed' -and $local.Settled -and $local.ResultAvailable -and
+            $local.DirectoryReadAttempts -eq 3 -and -not $local.CancellationRequested -and
+            $local.CleanupState -ceq 'Complete') 'The exact worker did not issue its result and settle locally.'
+        Assert-SyntheticTrace $domainTrace
+        Assert-CoordinatorClientExit (
+            Start-CoordinatorClient $a DomainSettlingPeer $pathA $pathB $routes.A.Id $requestDomain $domain.Id
+        )
+        Assert-CoordinatorClientExit (
+            Start-CoordinatorClient $b DomainSettling $pathB $pathA $domain.Id $requestDomain ([guid]::NewGuid())
+        )
+        $issued = $coordinator.GetScanResult($requestDomain)
+        Assert-CoordinatorFixture ($null -ne $issued -and
+            [object]::ReferenceEquals($issued, $domain.Assessment.GetAvailableResult($operation)) -and
+            -not $journalDelay.IsCompleted -and
+            $receipts.GetValue($journal) -eq $beforeDomain -and -not [IO.File]::Exists($domainReceipt) -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($domainActive)) -ceq $reservation) (
+            'A pending write released or replaced the reservation, hid the issued result, or published early.'
+        )
+        Assert-SyntheticTrace $domainTrace
+    }
+    finally {
+        if (-not $pageReleased) { [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage() }
+        $journalResume.Set()
+        try {
+            if ($null -ne $journalDelay) {
+                Assert-CoordinatorFixture ($journalDelay.Wait(6000)) 'The journal barrier did not release.'
+            }
+        }
+        finally {
+            if ($null -eq $journalDelay -or $journalDelay.IsCompleted) {
+                $journalReady.Dispose()
+                $journalResume.Dispose()
+                if ($null -ne $journalDelay) { $journalDelay.Dispose() }
+            }
+        }
+    }
+    Assert-CoordinatorClientExit (Start-CoordinatorClient $b DomainComplete $pathB $pathA $domain.Id $requestDomain $requestA)
     Assert-SyntheticTrace $domainTrace
     $scan = $coordinator.GetScanResult($requestDomain)
+    Assert-CoordinatorFixture ([object]::ReferenceEquals($scan, $issued) -and
+        $receipts.GetValue($journal) -eq ($beforeDomain + 1) -and [IO.File]::Exists($domainReceipt) -and
+        -not [IO.File]::Exists($domainActive)) 'Replay lost the issued result or did not settle exactly once.'
     $evaluation = $scan.GetDomainEvaluation()
     $collection = $evaluation.Collection
     Assert-CoordinatorFixture ([object]::ReferenceEquals($scan.Plan, $domain.Plan) -and
@@ -2190,6 +2257,7 @@ finally {
 'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
 'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
 'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
+'PASS packaged Windows coordinator preserved an issued result and its slot during a delayed terminal write'
 'PASS packaged Windows coordinator preserved a bounded scheduled occurrence through journal reopen and settled it once'
 'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
 'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'

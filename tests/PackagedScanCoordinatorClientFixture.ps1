@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Hold', 'Blocked', 'CancelOwner', 'BlockedAfterCancel', 'SettledOwner', 'Complete',
         'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainReopened', 'DomainChanged', 'ScheduledCollision',
-        'DomainAttestationRejected', 'ReceiptUnavailable', 'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld')]
+        'DomainAttestationRejected', 'ReceiptUnavailable', 'DomainStart', 'DomainSettling', 'DomainSettlingPeer',
+        'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld')]
     [string]$Role,
     [Parameter(Mandatory)][string]$PrivateRoot,
     [Parameter(Mandatory)][string]$OtherRoot,
@@ -65,6 +66,13 @@ function Wait-ClientSettlement {
         Assert-ClientFixture ($watch.ElapsedMilliseconds -lt 12000) 'The exact coordinator operation did not settle.'
         Start-Sleep -Milliseconds 25
     } while ($true)
+}
+
+function Assert-EmptyReply($Progress, [string]$Phase) {
+    Assert-ClientFixture ($Progress.Phase -ceq $Phase -and $Progress.DirectoryReadAttempts -eq 0 -and
+        -not $Progress.Settled -and -not $Progress.CancellationRequested -and -not $Progress.ResultAvailable) (
+        'The pending terminal write did not preserve the empty ' + $Phase + ' reply.'
+    )
 }
 
 try {
@@ -178,11 +186,38 @@ try {
                     -not $repeat.ResultAvailable) 'Changed intent reused an already settled Domain request.'
             }
         }
-        'FaultStart' {
+        { $_ -cin 'DomainStart', 'FaultStart' } {
             $first = $client.Start($Route, $Request)
             Assert-ClientFixture ($first.Phase -cin 'Preparing', 'Collecting' -and -not $first.Settled) (
                 'The ordinary Domain scan did not start.'
             )
+        }
+        'DomainSettlingPeer' {
+            $latency = [Diagnostics.Stopwatch]::StartNew()
+            # Carry both route IDs through the existing fixed desktop client frame.
+            $ownerRoute = $ForeignRequest
+            $probe = [guid]::NewGuid()
+            foreach ($id in $Request, $probe) {
+                Assert-EmptyReply ($client.Status($id)) Unavailable
+                Assert-EmptyReply ($client.Cancel($id)) Unavailable
+            }
+            Assert-EmptyReply ($client.Start($ownerRoute, $probe)) Denied
+            Assert-EmptyReply ($client.Start($Route, $probe)) Busy
+            Assert-ClientFixture ($latency.ElapsedMilliseconds -lt 5000) 'Client controls exceeded five seconds during settlement.'
+        }
+        'DomainSettling' {
+            $latency = [Diagnostics.Stopwatch]::StartNew()
+            foreach ($view in $client.Status($Request), $client.Cancel($Request),
+                $client.Start($Route, $Request), $client.Status($Request)) {
+                Assert-ClientFixture ($view.Phase -ceq 'Unresolved' -and $view.DirectoryReadAttempts -eq 3 -and
+                    $view.ResultAvailable -and -not $view.CancellationRequested -and -not $view.Settled) (
+                    'Terminal delay lost the issued result or allowed late cancellation or replay.'
+                )
+            }
+            Assert-EmptyReply ($client.Start($Route, $ForeignRequest)) Busy
+            Assert-EmptyReply ($client.Status($ForeignRequest)) Unavailable
+            Assert-EmptyReply ($client.Cancel($ForeignRequest)) Unavailable
+            Assert-ClientFixture ($latency.ElapsedMilliseconds -lt 5000) 'Client controls exceeded five seconds during settlement.'
         }
         'FaultPeer' {
             foreach ($hidden in $client.Status($Request), $client.Cancel($Request)) {

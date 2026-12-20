@@ -856,6 +856,7 @@ try {
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
                         'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
                         'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
+                        'PASS packaged Windows coordinator preserved an issued result and its slot during a delayed terminal write'
                         'PASS packaged Windows coordinator preserved a bounded scheduled occurrence through journal reopen and settled it once'
                         'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
                         'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
