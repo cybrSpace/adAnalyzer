@@ -639,11 +639,17 @@ namespace ADAnalyzer.Assessment
 
         private CoordinatorProgress ObserveActive(bool cancel = false)
         {
-            if (faulted || activeWork == null)
+            if (activeWork == null)
                 return new CoordinatorProgress(CoordinatorPhase.Unresolved, null);
             if (cancel)
                 activeWork.Operation.RequestCancellation();
-            return CoordinatorProgress.Observe(activeWork.Operation.Snapshot(), false);
+
+            // The matched worker still owns cancellation and its result while journal settlement is uncertain.
+            var progress = activeWork.Operation.Snapshot();
+            if (faulted)
+                return new CoordinatorProgress(CoordinatorPhase.Unresolved, progress.DirectoryReadAttempts,
+                    progress.CancellationRequested, progress.ResultAvailable);
+            return CoordinatorProgress.Observe(progress, false);
         }
 
         private CoordinatorProgress CompletedProgress(CoordinatorRecord record)

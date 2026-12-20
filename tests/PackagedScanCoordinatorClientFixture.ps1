@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Hold', 'Blocked', 'CancelOwner', 'BlockedAfterCancel', 'SettledOwner', 'Complete',
         'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainReopened', 'DomainChanged', 'ScheduledCollision',
-        'DomainAttestationRejected', 'ReceiptUnavailable')]
+        'DomainAttestationRejected', 'ReceiptUnavailable', 'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld')]
     [string]$Role,
     [Parameter(Mandatory)][string]$PrivateRoot,
     [Parameter(Mandatory)][string]$OtherRoot,
@@ -177,6 +177,41 @@ try {
                 Assert-ClientFixture ($repeat.Phase -ceq 'Conflict' -and $repeat.DirectoryReadAttempts -eq 0 -and
                     -not $repeat.ResultAvailable) 'Changed intent reused an already settled Domain request.'
             }
+        }
+        'FaultStart' {
+            $first = $client.Start($Route, $Request)
+            Assert-ClientFixture ($first.Phase -cin 'Preparing', 'Collecting' -and -not $first.Settled) (
+                'The ordinary Domain scan did not start.'
+            )
+        }
+        'FaultPeer' {
+            foreach ($hidden in $client.Status($Request), $client.Cancel($Request)) {
+                Assert-ClientFixture ($hidden.Phase -ceq 'Unknown' -and $hidden.DirectoryReadAttempts -eq 0 -and
+                    -not $hidden.CancellationRequested -and -not $hidden.ResultAvailable) 'A peer gained control after a journal fault.'
+            }
+            Assert-ClientFixture ($client.Start($Route, $ForeignRequest).Phase -ceq 'Denied') 'A peer gained the owner route.'
+        }
+        { $_ -cin 'FaultCancel', 'FaultHeld' } {
+            $before = $client.Status($Request)
+            Assert-ClientFixture ($before.Phase -ceq 'Unresolved' -and $before.DirectoryReadAttempts -eq 2 -and
+                $before.CancellationRequested -eq ($Role -ceq 'FaultHeld') -and -not $before.Settled -and
+                -not $before.ResultAvailable) 'The faulted broker lost the local operation or accepted peer cancellation.'
+            foreach ($held in $client.Cancel($Request), $client.Status($Request), $client.Start($Route, $Request)) {
+                Assert-ClientFixture ($held.Phase -ceq 'Unresolved' -and $held.DirectoryReadAttempts -eq 2 -and
+                    $held.CancellationRequested -and -not $held.Settled -and -not $held.ResultAvailable) (
+                    'Owner cancellation lost the pending journal charge or its live worker snapshot.'
+                )
+            }
+            $other = $client.Start($Route, $ForeignRequest)
+            Assert-ClientFixture ($other.Phase -ceq 'Busy' -and $other.DirectoryReadAttempts -eq 0 -and
+                -not $other.Settled -and -not $other.CancellationRequested -and -not $other.ResultAvailable) (
+                'A fresh approved request did not receive the charged-slot refusal.'
+            )
+            $probe = $client.Status($ForeignRequest)
+            Assert-ClientFixture ($probe.Phase -ceq 'Unknown' -and $probe.DirectoryReadAttempts -eq 0 -and
+                -not $probe.Settled -and -not $probe.CancellationRequested -and -not $probe.ResultAvailable) (
+                'The refused request acquired state.'
+            )
         }
         'ReceiptUnavailable' {
             $responses = @(
