@@ -216,6 +216,18 @@ namespace ADAnalyzer.Assessment
         internal readonly string BlockReason;
         internal readonly bool NeedsApproval;
         internal DomainRoles RoleOverrides;
+
+        internal string ApprovalFailure(bool expired)
+        {
+            if (BlockReason != null)
+                return BlockReason;
+            if (RoleOverrides != null && RoleOverrides.BlockReason != null)
+                return RoleOverrides.BlockReason;
+            if (expired && (NeedsApproval || (RoleOverrides != null && RoleOverrides.NeedsInventory)))
+                return "InventoryExpired";
+            return null;
+        }
+
         internal bool AllowsUnlimitedAge
         {
             get
@@ -1746,7 +1758,7 @@ namespace ADAnalyzer.Assessment
         internal readonly long Bytes;
 
         internal CatalogPositionReference(CatalogPopulationRequest request, object input, string[] subjects,
-            long available, ref long peak)
+            long available, ref long peak, bool inventoryExpired)
         {
             var entries = input as object[];
             if (entries == null)
@@ -1767,8 +1779,7 @@ namespace ADAnalyzer.Assessment
                 var rule = request.Plan.PositionChecks[id];
                 // Only the exact family-bound check can be ignored. Its
                 // subject, version and context confer no authority.
-                if (rule.BlockReason != null ||
-                    (rule.RoleOverrides != null && rule.RoleOverrides.BlockReason != null))
+                if (rule.ApprovalFailure(inventoryExpired) != null)
                 {
                     if (--remainingSkips < 0)
                         throw new InvalidOperationException("Position reference exceeds the collection budget.");
@@ -1828,6 +1839,7 @@ namespace ADAnalyzer.Assessment
     {
         internal readonly string Source, Cohort;
         internal readonly DateTimeOffset Until;
+        internal readonly bool InventoryExpired;
         internal readonly string[] Subjects;
         internal readonly long Bytes;
         internal readonly CatalogPositionReference Positions;
@@ -1859,6 +1871,7 @@ namespace ADAnalyzer.Assessment
                 (DateTimeOffset)from > now || (DateTimeOffset)until <= now || subjects == null)
                 throw CatalogInput.Invalid();
             Until = (DateTimeOffset)until;
+            InventoryExpired = plan.Domain != null && now >= plan.Domain.Inventory.ExpiresUtc;
 
             long charge = 2048L + 48L * subjects.Length;
             if (charge > available)
@@ -1901,7 +1914,7 @@ namespace ADAnalyzer.Assessment
                 // a separately valid subject roster.
                 try
                 {
-                    Positions = new CatalogPositionReference(request, contexts, Subjects, available - charge, ref peak);
+                    Positions = new CatalogPositionReference(request, contexts, Subjects, available - charge, ref peak, InventoryExpired);
                 }
                 catch (ArgumentException) { PositionFailure = "PositionCoverageUnverified"; }
                 catch (InvalidOperationException) { PositionFailure = "PositionBudgetExhausted"; }
@@ -2166,6 +2179,7 @@ namespace ADAnalyzer.Assessment
     public sealed class CatalogEvidence
     {
         internal readonly CatalogPlan Plan;
+        internal readonly bool InventoryExpired;
         private readonly PolicyVersions pagePolicies;
         // Only the outer position-aware collector moves duplicate-detection
         // keys into the same collection-only charge as the subject index.
@@ -2258,6 +2272,8 @@ namespace ADAnalyzer.Assessment
                         break;
                     if (reference != null)
                     {
+                        // Retain the admission boundary even if the position proof is discarded.
+                        InventoryExpired |= reference.InventoryExpired;
                         references.Add(family, reference);
                         long retained = 2048L + (reference.Positions == null ? 0L : reference.Positions.Bytes);
                         EstimatedBytes += retained;
@@ -2721,20 +2737,17 @@ namespace ADAnalyzer.Assessment
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var blocked = new CatalogMap<string>();
             var at = default(DateTimeOffset);
+            bool inventoryActive = false;
             if (Plan.Domain != null)
             {
                 // One time boundary for the evaluation, including replay of an earlier collection.
                 at = DateTimeOffset.UtcNow;
-                bool expired = at >= Plan.Domain.Inventory.ExpiresUtc;
+                inventoryActive = !evidence.InventoryExpired && at < Plan.Domain.Inventory.ExpiresUtc;
                 foreach (CatalogRule rule in Plan.Rules.Values.SelectMany(list => list))
                 {
-                    if (rule.BlockReason != null)
-                        blocked.Add(rule.CheckId, rule.BlockReason);
-                    else if (rule.RoleOverrides != null && rule.RoleOverrides.BlockReason != null)
-                        blocked.Add(rule.CheckId, rule.RoleOverrides.BlockReason);
-                    else if (expired && (rule.NeedsApproval ||
-                        (rule.RoleOverrides != null && rule.RoleOverrides.NeedsInventory)))
-                        blocked.Add(rule.CheckId, "InventoryExpired");
+                    string reason = rule.ApprovalFailure(!inventoryActive);
+                    if (reason != null)
+                        blocked.Add(rule.CheckId, reason);
                 }
                 if (blocked.Count != 0)
                     Status = "Limited";
@@ -2845,7 +2858,7 @@ namespace ADAnalyzer.Assessment
                             rule.RecordPosition(decision, contexts, coverage, proof);
                         if (decision.Outcome == "Unknown" || decision.Outcome == "Diagnostic")
                             Status = "Limited";
-                        if (Plan.Domain != null && decision.Outcome == "Finding" && at < Plan.Domain.Inventory.ExpiresUtc)
+                        if (inventoryActive && decision.Outcome == "Finding")
                         {
                             // OS exceptions also require the exact catalog entry and version.
                             var approval = rule.Id == DomainEvidence.Lifecycle

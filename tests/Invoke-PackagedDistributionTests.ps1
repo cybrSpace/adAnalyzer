@@ -640,6 +640,7 @@ try {
                 "PASS catalog population cohorts and qualified identities via $case"
                 "PASS catalog mixed roster and direct group coverage via $case"
                 "PASS catalog position approval isolation, 51 evaluations via $case"
+                "PASS catalog independent positions after approval expiry via $case"
                 "PASS catalog unverified selector gap via $case"
                 "PASS catalog unapproved list selector via $case"
                 "PASS catalog scalar positions, 8 evaluations via $case"

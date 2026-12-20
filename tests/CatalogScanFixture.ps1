@@ -2727,12 +2727,14 @@ foreach ($rule in $templates) {
     $tls = 'playbook.legacy.tls10.11'
     $trace = [Collections.Generic.List[string]]::new()
     $collections = [Collections.Generic.HashSet[guid]]::new()
+    $expiredChecks = 0
     $checked = 0
     $cases = @(
         @{ Mode = 'both-approved'; Peer = $ssl }
         @{ Mode = 'missing-check'; Peer = $ssl; Block = 'InventoryCheckMissing' }
         @{ Mode = 'bad-check'; Peer = $ssl; Block = 'InventoryCheckInvalid' }
         @{ Mode = 'expired-at-plan'; Peer = $tls; Block = 'InventoryExpired' }
+        @{ Mode = 'expired-before-seal'; Peer = $tls; Block = 'InventoryExpired' }
         @{ Mode = 'unapproved'; Peer = $tls; Block = 'InventoryUnapproved' }
         @{ Mode = 'wrong-version'; Peer = $tls; Block = 'InventoryVersionMismatch' }
         @{ Mode = 'disabled'; Peer = $tls }
@@ -2779,9 +2781,10 @@ foreach ($rule in $templates) {
             'wrong-version' { $inventory.Version = 4 }
             'disabled' { $definition.Rules[0].enabled = $false }
         }
-        $projection = if ($sample['Block']) { 'observedProtocols,selectedVariant' }
+        $lateExpiry = $mode -ceq 'expired-before-seal'
+        $projection = if ($sample['Block'] -and -not $lateExpiry) { 'observedProtocols,selectedVariant' }
             else { 'configuredProtocols,observedProtocols,selectedVariant' }
-        $state = @{ Collection = $null }
+        $state = @{ Collection = $null; Fresh = $lateExpiry; Discard = $false }
         $issuer = {
             param($request)
             $trace.Add('proof')
@@ -2810,6 +2813,10 @@ foreach ($rule in $templates) {
             $first = $grant.PositionContexts[0]
             $second = $grant.PositionContexts[1]
             switch ($mode) {
+                'expired-before-seal' {
+                    if (-not $state.Fresh) { $first.DefinitionVersion = 2 }
+                    if ($state.Discard) { $second.DefinitionVersion = 2 }
+                }
                 'stale-subject' { $first.SubjectId = 'outside' }
                 'stale-version' { $first.DefinitionVersion = 2; [array]::Reverse($grant.PositionContexts) }
                 'no-payload' { $grant.PositionContexts[0] = @{ CheckId = $configured } }
@@ -2837,7 +2844,9 @@ foreach ($rule in $templates) {
             if ($slot -and $request.ContinuationToken -cne 'second') { throw 'Changed cursor.' }
             $variant = $variants[$slot]
             $facts = @{ selectedVariant = $variant; observedProtocols = @($variants[-1]) }
-            if ($request.RequiredFacts.Contains('configuredProtocols')) { $facts.configuredProtocols = @($variants[0]) }
+            if (($state.Fresh -or -not $lateExpiry) -and $request.RequiredFacts.Contains('configuredProtocols')) {
+                $facts.configuredProtocols = @($variants[0])
+            }
             $row = @{
                 Family = 'ServiceEndpoint'
                 ScopeId = 'test.invalid'
@@ -2889,11 +2898,39 @@ foreach ($rule in $templates) {
             finally { $state.Stop.Dispose() }
             continue
         }
+        if ($lateExpiry) {
+            $expiry = $inventory.ExpiresUtc
+            $inventory.Exceptions = @(@{
+                ScopeId = 'test.invalid'; DomainId = 'test.invalid'; Family = 'ServiceEndpoint'
+                CheckId = $peer; RuleId = $peer; DefinitionVersion = 1; SubjectId = 'endpoint'
+                Approved = $true; ApprovalId = 'synthetic-peer'; Owner = 'fixture'; Reason = 'expiry control'
+                ExpiresUtc = $expiry
+                Dimensions = @{ role = 'listener'; observationWindow = 'fixture'; disallowedVariants = 'TLS1.1' }
+            })
+        }
         $owner = (New-ADAnalyzer @options).Assessment
         $plan = $owner.Plan()
         if ($trace.Count -or $effects.Count -or ($plan.ActiveChecks -join '|') -cne "$configured|$peer" -or
             ($plan.RequiredFacts('ServiceEndpoint') -join ',') -cne $projection) {
             throw "Blocked fields or approval selection changed during planning in $mode."
+        }
+        if ($lateExpiry) {
+            # Start with a proven matching exception. Change only this disposable
+            # plan's expiry to simulate crossing the boundary in both directions.
+            $before = $owner.Scan($plan)
+            if ($effects.Count -or ($trace -join '|') -cne 'proof|read/|read/second' -or
+                $before.BlockedChecks.Count -or $before.Status -cne 'Complete' -or
+                $before.PositionCoverage[$peer].Matched -ne 2 -or $before.ActiveExceptions.Count -ne 1 -or
+                $before.ActiveExceptions[0].ApprovalId -cne 'synthetic-peer' -or
+                -not [object]::ReferenceEquals($before.ActiveExceptions[0].Finding, $before.Decisions[3])) {
+                throw 'The fresh TLS exception control did not match.'
+            }
+            $flags = [Reflection.BindingFlags]'NonPublic, Instance'
+            $domain = $plan.GetType().GetField('Domain', $flags).GetValue($plan)
+            $pin = $domain.GetType().GetField('Inventory', $flags).GetValue($domain)
+            $setExpiry = $pin.GetType().GetProperty('ExpiresUtc', $flags).GetSetMethod($true)
+            $null = $setExpiry.Invoke($pin, [object[]]@([DateTimeOffset]::MinValue))
+            $state.Fresh = $false
         }
         # Mutating the caller's approval map cannot change the bound plan.
         $inventory.ExpiresUtc = [datetimeoffset]::UtcNow.AddDays(1)
@@ -2972,10 +3009,54 @@ foreach ($rule in $templates) {
                 $fresh.Decisions[1].EvidenceId -cne $result.Decisions[1].EvidenceId)) {
                 throw 'Replay replaced the sealed evidence or rewrote the original result.'
             }
-            $checked++
+            if ($lateExpiry) {
+                if ($result.ActiveExceptions.Count) { throw 'An expired inventory annotated the peer finding.' }
+                $expiredChecks++
+            }
+            else { $checked++ }
+        }
+        if ($lateExpiry) {
+            # An invalid active peer version discards position proof only. A
+            # subsequent rewind must not let either collection reuse the inventory.
+            $state.Discard = $true
+            $trace.Clear()
+            $discarded = $owner.Scan($plan)
+            if ($effects.Count -or ($trace -join '|') -cne 'proof|read/|read/second' -or
+                $discarded.PopulationCoverage -cne 'Complete' -or $discarded.ActiveExceptions.Count -or
+                $discarded.BlockedChecks[$configured] -cne 'InventoryExpired' -or
+                $discarded.PositionCoverage[$peer].Reason -cne 'PositionCoverageUnverified' -or
+                $null -ne $discarded.PositionCoverage[$peer].Expected) { throw 'Unverified peer control changed.' }
+            $null = $setExpiry.Invoke($pin, [object[]]@($expiry))
+            $trace.Clear()
+            $failures = [Collections.Generic.List[string]]::new()
+            foreach ($original in $fresh, $discarded) {
+                $again = $owner.Evaluate($plan, $original.Evidence)
+                $proof = $again.PositionCoverage[$peer]
+                if ($trace.Count -or $effects.Count -or $before.ActiveExceptions.Count -ne 1 -or
+                    -not [object]::ReferenceEquals($original.Evidence, $again.Evidence) -or
+                    $again.PopulationCoverage -cne 'Complete' -or $original.ActiveExceptions.Count -or
+                    $proof.Reason -cne $original.PositionCoverage[$peer].Reason -or
+                    $proof.Expected -ne $original.PositionCoverage[$peer].Expected -or
+                    $proof.Matched -ne $original.PositionCoverage[$peer].Matched -or
+                    $again.Decisions[3].Outcome -cne 'Finding' -or $again.Decisions[3].EvidenceId -cne 'observed-TLS1.1') {
+                    throw 'Rewind changed acquisition, sealed evidence or the independent finding.'
+                }
+                if ($again.ActiveExceptions.Count) { $failures.Add($proof.Reason + '/Exception') }
+                if ($again.BlockedChecks.Count -ne 1 -or $again.BlockedChecks[$configured] -cne 'InventoryExpired' -or
+                    $again.PositionCoverage[$configured].Reason -cne 'InventoryExpired' -or
+                    $null -ne $again.PositionCoverage[$configured].Expected -or
+                    $again.Decisions[0].Outcome -cne 'Unknown' -or $again.Decisions[0].Reason -cne 'InventoryExpired' -or
+                    $null -ne $again.Decisions[0].EvidenceId) { $failures.Add($proof.Reason + '/Check') }
+            }
+            if ($failures.Count) {
+                Write-Host "REWIND $Loader $($failures -join ',')"
+                throw 'Replay revived expired inventory after a simulated clock rewind.'
+            }
         }
     }
-    if ($checked -ne 51 -or $collections.Count -ne 35 -or $effects.Count) { throw 'Incomplete position approval controls.' }
+    if ($expiredChecks -ne 3) { throw 'Incomplete expiry control.' }
+    Write-Host "PASS catalog independent positions after approval expiry via $Loader"
+    if ($checked -ne 51 -or $collections.Count -ne 39 -or $effects.Count) { throw 'Incomplete position approval controls.' }
     Write-Host "PASS catalog position approval isolation, 51 evaluations via $Loader"
 } $lookup $Loader
 
