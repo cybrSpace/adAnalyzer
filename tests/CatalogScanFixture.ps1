@@ -1966,10 +1966,12 @@ foreach ($rule in $templates) {
                 $reason = if ($short) { 'AllocationBudgetExhausted' }
                     elseif ($shape.Mode -ceq 'denied') { 'Denied' }
                     else { 'Complete' }
+                # A sealed page costs its rows even if the index, cursor or result
+                # reservation fails. No refused reservation enters the peak.
                 $cost = if (-not $short) { $shape.Limit }
-                    elseif ($replay) { 8934 }
-                    elseif ($shape.Mode -ceq 'results') { 5824 }
-                    else { 4154 }
+                    elseif ($replay) { 8934 + 2348 }
+                    elseif ($shape.Mode -ceq 'results') { 5824 + 32 * 2564 }
+                    else { 4154 + 2348 }
                 if ($capture.RetainedByteLimit -ne $selection.MaximumRetainedBytes -or
                     $capture.EstimatedBytes -ne $cost -or $proofState.Proofs -ne 1 -or
                     $proofState.Calls -ne $calls -or $capture.PagesAttempted -ne $calls -or
@@ -1999,10 +2001,19 @@ foreach ($rule in $templates) {
 
     # Freeze the limit at construction. Expire a late receipt after the
     # callback has built it, before the collector can admit it.
-    foreach ($mechanism in 'Attempt', 'LatePage', 'LateProof') {
+    # The independent index costs 2164 for 'first' and 'later'. Adding a
+    # request (2048), first row (2348), position (128) and token (2304)
+    # gives 8992. The next sealed row fits exactly at 11340.
+    foreach ($mechanism in 'Attempt', 'LatePage', 'LateProof', 'Discard', 'Stale', 'Throw', 'RepeatToken',
+        'NewToken', 'NoSeal', 'ShortCopy') {
         $controlled = $single.Clone()
         if ($mechanism -ceq 'Attempt') { $controlled.MaximumPageAttempts = 1 }
-        else { $controlled.CollectionDeadlineMilliseconds = 500 }
+        elseif ($mechanism -cin 'LatePage', 'LateProof') { $controlled.CollectionDeadlineMilliseconds = 500 }
+        elseif ($mechanism -ceq 'NewToken') {
+            # The copy and index fit. Only the additional continuation exceeds the limit.
+            $controlled.MaximumRetainedBytes = 11468
+        }
+        else { $controlled.MaximumRetainedBytes = 11340 - [int]($mechanism -ceq 'ShortCopy') }
         $receiptState = @{ Mode = $mechanism; Pages = 0; Proofs = 0 }
         $readerControl = {
             param($request)
@@ -2037,12 +2048,24 @@ foreach ($rule in $templates) {
                 throw 'Unexpected request.'
             }
             if ($null -eq $request.ContinuationToken) {
-                return $request.ContinueFrom(@($firstUser), 'more', 'source', 'bounded')
+                $receiptState.First = $request.ContinueFrom(@($firstUser), 'more', 'source', 'bounded')
+                return $receiptState.First
             }
-            if ($request.ContinuationToken -cne 'more' -or $receiptState.Mode -cne 'LatePage') {
+            if ($request.ContinuationToken -cne 'more' -or $receiptState.Pages -ne 2) {
                 throw 'Unexpected continuation.'
             }
+            if ($receiptState.Mode -ceq 'NoSeal') { throw 'Synthetic failure before sealing.' }
+            if ($receiptState.Mode -ceq 'RepeatToken') {
+                return $request.ContinueFrom(@($laterUser), 'more', 'source', 'bounded')
+            }
+            if ($receiptState.Mode -ceq 'NewToken') {
+                return $request.ContinueFrom(@($laterUser), 'third', 'source', 'bounded')
+            }
             $answer = $request.CompleteFrom(@($laterUser), 'source', 'bounded')
+            if ($receiptState.Mode -ceq 'Discard') { return $null }
+            if ($receiptState.Mode -ceq 'Stale') { return $receiptState.First }
+            if ($receiptState.Mode -ceq 'Throw') { throw 'Synthetic failure after sealing.' }
+            if ($receiptState.Mode -ceq 'ShortCopy') { return $answer }
             $wait = $request.RemainingMilliseconds
             if ($null -eq $wait -or $wait -gt 500) { throw 'No page deadline.' }
             [Threading.Thread]::Sleep([int]$wait + 5)
@@ -2071,11 +2094,28 @@ foreach ($rule in $templates) {
                 $admitted = $limitedOwner.Collect($issuedIntent)
                 $issued = $limitedOwner.Evaluate($issuedIntent, $admitted)
             }
-            $cause = if ($mechanism -ceq 'Attempt') { 'PageAttemptLimitExceeded' } else { 'DeadlineExceeded' }
-            $calls = if ($mechanism -ceq 'LateProof') { 0 } elseif ($mechanism -ceq 'LatePage') { 2 } else { 1 }
+            $cause = switch ($mechanism) {
+                'Attempt' { 'PageAttemptLimitExceeded' }
+                'LatePage' { 'DeadlineExceeded' }
+                'LateProof' { 'DeadlineExceeded' }
+                'Discard' { 'InvalidPage' }
+                'Stale' { 'InvalidPage' }
+                'Throw' { 'SourceFailure' }
+                'RepeatToken' { 'RepeatedContinuation' }
+                'NewToken' { 'AllocationBudgetExhausted' }
+                'NoSeal' { 'SourceFailure' }
+                'ShortCopy' { 'AllocationBudgetExhausted' }
+            }
+            $calls = if ($mechanism -ceq 'LateProof') { 0 } elseif ($mechanism -ceq 'Attempt') { 1 } else { 2 }
             $count = [int]($mechanism -cne 'LateProof')
+            $peak = if ($mechanism -cin 'Attempt', 'NoSeal', 'ShortCopy') { 8992 } else { 11340 }
+            if ($count -and ($issued.Evidence.EstimatedCollectionPeakBytes -ne $peak -or
+                $issued.Evidence.EstimatedBytes -ne $peak -or $issued.Evidence.EstimatedResultBytes -ne 4524 -or
+                $peak -gt $issued.Evidence.RetainedByteLimit)) {
+                throw "Incorrect sealed page peak for $mechanism/$route. Expected $peak, got $($issued.Evidence.EstimatedCollectionPeakBytes)."
+            }
             if ($receiptState.Proofs -ne 1 -or $receiptState.Pages -ne $calls -or
-                $receiptState.Expired -ne ($mechanism -cne 'Attempt') -or
+                $receiptState.Expired -ne ($mechanism -cin 'LatePage', 'LateProof') -or
                 $issued.Evidence.PagesAttempted -ne $calls -or $issued.Evidence.Observed -ne $count -or
                 $issued.Evidence.FamilyStatus['User'] -cne $cause -or $issued.PopulationCoverage -cne 'Limited' -or
                 $issued.Evidence.Population['User'].Reason -cne $cause -or $issued.Decisions.Count -ne $count -or
@@ -2086,6 +2126,7 @@ foreach ($rule in $templates) {
         }
     }
     Write-Host "PASS catalog authority, page and continuation limits via $Loader"
+    Write-Host "PASS catalog discarded page peak via $Loader"
 
 
 
@@ -4534,7 +4575,8 @@ foreach ($rule in $templates) {
         $bound = $owner.Scan($owner.Plan())
         $reason = if ($short) { 'AllocationBudgetExhausted' } else { 'Complete' }
         if ($phase.Calls -ne 2 -or $bound.Evidence.Population['User'].Reason -cne $reason -or
-            $bound.Evidence.EstimatedCollectionPeakBytes -ne (14328 - 2624 * $short) -or
+            # With one byte missing the copy and scratch fit, but the last 128-byte index slot does not.
+            $bound.Evidence.EstimatedCollectionPeakBytes -ne (14328 - 128 * $short) -or
             $bound.Evidence.EstimatedResultBytes -ne (8576 - 2624 * $short) -or
             $bound.Decisions.Count -ne (2 - $short) -or $bound.Decisions[0].Outcome -cne 'ScopedNonfinding') {
             throw "Incorrect policy scratch charge $short $($bound.Evidence.EstimatedCollectionPeakBytes) $($bound.Evidence.EstimatedResultBytes)."

@@ -1640,14 +1640,16 @@ namespace ADAnalyzer.Assessment
         internal readonly object Stamp = new object();
         private T pending;
         private bool closed;
+        internal long SealedBytes { get; private set; }
 
-        internal object Store(T value)
+        internal object Store(T value, long bytes = 0)
         {
             lock (Stamp)
             {
                 if (closed)
                     throw CatalogInput.Invalid();
                 pending = value;
+                SealedBytes = bytes;
                 return Stamp;
             }
         }
@@ -2110,10 +2112,12 @@ namespace ADAnalyzer.Assessment
             return new CatalogPage(capture.Stamp, null, "Denied");
         }
 
-        internal CatalogEvidence Finish(CatalogPage reply)
+        internal CatalogEvidence Finish(CatalogPage reply, out long sealedBytes)
         {
             Interlocked.Exchange(ref consumed, 1);
-            return capture.Finish(reply == null ? null : reply.Owner);
+            var page = capture.Finish(reply == null ? null : reply.Owner);
+            sealedBytes = capture.SealedBytes;
+            return page;
         }
 
         internal bool Issued(CatalogPage reply)
@@ -2142,7 +2146,7 @@ namespace ADAnalyzer.Assessment
                     next = CatalogInput.Name(next, 1024);
                 // Freeze the entire page before handing control back to its supplier.
                 var copy = new CatalogEvidence(plan, rows, CancellationToken, this);
-                return new CatalogPage(capture.Store(copy), next, null, source, cohort);
+                return new CatalogPage(capture.Store(copy, copy.EstimatedBytes), next, null, source, cohort);
             }
             catch (ArgumentException)
             {
@@ -2358,7 +2362,12 @@ namespace ADAnalyzer.Assessment
                 }
                 finally
                 {
-                    page = request.Finish(reply);
+                    // A sealed copy used its share of the request budget even when
+                    // the supplier threw or returned a different receipt.
+                    long sealedBytes;
+                    page = request.Finish(reply, out sealedBytes);
+                    if (Plan.PopulationBindings.Count != 0)
+                        EstimatedCollectionPeakBytes = Math.Max(EstimatedCollectionPeakBytes, live + sealedBytes);
                 }
                 cancellation.ThrowIfCancellationRequested();
                 if (deadline.Expired)
@@ -2367,7 +2376,7 @@ namespace ADAnalyzer.Assessment
                     return "InvalidPage";
                 if (reply.Failure != null)
                     return reply.Failure;
-                if (reply.Next != null && !continuations.Add(reply.Next))
+                if (reply.Next != null && continuations.Contains(reply.Next))
                     return "RepeatedContinuation";
 
                 // Replayed identities must still be checked for conflicts. Reserve
@@ -2402,6 +2411,8 @@ namespace ADAnalyzer.Assessment
                 if (deadline.Expired)
                     return "DeadlineExceeded";
                 // Only admitted pages can change the reference for the family.
+                if (reply.Next != null)
+                    continuations.Add(reply.Next);
                 if (reference != null && (reply.Source != reference.Source || reply.Cohort != reference.Cohort))
                     reference = null;
                 if (policies != null)

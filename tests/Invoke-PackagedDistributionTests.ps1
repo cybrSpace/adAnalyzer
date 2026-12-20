@@ -650,6 +650,7 @@ try {
                 "PASS catalog population boundaries 127-129 and 255-257 via $case"
                 "PASS catalog collection and result reserves via $case"
                 "PASS catalog authority, page and continuation limits via $case"
+                "PASS catalog discarded page peak via $case"
                 "PASS catalog paged oracle via $case 909 decisions, 909 page reads"
                 "PASS catalog page budgets and cancellation via $case"
                 "PASS catalog paged profile $case 8 then 9 conclusive, 13 after discovery"
