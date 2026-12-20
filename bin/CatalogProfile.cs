@@ -1105,6 +1105,15 @@ namespace ADAnalyzer.Assessment
             return columns[family];
         }
 
+        // An active but blocked check can have no requested fields.
+        public ReadOnlyCollection<string> ActiveChecksFor(string family)
+        {
+            List<CatalogRule> rules;
+            if (family == null || !Rules.TryGetValue(family, out rules))
+                throw CatalogInput.Invalid();
+            return Plan.Freeze(rules.Select(rule => rule.CheckId));
+        }
+
         public ReadOnlyCollection<string> RequiredFacts(string family)
         {
             if (family == null || !Rules.ContainsKey(family))

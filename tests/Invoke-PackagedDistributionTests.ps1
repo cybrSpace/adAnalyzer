@@ -639,6 +639,7 @@ try {
                 "PASS catalog independent population closure via $case"
                 "PASS catalog population cohorts and qualified identities via $case"
                 "PASS catalog mixed roster and direct group coverage via $case"
+                "PASS catalog 52 independent family rosters and inventory gaps via $case"
                 "PASS catalog admitted identity counts and rejected pages via $case"
                 "PASS catalog same-label scopes and crossed pages via $case"
                 "PASS catalog population boundaries 127-129 and 255-257 via $case"

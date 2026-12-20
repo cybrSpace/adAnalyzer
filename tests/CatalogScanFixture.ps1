@@ -853,6 +853,161 @@ foreach ($rule in $templates) {
         }
     }
 
+    # Independent of the reader, the returned rows and the evaluator's rule index.
+    $enrolled = @(
+        'AdministratorAccount AuditCollector AuditEvent AuthenticationEvent BackupArtifact BackupDirection'
+        'BackupIdentity BackupJob BuiltinGroup Computer DirectoryPrincipal DnsRecord DnsResolver DnsServer DnsZone'
+        'Domain DomainAdministrator DomainController DomainRole DomainTrust EndpointCertificate ForeignPrincipal Forest'
+        'Group GroupAuthorization GroupPair GroupPolicy GroupPolicySetting Host HostBuild HostService HostUpdate'
+        'HostWorkload LocalAdministrator NamingContextAuthorization PatchPolicy PreferenceArtifact PrincipalAuthorization'
+        'PrivilegedGroup PrivilegedPrincipal PrivilegedUser ResourceAuthorization ScheduledTask ServiceEndpoint'
+        'ServiceIdentity ServiceRegistration StoredAccountPolicySetting TargetRole TierContainer TimeSample TimeSource User'
+    ) -join ' '
+    if (($pageFamilies -join ' ') -cne $enrolled) { throw 'The independently approved family set changed.' }
+    $enrollment = @{}
+    $rosters = @{}
+    foreach ($name in $enrolled.Split(' ')) {
+        $origin = if ($name -ceq 'Forest') { 'forest-source' } else { 'domain-source' }
+        $enrollment[$name] = @{ AuthorityId = "authority-$name"; SourceId = $origin }
+        $rosters[$name] = [string[]]@("sample-$name")
+    }
+    $familyCalls = [Collections.Generic.List[string]]::new()
+    $control = @{ Case = ''; Collection = $null }
+    $familyProof = {
+        param($request)
+        $name = $request.Family
+        $familyCalls.Add("proof/$name")
+        if ($null -eq $control.Collection) { $control.Collection = $request.CollectionId }
+        if ($name -ceq 'Forest' -and $control.Case -ceq 'noForestProof') { return $null }
+        $ids = $rosters[$name]
+        if ($name -ceq 'Group' -and $control.Case -ceq 'emptyGroup') { $ids = [string[]]@() }
+        $now = [datetimeoffset]::UtcNow
+        return $request.Seal(@{
+            ProfileId = 'paged'; ScopeId = 'approved'; ReaderViewId = 'reader'; Family = $name
+            CollectionId = $control.Collection; SubjectIds = $ids; CohortId = 'sample'
+            SourceId = $enrollment[$name].SourceId; AuthorityId = $enrollment[$name].AuthorityId
+            ValidFrom = $now.AddMinutes(-1); ValidUntil = $now.AddMinutes(5)
+        })
+    }.GetNewClosure()
+    $familyPages = {
+        param($request)
+        $name = $request.Family
+        $familyCalls.Add("page/$name")
+        if ($request.CollectionId -ne $control.Collection -or $null -ne $request.ContinuationToken -or
+            $request.ScopeId -cne 'approved' -or $request.ReaderViewId -cne 'reader') { throw 'Unexpected family request.' }
+        $origin = if ($name -ceq 'Forest') { 'forest-source' } else { 'domain-source' }
+        $direct = $pageInputs[$name].Clone()
+        if ($name -ceq 'Domain') { $direct.Facts = @{machineAccountQuota = 1} }
+        if ($name -ceq 'Group') { $direct.Facts = @{'orgUnit.L0' = 'Accounts'; 'members.count' = 0} }
+        if ($name -ceq 'Group' -and $control.Case -ceq 'deniedGroup') { return $request.Denied() }
+        $rows = @($direct)
+        if (($name -ceq 'HostService' -and $control.Case -ceq 'omitInventory') -or
+            ($name -ceq 'Group' -and $control.Case -ceq 'emptyGroup')) { $rows = @() }
+        if ($name -ceq 'Group' -and $control.Case -cin 'markersOnly', 'directAndMarkers') {
+            $marker = $direct.Clone()
+            $marker.Qualified = $false
+            $marker.Role = 'Excluded'
+            $dependency = $marker.Clone()
+            $dependency.Role = 'Dependency'
+            if ($control.Case -ceq 'markersOnly') { $rows = @() }
+            $rows += @($marker, $marker.Clone(), $dependency)
+        }
+        return $request.CompleteFrom($rows, $origin, 'sample')
+    }.GetNewClosure()
+    $fullInputs = @{
+        CatalogProfile = $pageDefinition; PopulationBindings = $enrollment
+        PopulationSource = $familyProof; PageSource = $familyPages
+    }
+    $familyOwner = (New-ADAnalyzer @fullInputs).Assessment
+    $familyPlan = $familyOwner.Plan()
+    if ($familyCalls.Count -or ($familyPlan.Families -join ' ') -cne $enrolled -or
+        $familyPlan.ActiveChecks.Count -ne 264 -or $familyPlan.DisabledChecks.Count -ne 4 -or
+        $familyPlan.RequiredFacts('HostService').Count -or $familyPlan.RequiredFacts('Forest').Count -or
+        $familyPlan.ActiveChecks -cnotcontains 'group.empty') { throw 'Family planning changed admission or read data.' }
+    $groupChecks = $familyPlan.ActiveChecksFor('Group')
+    if ($familyPlan.ActiveChecksFor('HostService').Count -or $familyPlan.ActiveChecksFor('Forest').Count -or
+        $groupChecks.Count -ne 6 -or $groupChecks -cnotcontains 'group.empty') {
+        throw 'A family with enabled checks was confused with inventory.'
+    }
+    $original = $groupChecks[0]
+    $denied = $false
+    try { $groupChecks[0] = 'replacement' } catch { $denied = $true }
+    if (-not $denied -or $familyPlan.ActiveChecksFor('Group')[0] -cne $original) {
+        throw 'The family selection changed after planning.'
+    }
+    foreach ($badFamily in 'group', 'Other', $null) {
+        $denied = $false
+        try { $null = $familyPlan.ActiveChecksFor($badFamily) }
+        catch { $denied = $_.Exception.GetBaseException() -is [ArgumentException] }
+        if (-not $denied -or $familyCalls.Count) { throw 'A non-selected family was admitted.' }
+    }
+    $runs = [Collections.Generic.HashSet[guid]]::new()
+    foreach ($mode in 'all', 'omitInventory', 'noForestProof', 'emptyGroup', 'markersOnly', 'deniedGroup', 'directAndMarkers') {
+        $control.Case = $mode
+        $control.Collection = $null
+        $familyCalls.Clear()
+        $report = $familyOwner.ScanReport()
+        $evaluation = $report.Evaluation
+        $evidence = $evaluation.Evidence
+        $gap = switch ($mode) {
+            'omitInventory' { 'HostService' }
+            'noForestProof' { 'Forest' }
+            'markersOnly' { 'Group' }
+            'deniedGroup' { 'Group' }
+            default { '' }
+        }
+        $coverage = if ($gap) { 'Limited' } else { 'Complete' }
+        $hasGroup = $mode -cnotin 'emptyGroup', 'markersOnly', 'deniedGroup'
+        # These are raw marker counts. Neither supplies authority to exclude or cover a subject.
+        $markers = [int]($mode -cin 'markersOnly', 'directAndMarkers')
+        $count = if ($hasGroup) { 264 } else { 258 }
+        $observations = if ($hasGroup -and $mode -cne 'omitInventory') { 52 } else { 51 }
+        $found = 'Domain/sample-Domain/playbook.attributes.machine.account.quota/input-Domain'
+        if ($hasGroup) { $found += '|Group/sample-Group/group.empty/input-Group' }
+        $issued = foreach ($item in $report.FindingsByObject) {
+            foreach ($finding in $item.Findings) {
+                @($item.Family, $item.SubjectId, $finding.CheckId, $finding.EvidenceId) -join '/'
+            }
+        }
+        if ($familyCalls.Count -ne 104 -or $evidence.PagesAttempted -ne 52 -or $evidence.Population.Count -ne 52 -or
+            $evidence.CollectionId -ne $control.Collection -or -not $runs.Add($evidence.CollectionId) -or
+            $evidence.Observed -ne $observations -or
+            $evidence.Dependencies -ne $markers -or $evidence.Excluded -ne (2 * $markers) -or
+            $evaluation.PopulationCoverage -cne $coverage -or $evaluation.Status -cne 'Limited' -or
+            $evaluation.Decisions.Count -ne $count -or $report.FindingsByObject.Count -ne (1 + [int]$hasGroup) -or
+            $report.Totals['Finding'] -ne (1 + [int]$hasGroup) -or
+            ($issued -join '|') -cne $found) {
+            throw "Unexpected population, reads or scoped findings in $mode."
+        }
+        for ($i = 0; $i -lt 52; $i++) {
+            $name = $pageFamilies[$i]
+            $receipt = $evidence.Population[$name]
+            $ids = $evaluation.Plan.ActiveChecksFor($name)
+            if (($name -ceq 'Group' -and $ids.Count -ne 6) -or
+                ($name -cin 'HostService', 'Forest' -and $ids.Count -ne 0)) {
+                throw 'Reporting changed active family selection when evidence was limited.'
+            }
+            $expected = 1
+            $matched = 1
+            $observed = 1
+            $reason = 'Complete'
+            $end = 'Terminal'
+            if ($name -ceq 'Group' -and $mode -ceq 'emptyGroup') { $expected = $matched = $observed = 0 }
+            if ($name -ceq $gap) {
+                if ($name -ceq 'Forest') { $expected = $matched = $null; $reason = 'PopulationCoverageUnverified' }
+                elseif ($mode -ceq 'deniedGroup') { $observed = $matched = 0; $reason = $end = 'Denied' }
+                else { $observed = $matched = 0; $reason = 'PopulationRosterMismatch' }
+            }
+            if ($familyCalls[$i] -cne "proof/$name" -or $familyCalls[52 + $i] -cne "page/$name" -or
+                $evidence.FamilyStatus[$name] -cne $end -or $receipt.Reason -cne $reason -or
+                $receipt.Expected -ne $expected -or $receipt.Observed -ne $observed -or $receipt.Matched -ne $matched) {
+                throw "Wrong family authority, denominator or coverage for $name in $mode."
+            }
+        }
+    }
+    Write-Host "PASS catalog 52 independent family rosters and inventory gaps via $Loader"
+
+
     # A short page and an empty page both have successors. A duplicate crosses pages.
     $disabledPageCheck = $source['playbook.attributes.password.not.required'].Clone()
     $disabledPageCheck.enabled = $false
@@ -5124,7 +5279,8 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
     $profile.Remove('MembershipAuthority')
     $missing = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($profile).Assessment
     $blocked = $missing.Scan($missing.Plan(), @($item))
-    if ($blocked.BlockedChecks.Count -ne 2 -or $blocked.Status -cne 'Limited' -or
+    if ($blocked.Plan.ActiveChecksFor('User').Count -ne 3 -or
+        $blocked.BlockedChecks.Count -ne 2 -or $blocked.Status -cne 'Limited' -or
         ($blocked.Decisions.Outcome -join ',') -cne 'Unknown,ScopedNonfinding,Unknown') {
         throw 'Missing approved mappings were not isolated to their dependent checks.'
     }
