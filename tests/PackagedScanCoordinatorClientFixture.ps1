@@ -59,6 +59,13 @@ Initialize-ADAnalyzerAssessmentTypes
 $client = [ADAnalyzer.Assessment.ScanCoordinatorClient]::new($CoordinatorSid)
 [IO.File]::WriteAllText($phaseFile, 'running coordinator requests')
 
+function New-ClientPipeDelegate([type]$PipeType, [string]$Name) {
+    # Desktop can fail to resolve nested generic delegate literals in a fresh client.
+    $method = $PipeType.GetMethod($Name, [Reflection.BindingFlags]'NonPublic,Static')
+    $signature = [type[]]@($method.GetParameters().ParameterType; $method.ReturnType)
+    $method.CreateDelegate([System.Linq.Expressions.Expression]::GetDelegateType($signature))
+}
+
 function Wait-ClientSettlement {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -99,17 +106,10 @@ try {
     switch -CaseSensitive ($Role) {
         { $_ -cin 'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired' } {
             $pipe = $client.GetType().Assembly.GetType('ADAnalyzer.Assessment.CoordinatorPipe', $true)
-            $flags = [Reflection.BindingFlags]'NonPublic,Static'
             $owner = [Security.Principal.SecurityIdentifier]::new($CoordinatorSid)
-            $connect = $pipe.GetMethod('Connect', $flags).CreateDelegate(
-                [Func[Security.Principal.SecurityIdentifier, IO.Pipes.NamedPipeClientStream]]
-            )
-            $read = $pipe.GetMethod('ReadFrame', $flags).CreateDelegate(
-                [Func[IO.Pipes.PipeStream, int, Threading.CancellationToken, Threading.Tasks.Task[byte[]]]]
-            )
-            $write = $pipe.GetMethod('WriteFrame', $flags).CreateDelegate(
-                [Func[IO.Pipes.PipeStream, byte[], Threading.CancellationToken, Threading.Tasks.Task]]
-            )
+            $connect = New-ClientPipeDelegate $pipe 'Connect'
+            $read = New-ClientPipeDelegate $pipe 'ReadFrame'
+            $write = New-ClientPipeDelegate $pipe 'WriteFrame'
             function Send-IssuedFrame($Stream, [byte]$Command, [guid]$RouteId, [guid]$RequestId) {
                 $frame = [byte[]]::new(34)
                 $frame[0] = 2
@@ -165,7 +165,7 @@ try {
             }
             if ($Role -ceq 'IssuedReject') {
                 $state = @{ Calls = 0; Id = [guid]::Empty }
-                $reject = [Action[guid]]({
+                $reject = [System.Action[System.Guid]]({
                     param([guid]$Id)
                     $state.Calls++
                     $state.Id = $Id
@@ -190,7 +190,7 @@ try {
                         if ($probe -ceq 'detached') {
                             # An exact confirmation on another pipe must not steal even a currently live offer.
                             $busyCalls = @{ Offers = 0 }
-                            $busyRecord = [Action[guid]]({ param([guid]$ignored) $busyCalls.Offers++ }.GetNewClosure())
+                            $busyRecord = [System.Action[System.Guid]]({ param([guid]$ignored) $busyCalls.Offers++ }.GetNewClosure())
                             Assert-EmptyReply ($client.StartNew($Route, $busyRecord)) Busy
                             Assert-ClientFixture ($busyCalls.Offers -eq 0) 'A competing client retained an ID.'
                             Assert-EmptyReply ($client.StatusWithCleanup($id)) Unknown
@@ -225,7 +225,7 @@ try {
             }
             elseif ($Role -ceq 'IssuedAccepted') {
                 $state = @{ Calls = 0; Id = [guid]::Empty; Path = $phaseFile + '.issued' }
-                $remember = [Action[guid]]({
+                $remember = [System.Action[System.Guid]]({
                     param([guid]$Id)
                     $state.Calls++
                     $state.Id = $Id
@@ -251,7 +251,7 @@ try {
             }
             elseif ($Role -cin 'IssuedFull', 'IssuedFault') {
                 $state = @{ Calls = 0 }
-                $remember = [Action[guid]]({ param([guid]$Id) $state.Calls++ }.GetNewClosure())
+                $remember = [System.Action[System.Guid]]({ param([guid]$Id) $state.Calls++ }.GetNewClosure())
                 $expected = if ($Role -ceq 'IssuedFull') { 'Busy' } else { 'Unavailable' }
                 $watch = [Diagnostics.Stopwatch]::StartNew()
                 Assert-EmptyReply ($client.StartNew($Route, $remember)) $expected
@@ -287,7 +287,7 @@ try {
                 try { Assert-IssuedRefusal $other $Route $Request }
                 finally { $other.Dispose() }
                 $calls = @{ Value = 0 }
-                $record = [Action[guid]]({ param([guid]$Id) $calls.Value++ }.GetNewClosure())
+                $record = [System.Action[System.Guid]]({ param([guid]$Id) $calls.Value++ }.GetNewClosure())
                 $denied = $client.StartNew($Route, $record)
                 Assert-EmptyReply $denied Denied
                 Assert-ClientFixture ($calls.Value -eq 0) 'Unapproved caller received an ID.'
@@ -369,18 +369,13 @@ try {
                     # Split a real Status frame. Finishing it after Cancel proves the first
                     # connection stayed open, rather than timing out to admit the second.
                     $pipe = $client.GetType().Assembly.GetType('ADAnalyzer.Assessment.CoordinatorPipe', $true)
-                    $flags = [Reflection.BindingFlags]'NonPublic,Static'
                     $owner = [Security.Principal.SecurityIdentifier]::new($CoordinatorSid)
                     $bytes = [byte[]]::new(34)
                     $bytes[0] = 1
                     $bytes[1] = 2
                     $Request.ToByteArray().CopyTo($bytes, 18)
-                    $connect = $pipe.GetMethod('Connect', $flags).CreateDelegate(
-                        [Func[Security.Principal.SecurityIdentifier, IO.Pipes.NamedPipeClientStream]]
-                    )
-                    $readFrame = $pipe.GetMethod('ReadFrame', $flags).CreateDelegate(
-                        [Func[IO.Pipes.PipeStream, int, Threading.CancellationToken, Threading.Tasks.Task[byte[]]]]
-                    )
+                    $connect = New-ClientPipeDelegate $pipe 'Connect'
+                    $readFrame = New-ClientPipeDelegate $pipe 'ReadFrame'
                     $partial = $connect.Invoke($owner)
                     $partial.Write($bytes, 0, 1)
                     [IO.File]::WriteAllText($phaseFile + '.frame', '')
