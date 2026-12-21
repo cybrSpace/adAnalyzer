@@ -534,16 +534,15 @@ function Invoke-FixtureWorkerUser {
         $static = [Reflection.BindingFlags]'NonPublic,Static'
         $instance = [Reflection.BindingFlags]'NonPublic,Instance'
         $progress = [ADAnalyzer.Assessment.CoordinatorProgress]
-        # Typed delegates preserve the byte[] as one argument on Desktop and Core.
-        $observe = $progress.GetMethod('Observe', $static).CreateDelegate(
-            [Func[ADAnalyzer.Assessment.ScanProgress, bool, bool, ADAnalyzer.Assessment.CoordinatorProgress]]
+        # Desktop can resolve these package types only after the worker assembly loads.
+        $observeType = [System.Linq.Expressions.Expression]::GetDelegateType(
+            [type[]]@([ADAnalyzer.Assessment.ScanProgress], [bool], [bool], $progress)
         )
-        $encode = $progress.GetMethod('ToFrame', $instance).CreateDelegate(
-            [Func[ADAnalyzer.Assessment.CoordinatorProgress, bool, byte[]]]
-        )
-        $decode = $progress.GetMethod('FromFrame', $static).CreateDelegate(
-            [Func[byte[], bool, ADAnalyzer.Assessment.CoordinatorProgress]]
-        )
+        $encodeType = [System.Linq.Expressions.Expression]::GetDelegateType([type[]]@($progress, [bool], [byte[]]))
+        $decodeType = [System.Linq.Expressions.Expression]::GetDelegateType([type[]]@([byte[]], [bool], $progress))
+        $observe = $progress.GetMethod('Observe', $static).CreateDelegate($observeType)
+        $encode = $progress.GetMethod('ToFrame', $instance).CreateDelegate($encodeType)
+        $decode = $progress.GetMethod('FromFrame', $static).CreateDelegate($decodeType)
         $observation = $observe.Invoke($pending, $false, $false)
         $frame = $encode.Invoke($observation, $true)
         $legacy = $encode.Invoke($observation, $false)
