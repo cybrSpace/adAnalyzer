@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$FixtureRoot,
     [ValidateSet('Parent', 'Normal', 'Committed', 'InspectCommitted', 'Restarted', 'Unacknowledged',
         'ResumeUnacknowledged', 'PreCommitFailure', 'InFlight', 'InspectHeld', 'InspectAbandoned', 'RetirementRestarted',
-        'PublishResumed', 'ReportResumed')]
+        'PublishResumed', 'ReportResumed', 'Sparse')]
     [string]$Role = 'Parent',
     [guid]$RequestId
 )
@@ -20,7 +20,11 @@ $firstFilter = '(&(objectClass=user)(objectCategory=person)(objectGUID=\67\45\23
 $secondFilter = '(&(objectClass=user)(objectCategory=person)(objectGUID=\98\BA\DC\FE\54\76\21\43\90\90\00\11\22\33\44\55))'
 $sourceServer = 'dc.checkpoint.fixture.invalid'
 $readerIdentity = 'reader@checkpoint.fixture.invalid'
-$privateRoot = if ($Role -ceq 'PreCommitFailure') {
+$sparseMarker = 'PASS packaged checkpoint sparse retention across Start and Resume'
+$privateRoot = if ($Role -ceq 'Sparse') {
+    Join-Path $FixtureRoot 'sparse fixture store'
+}
+elseif ($Role -ceq 'PreCommitFailure') {
     Join-Path $FixtureRoot 'publication failure store'
 }
 else {
@@ -371,7 +375,35 @@ $firstTrace = $identityTrace + '|lookup:user|call:first|returned:first'
 $secondTrace = $identityTrace + '|lookup:user|call:second|returned:second'
 $heldTrace = $identityTrace + '|lookup:user|call:first'
 
-function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [switch]$Cancelled) {
+function New-SparseRetentionTickets($Store, [DateTimeOffset]$Now) {
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $static = [Reflection.BindingFlags]'NonPublic,Static'
+    $directory = $Store.GetType().GetMethod('Open', $instance).Invoke($Store.PSObject.BaseObject, $null)
+    try {
+        $assembly = $Store.GetType().Assembly
+        $ticket = $assembly.GetType('ADAnalyzer.Assessment.CheckpointRetentionTicket', $true)
+        $constructor = $ticket.GetConstructors($instance)[0]
+        $publish = $assembly.GetType('ADAnalyzer.Assessment.CheckpointRetention', $true).GetMethod('EnsureTicket', $static)
+        # Synthetic ticket-only residue after journal deletion. No placeholder journals can qualify for deletion.
+        $digests = [byte[][]]::new(6)
+        foreach ($index in 0..5) { $digests[$index] = [byte[]]::new(32) }
+        foreach ($number in 1..1024) {
+            if ($number -in 129,130) { continue }
+            $id = [guid]::ParseExact($number.ToString('x32'), 'N')
+            $finished = $Now
+            if ($number -in 3,75) { $finished = $Now.AddDays(-31) }
+            $argsList = [object[]]@($id, [guid]::NewGuid(), $finished, $digests)
+            $item = $constructor.Invoke($argsList)
+            $null = $publish.Invoke($null, [object[]]@($directory.PSObject.BaseObject, $item.PSObject.BaseObject))
+        }
+    }
+    finally {
+        ([IDisposable]$directory).Dispose()
+    }
+}
+
+function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [switch]$Cancelled,
+    [int]$StopAfterNames = 0, [switch]$MeasureLease) {
     $instance = [Reflection.BindingFlags]'NonPublic,Instance'
     $static = [Reflection.BindingFlags]'NonPublic,Static'
     $directory = $Store.GetType().GetMethod('Open', $instance).Invoke($Store.PSObject.BaseObject, $null)
@@ -381,11 +413,14 @@ function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [sw
         )
         Assert-ResumeFixture ($null -ne $lease) 'The native retention probe could not acquire the protected scan lease.'
         try {
+            $held = [Diagnostics.Stopwatch]::StartNew()
             $state = @{
                 First = $true
                 Start = $ObservedUtc
                 Elapsed = [Diagnostics.Stopwatch]::new()
                 Cancel = $Cancelled.IsPresent
+                Calls = 0
+                StopAt = $StopAfterNames
             }
             $time = [Func[DateTimeOffset]]({
                 if ($state.First) {
@@ -396,6 +431,12 @@ function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [sw
                 $state.Start + $state.Elapsed.Elapsed
             }.GetNewClosure())
             $cancel = [Func[bool]]({ $state.Cancel }.GetNewClosure())
+            if ($StopAfterNames -gt 0) {
+                $cancel = [Func[bool]]({
+                    $state.Calls++
+                    $state.Calls -gt $state.StopAt
+                }.GetNewClosure())
+            }
             $assembly = $Store.GetType().Assembly
             $retention = $assembly.GetType('ADAnalyzer.Assessment.CheckpointRetention', $true)
             $null = $retention.GetMethod('Sweep', $static).Invoke(
@@ -404,6 +445,9 @@ function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [sw
         }
         finally {
             $lease.Dispose()
+        }
+        if ($StopAfterNames -gt 0 -or $MeasureLease) {
+            [pscustomobject]@{ Calls = $state.Calls; LeaseMs = $held.ElapsedMilliseconds }
         }
     }
     finally {
@@ -559,6 +603,90 @@ if ($Role -ne 'Parent') {
     Assert-ResumeTrace $Role ''
 
     switch ($Role) {
+        'Sparse' {
+            Assert-ResumeFixture ($RequestId -eq [guid]::ParseExact((129).ToString('x32'), 'N') -and
+                [IO.Directory]::GetFileSystemEntries($privateRoot).Length -eq 0) 'Use the exact fresh sparse fixture store.'
+            $olderId = $RequestId
+            $olderStart = $operations.StartCheckpoint($plan, $olderId, $store, $credential)
+            $started = Get-SettledResumeStep $selection $olderStart
+            Assert-ResumeProgress $started 1 $false
+            $olderFinish = $operations.Resume($plan, $olderId, $store, $credential)
+            $finished = Get-SettledResumeStep $selection $olderFinish
+            Assert-ResumeProgress $finished 2 $false
+            $prefix = $olderId.ToString('N')
+            $ticket = Join-Path $privateRoot ($prefix + '.retention')
+            $digest = (Get-FileHash -LiteralPath $ticket -Algorithm SHA256).Hash
+            $shadow = (130).ToString('x32') + '.retention'
+            # Use the same private child ACL as production so only the mismatched ticket ID disqualifies this copy.
+            New-ResumePublicationFixtureRecord $store $shadow ([IO.File]::ReadAllBytes($ticket))
+            $prior = $firstTrace + '|' + $secondTrace
+            Assert-ResumeTrace $Role $prior
+            $now = [DateTimeOffset]::UtcNow
+            if ($now -le $finished.FinishedAt) { $now = ([DateTimeOffset]$finished.FinishedAt).AddTicks(1) }
+            New-SparseRetentionTickets $store $now
+            $startDue = Join-Path $privateRoot ((3).ToString('x32') + '.retention')
+            $resumeDue = Join-Path $privateRoot ((75).ToString('x32') + '.retention')
+            Assert-ResumeFixture ([IO.Directory]::GetFiles($privateRoot, '*.retention').Length -eq 1024 -and
+                [IO.File]::Exists($startDue) -and [IO.File]::Exists($resumeDue)) 'Missing protected sparse tickets.'
+            $RequestId = [guid]::ParseExact((1025).ToString('x32'), 'N')
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $first = $operations.StartCheckpoint($plan, $RequestId, $store, $credential)
+            $one = Get-SettledResumeStep $selection $first
+            $startMs = $timer.ElapsedMilliseconds
+            Assert-ResumeProgress $one 1 $false
+            Assert-ResumeReceipt $one.Completed[0] 0 $firstGuid $false
+            Assert-ResumeTrace $Role ($prior + '|' + $firstTrace)
+            $afterFirst = Invoke-FixtureRetentionCursor $store
+            Assert-ResumeFixture ($afterFirst.Version -eq 1 -and $afterFirst.Anchor.ToString('N') -ceq (64).ToString('x32') -and
+                -not [IO.File]::Exists($startDue) -and [IO.File]::Exists($resumeDue) -and
+                [IO.Directory]::GetFiles($privateRoot, '*.retention').Length -eq 1023) 'Wrong first sweep.'
+            $claim = Join-Path $privateRoot 'active.scan'
+            $claimHash = (Get-FileHash -LiteralPath $claim -Algorithm SHA256).Hash
+            $early = Invoke-FixtureCheckpointSweep $store ([DateTimeOffset]::UtcNow) -StopAfterNames 37
+            $afterCancel = Invoke-FixtureRetentionCursor $store
+            $readback = $operations.ReadCheckpoint($plan, $RequestId, $store)
+            Assert-ResumeFixture ($early.Calls -eq 38 -and [IO.File]::Exists($resumeDue) -and
+                $afterCancel.Version -eq $afterFirst.Version -and $afterCancel.Anchor -eq $afterFirst.Anchor -and
+                (Get-ResumeReceiptWitness $readback) -ceq (Get-ResumeReceiptWitness $one) -and
+                $claimHash -ceq (Get-FileHash -LiteralPath $claim -Algorithm SHA256).Hash) 'Cancelled maintenance changed active custody or cursor.'
+            $timer.Restart()
+            $second = $operations.Resume($plan, $RequestId, $store, $credential)
+            $two = Get-SettledResumeStep $selection $second
+            $resumeMs = $timer.ElapsedMilliseconds
+            Assert-ResumeProgress $two 2 $false
+            Assert-ResumeReceipt $two.Completed[1] 1 $secondGuid $true
+            Assert-ResumeFixture ((Get-ResumeReceiptWitness $two) -ceq (Get-ResumeReceiptWitness $one) -and
+                $two.Completed[1].AttemptId -eq $second.AttemptId -and $second.AttemptId -ne $first.AttemptId -and
+                -not [IO.File]::Exists($claim)) 'Resume changed the original attempt or failed to retire its claim.'
+            $afterSecond = Invoke-FixtureRetentionCursor $store
+            $count = [IO.Directory]::GetFiles($privateRoot, '*.retention').Length
+            Assert-ResumeFixture ($afterSecond.Version -eq 2 -and $afterSecond.Anchor.ToString('N') -ceq (128).ToString('x32') -and
+                -not [IO.File]::Exists($resumeDue) -and $count -eq 1023) 'Wrong second sweep.'
+            $due = ([DateTimeOffset]$finished.FinishedAt).AddDays(30)
+            $before = @(Get-ResumeStoreWitness)
+            Assert-ResumeRefusal { Invoke-ResumedAccessClock $selection $olderId $due } 'retention period has expired'
+            # One cancellation check precedes enumeration, then one per name. Interrupt on the final name.
+            $late = Invoke-FixtureCheckpointSweep $store $due -StopAfterNames $count
+            Assert-ResumeFixture ($late.Calls -eq ($count + 1) -and
+                (@(Get-ResumeStoreWitness) -join '|') -ceq ($before -join '|')) 'Readback or late cancellation changed protected records.'
+            $follow = Invoke-FixtureCheckpointSweep $store $due -MeasureLease
+            $advanced = Invoke-FixtureRetentionCursor $store
+            Assert-ResumeFixture ($advanced.Version -eq 3 -and $advanced.Anchor.ToString('N') -ceq (192).ToString('x32') -and
+                $digest -ceq (Get-FileHash -LiteralPath (Join-Path $privateRoot $shadow) -Algorithm SHA256).Hash -and
+                [IO.Directory]::GetFiles($privateRoot, '*.retention').Length -eq 1022) 'Follow-up lost a due or mismatched ticket.'
+            $keep = @($before | Where-Object { $_ -cnotlike 'retention.cursor.*' -and $_ -cnotlike ($prefix + '.*') })
+            Assert-ResumeFixture ($keep.Length -eq ($before.Length - 9)) 'Expect two cursor slots, one ticket and six actual journal records.'
+            foreach ($attempt in 1,2) {
+                if ($attempt -eq 2) { Invoke-FixtureCheckpointSweep $store $due }
+                $actual = @(Get-ResumeStoreWitness | Where-Object { $_ -cnotlike 'retention.cursor.*' })
+                Assert-ResumeFixture (($actual -join '|') -ceq ($keep -join '|')) 'Retirement must remove only the older run, once.'
+            }
+            Assert-ResumeTrace $Role ($prior + '|' + $firstTrace + '|' + $secondTrace)
+            Write-Output ('SPARSE tickets=1024 startUpperMs={0} resumeUpperMs={1} cancelSweepMs={2} followSweepMs={3}' -f
+                $startMs, $resumeMs, $late.LeaseMs, $follow.LeaseMs)
+            Write-Output $sparseMarker
+            break
+        }
         { $_ -in 'Normal', 'Committed' } {
             if ($Role -ceq 'Normal') {
                 & $module {
@@ -1267,6 +1395,13 @@ function Invoke-ResumeFixtureUser {
     $overlay = $overlay.Replace('__FIRST_FILTER__', $firstFilter).Replace('__SECOND_FILTER__', $secondFilter)
     [IO.File]::AppendAllText((Join-Path $copiedPackage 'bin/AssessmentHost.ps1'), $overlay, [Text.UTF8Encoding]::new($false))
 
+    New-ResumeFixtureStore (Join-Path $FixtureRoot 'sparse fixture store')
+    $sparse = Start-ResumeFixtureChild Sparse ([guid]::ParseExact((129).ToString('x32'), 'N'))
+    Assert-ResumeFixtureChild $sparse Sparse $sparseMarker
+    $metrics = @([IO.File]::ReadAllLines((Join-Path $FixtureRoot 'Sparse.out')) | Where-Object { $_ -cmatch '^SPARSE tickets=1024 ' })
+    Assert-ResumeFixture ($metrics.Count -eq 1) 'Missing or repeated sparse retention telemetry.'
+    Write-Output $metrics[0]
+    Write-Output $sparseMarker
     $normalRequest = [guid]::NewGuid()
     $normal = Start-ResumeFixtureChild Normal $normalRequest
     Assert-ResumeFixtureChild $normal Normal $normalMarker

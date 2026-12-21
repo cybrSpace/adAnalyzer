@@ -823,6 +823,7 @@ try {
                         'PASS packaged checkpoint same-host admission readback after process loss'
                     )
                     'PackagedCheckpointResumeFixture.ps1' = @(
+                        'PASS packaged checkpoint sparse retention across Start and Resume'
                         'PASS packaged checkpoint acknowledged exact subject work'
                         'PASS packaged checkpoint independent first subject readback'
                         'PASS packaged checkpoint same-host Resume dispatched pending subject only'
