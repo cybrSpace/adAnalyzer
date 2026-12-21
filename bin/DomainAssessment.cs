@@ -203,18 +203,11 @@ namespace ADAnalyzer.Assessment
             return copy;
         }
 
-        internal AccountResult Decide(DomainAccountRow row, Guid collectionId, bool familyComplete)
+        internal CatalogDecision Project(Guid subject, Guid collectionId, uint control,
+            out bool? enabled, out bool? expiresFlag)
         {
-            Guid? subject = row.ObjectGuid;
-            if (!subject.HasValue) return new AccountResult("Unknown", "SubjectIdentityUnverified");
-            if (!row.ReaderViewVerified) return new AccountResult("Unknown", "ReaderViewUnverified", subject);
-            if (!row.Account.UserAccountControl.HasValue)
-                return new AccountResult("Unknown", row.Account.HasAccountControl ?
-                    "UserAccountControlInvalid" : "UserAccountControlMissing", subject);
-
-            uint control = row.Account.UserAccountControl.Value;
             var facts = new Dictionary<string, object>(StringComparer.Ordinal);
-            bool? enabled = null, expiresFlag = null;
+            enabled = expiresFlag = null;
             if (Definition.Fields.Contains("enabled"))
             {
                 enabled = (control & AccountRule.AccountDisabled) == 0;
@@ -227,15 +220,9 @@ namespace ADAnalyzer.Assessment
             }
             else if (Definition.Fields.Contains("passwordNotRequired"))
                 facts.Add("passwordNotRequired", Projection.IsSet(control));
-            var observation = new CatalogRow(Definition.Family, subject.Value, collectionId, facts);
+            var observation = new CatalogRow(Definition.Family, subject, collectionId, facts);
             var result = Definition.Decide(observation);
-            // Subtree catalog checks have no independent OneLevel subject receipt.
-            // Preserve positive user evidence, but require closure of the relevant
-            // family for negative conclusions and computer state observations.
-            if (!familyComplete && (result.Outcome == "ScopedNonfinding" || result.Outcome == "NotObserved" ||
-                (Projection.TargetsComputer && result.Outcome == "Observed")))
-                return new AccountResult("Unknown", "PageIncomplete", subject, enabled, expiresFlag);
-            return new AccountResult(result.Outcome, result.Reason, subject, enabled, expiresFlag);
+            return result;
         }
     }
 
@@ -2354,24 +2341,118 @@ namespace ADAnalyzer.Assessment
         internal override Guid? ObjectGuid { get { return Record.ObjectGuid; } }
     }
 
+    // One issue per enabled declaration, including empty families. Qualification
+    // consumes the sealed collection without retaining its rows or rereading a provider.
+    internal sealed class ScalarIssue
+    {
+        internal readonly Guid CollectionId;
+        internal readonly RuleDefinition Definition;
+        internal readonly ReadOnlyCollection<AccountResult> Results;
+        internal readonly CatalogPositionCoverage Coverage;
+        internal readonly bool Limited;
+
+        internal ScalarIssue(RuleDefinition definition, Plan plan, DomainCollection collection,
+            HashSet<Guid> duplicates, MembershipIndex membership, AccountSettingEvaluator evaluator,
+            List<DomainGuidance> guidance)
+        {
+            Definition = definition;
+            CollectionId = collection.CollectionId;
+            var check = definition.Check;
+            var target = check.GetGroupGuid();
+            if (target.HasValue)
+                membership.Select(target.Value);
+            var family = System.Linq.Enumerable.First(collection.GetFamilyEvidence(),
+                candidate => candidate.ObjectFamily == check.ObjectFamily);
+            var population = family.GetPopulation();
+            if (population != null)
+                Coverage = new CatalogPositionCoverage(population);
+            bool complete = family.Coverage == "Complete";
+            var decisions = new List<AccountResult>(family.ObservedRowCount);
+            int end = family.FirstRowIndex + family.ObservedRowCount;
+            for (int index = family.FirstRowIndex; index < end; index++)
+            {
+                var item = (DomainAccountRow)collection.Rows[index];
+                if (Coverage != null && item.Replayed)
+                {
+                    Coverage.Replay();
+                    continue;
+                }
+                Guid? subject = item.ObjectGuid;
+                AccountResult decision;
+                if (subject.HasValue && duplicates.Contains(subject.Value))
+                    decision = new AccountResult("Unknown", "SubjectIdentityAmbiguous", subject);
+                else if (check.Catalog != null)
+                    decision = Qualify(check.Catalog, item, complete);
+                else if (target.HasValue)
+                    decision = membership.Decide(subject.Value, item.Membership, item.Account.PrimaryGroupId, complete);
+                else
+                    decision = AccountProjection.Decide(evaluator, plan.Profile.SearchBase, true, null,
+                        check.Rule, check.AllowPasswordNeverExpires, item.Account,
+                        plan.Domain.OneLevel ? item.Observation != null : item.ReaderViewVerified,
+                        complete, item.Observation != null);
+                if (decision.Outcome != "Unknown" && item.Observation != null)
+                    decision.AttachObservation(item.Observation);
+                decisions.Add(decision);
+                if (Coverage != null && item.Counted)
+                {
+                    // An Unknown still answers a position. An absent or misbound subject cannot.
+                    Coverage.Observe();
+                    if (item.Matched && decision.ObjectGuid == subject)
+                        Coverage.Match();
+                }
+                if (decision.Outcome == "Unknown")
+                {
+                    Limited = true;
+                    guidance.Add(new DomainGuidance(decision.Reason, check.CheckId, decisions.Count, decision.ObjectGuid));
+                }
+            }
+            if (Coverage != null)
+            {
+                Coverage.Seal();
+                if (Coverage.Reason != "Complete")
+                    Limited = true;
+            }
+            Results = Plan.Freeze(decisions);
+        }
+
+        private AccountResult Qualify(DomainCatalogBinding binding, DomainAccountRow row, bool complete)
+        {
+            Guid? subject = row.ObjectGuid;
+            if (!subject.HasValue) return new AccountResult("Unknown", "SubjectIdentityUnverified");
+            if (!row.ReaderViewVerified) return new AccountResult("Unknown", "ReaderViewUnverified", subject);
+            if (!row.Account.UserAccountControl.HasValue)
+                return new AccountResult("Unknown", row.Account.HasAccountControl ?
+                    "UserAccountControlInvalid" : "UserAccountControlMissing", subject);
+
+            bool? enabled, expiresFlag;
+            var result = binding.Project(subject.Value, CollectionId, row.Account.UserAccountControl.Value,
+                out enabled, out expiresFlag);
+            // Subtree checks lack independent OneLevel receipts. Negative conclusions and
+            // computer observations require family closure. Positive User evidence survives.
+            if (!complete && (result.Outcome == "ScopedNonfinding" || result.Outcome == "NotObserved" ||
+                (binding.Projection.TargetsComputer && result.Outcome == "Observed")))
+                return new AccountResult("Unknown", "PageIncomplete", subject, enabled, expiresFlag);
+            return new AccountResult(result.Outcome, result.Reason, subject, enabled, expiresFlag);
+        }
+    }
+
     public sealed class DomainCheckResult
     {
         public string CheckId { get { return Definition.CheckId; } }
         public string RuleId { get { return Definition.RuleId; } }
         public ReadOnlyCollection<AccountResult> Results { get; private set; }
 
-        private readonly CatalogPositionCoverage coverage;
+        internal readonly ScalarIssue Issue;
         internal readonly RuleDefinition Definition;
 
-        public CatalogPositionCoverage GetCoverage() { return coverage; }
+        public CatalogPositionCoverage GetCoverage() { return Issue.Coverage; }
         public int GetDefinitionVersion() { return Definition.DefinitionVersion; }
 
-        internal DomainCheckResult(RuleDefinition definition, List<AccountResult> results,
-            CatalogPositionCoverage coverage)
+        internal DomainCheckResult(ScalarIssue issue)
         {
-            this.coverage = coverage;
-            Definition = definition;
-            Results = Plan.Freeze(results);
+            Issue = issue;
+            Definition = issue.Definition;
+            Results = issue.Results;
         }
     }
 
@@ -2421,61 +2502,10 @@ namespace ADAnalyzer.Assessment
             {
                 if (!definition.Enabled)
                     continue;
-                var check = definition.Check;
-                var target = check.GetGroupGuid();
-                if (target.HasValue)
-                    membership.Select(target.Value);
-                var family = System.Linq.Enumerable.First(collection.GetFamilyEvidence(),
-                    candidate => candidate.ObjectFamily == check.ObjectFamily);
-                var population = family.GetPopulation();
-                var positions = population == null ? null : new CatalogPositionCoverage(population);
-                var decisions = new List<AccountResult>(family.ObservedRowCount);
-                for (int index = family.FirstRowIndex; index < family.FirstRowIndex + family.ObservedRowCount; index++)
-                {
-                    var item = (DomainAccountRow)collection.Rows[index];
-                    if (positions != null && item.Replayed)
-                    {
-                        positions.Replay();
-                        continue;
-                    }
-                    Guid? subject = item.ObjectGuid;
-                    AccountResult decision;
-                    if (subject.HasValue && duplicates.Contains(subject.Value))
-                        decision = new AccountResult("Unknown", "SubjectIdentityAmbiguous", subject);
-                    else if (check.Catalog != null)
-                        decision = check.Catalog.Decide(item, collection.CollectionId, family.Coverage == "Complete");
-                    else if (target.HasValue)
-                        decision = membership.Decide(subject.Value, item.Membership, item.Account.PrimaryGroupId,
-                            family.Coverage == "Complete");
-                    else
-                        decision = AccountProjection.Decide(evaluator, plan.Profile.SearchBase, true, null,
-                            check.Rule, check.AllowPasswordNeverExpires, item.Account,
-                            plan.Domain.OneLevel ? item.Observation != null : item.ReaderViewVerified,
-                            family.Coverage == "Complete", item.Observation != null);
-                    if (decision.Outcome != "Unknown" && item.Observation != null)
-                        decision.AttachObservation(item.Observation);
-                    decisions.Add(decision);
-                    if (positions != null && item.Counted)
-                    {
-                        // Each scalar declaration owes one answer per qualified subject.
-                        // Unknown is an answer. An absent or misbound subject is not.
-                        positions.Observe();
-                        if (item.Matched && decision.ObjectGuid == subject)
-                            positions.Match();
-                    }
-                    if (decision.Outcome == "Unknown")
-                    {
-                        limited = true;
-                        guidance.Add(new DomainGuidance(decision.Reason, check.CheckId, decisions.Count, decision.ObjectGuid));
-                    }
-                }
-                if (positions != null)
-                {
-                    positions.Seal();
-                    if (positions.Reason != "Complete")
-                        limited = true;
-                }
-                checks.Add(new DomainCheckResult(definition, decisions, positions));
+                var issue = new ScalarIssue(definition, plan, collection, duplicates, membership, evaluator, guidance);
+                if (issue.Limited)
+                    limited = true;
+                checks.Add(new DomainCheckResult(issue));
             }
             return new ScanResult(plan, new DomainEvaluation(collection, limited ? "Limited" : "Complete", checks, guidance));
         }

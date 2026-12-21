@@ -693,6 +693,8 @@ try {
                 "PASS packaged Domain catalog definitions via $case"
                 "PASS packaged Domain catalog family coverage via $case"
                 "PASS packaged Domain direct cohort and family window admission via $case"
+                "PASS packaged Domain typed sufficiency via $case direct (23 scenarios, 630 scalar positions, 69 proofs)"
+                "PASS packaged Domain supplemental sufficiency via $case direct (13 controls and invalid account control)"
                 "PASS packaged Domain phase reservations before evaluation via $case"
                 "PASS packaged Domain mixed direct collection and owner isolation via $case"
                 "PASS packaged Domain captured page resisted input and synchronization root changes via $case"
@@ -725,6 +727,8 @@ try {
                 $domainMarkers += 'PASS packaged Domain worker cohort and family window admission'
                 $domainMarkers += 'PASS packaged Domain worker exact allocation and one-byte refusal'
                 $domainMarkers += 'PASS packaged Domain worker mixed population and decisions'
+                $domainMarkers += 'PASS packaged Domain typed sufficiency via Command worker (23 scenarios, 630 scalar positions, 69 proofs)'
+                $domainMarkers += 'PASS packaged Domain supplemental sufficiency via Command worker (13 controls and invalid account control)'
                 $domainMarkers += 'PASS packaged Domain worker retained captured row decisions after mutation'
                 $domainMarkers += 'PASS packaged Domain worker detached mixed object report and README'
                 if ($windows) {
