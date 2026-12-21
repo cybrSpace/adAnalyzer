@@ -194,6 +194,7 @@ function New-ADAnalyzer {
         [Parameter(Mandatory, ParameterSetName = 'Catalog')]
         [object]$CatalogProfile,
 
+        [Parameter(ParameterSetName = 'Worker')]
         [Parameter(ParameterSetName = 'Catalog')]
         [ValidateNotNull()]
         [object]$ApprovedInventory,
@@ -271,7 +272,12 @@ function New-ADAnalyzer {
             throw 'Set ADPS_LoadDefaultDrive to 0 before using the packaged scan worker.'
         }
         Initialize-ADAnalyzerAssessmentTypes
-        $configuration = [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($WorkerProfile)
+        $configuration = if ($PSBoundParameters.ContainsKey('ApprovedInventory')) {
+            [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($WorkerProfile, $ApprovedInventory)
+        }
+        else {
+            [ADAnalyzer.Assessment.Profile]::FromWorkerProfile($WorkerProfile)
+        }
         return New-ADAnalyzerAssessmentInstance -Configuration $configuration -UseScanWorker
     }
     if ($PSCmdlet.ParameterSetName -eq 'File') {

@@ -15,6 +15,10 @@ namespace ADAnalyzer.Assessment
         private readonly string source;
         private readonly int version;
         private bool pinned;
+        private readonly bool scopedGroupOwners;
+        internal string RequestedSource { get; private set; }
+        internal int RequestedVersion { get; private set; }
+        internal string ApprovalId { get; private set; }
         private string failure;
 
         internal string PinnedSource { get { return Reason == null ? source : null; } }
@@ -22,8 +26,10 @@ namespace ADAnalyzer.Assessment
         internal DateTimeOffset ExpiresUtc { get; private set; }
         internal string Reason { get { return failure ?? (pinned ? null : "InventorySourceUnpinned"); } }
 
-        internal DomainInventory(object raw, string scopeId, string domainId, DateTimeOffset now)
+        internal DomainInventory(object raw, string scopeId, string domainId, DateTimeOffset now,
+            bool scopedGroupOwners = false)
         {
+            this.scopedGroupOwners = scopedGroupOwners;
             if (raw == null)
             {
                 failure = "InventoryMissing";
@@ -51,7 +57,7 @@ namespace ADAnalyzer.Assessment
 
                 version = (int)revision;
                 ExpiresUtc = (DateTimeOffset)expiry;
-                CatalogInput.Name(CatalogInput.Require(fields, "ApprovalId"));
+                ApprovalId = CatalogInput.Name(CatalogInput.Require(fields, "ApprovalId"));
                 if (!true.Equals(CatalogInput.Require(fields, "Approved")))
                     failure = "InventoryUnapproved";
                 else if (CatalogInput.Name(CatalogInput.Require(fields, "DomainId")) != domainId)
@@ -85,6 +91,8 @@ namespace ADAnalyzer.Assessment
 
         internal void RequireSource(string sourceId, int expectedVersion)
         {
+            RequestedSource = sourceId;
+            RequestedVersion = expectedVersion;
             if (failure != null)
                 return;
             if (source != sourceId)
@@ -221,6 +229,17 @@ namespace ADAnalyzer.Assessment
                 if (entry.Keys.Any(key => key != "Parameters" && key != "Bindings"))
                     throw CatalogInput.Invalid();
                 var values = ReadValues(id, entry, "Parameters", external);
+                if (scopedGroupOwners && id == "playbook.hygiene.recorded.group.owner")
+                {
+                    var owners = (string[])values["approvedOwnerIds"];
+                    for (int i = 0; i < owners.Length; i++)
+                    {
+                        Guid owner;
+                        if (!Guid.TryParseExact(owners[i], "D", out owner) || owner == Guid.Empty)
+                            throw CatalogInput.Invalid();
+                        owners[i] = owner.ToString("D");
+                    }
+                }
                 var inputsByName = ReadValues(id, entry, "Bindings", inputs);
                 ValidateWindow(inputsByName, "approvedWindowStartUtc", "approvedWindowEndUtc");
                 ValidateWindow(inputsByName, "approvedSupportStartUtc", "approvedSupportLastUtc");

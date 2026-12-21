@@ -1308,7 +1308,8 @@ namespace ADAnalyzer.Assessment
 
         // The Domain collector already qualified this family and subject. Project only
         // the current descriptor's authorized facts from its immutable account row.
-        internal CatalogRow(string family, Guid subject, Guid collectionId, Dictionary<string, object> facts)
+        internal CatalogRow(string family, Guid subject, Guid collectionId, Dictionary<string, object> facts,
+            CatalogRule groupRule = null)
         {
             Family = family;
             Subject = subject.ToString("D");
@@ -1317,6 +1318,13 @@ namespace ADAnalyzer.Assessment
             Dimensions = NoDimensions;
             Qualified = true;
             domainFacts = facts;
+            if (groupRule != null)
+            {
+                // Cross-check related selectors before isolating this declaration's inputs.
+                NormalizeGroup();
+                foreach (string name in facts.Keys.ToArray())
+                    if (!groupRule.Fields.Contains(name)) facts.Remove(name);
+            }
         }
 
         internal bool TryRead(string name, out object value)
@@ -1425,6 +1433,16 @@ namespace ADAnalyzer.Assessment
                 NormalizeGroup();
         }
 
+        private void SetGroupField(string name, object value)
+        {
+            if (domainFacts == null)
+                cells[columns[name]] = value;
+            else if (value == null)
+                domainFacts.Remove(name);
+            else
+                domainFacts[name] = value;
+        }
+
         private void NormalizeGroup()
         {
             object location;
@@ -1432,9 +1450,9 @@ namespace ADAnalyzer.Assessment
             {
                 string label = location as string;
                 if (String.IsNullOrWhiteSpace(label))
-                    cells[columns["orgUnit.L0"]] = null;
+                    SetGroupField("orgUnit.L0", null);
                 else if (String.Equals(label, "Builtin", StringComparison.OrdinalIgnoreCase))
-                    cells[columns["orgUnit.L0"]] = "Builtin";
+                    SetGroupField("orgUnit.L0", "Builtin");
             }
 
             // A confirmed foreign member rules out an empty member list.
@@ -1442,15 +1460,15 @@ namespace ADAnalyzer.Assessment
             if (TryRead("members.count", out count) && Int32.Equals(count, 0) &&
                 TryRead("foreignSecurityPrincipalMembers.count", out foreign) &&
                 ((foreign is int && (int)foreign > 0) || (foreign is long && (long)foreign > 0)))
-                cells[columns["members.count"]] = null;
+                SetGroupField("members.count", null);
 
             // Normalize each requested selector independently, including single-check plans.
             string sid = NormalizeGroupSid("sid");
             string groupSid = NormalizeGroupSid("groupSid");
             if (sid != null && groupSid != null && sid != groupSid)
             {
-                cells[columns["sid"]] = null;
-                cells[columns["groupSid"]] = null;
+                SetGroupField("sid", null);
+                SetGroupField("groupSid", null);
             }
         }
 
@@ -1463,11 +1481,11 @@ namespace ADAnalyzer.Assessment
             string sid = value as string;
             if (!UserRightPolicy.ValidSid(sid))
             {
-                cells[columns[name]] = null;
+                SetGroupField(name, null);
                 return null;
             }
             sid = sid.ToUpperInvariant();
-            cells[columns[name]] = sid;
+            SetGroupField(name, sid);
             return sid;
         }
 
@@ -2040,11 +2058,11 @@ namespace ADAnalyzer.Assessment
         {
             int matches = 0;
             AdmittedRows = family.ObservedRowCount;
-            Dictionary<Guid, DomainAccountRow> conflicts = null;
+            Dictionary<Guid, DomainRow> conflicts = null;
             int end = family.FirstRowIndex + family.ObservedRowCount;
             for (int i = family.FirstRowIndex; i < end; i++)
             {
-                var row = (DomainAccountRow)rows[i];
+                var row = rows[i];
                 Guid subject = row.ObjectGuid.Value;
                 bool visible = row.ReaderViewVerified;
                 if (disputed.Contains(subject))
@@ -2052,8 +2070,8 @@ namespace ADAnalyzer.Assessment
                     // Keep one position in encounter order. A later verified copy
                     // can establish identity, never the disputed decision.
                     if (conflicts == null)
-                        conflicts = new Dictionary<Guid, DomainAccountRow>();
-                    DomainAccountRow first;
+                        conflicts = new Dictionary<Guid, DomainRow>();
+                    DomainRow first;
                     if (conflicts.TryGetValue(subject, out first))
                     {
                         row.Replayed = true;

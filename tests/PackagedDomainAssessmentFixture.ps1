@@ -40,6 +40,22 @@ public static class DomainAssessmentFixture
     public static long HeldResponseMilliseconds { get; set; }
     public static object EarlierLinks { get; set; }
     public static object GroupReceipt { get; set; }
+    public static DateTimeOffset GroupAnchor { get; set; }
+    public static DateTimeOffset ApprovalDeadline { get; set; }
+
+    public static void CrossApprovalDeadline()
+    {
+        if (DateTimeOffset.UtcNow >= ApprovalDeadline)
+            throw new InvalidOperationException("The controlled boundary did not start under a valid approval.");
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (DateTimeOffset.UtcNow < ApprovalDeadline)
+        {
+            if (clock.Elapsed.TotalSeconds > 10)
+                throw new TimeoutException("The approval cutoff was never reached.");
+            Thread.Sleep(10);
+        }
+    }
+
     public static Guid MixedCollectionId { get; set; }
     public static object MixedReceipt { get; set; }
     public static bool ReturnedAfterExpiry { get; set; }
@@ -89,6 +105,7 @@ public static class DomainAssessmentFixture
         GroupReceipt = null;
         MixedCollectionId = Guid.Empty;
         ReturnedAfterExpiry = false;
+        ApprovalDeadline = DateTimeOffset.MinValue;
         CapturedControl = null;
         GpoReceipt = null;
         PageHeld.Reset();
@@ -330,11 +347,26 @@ function Assert-MixedIntent($Plan, $Mode) {
     Assert-DomainAttempts ''
 }
 
+function Assert-MixedIssue($Check, $Definition, $Collection, $Mode) {
+    $proof = $Check.GetCoverage()
+    $flags = [Reflection.BindingFlags]'NonPublic, Instance'
+    # Verify the actual issued objects, even when no row reached the predicate.
+    $field = $Check.GetType().GetField('Issue', $flags)
+    Assert-DomainFixture ($null -ne $field -and $field.IsInitOnly -and
+        $field.FieldType.FullName -ceq 'ADAnalyzer.Assessment.ScalarIssue') "Missing scalar owner for $($Check.CheckId) in $Mode."
+    $issue = $field.GetValue($Check)
+    $type = $field.FieldType
+    Assert-DomainFixture ($null -ne $issue -and $type.GetField('CollectionId', $flags).GetValue($issue) -eq $Collection.CollectionId -and
+        [object]::ReferenceEquals($type.GetField('Definition', $flags).GetValue($issue), $Definition) -and
+        [object]::ReferenceEquals($type.GetField('Results', $flags).GetValue($issue), $Check.Results) -and
+        [object]::ReferenceEquals($type.GetField('Coverage', $flags).GetValue($issue), $proof)
+    ) "Unbound typed scalar issue for $($Check.CheckId) in $Mode."
+}
+
 function Add-MixedReceipt($Ledger, $Scan, $Expected, $Mode) {
     $evaluation = $Scan.GetDomainEvaluation()
     $collection = $evaluation.Collection
     $definitions = $Scan.Plan.GetDomainSettings().GetDeclaredChecks()
-    $flags = [Reflection.BindingFlags]'NonPublic, Instance'
     $primary = $Mode -cin $mixedPrimary
     Assert-DomainFixture ($Ledger.Modes.Add($Mode) -and $Ledger.Collections.Add($collection.CollectionId) -and
         ($Mode -ceq 'MixedFull') -eq ($null -ne [DomainAssessmentFixture]::MixedReceipt)
@@ -342,17 +374,7 @@ function Add-MixedReceipt($Ledger, $Scan, $Expected, $Mode) {
     for ($i=0; $i -lt 3; $i++) {
         $check = $evaluation.Checks[$i]
         $proof = $check.GetCoverage()
-        # Verify the actual issued objects, even when no row reached the predicate.
-        $field = $check.GetType().GetField('Issue', $flags)
-        Assert-DomainFixture ($null -ne $field -and $field.IsInitOnly -and
-            $field.FieldType.FullName -ceq 'ADAnalyzer.Assessment.ScalarIssue') "Missing scalar owner for $($check.CheckId) in $Mode."
-        $issue = $field.GetValue($check)
-        $type = $field.FieldType
-        Assert-DomainFixture ($null -ne $issue -and $type.GetField('CollectionId', $flags).GetValue($issue) -eq $collection.CollectionId -and
-            [object]::ReferenceEquals($type.GetField('Definition', $flags).GetValue($issue), $definitions[$i]) -and
-            [object]::ReferenceEquals($type.GetField('Results', $flags).GetValue($issue), $check.Results) -and
-            [object]::ReferenceEquals($type.GetField('Coverage', $flags).GetValue($issue), $proof)
-        ) "Unbound typed scalar issue for $($check.CheckId) in $Mode."
+        Assert-MixedIssue $check $definitions[$i] $collection $Mode
         $reason = if ($Mode -ceq 'MixedBudget') { 'AllocationBudgetExhausted' }
             elseif ($i -lt 2 -and $Expected.NoClosure) { 'PopulationCoverageUnverified' }
             elseif ($i -eq 2 -and $Expected.Replaced) { 'PositionMismatch' }
@@ -1345,19 +1367,344 @@ function Assert-MixedReportStreams($Scan, [string]$Mode) {
     Assert-DomainFixture ([object]::ReferenceEquals($summary,$report.GetSummary())) 'Reading a stream replaced the summary.'
 }
 
-function Invoke-MixedFixtureScan($Module, $Credential, [scriptblock]$Create, $Selected, $Trace, $Mode) {
+$groupChecks = @(
+    'group.owner.missing', 'group.privileged.foreign.member', 'group.builtin.operators.members',
+    'group.nested', 'group.empty', 'playbook.hygiene.recorded.group.owner'
+)
+
+# Policy approval is independent of both the population authority and the returned Groups.
+function New-GroupApproval($Arm) {
+    if ($Arm -ceq 'NoApproval') { return $null }
+    $inventory = @{
+        Approved = $true; ApprovalId = 'group-policy'; SourceId = 'group-approval'; Version = 1
+        DomainId = 'DC=domain,DC=fixture,DC=invalid'; ScopeId = 'domain-fixture-scope'
+        ExpiresUtc = [DomainAssessmentFixture]::GroupAnchor.AddHours(1)
+        Checks = @{
+            'group.privileged.foreign.member' = @{ Parameters = @{ 'Policy.PrivilegedSids' = @('S-1-5-32-548') } }
+            'playbook.hygiene.recorded.group.owner' = @{
+                Parameters = @{ approvedOwnerIds = @('10000000-0000-4000-8000-000000000001') }
+            }
+        }
+    }
+    if ($Arm -ceq 'TwoApprovals') {
+        $inventory.Checks = @{
+            'approved-a' = @{ Parameters = @{ approvedOwnerIds = @('10000000-0000-4000-8000-000000000001') } }
+            'approved-b' = @{ Parameters = @{ approvedOwnerIds = @('10000000-0000-4000-8000-000000000002') } }
+        }
+    }
+    if ($Arm -cin 'ExpiryPage','ExpiryDecision') {
+        [DomainAssessmentFixture]::ApprovalDeadline = [datetimeoffset]::UtcNow.AddSeconds(4)
+        $inventory.ExpiresUtc = [DomainAssessmentFixture]::ApprovalDeadline
+    }
+    if ($Arm -ceq 'Expired') { $inventory.ExpiresUtc = [DomainAssessmentFixture]::GroupAnchor.AddHours(-1) }
+    if ($Arm -ceq 'WrongScope') { $inventory.ScopeId = 'other-scope' }
+    $inventory
+}
+
+function New-GroupExpectations([string]$Arm) {
+    $g1 = '30000000-0000-4000-8000-000000000001'
+    $g2 = '30000000-0000-4000-8000-000000000002'
+    $gx = '30000000-0000-4000-8000-000000000003'
+    $only = $Arm -cin 'Only', 'Selectors', 'NoApproval', 'Expired', 'WrongScope', 'Incomplete',
+        'SharedSid','OwnerAlias','NestedParent','TwoApprovals','Narrow','ExpiryPage','ExpiryDecision'
+    $gap = $Arm -cin 'ControlMissing', 'OmitMissing', 'SubstituteMissing'
+    $swap = $Arm -cin 'Substitute', 'SubstituteMissing'
+    $omit = $Arm -cin 'Omit', 'OmitMissing'
+    $reason = switch ($Arm) {
+        'Denied' { 'DirectoryReadDenied' }
+        'Replay' { 'DirectoryPageBindingMismatch' }
+        default { if ($omit -or $swap) { 'PopulationRosterMismatch' } }
+    }
+    $policy = switch ($Arm) {
+        'NoApproval' { 'InventoryMissing' }
+        'Expired' { 'InventoryExpired' }
+        { $_ -cin 'ExpiryPage','ExpiryDecision' } { 'InventoryExpired' }
+        'WrongScope' { 'InventoryScopeMismatch' }
+    }
+    $expected = @()
+    $issued = @()
+    $rows = @()
+    $families = @('Groups')
+    $selectedGroups = if ($Arm -cin 'Narrow','ExpiryPage') { 'group.owner.missing'; 'group.privileged.foreign.member' }
+        elseif ($Arm -ceq 'TwoApprovals') { 'approved-a'; 'approved-b' }
+        else { $groupChecks }
+    $checks = $selectedGroups
+    $trace = 'Identity|Proof/Group|Groups/|Groups/tail'
+    if (-not $only) {
+        $users = if ($gap) { 'MixedGap' } else { 'MixedFull' }
+        $accounts = New-MixedExpectations $users
+        $expected += $accounts.Expected
+        $issued += $accounts.Issued
+        $rows += $accounts.Rows
+        $families = @('Users','Computers','Groups')
+        $checks = @('strict','allow','computer.disabled.flag') + $selectedGroups
+        $trace = 'Identity|Proof/User|Proof/Computer|Proof/Group|Users/|Users/tail|Computers/|Computers/tail|Groups/|Groups/tail'
+    }
+    $groups = @($g1)
+    if ($swap) { $groups += $gx } elseif (-not $reason) { $groups += $g2 }
+    foreach ($check in $selectedGroups) {
+        foreach ($id in $g1, $g2) { $expected += "Groups/$id/$check/1/True" }
+        foreach ($id in $groups) {
+            $answer = if ($policy -and $check -cin 'group.privileged.foreign.member','playbook.hygiene.recorded.group.owner') {
+                "Unknown|$policy"
+            }
+            elseif ($Arm -ceq 'SharedSid' -and $check -cin 'group.privileged.foreign.member','group.builtin.operators.members') {
+                'Unknown|ApplicabilityUnverified'
+            }
+            elseif ($Arm -ceq 'Narrow' -and $check -ceq 'group.privileged.foreign.member' -and $id -ceq $g1) {
+                'Finding|ConditionMet'
+            }
+            elseif ($Arm -ceq 'TwoApprovals' -and $check -ceq 'approved-b') { 'Finding|ConditionMet' }
+            elseif ($Arm -ceq 'NestedParent' -and $check -cin 'group.nested','group.empty') {
+                if ($id -ceq $g1) { 'NotApplicable|OutsideRuleScope' } else { 'Unknown|ApplicabilityUnverified' }
+            }
+            elseif ($check -ceq 'playbook.hygiene.recorded.group.owner' -and
+                ($Arm -ceq 'OwnerAlias' -or ($Arm -ceq 'OwnerCrossed' -and $id -ceq $g1))) { 'Unknown|InsufficientEvidence' }
+            elseif ($Arm -ceq 'OwnerAlias' -and $check -ceq 'group.owner.missing') { 'ScopedNonfinding|ConditionNotMet' }
+            elseif ($check -cin 'group.privileged.foreign.member','group.builtin.operators.members') {
+                if ($Arm -cne 'Selectors') { 'NotApplicable|OutsideRuleScope' }
+                elseif ($id -ceq $g1) { 'Finding|ConditionMet' }
+                else { 'Unknown|ApplicabilityUnverified' }
+            }
+            elseif ($Arm -ceq 'Selectors' -and $id -ceq $g1 -and $check -cin 'group.nested','group.empty') {
+                'NotApplicable|OutsideRuleScope'
+            }
+            elseif ($id -ceq $g2 -and $Arm -ceq 'Incomplete') { 'Unknown|InsufficientEvidence' }
+            elseif ($id -ceq $g2 -and $check -cne 'group.nested') { 'Finding|ConditionMet' }
+            elseif ($reason) { 'Unknown|PageIncomplete' }
+            else { 'ScopedNonfinding|ConditionNotMet' }
+            $issued += "Groups/$id/$check/1/True|$answer||"
+        }
+    }
+    $rows += $groups
+    @{
+        Only = $only; Reason = $reason; Families = $families; Checks = $checks; Trace = $trace
+        Coverage = if ($reason) { 'Limited' } else { 'Complete' }
+        Status = if ($gap -or $reason -or $policy -or $Arm -cin 'Incomplete','Selectors','SharedSid','OwnerAlias',
+            'OwnerCrossed','NestedParent') { 'Limited' } else { 'Complete' }
+        SelectedGroups = $selectedGroups
+        Rows = $rows; Batches = $rows.Count + [int]$omit; Expected = $expected; Issued = $issued
+        Missing = @($expected | Where-Object { $reason -and $_.StartsWith("Groups/$g2/", [StringComparison]::Ordinal) })
+        Extra = @(if ($swap) { foreach ($check in $groupChecks) { "Groups/$gx/$check/1/True" } })
+        Matched = if ($only) { 2 * $selectedGroups.Count } elseif ($reason) { 12 } else { 18 }
+        G2 = $g2; GX = $gx
+    }
+}
+
+# Match positions by identity, configured rule and settings before checking order or verdict.
+function Measure-GroupPositions([string[]]$Expected, [string[]]$Keys) {
+    $remaining = [Collections.Generic.HashSet[string]]::new($Expected, [StringComparer]::Ordinal)
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $subjects = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $extra = @()
+    $repeated = @()
+    foreach ($key in $Keys) {
+        [void]$subjects.Add($key.Split('/')[1])
+        if (-not $seen.Add($key)) { $repeated += $key }
+        elseif (-not $remaining.Remove($key)) { $extra += $key }
+    }
+    @{
+        Subjects = $subjects.Count; Matched = $Expected.Count - $remaining.Count; Extra = $extra; Repeated = $repeated
+        Missing = @($Expected | Where-Object { $remaining.Contains($_) })
+    }
+}
+
+function Assert-GroupCoverage($Proof, $Expected, [bool]$Group, [bool]$Position, $Arm) {
+    $missing = [int]($Group -and $null -ne $Expected.Reason)
+    $extra = [int]($Group -and $Expected.Extra.Count -gt 0)
+    $reason = if (-not $missing) { 'Complete' }
+        elseif ($Position -and $Expected.Reason -ceq 'PopulationRosterMismatch') { 'PositionMismatch' }
+        else { $Expected.Reason }
+    Assert-DomainFixture ($Proof.Expected -eq 2 -and $Proof.Observed -eq (2 - $missing + $extra) -and
+        $Proof.Matched -eq (2 - $missing) -and $Proof.Missing -eq $missing -and $Proof.Unexpected -eq $extra -and
+        $Proof.Reason -ceq $reason -and (-not $Position -or $Proof.Replayed -eq 0)
+    ) "Incorrect coverage for $Arm. Expected $reason, observed $($Proof.Reason)."
+}
+
+function Assert-GroupEvaluation($Scan, $Expected, $Arm) {
+    $evaluation = $Scan.GetDomainEvaluation()
+    $collection = $evaluation.Collection
+    $families = $collection.GetFamilyEvidence()
+    $definitions = $Scan.Plan.GetDomainSettings().GetDeclaredChecks()
+    $pages = 2 * $Expected.Families.Count
+    Assert-DomainCollection $Scan $Expected.Status $pages $Expected.Batches $Expected.Rows.Count $Expected.Coverage $Expected.Checks.Count
+    Assert-DomainFixture ($collection.CollectionId -eq [DomainAssessmentFixture]::MixedCollectionId -and
+        $collection.GetBudgetUsage().ProviderAttempts -eq $Expected.Trace.Split('|').Length -and
+        $collection.Reason -ceq $Expected.Reason -and ($families.ObjectFamily -join '|') -ceq ($Expected.Families -join '|') -and
+        ($definitions.CheckId -join '|') -ceq ($Expected.Checks -join '|')
+    ) "Wrong ownership, declaration, dispatch or population in $Arm."
+    foreach ($family in $families) {
+        Assert-GroupCoverage $family.GetPopulation() $Expected ($family.ObjectFamily -ceq 'Groups') $false $Arm
+    }
+    $actual = @()
+    $keys = @()
+    for ($i = 0; $i -lt $Expected.Checks.Count; $i++) {
+        $check = $evaluation.Checks[$i]
+        $definition = $definitions[$i]
+        $rule = if ($Expected.Checks[$i] -cin 'strict','allow') { 'account.expiry.flag' }
+            elseif ($Arm -ceq 'TwoApprovals') { 'playbook.hygiene.recorded.group.owner' }
+            else { $Expected.Checks[$i] }
+        Assert-DomainFixture ($check.CheckId -ceq $Expected.Checks[$i] -and $check.RuleId -ceq $rule -and
+            $definition.RuleId -ceq $rule -and $check.GetDefinitionVersion() -eq 1) "Wrong configured check in $Arm."
+        Assert-MixedIssue $check $definition $collection $Arm
+        Assert-GroupCoverage $check.GetCoverage() $Expected ($definition.Family -ceq 'Groups') $true $Arm
+        foreach ($answer in $check.Results) {
+            $key = @($definition.Family, $answer.ObjectGuid, $check.CheckId, $check.GetDefinitionVersion(), $definition.Expected) -join '/'
+            $keys += $key
+            $actual += @($key, $answer.Outcome, $answer.Reason, $answer.Enabled, $answer.PasswordNeverExpires) -join '|'
+        }
+    }
+    $positions = Measure-GroupPositions $Expected.Expected $keys
+    Assert-DomainFixture ($positions.Subjects -eq $Expected.Rows.Count -and $positions.Matched -eq $Expected.Matched -and
+        ($positions.Missing -join '|') -ceq ($Expected.Missing -join '|') -and $positions.Repeated.Count -eq 0 -and
+        ($positions.Extra -join '|') -ceq ($Expected.Extra -join '|')) "A Group key was lost, duplicated or misattributed in $Arm."
+    Assert-DomainFixture ($actual.Count -eq $Expected.Issued.Count) "Unexpected result count in $Arm."
+    for ($i = 0; $i -lt $actual.Count; $i++) {
+        Assert-DomainFixture ($actual[$i] -ceq $Expected.Issued[$i]) "Group $Arm expected '$($Expected.Issued[$i])', got '$($actual[$i])'."
+    }
+    if ($Arm -ceq 'Complete') {
+        $bad = [string[]]$keys.Clone()
+        $dropped = "Groups/$($Expected.G2)/group.empty/1/True"
+        $duplicate = "Groups/$($Expected.G2)/group.owner.missing/1/True"
+        $bad[[array]::IndexOf($bad, $dropped)] = $duplicate
+        $trap = Measure-GroupPositions $Expected.Expected $bad
+        Assert-DomainFixture ($trap.Subjects -eq 6 -and $bad.Length -eq 18 -and $trap.Matched -eq 17 -and
+            ($trap.Missing -join '|') -ceq $dropped -and ($trap.Repeated -join '|') -ceq $duplicate -and
+            $trap.Extra.Count -eq 0) 'The position verifier accepted a missing check hidden behind a duplicate.'
+    }
+}
+
+function Assert-GroupReport($Scan, $Expected, $Arm) {
+    Assert-DomainReport $Scan $Expected.Trace
+    $report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($Scan)
+    $summary = $report.GetSummary()
+    Assert-DomainFixture ($report.GetGroups().Count -eq 0) "Assessed Groups were exposed as inventory in $Arm."
+    if ($Expected.Reason) {
+        foreach ($entry in $report.GetGuidance()) {
+            Assert-DomainFixture ($entry.ObjectGuid -ne [guid]$Expected.G2 -and
+                -not $entry.NextSafeObservation.Contains($Expected.G2)) "Unseen Group escaped in $Arm."
+        }
+    }
+    $objects = @($report.GetObjects())
+    $findings = @($report.GetFindingsByObject())
+    $details = @{}
+    $counts = @{}
+    foreach ($line in $Expected.Issued) {
+        $parts = $line.Split('|')
+        $id = $parts[0].Split('/')[1]
+        $details[$id] += @(($parts[0..2] -join '|'))
+        $counts[$parts[1]]++
+    }
+    $affected = @($Expected.Rows | Where-Object { $details[$_] -cmatch '\|Finding\|' })
+    Assert-DomainFixture ($summary.CollectionId -eq $Scan.GetDomainEvaluation().Collection.CollectionId -and
+        $summary.EvaluationId -eq $Scan.GetDomainEvaluation().EvaluationId -and
+        $summary.Status -ceq $Expected.Status -and $summary.Coverage -ceq $Expected.Coverage -and
+        $summary.Issued -eq $Expected.Issued.Count -and $summary.Unknown -eq [int]$counts['Unknown'] -and
+        $summary.Totals.Count -eq $counts.Count -and $summary.VisibleObjects -eq $Expected.Rows.Count -and
+        $summary.WithheldObjects -eq 0 -and ($objects.ObjectGuid -join '|') -ceq ($Expected.Rows -join '|') -and
+        ($findings.ObjectGuid -join '|') -ceq ($affected -join '|')
+    ) "Incorrect report coverage, object order or affected objects in $Arm."
+    foreach ($outcome in $counts.Keys) {
+        Assert-DomainFixture ($summary.Totals[$outcome] -eq $counts[$outcome]) "Wrong $outcome total in $Arm."
+    }
+    foreach ($id in $Expected.G2, $Expected.GX) {
+        Assert-DomainFixture (($null -ne $report.GetObject([guid]$id)) -eq $details.ContainsKey($id)) "Wrong Group presence in $Arm."
+    }
+    foreach ($item in $objects + $findings + @($summary.Affected)) {
+        $id = $item.ObjectGuid.ToString('D')
+        $index = [array]::IndexOf($Expected.Rows, $id)
+        $actual = @(foreach ($answer in $item.Checks) {
+            $key = @($item.ObjectFamily, $id, $answer.CheckId, $answer.DefinitionVersion, $answer.Expected) -join '/'
+            @($key, $answer.Outcome, $answer.Reason) -join '|'
+        })
+        Assert-DomainFixture ($index -ge 0 -and $item.CollectionId -eq $summary.CollectionId -and $item.RowIndex -eq $index -and
+            $item.BatchOrdinal -eq ($index + 1) -and $item.ObservedAt.EqualsExact([DomainAssessmentFixture]::GroupAnchor) -and
+            ($actual -join ';') -ceq ($details[$id] -join ';')
+        ) "Lost subject, check order or evidence reference for $id in $Arm."
+    }
+    Assert-DomainAttempts $Expected.Trace
+}
+
+function Edit-GroupCallerInputs($Selected, $Inventory) {
+    $Selected.Checks[0].enabled = $false
+    $Selected.ObjectFamilies[0] = 'GPOs'
+    $Inventory.Checks['playbook.hygiene.recorded.group.owner'].Parameters.approvedOwnerIds[0] = '10000000-0000-4000-8000-000000000002'
+    $Inventory.Checks['group.privileged.foreign.member'].Parameters['Policy.PrivilegedSids'][0] = 'S-1-5-32-545'
+}
+
+function Test-GroupCatalog($Module, $Credential, [scriptblock]$Create) {
+    $route = if ($Create) { "$Loader direct" } else { 'Command worker' }
+    $collections = [Collections.Generic.HashSet[guid]]::new()
+    [DomainAssessmentFixture]::GroupAnchor = [datetimeoffset]::UtcNow
+    $arms = @('Complete', 'Omit', 'Substitute', 'ControlMissing', 'OmitMissing', 'SubstituteMissing',
+        'Denied', 'Replay', 'Only', 'Selectors', 'NoApproval', 'Expired', 'WrongScope', 'Incomplete',
+        'SharedSid', 'OwnerAlias', 'OwnerCrossed', 'NestedParent', 'TwoApprovals', 'Narrow', 'ExpiryPage')
+    if ($Create) { $arms += 'ExpiryDecision' }
+    foreach ($arm in $arms) {
+        $expected = New-GroupExpectations $arm
+        $selected = New-MixedWorkerProfile 'MixedFull'
+        $selected.InventorySourceId = 'group-approval'
+        $selected.InventoryVersion = 1
+        if ($expected.Only) {
+            $selected.ObjectFamilies = @('Groups')
+            $selected.Checks = @()
+        }
+        else { $selected.ObjectFamilies += 'Groups' }
+        foreach ($check in $expected.SelectedGroups) {
+            if ($arm -ceq 'TwoApprovals') {
+                $configured = $domainCatalog['playbook.hygiene.recorded.group.owner'].Clone()
+                $configured.configuredCheckId = $check
+                $selected.Checks += $configured
+            }
+            else { $selected.Checks += $domainCatalog[$check].Clone() }
+        }
+        $mode = "MixedGroups$arm"
+        [DomainAssessmentFixture]::Reset($mode, 2)
+        $inventory = New-GroupApproval $arm
+        $scan = Invoke-MixedFixtureScan $Module $Credential $Create $selected $expected.Trace $mode $inventory
+        Assert-DomainFixture ($collections.Add($scan.GetDomainEvaluation().Collection.CollectionId)) "Reused population grant in $arm."
+        Assert-GroupEvaluation $scan $expected $arm
+        Assert-GroupReport $scan $expected $arm
+    }
+    Assert-DomainFixture ($collections.Count -eq (21 + [int][bool]$Create)) "Missing assessed Group controls on $route."
+    "PASS packaged Domain assessed Groups via $route (6 matched arms, 18 positions, duplicate trap, replay and denial)"
+    "PASS packaged Domain Group-only via $route (6 checks, SID conflicts, independent policy and incomplete facts)"
+    "PASS packaged Domain Group owner, SID and parent reconciliation, approval isolation and page expiry via $route"
+    if ($Create) { "PASS packaged Domain Group approval expired between collection and evaluation via $route" }
+}
+
+function Invoke-MixedFixtureScan($Module, $Credential, [scriptblock]$Create, $Selected, $Trace, $Mode, $Inventory) {
+    $groups = $Mode.StartsWith('MixedGroups', [StringComparison]::Ordinal)
     if ($Create) {
-        $profile = [ADAnalyzer.Assessment.Profile]::new($selected)
-        $owners = if ($Module) { & $Module $Create $profile } else { & $Create $profile }
+        $profile = if ($groups) { [ADAnalyzer.Assessment.Profile]::FromDomainProfile($selected, $Inventory) }
+            else { [ADAnalyzer.Assessment.Profile]::new($selected) }
+        $owners = if ($Module) { & $Module $Create $profile -AssessGroups:$groups } else { & $Create $profile -AssessGroups:$groups }
         $plan = $owners[0].Plan()
         Assert-DomainAttempts ''
+        if ($Mode -ceq 'MixedGroupsSelectors') { Edit-GroupCallerInputs $selected $Inventory }
         $capture = $owners[0].Collect($plan,$Credential)
+        Assert-DomainAttempts $trace
+        if ($Mode -ceq 'MixedGroupsExpiryDecision') { [DomainAssessmentFixture]::CrossApprovalDeadline() }
         $scan = $owners[0].Evaluate($plan,$capture)
+        if ($groups) {
+            $reads = [DomainAssessmentFixture]::ProviderRunspaces.ToArray()
+            Assert-DomainFixture ($reads.Length -eq $trace.Split('|').Length -and
+                -not ($reads -ne [DomainAssessmentFixture]::CallerRunspace)) "Non-direct provider in $mode."
+            $repeat = $owners[0].Evaluate($plan,$capture)
+            Assert-DomainFixture ([object]::ReferenceEquals($repeat.GetDomainEvaluation().Collection, $capture.GetDomainCollection()) -and
+                $repeat.GetDomainEvaluation().EvaluationId -ne $scan.GetDomainEvaluation().EvaluationId
+            ) "Detached Group evaluation replaced collection or replayed evaluation in $mode."
+            $arm = $mode.Substring('MixedGroups'.Length)
+            Assert-GroupEvaluation $repeat (New-GroupExpectations $arm) $arm
+        }
     }
     else {
-        $worker = (New-ADAnalyzer -UseScanWorker -WorkerProfile $selected).Assessment
+        $approval = @{}
+        if ($null -ne $Inventory) { $approval.ApprovedInventory = $Inventory }
+        $worker = (New-ADAnalyzer -UseScanWorker -WorkerProfile $selected @approval).Assessment
         $plan = $worker.Plan()
         Assert-DomainAttempts ''
+        if ($Mode -ceq 'MixedGroupsSelectors') { Edit-GroupCallerInputs $selected $Inventory }
         $operation = $worker.Start($plan,$Credential)
         try {
             $scan = $worker.GetResult($operation)
@@ -1493,7 +1840,7 @@ function Test-MixedDirectoryNames($Module, $Credential, [scriptblock]$Create) {
 # The same frozen profile and readers must not make evidence transferable between analyzers.
 function Test-MixedDirectCollection($Module, $Credential) {
     $create = {
-        param($profile)
+        param($profile, [switch]$AssessGroups)
         $reader = [Func[object, string]] { param($item) $item.UserName }
         $identity = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryIdentity]] {
             param($request, $item)
@@ -1507,9 +1854,16 @@ function Test-MixedDirectCollection($Module, $Credential) {
             param($request)
             Read-ADAnalyzerDomainPopulation $request -Direct
         }
+        $groups = $null
+        if ($AssessGroups) {
+            $groups = [System.Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.GroupPage]] {
+                param($request, $item)
+                Read-MixedGroupFixturePage $request $item -Direct
+            }
+        }
         foreach ($i in 1, 2) {
             [ADAnalyzer.Assessment.Analyzer]::CreateWithInventoryReaders(
-                $profile, $reader, $identity, $pages, $null, $null, $authority
+                $profile, $reader, $identity, $pages, $groups, $null, $authority
             ).Assessment
         }
     }
@@ -1550,6 +1904,7 @@ function Test-MixedDirectCollection($Module, $Credential) {
         Assert-DomainAttempts $expected.Trace
     }
     Assert-MixedLedger $ledger "$Loader direct"
+    Test-GroupCatalog $Module $Credential $create
     Test-MixedDirectoryNames $Module $Credential $create
     'PASS packaged Domain distinguished name boundaries and retained peer evidence via ' + $Loader
     Test-MixedReportStreams $Module $Credential $create
@@ -2351,7 +2706,8 @@ function Read-ADAnalyzerDomainPopulation {
         $Request.SourceId -cne 'domain-fixture-source' -or $Request.AuthorityId -cne 'inventory-fixture' -or
         $Request.NamingContext -cne 'DC=domain,DC=fixture,DC=invalid' -or
         $Request.ScopeId -cne 'domain-fixture-scope' -or $Request.ReaderViewId -cne 'domain-fixture-view' -or
-        $family -cnotin 'User', 'Computer') {
+        ($family -cnotin 'User', 'Computer' -and ($family -cne 'Group' -or
+            -not $mode.StartsWith('MixedGroups', [StringComparison]::Ordinal)))) {
         throw 'Unexpected population request.'
     }
     # The inventory authority receives neither the credential nor the page replies.
@@ -2365,6 +2721,9 @@ function Read-ADAnalyzerDomainPopulation {
         if ($mode -ceq 'MixedReportMany') { $count = 7 }
         $subjects = @(foreach ($n in 1..$count) { '10000000-0000-4000-8000-' + $n.ToString('d12') })
     }
+    elseif ($family -ceq 'Group') {
+        $subjects = @('30000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000002')
+    }
     else {
         if ($mode -ceq 'MixedStale') {
             $old = [DomainAssessmentFixture]::MixedReceipt
@@ -2376,6 +2735,7 @@ function Read-ADAnalyzerDomainPopulation {
         if ($mode -ceq 'MixedEmpty') { $subjects = @() }
     }
     $now = [datetimeoffset]::UtcNow
+    if ($mode.StartsWith('MixedGroups', [StringComparison]::Ordinal)) { $now = [DomainAssessmentFixture]::GroupAnchor }
     $reference = @{
         CollectionId = $Request.CollectionId
         ProfileId = 'domain-fixture/v1'
@@ -2514,7 +2874,9 @@ function Read-MixedFixturePage($Request, [pscredential]$Credential, [switch]$Dir
             }
             else {
                 $guid = [guid]('10000000-0000-4000-8000-{0:d12}' -f $n)
-                $uac = if ($n -eq 1) { 0x10200 } elseif ($n -eq 2 -and $mode -cin 'MixedGap', 'MixedBoth') { $null } else { 0x200 }
+                $uac = if ($n -eq 1) { 0x10200 } elseif ($n -eq 2 -and
+                    $mode -cin 'MixedGap', 'MixedBoth', 'MixedGroupsControlMissing', 'MixedGroupsOmitMissing',
+                        'MixedGroupsSubstituteMissing') { $null } else { 0x200 }
                 if ($mode -ceq 'MixedInvalidControl' -and $n -eq 2) { $uac = '512' }
                 if ($mode -ceq 'MixedReportMany') {
                     $uac = if ($n -eq 1) { 0x10220 } else { 0x10200 }
@@ -2537,6 +2899,7 @@ function Read-MixedFixturePage($Request, [pscredential]$Credential, [switch]$Dir
         }
     }
     $at = [datetimeoffset]::UtcNow
+    if ($mode.StartsWith('MixedGroups', [StringComparison]::Ordinal)) { $at = [DomainAssessmentFixture]::GroupAnchor }
     if ($computer -and $mode -ceq 'MixedCheckpointEarlier') { $at = $at.AddHours(-1) }
     if ($computer -and $offset -and $mode -ceq 'MixedEarlier') { $at = $at.AddSeconds(-15) }
     $cohort = if ($computer -and $offset -and $mode -ceq 'MixedDrift') { 'cohort-two' } else { 'cohort-one' }
@@ -2832,8 +3195,101 @@ function Read-DomainFamilyFixture {
     $Request.CaptureDomainPage(@($disabled, $enabled), $true, $true, $observedAt, $null)
 }
 
+function Read-MixedGroupFixturePage($Request, [pscredential]$Credential, [switch]$Direct) {
+    Assert-DomainProviderEnvelope $Request $Credential
+    $mode = [DomainAssessmentFixture]::Scenario
+    $cursor = $Request.ContinuationToken
+    [DomainAssessmentFixture]::Attempts.Enqueue("Groups/$cursor")
+    $narrow = $mode -cin 'MixedGroupsNarrow','MixedGroupsExpiryPage'
+    $tail = $null -ne $cursor
+    $trimmed = $mode -ceq 'MixedGroupsTwoApprovals' -or ($mode -ceq 'MixedGroupsExpiryPage' -and $tail)
+    $fields = 'objectGUID|objectClass|objectCategory|distinguishedName'
+    if ($trimmed) { $fields += '|managedBy' }
+    elseif ($narrow) { $fields += '|objectSid|managedBy|member' }
+    else { $fields += '|objectSid|managedBy|member|memberOf' }
+    if (-not $mode.StartsWith('MixedGroups', [StringComparison]::Ordinal) -or $args.Count -or
+        $script:DomainFixtureWorker -eq [bool]$Direct -or $Request.Operation -cne 'ReadDomainGroupPage' -or
+        $Request.ScopeId -cne 'domain-fixture-scope' -or $Request.SearchScope -cne 'Subtree' -or
+        $Request.SearchBase -cne 'DC=domain,DC=fixture,DC=invalid' -or $Request.PageSize -ne 2 -or
+        $Request.PopulationFilter -cne '(&(objectClass=group)(objectCategory=group))' -or
+        ($Request.Properties -join '|') -cne $fields -or
+        ($null -ne $cursor -and $cursor -cne 'tail')) {
+        throw 'Unexpected assessed Group request.'
+    }
+    if ($tail -and $mode -ceq 'MixedGroupsDenied') { return $Request.RefuseGroupPage($true) }
+    if ($tail -and $mode -ceq 'MixedGroupsReplay') { return [DomainAssessmentFixture]::GroupReceipt }
+
+    $rows = @()
+    if (-not $tail -or $mode -cnotin 'MixedGroupsOmit', 'MixedGroupsOmitMissing') {
+        $n = if (-not $tail) { 1 } elseif ($mode -cin 'MixedGroupsSubstitute', 'MixedGroupsSubstituteMissing') { 3 } else { 2 }
+        $sid = "S-1-5-21-101-102-103-110$n"
+        $facts = @{
+            sid = $sid; groupSid = $sid
+            managedBy = 'CN=U1,OU=People,DC=domain,DC=fixture,DC=invalid'
+            managerId = '10000000-0000-4000-8000-000000000001'
+            'members.count' = [long]1; 'memberOf.count' = 0; 'foreignSecurityPrincipalMembers.count' = 0
+            membersComplete = $true; memberOfComplete = $true
+        }
+        if ($n -eq 2) {
+            $facts.managedBy = $null
+            $facts.managerId = $null
+            $facts['members.count'] = [long]0
+            if ($mode -ceq 'MixedGroupsIncomplete') {
+                $facts.Remove('managedBy')
+                $facts.Remove('managerId')
+                $facts.membersComplete = $false
+                $facts.memberOfComplete = $false
+            }
+        }
+        $container = 'OU=Teams'
+        if ($mode -ceq 'MixedGroupsSelectors') {
+            $facts.sid = 's-1-5-32-548'
+            if ($tail) { $facts.groupSid = 'S-1-5-32-545' }
+            else {
+                $facts.groupSid = 'S-1-5-32-548'
+                $container = 'CN=BUILTIN'
+                $facts['foreignSecurityPrincipalMembers.count'] = 1
+            }
+        }
+        if ($mode -ceq 'MixedGroupsOwnerCrossed' -and -not $tail) {
+            # The admitted U1 DN and the U2 GUID identify different owners.
+            $facts.managerId = '10000000-0000-4000-8000-000000000002'
+        }
+        if ($mode -ceq 'MixedGroupsOwnerAlias' -and $tail) {
+            $facts.managedBy = 'CN=U2,OU=People,DC=domain,DC=fixture,DC=invalid'
+            $facts.managerId = '10000000-0000-4000-8000-000000000001'
+        }
+        if ($mode -ceq 'MixedGroupsNestedParent') {
+            $container = if ($tail) { 'OU=Te\,ams,OU=Teams' } else { 'CN=BUILTIN,OU=Teams' }
+        }
+        if ($mode -ceq 'MixedGroupsSharedSid' -or ($narrow -and -not $tail)) {
+            $facts.sid = $facts.groupSid = if ($tail) { 's-1-5-32-548' } else { 'S-1-5-32-548' }
+            if (-not $tail) { $facts['foreignSecurityPrincipalMembers.count'] = 1 }
+        }
+        if ($trimmed) { $facts = @{ managedBy = $facts.managedBy; managerId = $facts.managerId } }
+        elseif ($narrow) {
+            $facts.Remove('memberOf.count')
+            $facts.Remove('memberOfComplete')
+        }
+        $rows = @([ADAnalyzer.Assessment.GroupRecord]::Observe(
+            [guid]"30000000-0000-4000-8000-00000000000$n", "CN=G$n,$container,DC=domain,DC=fixture,DC=invalid",
+            [string[]]@('top','group'), 'Group', $facts))
+        $facts.Clear()
+    }
+    $next = if (-not $tail) { 'tail' }
+    $page = $Request.CaptureGroupPage($rows, $tail, $true, [DomainAssessmentFixture]::GroupAnchor, $next,
+        'domain-fixture-source', 'cohort-one')
+    if (-not $tail -and $mode -ceq 'MixedGroupsExpiryPage') { [DomainAssessmentFixture]::CrossApprovalDeadline() }
+    if (-not $tail -and $mode -ceq 'MixedGroupsReplay') { [DomainAssessmentFixture]::GroupReceipt = $page }
+    $page
+}
+
 function Read-ADAnalyzerGroupPage {
     param($Request, [pscredential]$Credential)
+
+    if ([DomainAssessmentFixture]::Scenario.StartsWith('MixedGroups', [StringComparison]::Ordinal)) {
+        return Read-MixedGroupFixturePage $Request $Credential
+    }
 
     if ([DomainAssessmentFixture]::Scenario.StartsWith('Membership', [StringComparison]::Ordinal)) {
         return Read-MembershipPage $Request $Credential 'Groups'
@@ -3012,7 +3468,7 @@ function Read-ADAnalyzerGpoPage {
     $second = [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77'
     # Exercise the first factory call with exact templates from the packaged profiles.
     $domainCatalog = @{}
-    foreach ($shard in 'ResultantPolicy-01', 'HardeningPlaybook-06', 'HardeningPlaybook-07') {
+    foreach ($shard in 'ResultantPolicy-01', 'HardeningPlaybook-06', 'HardeningPlaybook-07', 'ADEnvironment-03', 'ADEnvironment-04') {
         $path = Join-Path $temporary "profiles/Catalog-$shard.psd1"
         foreach ($rule in (Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $path).Rules) {
             $domainCatalog.Add($rule.id, $rule)
@@ -5018,6 +5474,7 @@ function Read-ADAnalyzerGpoPage {
         'PASS packaged Domain worker exact allocation and one-byte refusal'
         'PASS packaged Domain worker mixed population and decisions'
         Assert-MixedLedger $ledger 'Command worker'
+        Test-GroupCatalog $module $credential
         Assert-DomainFixture ($script:MixedReportModes.Count -eq 37) 'Missing worker mixed report cases.'
         'PASS packaged Domain worker cohort and family window admission'
         Assert-DomainFixture ($script:MixedReportModes.Contains('MixedShort')) 'Missing worker page mutation probe.'
@@ -5194,7 +5651,7 @@ function Read-ADAnalyzerGpoPage {
             )
             switch ($drift) {
                 { $_ -in 'LegacyAlias', 'FamilyAlias' } {
-                    $changedRequest = $continueRequest.Invoke($requests[0], [object[]]@('unapproved-fixture-token'))
+                    $changedRequest = $continueRequest.Invoke($requests[0], [object[]]@('unapproved-fixture-token', $null))
                     $setAlias.Invoke($changedPlan, [object[]]@($changedRequest))
                     Assert-DomainFixture (-not [object]::ReferenceEquals($changedPlan.UserRequest, $requests[0]) -and
                         $changedPlan.UserRequest.ContinuationToken -ceq 'unapproved-fixture-token') (
@@ -5212,7 +5669,7 @@ function Read-ADAnalyzerGpoPage {
                     ) 'The fixture did not change only family request order and its consistent alias.'
                 }
                 'FamilyContinuation' {
-                    $changedRequest = $continueRequest.Invoke($requests[1], [object[]]@('unapproved-fixture-token'))
+                    $changedRequest = $continueRequest.Invoke($requests[1], [object[]]@('unapproved-fixture-token', $null))
                     $changed = [ADAnalyzer.Assessment.DirectoryRequest[]]@($requests[0], $changedRequest)
                     $replacement = [Collections.ObjectModel.ReadOnlyCollection[ADAnalyzer.Assessment.DirectoryRequest]]::new($changed)
                     $setRequests.Invoke($changedPlan, [object[]]@(, $replacement))

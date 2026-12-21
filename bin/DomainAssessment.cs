@@ -27,7 +27,8 @@ namespace ADAnalyzer.Assessment
             return groupGuid;
         }
 
-        internal string ObjectFamily { get { return Rule != null && Rule.TargetsComputer ? "Computers" : "Users"; } }
+        internal string ObjectFamily { get { return Catalog != null && Catalog.Definition.Family == "Group"
+            ? "Groups" : Rule != null && Rule.TargetsComputer ? "Computers" : "Users"; } }
 
         internal DomainCheck(DomainCatalogBinding catalog)
         {
@@ -80,7 +81,7 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    // Bind only the reviewed account-control descriptors from the packaged catalog.
+    // Bind only reviewed descriptors from the packaged catalog.
     // AccountRule supplies the bit projection. CatalogRule owns every comparison.
     internal sealed class DomainCatalogBinding
     {
@@ -89,7 +90,7 @@ namespace ADAnalyzer.Assessment
         internal readonly bool AllowExpiry;
         internal readonly string Descriptor;
 
-        internal DomainCatalogBinding(Hashtable input)
+        internal DomainCatalogBinding(Hashtable input, DomainInventory groupPolicy)
         {
             var header = CatalogInput.Map(input, 24);
             string id = CatalogInput.Name(CatalogInput.Require(header, "id"));
@@ -101,6 +102,24 @@ namespace ADAnalyzer.Assessment
             // the published defaults. Changes to a predicate require a reviewed new pin.
             switch (id)
             {
+                case "group.owner.missing":
+                    Descriptor = "0b1c1177b7408734a0884741fa4657924bf0284ef624e2d24d5e978948abc956";
+                    break;
+                case "group.privileged.foreign.member":
+                    Descriptor = "40093436007b851319cded5e83b8f9104ca3e7e265d285751e308e37402f38a0";
+                    break;
+                case "group.builtin.operators.members":
+                    Descriptor = "b96ec06d770db0b30d55263939c6ca0d96f82ec216f0206b8dba6ad7bddc24eb";
+                    break;
+                case "group.nested":
+                    Descriptor = "dfb732ce83d03b72ed7ff901a06c0ce4e1fbf0fb857be7b9ea853ef72025ad88";
+                    break;
+                case "group.empty":
+                    Descriptor = "1cf872bf274af65078d53d469cdfb6f5626681239427cb62f876978503f4a2dc";
+                    break;
+                case "playbook.hygiene.recorded.group.owner":
+                    Descriptor = "902d99ecfc1f8963194d5cf3d1486d28ff0cde3d3507949ca165610ff1c5d94c";
+                    break;
                 case "account.expiry.flag":
                     Descriptor = "f5b95bc75638d83f44c855308cff4db1a2151985039397594976549a9c9511b0";
                     Projection = AccountRule.PasswordNeverExpires;
@@ -128,7 +147,7 @@ namespace ADAnalyzer.Assessment
             // values in the same traversal that verifies them. Never reread caller data.
             input["configuredCheckId"] = id;
             input["enabled"] = true;
-            if (Projection.IsPasswordNeverExpires)
+            if (Projection != null && Projection.IsPasswordNeverExpires)
             {
                 var parameters = CatalogInput.Map(CatalogInput.Require(header, "parameters"), 1);
                 object allowance = CatalogInput.Require(parameters, "allowNeverExpires");
@@ -149,9 +168,46 @@ namespace ADAnalyzer.Assessment
             }
             verified["configuredCheckId"] = check;
             verified["enabled"] = enabled;
-            if (Projection.IsPasswordNeverExpires)
+            if (Projection != null && Projection.IsPasswordNeverExpires)
                 ((Hashtable)verified["parameters"])["allowNeverExpires"] = AllowExpiry;
-            Definition = new CatalogRule(verified);
+            if (Projection != null)
+                Definition = new CatalogRule(verified);
+            else
+            {
+                if (groupPolicy == null) throw CatalogInput.Invalid();
+                Definition = new CatalogRule(verified, true, groupPolicy);
+                if (Definition.NeedsApproval)
+                    Descriptor += ":" + GroupApproval(groupPolicy, verified);
+            }
+        }
+
+        // The worker rebind and coordinator route both compare the descriptor. Include
+        // the exact approved list used by this rule, even under an unchanged check ID.
+        private string GroupApproval(DomainInventory inventory, Hashtable verified)
+        {
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream, new UTF8Encoding(false, true)))
+            using (var sha = SHA256.Create())
+            {
+                writer.Write(inventory.RequestedSource ?? "");
+                writer.Write(inventory.RequestedVersion);
+                writer.Write(inventory.ApprovalId ?? "");
+                writer.Write(inventory.ExpiresUtc.UtcTicks);
+                writer.Write(Definition.BlockReason ?? "");
+                if (Definition.BlockReason == null)
+                {
+                    string key = Definition.Id == "group.privileged.foreign.member"
+                        ? "Policy.PrivilegedSids" : "approvedOwnerIds";
+                    // Both inputs are membership sets. Ordering and SID casing are not settings.
+                    var approved = new SortedSet<string>(StringComparer.Ordinal);
+                    foreach (var value in (string[])((Hashtable)verified["parameters"])[key])
+                        approved.Add(value.ToUpperInvariant());
+                    foreach (var value in approved)
+                        writer.Write(value);
+                }
+                writer.Flush();
+                return BitConverter.ToString(sha.ComputeHash(stream.ToArray()));
+            }
         }
 
         // Type tags distinguish maps, arrays and scalar types. Counts and UTF-8 byte
@@ -159,6 +215,11 @@ namespace ADAnalyzer.Assessment
         private static object Snapshot(object value, BinaryWriter writer, int depth, ref int remaining)
         {
             if (depth > 8 || --remaining < 0) throw CatalogInput.Invalid();
+            if (value == null)
+            {
+                writer.Write((byte)'n');
+                return null;
+            }
             if (value is string)
             {
                 if (((string)value).Length > 1024) throw CatalogInput.Invalid();
@@ -242,24 +303,24 @@ namespace ADAnalyzer.Assessment
         public string Severity { get; private set; }
         public string Guidance { get; private set; }
 
-        internal RuleDefinition(object definition, bool explicitFamilies)
+        internal RuleDefinition(object definition, bool explicitFamilies, DomainInventory groupPolicy)
         {
             var fields = AssessmentInput.CaptureNativeMap(definition, 24, "domain check");
             if (fields.ContainsKey("catalog"))
             {
                 if (!explicitFamilies)
                     throw CatalogInput.Invalid();
-                var catalog = new DomainCatalogBinding(fields);
+                var catalog = new DomainCatalogBinding(fields, groupPolicy);
                 Check = new DomainCheck(catalog);
                 DefinitionVersion = 1;
                 Enabled = catalog.Definition.Active;
                 Severity = catalog.Definition.Severity;
                 Guidance = catalog.Definition.Guidance;
                 Unit = "Boolean";
-                AppliesTo = Check.Rule.IsPasswordNeverExpires ? "Enabled" : "All";
-                Operator = Check.Rule.IsPasswordNeverExpires ? "Allow" : "Equals";
-                Expected = Check.Rule.IsPasswordNeverExpires ? Check.AllowPasswordNeverExpires :
-                    catalog.Definition.Kind == "decision";
+                bool expiry = Check.Rule != null && Check.Rule.IsPasswordNeverExpires;
+                AppliesTo = expiry ? "Enabled" : Check.Rule == null ? "Catalog" : "All";
+                Operator = expiry ? "Allow" : "Equals";
+                Expected = expiry ? Check.AllowPasswordNeverExpires : catalog.Definition.Kind == "decision";
                 return;
             }
             if (fields.Count > 11)
@@ -412,7 +473,30 @@ namespace ADAnalyzer.Assessment
 
         internal readonly PopulationBinding Population;
 
-        internal DomainSettings(IDictionary fields, Profile profile)
+        internal bool AssessesGroups { get; private set; }
+        internal DateTimeOffset GroupApprovalEnd { get; private set; }
+
+        internal ReadOnlyCollection<string> GroupProperties(bool expired)
+        {
+            var properties = new List<string> { "objectGUID", "objectClass", "objectCategory", "distinguishedName" };
+            if (!AssessesGroups)
+            {
+                if (ReadsMembership) properties.AddRange(new[] { "objectSid", "memberOf" });
+                return Plan.Freeze(properties);
+            }
+            var fields = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var check in Checks)
+                if (check.ObjectFamily == "Groups" && check.Catalog.Definition.ApprovalFailure(expired) == null)
+                    fields.UnionWith(check.Catalog.Definition.Fields);
+            if (fields.Contains("sid") || fields.Contains("groupSid")) properties.Add("objectSid");
+            if (fields.Contains("managedBy.empty") || fields.Contains("managerId")) properties.Add("managedBy");
+            if (fields.Contains("members.count") || fields.Contains("foreignSecurityPrincipalMembers.count"))
+                properties.Add("member");
+            if (fields.Contains("memberOf.count")) properties.Add("memberOf");
+            return Plan.Freeze(properties);
+        }
+
+        internal DomainSettings(IDictionary fields, Profile profile, object approvedInventory)
         {
             if (fields.Contains("Limits"))
             {
@@ -441,20 +525,37 @@ namespace ADAnalyzer.Assessment
             if (definitions.Length > CatalogPlan.MaximumDeclarations)
                 throw new ArgumentException("Too many Domain check declarations.", "Checks");
 
+            DomainInventory policy = null;
+            if (IncludesGroups && fields.Contains("PopulationAuthorityId"))
+            {
+                policy = new DomainInventory(approvedInventory, profile.ScopeId, profile.NamingContext,
+                    DateTimeOffset.UtcNow, scopedGroupOwners: true);
+                if (fields.Contains("InventorySourceId") || fields.Contains("InventoryVersion"))
+                {
+                    string source = Profile.TakeText(fields, "InventorySourceId");
+                    int revision = TakeLimit(fields, "InventoryVersion", int.MaxValue);
+                    policy.RequireSource(source, revision);
+                }
+                GroupApprovalEnd = policy.ExpiresUtc;
+            }
+            else if (approvedInventory != null)
+                throw new ArgumentException("An approved inventory requires Group assessment.");
+
             var declared = new List<RuleDefinition>(definitions.Length);
             var checks = new List<DomainCheck>(definitions.Length);
             var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var checkedFamilies = new HashSet<string>(StringComparer.Ordinal);
             foreach (object definition in definitions)
             {
-                var declaration = new RuleDefinition(definition, ExplicitFamilies != null);
+                var declaration = new RuleDefinition(definition, ExplicitFamilies != null, policy);
                 if (declaration.Check.Catalog == null && definitions.Length > 3)
                     throw new ArgumentException("Select one to three checks for the requested object families.", "Checks");
                 if (declared.Count != 0 && (declared[0].DefinitionVersion != declaration.DefinitionVersion ||
                     (declared[0].Check.Catalog == null) != (declaration.Check.Catalog == null)))
                     throw new ArgumentException("Use one check definition format per Domain profile.", "Checks");
-                if (declaration.Check.Catalog != null && (IncludesGroups || IncludesGpos || fields.Contains("SearchScope")))
-                    throw new ArgumentException("Domain catalog checks require subtree Users or Computers.", "Checks");
+                if (declaration.Check.Catalog != null &&
+                    ((IncludesGroups && policy == null) || IncludesGpos || fields.Contains("SearchScope")))
+                    throw new ArgumentException("Select supported subtree assessment families.", "Checks");
                 declared.Add(declaration);
                 var check = declaration.Check;
                 if (!ids.Add(check.CheckId))
@@ -469,13 +570,20 @@ namespace ADAnalyzer.Assessment
                 }
                 if (checks.Exists(existing =>
                     existing.Rule == check.Rule && existing.GetGroupGuid() == check.GetGroupGuid() &&
+                    (check.ObjectFamily != "Groups" || (existing.RuleId == check.RuleId &&
+                        (existing.Catalog.Definition.BlockReason != null || check.Catalog.Definition.BlockReason != null ||
+                         existing.Catalog.Descriptor == check.Catalog.Descriptor))) &&
                     existing.AllowPasswordNeverExpires == check.AllowPasswordNeverExpires))
                     throw new ArgumentException("The Domain checks require unique IDs and distinct effective configurations.", "Checks");
                 checkedFamilies.Add(check.ObjectFamily);
                 checks.Add(check);
             }
+            AssessesGroups = checkedFamilies.Contains("Groups");
+            if (policy != null)
+                policy.ReleaseInputs();
             if (ExplicitFamilies != null && !checkedFamilies.SetEquals(
-                System.Linq.Enumerable.Where(ExplicitFamilies, family => !IsInventoryFamily(family))))
+                System.Linq.Enumerable.Where(ExplicitFamilies, family => !IsInventoryFamily(family) ||
+                    (family == "Groups" && policy != null))))
                 throw new ArgumentException("The Domain checks must match the selected object families.", "Checks");
 
             if (fields.Contains("SearchScope"))
@@ -489,9 +597,9 @@ namespace ADAnalyzer.Assessment
             }
             if (fields.Contains("PopulationAuthorityId"))
             {
-                if (OneLevel || ExplicitFamilies == null || IncludesGroups || IncludesGpos ||
+                if (OneLevel || ExplicitFamilies == null || IncludesGroups != AssessesGroups || IncludesGpos ||
                     checks.Count == 0 || checks.Exists(check => check.Catalog == null))
-                    throw new ArgumentException("Population authority requires subtree account catalog checks.");
+                    throw new ArgumentException("Population authority requires subtree catalog checks.");
                 var issuer = Profile.TakeText(fields, "PopulationAuthorityId");
                 if (StringComparer.OrdinalIgnoreCase.Equals(issuer, profile.ReaderIdentity) ||
                     StringComparer.OrdinalIgnoreCase.Equals(issuer, profile.DirectoryAuthority))
@@ -585,12 +693,14 @@ namespace ADAnalyzer.Assessment
                 value.GetType() == typeof(OrderedDictionary)))
             {
                 var source = (IDictionary)value;
-                if (source.Count >= 15 && source.Count <= 18)
+                if (source.Count >= 15 && source.Count <= 20)
                 {
                     foreach (DictionaryEntry entry in source)
                     {
                         if (StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "ObjectFamilies") ||
                             StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "Limits") ||
+                            StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "InventorySourceId") ||
+                            StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "InventoryVersion") ||
                             StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "PopulationAuthorityId") ||
                             StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "SearchScope"))
                             maximumFields++;
@@ -607,6 +717,8 @@ namespace ADAnalyzer.Assessment
                 extraFields++;
             if (fields.Contains("PopulationAuthorityId"))
                 extraFields++;
+            if (fields.Contains("InventorySourceId")) extraFields++;
+            if (fields.Contains("InventoryVersion")) extraFields++;
             if (fields.Count > 13 + extraFields)
                 throw new ArgumentException("The Domain profile has too many fields.", "definition");
             foreach (DictionaryEntry field in fields)
@@ -617,6 +729,7 @@ namespace ADAnalyzer.Assessment
                     StringComparer.OrdinalIgnoreCase.Equals(name, "PageSize") ||
                     StringComparer.OrdinalIgnoreCase.Equals(name, "MaximumPages") ||
                     StringComparer.OrdinalIgnoreCase.Equals(name, "ObjectFamilies") ||
+                    StringComparer.OrdinalIgnoreCase.Equals(name, "InventoryVersion") ||
                     StringComparer.OrdinalIgnoreCase.Equals(name, "MaximumRows"))
                     continue;
                 var text = field.Value as string;
@@ -901,8 +1014,21 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        // Direct Group evidence is separate from membership navigation and inventory-only rows.
+        internal GroupFacts Facts { get; private set; }
+
+        public static GroupRecord Observe(Guid objectGuid, string distinguishedName, string[] objectClasses,
+            string objectCategory, object observed)
+        {
+            return new GroupRecord(objectGuid, distinguishedName, objectClasses, objectCategory)
+                { Facts = new GroupFacts(observed) };
+        }
+
         string IInventoryRecord.ObjectFamily { get { return "Groups"; } }
-        long IInventoryRecord.TextLength { get { return (long)DistinguishedName.Length + category.Length; } }
+        long IInventoryRecord.TextLength
+        {
+            get { return (long)DistinguishedName.Length + category.Length + (Facts == null ? 0 : Facts.Reservation); }
+        }
 
         bool IInventoryRecord.IsInScope(string searchBase)
         {
@@ -910,6 +1036,153 @@ namespace ADAnalyzer.Assessment
                 DistinguishedName != null && DistinguishedName.Length <= 4096 &&
                 category != null && category.Length <= 4096 && DirectoryName.IsGroupCategory(category) &&
                 DirectoryName.IsDomainObject(DistinguishedName, searchBase);
+        }
+    }
+
+    internal sealed class GroupFacts
+    {
+        private readonly string sid, groupSid, owner, bindingSid;
+        private readonly Guid? manager;
+        private readonly bool absent;
+        private readonly object count, parents, foreign;
+
+        internal long Reservation
+        {
+            get { return 256L + (sid ?? "").Length + (groupSid ?? "").Length + (owner ?? "").Length; }
+        }
+
+        internal GroupFacts(object observed)
+        {
+            var fields = CatalogInput.Map(observed, 9);
+            object value;
+            if (fields.TryGetValue("sid", out value)) sid = Text(value, 184);
+            if (fields.TryGetValue("groupSid", out value)) groupSid = Text(value, 184);
+            // Conflicting aliases on a single row cannot disprove another object's valid SID.
+            bindingSid = sid ?? groupSid;
+            if (sid != null && groupSid != null && !StringComparer.OrdinalIgnoreCase.Equals(sid, groupSid))
+            {
+                if (!UserRightPolicy.ValidSid(sid)) bindingSid = groupSid;
+                else if (UserRightPolicy.ValidSid(groupSid)) bindingSid = null;
+            }
+            object id;
+            bool known = fields.TryGetValue("managerId", out id);
+            if (fields.TryGetValue("managedBy", out value))
+            {
+                absent = value == null && known && id == null;
+                owner = Text(value, 4096);
+                Guid exact;
+                if (id is Guid) exact = (Guid)id;
+                else Guid.TryParseExact(id as string, "D", out exact);
+                if (exact != Guid.Empty) manager = exact;
+            }
+            // A range or a truncated response cannot prove the size of a relationship.
+            if (fields.TryGetValue("membersComplete", out value) && true.Equals(value))
+            {
+                count = Count(fields, "members.count");
+                foreign = Count(fields, "foreignSecurityPrincipalMembers.count");
+            }
+            if (fields.TryGetValue("memberOfComplete", out value) && true.Equals(value))
+                parents = Count(fields, "memberOf.count");
+        }
+
+        private static string Text(object value, int limit)
+        {
+            var text = value as string;
+            return text == null || text.Length > limit ? null : text;
+        }
+
+        private static object Count(Dictionary<string, object> fields, string key)
+        {
+            object value;
+            if (!fields.TryGetValue(key, out value)) return null;
+            if (value is int && (int)value >= 0) return (int)value;
+            if (value is long && (long)value >= 0)
+                return (long)value <= int.MaxValue ? (object)(int)(long)value : value;
+            return null;
+        }
+
+        // Seal only input-specific disputes. A later alias must not invalidate a separate count or owner-presence fact.
+        internal static void Reconcile(List<DomainRow> rows, string scope, bool sharedCohort)
+        {
+            var sids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+            var owners = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+            var names = new Dictionary<Guid, string>();
+            foreach (var item in rows)
+            {
+                var row = item as DomainGroupRow;
+                if (row == null || !row.ReaderViewVerified || row.Group.Facts == null) continue;
+                var facts = row.Group.Facts;
+                if (row.SidQualified && facts.bindingSid != null)
+                    Observe(sids, facts.bindingSid, row.ObjectGuid.Value);
+                if (row.ManagerQualified && facts.manager.HasValue && DirectoryName.IsDomainObject(facts.owner, scope))
+                {
+                    Observe(owners, facts.owner, facts.manager.Value);
+                    string name;
+                    names[facts.manager.Value] = names.TryGetValue(facts.manager.Value, out name) &&
+                        !StringComparer.OrdinalIgnoreCase.Equals(name, facts.owner) ? null : facts.owner;
+                }
+            }
+
+            // Cross-family evidence can disprove a link in this cohort. Missing peers prove nothing.
+            if (sharedCohort && names.Count != 0)
+            {
+                foreach (var item in rows)
+                {
+                    if (!item.ReaderViewVerified || !item.ObjectGuid.HasValue) continue;
+                    var account = item as DomainAccountRow;
+                    var group = item as DomainGroupRow;
+                    var dn = account != null ? account.Account.DistinguishedName :
+                        group == null ? null : group.Group.DistinguishedName;
+                    if (dn == null) continue;
+                    Guid id = item.ObjectGuid.Value;
+                    if (owners.ContainsKey(dn)) Observe(owners, dn, id);
+                    string name;
+                    if (names.TryGetValue(id, out name) && !StringComparer.OrdinalIgnoreCase.Equals(name, dn))
+                        names[id] = null;
+                }
+            }
+
+            foreach (var item in rows)
+            {
+                var row = item as DomainGroupRow;
+                if (row == null || !row.ReaderViewVerified || row.Group.Facts == null) continue;
+                var facts = row.Group.Facts;
+                if (row.SidQualified && facts.bindingSid != null && sids[facts.bindingSid] == Guid.Empty)
+                    row.SidQualified = false;
+                if (row.ManagerQualified && facts.manager.HasValue)
+                {
+                    Guid known;
+                    string name;
+                    row.ManagerQualified = facts.owner != null && owners.TryGetValue(facts.owner, out known) &&
+                        known == facts.manager.Value && names.TryGetValue(known, out name) && name != null;
+                }
+            }
+        }
+
+        private static void Observe(Dictionary<string, Guid> ids, string key, Guid value)
+        {
+            Guid known;
+            ids[key] = ids.TryGetValue(key, out known) && known != value ? Guid.Empty : value;
+        }
+
+        internal CatalogRow Project(DomainGroupRow row, Guid collectionId, string scope, CatalogRule rule)
+        {
+            var group = row.Group;
+            var facts = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (row.SidQualified && sid != null) facts.Add("sid", sid);
+            if (row.SidQualified && groupSid != null) facts.Add("groupSid", groupSid);
+            string location = rule.Fields.Contains("orgUnit.L0") ? DirectoryName.GroupContainer(group.DistinguishedName) : null;
+            if (location != null) facts.Add("orgUnit.L0", location);
+            if (absent || (owner != null && DirectoryName.IsDomainObject(owner, scope)))
+            {
+                facts.Add("managedBy.empty", absent);
+                facts.Add("managerAssigned", !absent);
+                if (row.ManagerQualified && !absent && manager.HasValue) facts.Add("managerId", manager.Value.ToString("D"));
+            }
+            if (count != null) facts.Add("members.count", count);
+            if (parents != null) facts.Add("memberOf.count", parents);
+            if (foreign != null) facts.Add("foreignSecurityPrincipalMembers.count", foreign);
+            return new CatalogRow("Group", group.ObjectGuid.Value, collectionId, facts, rule);
         }
     }
 
@@ -1147,6 +1420,12 @@ namespace ADAnalyzer.Assessment
             var captured = Array.AsReadOnly(rows == null ? new T[0] : (T[])rows.Clone());
             return new DomainPage(request, true, false, terminal, readerViewVerified, observedAt, nextToken,
                 null, null, captured);
+        }
+
+        internal void BindSource(string sourceId, string cohortId)
+        {
+            SourceId = CatalogInput.Name(sourceId);
+            CohortId = CatalogInput.Name(cohortId);
         }
 
         internal static DomainPage Unavailable(DirectoryRequest request, bool denied, string refusal)
@@ -1617,7 +1896,7 @@ namespace ADAnalyzer.Assessment
             Refusal = "EvidenceBudgetExhausted";
         }
 
-        internal bool TryCommit(long evidenceBytes, int rows)
+        internal bool TryCommit(long evidenceBytes, int rows, bool groupBindings = false)
         {
             if (!CheckDeadline())
                 return false;
@@ -1626,7 +1905,8 @@ namespace ADAnalyzer.Assessment
             // sealed evidence can be evaluated and reported later.
             long kept = evidenceBytes + 256L * rows;
             long decisions = decisionsPerRowBytes * rows;
-            long scratch = 512L * rows;
+            // Identity reconciliation holds transient SID, manager ID and name indexes only for assessed Groups.
+            long scratch = (groupBindings ? 1536L : 512L) * rows;
             if (kept + decisions + scratch > reservedPage)
             {
                 Refusal = "AllocationBudgetExhausted";
@@ -1747,6 +2027,7 @@ namespace ADAnalyzer.Assessment
         internal ReadOnlyCollection<DomainRow> Rows { get; private set; }
         internal bool ReaderViewVerified { get; private set; }
         internal bool TerminalPage { get; private set; }
+        internal bool GroupPolicyExpired { get; private set; }
         internal HashSet<Guid> AmbiguousSubjects { get; private set; }
         private ReadOnlyCollection<DomainFamilyEvidence> Families { get; set; }
 
@@ -1774,8 +2055,8 @@ namespace ADAnalyzer.Assessment
                 int end = family.FirstRowIndex + family.ObservedRowCount;
                 for (int index = family.FirstRowIndex; index < end; index++)
                 {
-                    var row = (DomainInventoryRow)Rows[index];
-                    if (row.ReaderViewVerified && !AmbiguousSubjects.Contains(row.ObjectGuid.Value))
+                    var row = Rows[index] as DomainInventoryRow;
+                    if (row != null && row.ReaderViewVerified && !AmbiguousSubjects.Contains(row.ObjectGuid.Value))
                         inventory.Add((T)row.Record);
                 }
             }
@@ -1865,7 +2146,7 @@ namespace ADAnalyzer.Assessment
             string[] failures = null;
             if (requested.Population != null)
             {
-                // Freeze both independent references before the page reader sees either family.
+                // Freeze independent references before the first page request.
                 references = new PopulationSnapshot[requests.Count];
                 failures = new string[requests.Count];
                 for (int i = 0; i < references.Length; i++)
@@ -1877,7 +2158,8 @@ namespace ADAnalyzer.Assessment
                     try
                     {
                         request = new CatalogPopulationRequest(plan.Profile,
-                            selectedFamilies[i] == "Users" ? "User" : "Computer", collectionId,
+                            selectedFamilies[i] == "Users" ? "User" : selectedFamilies[i] == "Groups" ? "Group" : "Computer",
+                            collectionId,
                             budget.ReferenceCapacity, new CatalogDeadline(budget.Remaining));
                         references[i] = PopulationSnapshot.Read(request, authority);
                     }
@@ -1927,6 +2209,7 @@ namespace ADAnalyzer.Assessment
                     }
                 }
             }
+            bool groupApprovalExpired = false;
             for (int index = families.Count; index < requests.Count; index++)
             {
                 // A populated first family cannot consume the remaining families' first request.
@@ -1968,7 +2251,7 @@ namespace ADAnalyzer.Assessment
                 var reference = references == null ? null : references[index];
                 var family = CaptureFamily(name, requests[index], requested, pageLimit, buffer,
                     readPage, rows, batches, execution, budget, reference, conflictingCohorts ? null : sourceCohort,
-                    computerFrom, validUntil, ref preparedAt);
+                    computerFrom, validUntil, ref preparedAt, ref groupApprovalExpired);
                 families.Add(family);
                 if (step != null && !step.Resume)
                 {
@@ -2008,14 +2291,20 @@ namespace ADAnalyzer.Assessment
                         conflictingCohorts ? "PopulationCoverageUnverified" : failures[i], now);
                 }
             }
-            return new DomainCollection(runId, rows, batches, families, budget, ambiguousSubjects, collectionId);
+            if (requested.AssessesGroups)
+                GroupFacts.Reconcile(rows, plan.Profile.SearchBase, !conflictingCohorts && sourceCohort != null);
+            return new DomainCollection(runId, rows, batches, families, budget, ambiguousSubjects, collectionId) {
+                GroupPolicyExpired = groupApprovalExpired ||
+                    (requested.AssessesGroups && DateTimeOffset.UtcNow >= requested.GroupApprovalEnd)
+            };
         }
 
         private static DomainFamilyEvidence CaptureFamily(string family, DirectoryRequest issuedRequest,
             DomainSettings requested, int pageLimit, DomainBufferBudget buffer, Func<DirectoryRequest, DomainPage> readPage,
             List<DomainRow> rows, List<DomainBatch> batches, ScanOperation execution, DomainBudget budget,
             PopulationSnapshot reference, string sourceCohort,
-            DateTimeOffset approvedFrom, DateTimeOffset approvedUntil, ref DateTimeOffset lastChecked)
+            DateTimeOffset approvedFrom, DateTimeOffset approvedUntil, ref DateTimeOffset lastChecked,
+            ref bool groupApprovalExpired)
         {
             var step = execution == null ? null : execution.DomainStep;
             string cohort = reference == null ? sourceCohort : reference.Cohort;
@@ -2054,7 +2343,10 @@ namespace ADAnalyzer.Assessment
                 DomainPage page;
                 try
                 {
-                    request = issuedRequest.ForContinuation(token);
+                    bool groupPage = family == "Groups" && requested.AssessesGroups;
+                    if (groupPage && DateTimeOffset.UtcNow >= requested.GroupApprovalEnd)
+                        groupApprovalExpired = true;
+                    request = issuedRequest.ForContinuation(token, groupPage && groupApprovalExpired ? requested : null);
                     calls++;
                     page = readPage(request);
                 }
@@ -2137,7 +2429,8 @@ namespace ADAnalyzer.Assessment
                         reason = "EvidenceBudgetExhausted";
                         break;
                     }
-                    if (budget != null && !budget.TryCommit(charge, page.RowCount))
+                    if (budget != null && !budget.TryCommit(charge, page.RowCount,
+                        family == "Groups" && requested.AssessesGroups))
                     {
                         reason = budget.Refusal;
                         break;
@@ -2158,7 +2451,12 @@ namespace ADAnalyzer.Assessment
                 if (page.Inventory != null)
                 {
                     foreach (var item in page.Inventory)
-                        rows.Add(new DomainInventoryRow(item, page.ReaderViewVerified, request));
+                    {
+                        if (family == "Groups" && requested.AssessesGroups)
+                            rows.Add(new DomainGroupRow((GroupRecord)item, page.ReaderViewVerified, request));
+                        else
+                            rows.Add(new DomainInventoryRow(item, page.ReaderViewVerified, request));
+                    }
                 }
                 else
                 {
@@ -2303,6 +2601,9 @@ namespace ADAnalyzer.Assessment
                 Membership = links;
         }
 
+        internal bool Replayed;
+        internal bool Counted;
+        internal bool Matched;
         internal abstract Guid? ObjectGuid { get; }
         internal bool ReaderViewVerified { get; private set; }
     }
@@ -2310,9 +2611,6 @@ namespace ADAnalyzer.Assessment
     internal sealed class DomainAccountRow : DomainRow
     {
         // Only per-row membership survives the seal. Never retain the reference roster.
-        internal bool Replayed;
-        internal bool Counted;
-        internal bool Matched;
         internal readonly SubjectObservation Observation;
 
         internal DomainAccountRow(UserRecord account, bool readerViewVerified, DirectoryRequest request,
@@ -2327,6 +2625,23 @@ namespace ADAnalyzer.Assessment
 
         internal UserRecord Account { get; private set; }
         internal override Guid? ObjectGuid { get { return Account == null ? null : Account.ObjectGuid; } }
+    }
+
+    internal sealed class DomainGroupRow : DomainRow
+    {
+        internal readonly GroupRecord Group;
+        internal bool SidQualified;
+        internal bool ManagerQualified;
+
+        internal DomainGroupRow(GroupRecord group, bool verified, DirectoryRequest request)
+            : base(verified, request, group.ObjectGuid, null)
+        {
+            Group = group;
+            SidQualified = verified && request.Properties.Contains("objectSid");
+            ManagerQualified = verified && request.Properties.Contains("managedBy");
+        }
+
+        internal override Guid? ObjectGuid { get { return Group.ObjectGuid; } }
     }
 
     internal sealed class DomainInventoryRow : DomainRow
@@ -2353,7 +2668,7 @@ namespace ADAnalyzer.Assessment
 
         internal ScalarIssue(RuleDefinition definition, Plan plan, DomainCollection collection,
             HashSet<Guid> duplicates, MembershipIndex membership, AccountSettingEvaluator evaluator,
-            List<DomainGuidance> guidance)
+            List<DomainGuidance> guidance, bool groupApprovalExpired)
         {
             Definition = definition;
             CollectionId = collection.CollectionId;
@@ -2366,12 +2681,20 @@ namespace ADAnalyzer.Assessment
             var population = family.GetPopulation();
             if (population != null)
                 Coverage = new CatalogPositionCoverage(population);
+            string blocked = check.ObjectFamily == "Groups"
+                ? check.Catalog.Definition.ApprovalFailure(groupApprovalExpired) : null;
+            if (blocked != null && family.ObservedRowCount == 0)
+            {
+                Limited = true;
+                guidance.Add(new DomainGuidance(blocked, check.CheckId));
+            }
             bool complete = family.Coverage == "Complete";
             var decisions = new List<AccountResult>(family.ObservedRowCount);
             int end = family.FirstRowIndex + family.ObservedRowCount;
             for (int index = family.FirstRowIndex; index < end; index++)
             {
-                var item = (DomainAccountRow)collection.Rows[index];
+                var item = collection.Rows[index];
+                var account = item as DomainAccountRow;
                 if (Coverage != null && item.Replayed)
                 {
                     Coverage.Replay();
@@ -2382,16 +2705,16 @@ namespace ADAnalyzer.Assessment
                 if (subject.HasValue && duplicates.Contains(subject.Value))
                     decision = new AccountResult("Unknown", "SubjectIdentityAmbiguous", subject);
                 else if (check.Catalog != null)
-                    decision = Qualify(check.Catalog, item, complete);
+                    decision = Qualify(check.Catalog, item, complete, plan.Profile.SearchBase, blocked);
                 else if (target.HasValue)
-                    decision = membership.Decide(subject.Value, item.Membership, item.Account.PrimaryGroupId, complete);
+                    decision = membership.Decide(subject.Value, item.Membership, account.Account.PrimaryGroupId, complete);
                 else
                     decision = AccountProjection.Decide(evaluator, plan.Profile.SearchBase, true, null,
-                        check.Rule, check.AllowPasswordNeverExpires, item.Account,
-                        plan.Domain.OneLevel ? item.Observation != null : item.ReaderViewVerified,
-                        complete, item.Observation != null);
-                if (decision.Outcome != "Unknown" && item.Observation != null)
-                    decision.AttachObservation(item.Observation);
+                        check.Rule, check.AllowPasswordNeverExpires, account.Account,
+                        plan.Domain.OneLevel ? account.Observation != null : item.ReaderViewVerified,
+                        complete, account.Observation != null);
+                if (decision.Outcome != "Unknown" && account != null && account.Observation != null)
+                    decision.AttachObservation(account.Observation);
                 decisions.Add(decision);
                 if (Coverage != null && item.Counted)
                 {
@@ -2415,22 +2738,36 @@ namespace ADAnalyzer.Assessment
             Results = Plan.Freeze(decisions);
         }
 
-        private AccountResult Qualify(DomainCatalogBinding binding, DomainAccountRow row, bool complete)
+        private AccountResult Qualify(DomainCatalogBinding binding, DomainRow row, bool complete,
+            string scope, string blocked)
         {
             Guid? subject = row.ObjectGuid;
             if (!subject.HasValue) return new AccountResult("Unknown", "SubjectIdentityUnverified");
             if (!row.ReaderViewVerified) return new AccountResult("Unknown", "ReaderViewUnverified", subject);
-            if (!row.Account.UserAccountControl.HasValue)
-                return new AccountResult("Unknown", row.Account.HasAccountControl ?
-                    "UserAccountControlInvalid" : "UserAccountControlMissing", subject);
 
-            bool? enabled, expiresFlag;
-            var result = binding.Project(subject.Value, CollectionId, row.Account.UserAccountControl.Value,
-                out enabled, out expiresFlag);
+            bool? enabled = null, expiresFlag = null;
+            CatalogDecision result;
+            if (binding.Definition.Family == "Group")
+            {
+                var group = ((DomainGroupRow)row).Group;
+                if (group.Facts == null) return new AccountResult("Unknown", "InsufficientEvidence", subject);
+                var rule = binding.Definition;
+                var observed = group.Facts.Project((DomainGroupRow)row, CollectionId, scope, rule);
+                result = rule.Decide(observed, blocked: blocked);
+            }
+            else
+            {
+                var account = ((DomainAccountRow)row).Account;
+                if (!account.UserAccountControl.HasValue)
+                    return new AccountResult("Unknown", account.HasAccountControl ?
+                        "UserAccountControlInvalid" : "UserAccountControlMissing", subject);
+                result = binding.Project(subject.Value, CollectionId, account.UserAccountControl.Value,
+                    out enabled, out expiresFlag);
+            }
             // Subtree checks lack independent OneLevel receipts. Negative conclusions and
             // computer observations require family closure. Positive User evidence survives.
             if (!complete && (result.Outcome == "ScopedNonfinding" || result.Outcome == "NotObserved" ||
-                (binding.Projection.TargetsComputer && result.Outcome == "Observed")))
+                (binding.Projection != null && binding.Projection.TargetsComputer && result.Outcome == "Observed")))
                 return new AccountResult("Unknown", "PageIncomplete", subject, enabled, expiresFlag);
             return new AccountResult(result.Outcome, result.Reason, subject, enabled, expiresFlag);
         }
@@ -2498,11 +2835,14 @@ namespace ADAnalyzer.Assessment
                 guidance.Add(new DomainGuidance(collection.Reason));
 
             var membership = plan.Domain.ReadsMembership ? new MembershipIndex(collection) : null;
+            bool groupApprovalExpired = collection.GroupPolicyExpired ||
+                (plan.Domain.AssessesGroups && DateTimeOffset.UtcNow >= plan.Domain.GroupApprovalEnd);
             foreach (var definition in plan.Domain.GetDeclaredChecks())
             {
                 if (!definition.Enabled)
                     continue;
-                var issue = new ScalarIssue(definition, plan, collection, duplicates, membership, evaluator, guidance);
+                var issue = new ScalarIssue(definition, plan, collection, duplicates, membership, evaluator, guidance,
+                    groupApprovalExpired);
                 if (issue.Limited)
                     limited = true;
                 checks.Add(new DomainCheckResult(issue));
@@ -2713,7 +3053,7 @@ namespace ADAnalyzer.Assessment
             NamingContext = scan.Plan.Profile.NamingContext;
             Evaluation = scan.Domain;
             var settings = scan.Plan.Domain;
-            if (settings.Population != null && settings.ExplicitFamilies.Count == 2 &&
+            if (settings.Population != null && (settings.AssessesGroups || settings.ExplicitFamilies.Count == 2) &&
                 System.Linq.Enumerable.All(Evaluation.Checks, check => check.Definition.Expected is bool))
             {
                 columns = new Dictionary<string, List<DomainCheckResult>>(StringComparer.Ordinal);
@@ -2817,7 +3157,7 @@ namespace ADAnalyzer.Assessment
                     int after = batch.FirstRowIndex + batch.RowCount;
                     for (int rowIndex = batch.FirstRowIndex; rowIndex < after; rowIndex++)
                     {
-                        var row = (DomainAccountRow)collection.Rows[rowIndex];
+                        var row = collection.Rows[rowIndex];
                         if (row.Replayed)
                             continue;
                         Guid id = row.ObjectGuid.Value;
@@ -2915,6 +3255,21 @@ namespace ADAnalyzer.Assessment
                     return "Establish the approved reader's visibility before treating the observed scope as covered.";
                 case "NoSubjectsObserved":
                     return "Confirm population coverage for the approved selector before concluding that no subjects match.";
+                case "InventoryMissing":
+                case "InventoryExpired":
+                case "InventorySourceUnpinned":
+                case "InventorySourceMismatch":
+                case "InventoryDomainMismatch":
+                case "InventoryScopeMismatch":
+                case "InventoryVersionMismatch":
+                case "InventoryInvalid":
+                case "InventoryCheckMissing":
+                case "InventoryCheckInvalid":
+                case "InventoryUnapproved":
+                    return "Confirm the current approved inventory for this check, domain and scope.";
+                case "InsufficientEvidence":
+                case "ApplicabilityUnverified":
+                    return "Verify that all required object fields are visible and complete.";
                 case "GroupMembershipUnverified":
                     return "Verify selected group identity, primary group and complete membership ranges under the approved reader.";
                 case "PolicyIdentityAmbiguous":

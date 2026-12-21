@@ -695,6 +695,10 @@ try {
                 "PASS packaged Domain direct cohort and family window admission via $case"
                 "PASS packaged Domain typed sufficiency via $case direct (23 scenarios, 630 scalar positions, 69 proofs)"
                 "PASS packaged Domain supplemental sufficiency via $case direct (13 controls and invalid account control)"
+                "PASS packaged Domain assessed Groups via $case direct (6 matched arms, 18 positions, duplicate trap, replay and denial)"
+                "PASS packaged Domain Group-only via $case direct (6 checks, SID conflicts, independent policy and incomplete facts)"
+                "PASS packaged Domain Group owner, SID and parent reconciliation, approval isolation and page expiry via $case direct"
+                "PASS packaged Domain Group approval expired between collection and evaluation via $case direct"
                 "PASS packaged Domain phase reservations before evaluation via $case"
                 "PASS packaged Domain mixed direct collection and owner isolation via $case"
                 "PASS packaged Domain captured page resisted input and synchronization root changes via $case"
@@ -729,6 +733,9 @@ try {
                 $domainMarkers += 'PASS packaged Domain worker mixed population and decisions'
                 $domainMarkers += 'PASS packaged Domain typed sufficiency via Command worker (23 scenarios, 630 scalar positions, 69 proofs)'
                 $domainMarkers += 'PASS packaged Domain supplemental sufficiency via Command worker (13 controls and invalid account control)'
+                $domainMarkers += 'PASS packaged Domain assessed Groups via Command worker (6 matched arms, 18 positions, duplicate trap, replay and denial)'
+                $domainMarkers += 'PASS packaged Domain Group-only via Command worker (6 checks, SID conflicts, independent policy and incomplete facts)'
+                $domainMarkers += 'PASS packaged Domain Group owner, SID and parent reconciliation, approval isolation and page expiry via Command worker'
                 $domainMarkers += 'PASS packaged Domain worker retained captured row decisions after mutation'
                 $domainMarkers += 'PASS packaged Domain worker detached mixed object report and README'
                 if ($windows) {
