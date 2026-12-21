@@ -4,7 +4,8 @@ param(
         'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainReopened', 'DomainChanged', 'ScheduledCollision',
         'DomainAttestationRejected', 'ReceiptUnavailable', 'DomainStart', 'DomainSettling', 'DomainSettlingPeer',
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
-        'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner')]
+        'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
+        'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
     [string]$Role,
     [Parameter(Mandatory)][string]$PrivateRoot,
     [Parameter(Mandatory)][string]$OtherRoot,
@@ -76,9 +77,9 @@ function Assert-EmptyReply($Progress, [string]$Phase) {
     )
 }
 
-function Wait-ClientSignal([string]$Name) {
+function Wait-ClientSignal([string]$Name, [string]$SignalRoot = $phaseFile) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    while (-not [IO.File]::Exists($phaseFile + '.' + $Name)) {
+    while (-not [IO.File]::Exists($SignalRoot + '.' + $Name)) {
         Assert-ClientFixture ($timer.ElapsedMilliseconds -lt 55000) ('Missing controller signal ' + $Name + '.')
         Start-Sleep -Milliseconds 10
     }
@@ -94,14 +95,54 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 
 try {
     switch -CaseSensitive ($Role) {
-        'HistoryRead' {
+        { $_ -cin 'HistoryRead', 'CombinedHistory', 'ScheduledHistory' } {
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
             Wait-ClientSignal go
             $old = $client.Status($Request)
-            Assert-ClientFixture ($old.Phase -ceq 'Cancelled' -and $old.DirectoryReadAttempts -eq 1 -and
-                $old.CancellationRequested -and $old.Settled -and -not $old.ResultAvailable) (
-                'The stalled historical lookup did not return the original terminal receipt.'
-            )
+            if ($Role -ceq 'ScheduledHistory') {
+                Assert-ClientFixture ($old.Phase -ceq 'Completed' -and $old.DirectoryReadAttempts -eq 3 -and
+                    -not $old.CancellationRequested -and $old.Settled -and -not $old.ResultAvailable) (
+                    'The reopened broker did not return the original completed Domain receipt.'
+                )
+            }
+            else {
+                Assert-ClientFixture ($old.Phase -ceq 'Cancelled' -and $old.DirectoryReadAttempts -eq 1 -and
+                    $old.CancellationRequested -and $old.Settled -and -not $old.ResultAvailable) (
+                    'The stalled historical lookup did not return the original terminal receipt.'
+                )
+            }
+        }
+        'ScheduledProbe' {
+            $probe = [guid]::NewGuid()
+            Assert-EmptyReply ($client.Status($probe)) Unknown
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            Wait-ClientSignal go
+            foreach ($id in $Request, $ForeignRequest, $probe) {
+                Assert-EmptyReply ($client.Status($id)) Unavailable
+                Assert-EmptyReply ($client.Cancel($id)) Unavailable
+            }
+            [IO.File]::WriteAllText($phaseFile + '.checked', '')
+        }
+        { $_ -cin 'CombinedStatus', 'CombinedCancel' } {
+            # Each process primes a separate connection. Both use the same release in the owner's private root.
+            Assert-EmptyReply ($client.Status($ForeignRequest)) Unknown
+            $shared = Join-Path $PrivateRoot ('phase-CombinedOwner-' + $Request.ToString('N'))
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            Wait-ClientSignal race $shared
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            if ($Role -ceq 'CombinedCancel') {
+                $view = $client.Cancel($Request)
+                $watch.Stop()
+                Assert-HeldControl $view $true
+            }
+            else {
+                $view = $client.Status($Request)
+                $watch.Stop()
+                # Either order is valid. The phase must agree with the cancellation bit.
+                Assert-HeldControl $view $view.CancellationRequested
+            }
+            [IO.File]::WriteAllText($phaseFile + '.ticks', [string]$watch.Elapsed.Ticks)
+            [IO.File]::WriteAllText($phaseFile + '.checked', '')
         }
         { $_ -cin 'HistoryPeer', 'FramePeer' } {
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
@@ -114,7 +155,7 @@ try {
             Assert-EmptyReply ($client.Start($Route, $ForeignRequest)) Denied
             [IO.File]::WriteAllText($phaseFile + '.checked', '')
         }
-        { $_ -cin 'HistoryOwner', 'FrameOwner', 'IdleOwner' } {
+        { $_ -cin 'HistoryOwner', 'FrameOwner', 'IdleOwner', 'CombinedOwner' } {
             $first = $client.Start($Route, $Request)
             Assert-ClientFixture ($first.Phase -cin 'Preparing', 'Collecting' -and -not $first.Settled) (
                 'The stall control failed to start the bounded Domain route.'
@@ -123,7 +164,7 @@ try {
             Wait-ClientSignal go
             $partial = $null
             try {
-                if ($Role -ceq 'FrameOwner') {
+                if ($Role -cin 'FrameOwner', 'CombinedOwner') {
                     # Split a real Status frame. Finishing it after Cancel proves the first
                     # connection stayed open, rather than timing out to admit the second.
                     $pipe = $client.GetType().Assembly.GetType('ADAnalyzer.Assessment.CoordinatorPipe', $true)
@@ -145,13 +186,16 @@ try {
                     Wait-ClientSignal control
                 }
                 $latency = [Diagnostics.Stopwatch]::StartNew()
-                $before = $client.Status($Request)
-                $statusTicks = $latency.Elapsed.Ticks
-                Assert-HeldControl $before $false
-                $cancelWatch = [Diagnostics.Stopwatch]::StartNew()
-                $cancel = $client.Cancel($Request)
-                $cancelTicks = $cancelWatch.Elapsed.Ticks
-                Assert-HeldControl $cancel $true
+                if ($Role -cne 'CombinedOwner') {
+                    $before = $client.Status($Request)
+                    $statusTicks = $latency.Elapsed.Ticks
+                    Assert-HeldControl $before $false
+                    $cancelWatch = [Diagnostics.Stopwatch]::StartNew()
+                    $cancel = $client.Cancel($Request)
+                    $cancelTicks = $cancelWatch.Elapsed.Ticks
+                    Assert-HeldControl $cancel $true
+                    [IO.File]::WriteAllText($phaseFile + '.ticks', ('{0}|{1}' -f $statusTicks, $cancelTicks))
+                }
                 Assert-HeldControl ($client.Status($Request)) $true
                 Assert-EmptyReply ($client.Start($Route, $ForeignRequest)) Busy
                 if ($null -ne $partial) {
@@ -164,7 +208,6 @@ try {
                     )
                 }
                 Assert-ClientFixture ($latency.ElapsedMilliseconds -lt 5000) 'The owner controls exceeded five seconds.'
-                [IO.File]::WriteAllText($phaseFile + '.ticks', ('{0}|{1}' -f $statusTicks, $cancelTicks))
             }
             finally {
                 if ($null -ne $partial) { $partial.Dispose() }
@@ -172,6 +215,7 @@ try {
             [IO.File]::WriteAllText($phaseFile + '.checked', '')
             Wait-ClientSignal settle
             $terminal = Wait-ClientSettlement
+            [IO.File]::WriteAllText($phaseFile + '.settled', '')
             $repeat = $client.Start($Route, $Request)
             foreach ($snapshot in $terminal, $repeat) {
                 Assert-ClientFixture ($snapshot.Phase -ceq 'Cancelled' -and $snapshot.DirectoryReadAttempts -eq 2 -and

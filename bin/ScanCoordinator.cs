@@ -687,7 +687,11 @@ namespace ADAnalyzer.Assessment
             if (current != null && current.Request.Id == requestId && current.Request.OperatorSid == caller)
             {
                 if (current.Request.DueUtc.HasValue)
-                    return new CoordinatorProgress(settling == null ? CoordinatorPhase.Unknown : CoordinatorPhase.Unavailable);
+                {
+                    // The ordinary pipe must not distinguish a scheduled ID from any unrelated lookup.
+                    return new CoordinatorProgress(allowJournal && settling == null ?
+                        CoordinatorPhase.Unknown : CoordinatorPhase.Unavailable);
+                }
                 return ObserveActive(cancel);
             }
 

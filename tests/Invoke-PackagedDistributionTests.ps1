@@ -870,6 +870,8 @@ try {
                         'PASS packaged Windows coordinator preserved an issued result and its slot during a delayed terminal write'
                         'PASS packaged Windows coordinator kept active controls responsive during a blocked historical read'
                         'PASS packaged Windows coordinator kept active controls responsive during an incomplete client frame'
+                        'PASS packaged Windows coordinator served concurrent owner controls through held history and a split frame'
+                        'PASS packaged Windows coordinator concealed a scheduled occurrence during a blocked historical read'
                         'PASS packaged Windows coordinator preserved a bounded scheduled occurrence through journal reopen and settled it once'
                         'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
                         'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
