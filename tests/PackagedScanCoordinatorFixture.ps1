@@ -1693,6 +1693,9 @@ function Invoke-CoordinatorUserReply {
     while ([ScanCoordinatorFixtureState]::Trace.TryDequeue([ref]$controlAttempt)) {
         # Drain the calibrated controls before measuring any acquisition.
     }
+    # The packaged factory loads the coordinator types on first use.
+    $issuedRoute = New-CoordinatorDomainRoute ([guid]::NewGuid()) 2
+    $peerRoute = New-CoordinatorDomainRoute ([guid]::NewGuid()) 2
     Assert-SyntheticTrace ''
 
     $programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData,
@@ -1704,8 +1707,6 @@ function Invoke-CoordinatorUserReply {
     )
     # Fresh manual journal only. Run before creating the ordinary and scheduled fixture stores.
     $issuedTrace = 'Domain.Identity|Domain.Page1|Domain.Page2'
-    $issuedRoute = New-CoordinatorDomainRoute ([guid]::NewGuid()) 2
-    $peerRoute = New-CoordinatorDomainRoute ([guid]::NewGuid()) 2
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeIssuedStorage()
