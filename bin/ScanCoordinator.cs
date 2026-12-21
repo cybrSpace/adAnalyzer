@@ -859,7 +859,7 @@ namespace ADAnalyzer.Assessment
                 if (shutdown == null)
                 {
                     closing = true;
-                    shutdown = Task.Run(DrainAsync);
+                    shutdown = Task.Run(new Func<Task>(DrainAsync));
                 }
                 drain = shutdown;
             }
