@@ -4,6 +4,7 @@ param(
         'OrphanedOwner', 'Expired', 'DomainComplete', 'DomainReopened', 'DomainChanged', 'ScheduledCollision',
         'DomainAttestationRejected', 'ReceiptUnavailable', 'DomainStart', 'DomainSettling', 'DomainSettlingPeer',
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
+        'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
     [string]$Role,
@@ -96,6 +97,203 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 
 try {
     switch -CaseSensitive ($Role) {
+        { $_ -cin 'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired' } {
+            $pipe = $client.GetType().Assembly.GetType('ADAnalyzer.Assessment.CoordinatorPipe', $true)
+            $flags = [Reflection.BindingFlags]'NonPublic,Static'
+            $owner = [Security.Principal.SecurityIdentifier]::new($CoordinatorSid)
+            $connect = $pipe.GetMethod('Connect', $flags).CreateDelegate(
+                [Func[Security.Principal.SecurityIdentifier, IO.Pipes.NamedPipeClientStream]]
+            )
+            $read = $pipe.GetMethod('ReadFrame', $flags).CreateDelegate(
+                [Func[IO.Pipes.PipeStream, int, Threading.CancellationToken, Threading.Tasks.Task[byte[]]]]
+            )
+            $write = $pipe.GetMethod('WriteFrame', $flags).CreateDelegate(
+                [Func[IO.Pipes.PipeStream, byte[], Threading.CancellationToken, Threading.Tasks.Task]]
+            )
+            function Send-IssuedFrame($Stream, [byte]$Command, [guid]$RouteId, [guid]$RequestId) {
+                $frame = [byte[]]::new(34)
+                $frame[0] = 2
+                $frame[1] = $Command
+                $RouteId.ToByteArray().CopyTo($frame, 2)
+                $RequestId.ToByteArray().CopyTo($frame, 18)
+                $null = $write.Invoke($Stream, $frame, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+            }
+            function Open-FixtureOffer {
+                # A preceding rejected connection may still be unwinding. Only a definite Busy
+                # with no assigned ID permits another offer. Never repeat a confirmation.
+                $timer = [Diagnostics.Stopwatch]::StartNew()
+                do {
+                    $stream = $connect.Invoke($owner)
+                    $keep = $false
+                    try {
+                        Send-IssuedFrame $stream 5 $Route ([guid]::Empty)
+                        $reply = $read.Invoke($stream, 18, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+                        $id = [guid]::new([byte[]]($reply[2..17]))
+                        if ($reply[0] -eq 2 -and $reply[1] -eq 0 -and $id -ne [guid]::Empty) {
+                            $keep = $true
+                            return @{ Stream = $stream; Id = $id }
+                        }
+                        Assert-ClientFixture ($reply[0] -eq 2 -and $reply[1] -eq 2 -and $id -eq [guid]::Empty) 'Unexpected offer.'
+                    }
+                    finally {
+                        if (-not $keep) { $stream.Dispose() }
+                    }
+                    Start-Sleep -Milliseconds 10
+                } while ($timer.ElapsedMilliseconds -lt 1500)
+                throw 'An unconfirmed request retained ownership.'
+            }
+            function Assert-IssuedRefusal($Stream, [guid]$RouteId, [guid]$RequestId) {
+                Send-IssuedFrame $Stream 6 $RouteId $RequestId
+                $reply = $read.Invoke($Stream, 7, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+                Assert-ClientFixture (($reply -join ',') -ceq '1,1,0,0,0,0,0') 'A detached or altered confirmation was accepted.'
+            }
+            function Assert-NoIssuedStart([guid]$Id) {
+                $forbidden = $client.Start($Route, $Id)
+                Assert-EmptyReply $forbidden Unknown
+            }
+            function Wait-IssuedReceipt([guid]$Id) {
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                do {
+                    $progress = $client.Status($Id)
+                    if ($progress.Settled) { break }
+                    Assert-ClientFixture ($clock.ElapsedMilliseconds -lt 12000) 'No retained receipt after accepted confirmation.'
+                    Start-Sleep -Milliseconds 25
+                } while ($true)
+                Assert-ClientFixture ($progress.Phase -ceq 'Completed' -and $progress.DirectoryReadAttempts -eq 3 -and
+                    -not $progress.CancellationRequested) 'Wrong terminal state or provider count.'
+                return $progress
+            }
+            if ($Role -ceq 'IssuedReject') {
+                $state = @{ Calls = 0; Id = [guid]::Empty }
+                $reject = [Action[guid]]({
+                    param([guid]$Id)
+                    $state.Calls++
+                    $state.Id = $Id
+                    throw 'fixture declined recording'
+                }.GetNewClosure())
+                $failure = $null
+                try { $null = $client.StartNew($Route, $reject) }
+                catch { $failure = $_.Exception }
+                Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -ne [guid]::Empty -and
+                    $null -ne $failure -and $failure.ToString().Contains('fixture declined recording')) 'Client did not abort on failed ID custody.'
+                $abandoned = $state.Id
+                Assert-NoIssuedStart $abandoned
+                [IO.File]::WriteAllText($phaseFile + '.abandoned', $abandoned.ToString('D'))
+                $seen = [Collections.Generic.HashSet[guid]]::new()
+                $null = $seen.Add($abandoned)
+                foreach ($probe in 'detached','other-route','other-id','abandoned') {
+                    $offer = Open-FixtureOffer
+                    $session = $offer.Stream
+                    try {
+                        $id = $offer.Id
+                        Assert-ClientFixture ($seen.Add($id)) 'Repeated outstanding offer.'
+                        if ($probe -ceq 'detached') {
+                            # An exact confirmation on another pipe must not steal even a currently live offer.
+                            $busyCalls = @{ Offers = 0 }
+                            $busyRecord = [Action[guid]]({ param([guid]$ignored) $busyCalls.Offers++ }.GetNewClosure())
+                            Assert-EmptyReply ($client.StartNew($Route, $busyRecord)) Busy
+                            Assert-ClientFixture ($busyCalls.Offers -eq 0) 'A competing client retained an ID.'
+                            Assert-EmptyReply ($client.StatusWithCleanup($id)) Unknown
+                            $other = $connect.Invoke($owner)
+                            try { Assert-IssuedRefusal $other $Route $id }
+                            finally { $other.Dispose() }
+                        }
+                        elseif ($probe -ceq 'other-route') { Assert-IssuedRefusal $session $ForeignRequest $id }
+                        elseif ($probe -ceq 'other-id') { Assert-IssuedRefusal $session $Route $Request }
+                        else { Assert-IssuedRefusal $session $Route $abandoned }
+                    }
+                    finally { $session.Dispose() }
+                }
+                Assert-NoIssuedStart $Request
+            }
+            elseif ($Role -ceq 'IssuedLost') {
+                $offer = Open-FixtureOffer
+                $session = $offer.Stream
+                try {
+                    $id = $offer.Id
+                    [IO.File]::WriteAllText($phaseFile + '.issued', $id.ToString('D'))
+                    Send-IssuedFrame $session 6 $Route $id
+                    # Wait for only byte one to prove receipt of the send. Deliberately abandon the disposition.
+                    $prefix = $read.Invoke($session, 1, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+                    Assert-ClientFixture ($prefix[0] -eq 1) 'No confirmed response prefix.'
+                }
+                finally { $session.Dispose() }
+                $null = Wait-IssuedReceipt $id
+                $other = $connect.Invoke($owner)
+                try { Assert-IssuedRefusal $other $Route $id }
+                finally { $other.Dispose() }
+            }
+            elseif ($Role -ceq 'IssuedAccepted') {
+                $state = @{ Calls = 0; Id = [guid]::Empty; Path = $phaseFile + '.issued' }
+                $remember = [Action[guid]]({
+                    param([guid]$Id)
+                    $state.Calls++
+                    $state.Id = $Id
+                    [IO.File]::WriteAllText($state.Path, $Id.ToString('D'))
+                }.GetNewClosure())
+                $first = $client.StartNew($Route, $remember)
+                Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -ne [guid]::Empty -and
+                    $first.Phase -cin 'Preparing','Collecting','Evaluating','Settling','Completed','Unresolved') 'No exact initial receipt.'
+                $null = Wait-IssuedReceipt $state.Id
+            }
+            elseif ($Role -ceq 'IssuedReopen') {
+                $old = Wait-IssuedReceipt $Request
+                Assert-ClientFixture (-not $old.ResultAvailable) 'Restart manufactured a local result.'
+                $retained = $client.Start($Route, $Request)
+                Assert-ClientFixture ($retained.Phase -ceq 'Completed' -and $retained.DirectoryReadAttempts -eq 3 -and
+                    -not $retained.ResultAvailable) 'Retained legacy lookup created work.'
+                foreach ($key in $Request, $ForeignRequest) {
+                    $other = $connect.Invoke($owner)
+                    try { Assert-IssuedRefusal $other $Route $key }
+                    finally { $other.Dispose() }
+                }
+                Assert-NoIssuedStart $ForeignRequest
+            }
+            elseif ($Role -cin 'IssuedFull', 'IssuedFault') {
+                $state = @{ Calls = 0 }
+                $remember = [Action[guid]]({ param([guid]$Id) $state.Calls++ }.GetNewClosure())
+                $expected = if ($Role -ceq 'IssuedFull') { 'Busy' } else { 'Unavailable' }
+                $watch = [Diagnostics.Stopwatch]::StartNew()
+                Assert-EmptyReply ($client.StartNew($Route, $remember)) $expected
+                $offerTicks = $watch.Elapsed.Ticks
+                if ($Role -ceq 'IssuedFull') {
+                    [IO.File]::WriteAllText($phaseFile + '.busy', '')
+                    Wait-ClientSignal go
+                }
+                $watch.Restart()
+                Assert-EmptyReply ($client.StatusWithCleanup($Request)) Unavailable
+                if ($Role -ceq 'IssuedFull') {
+                    [IO.File]::WriteAllText($phaseFile + '.ticks', ('{0}|{1}' -f $offerTicks, $watch.Elapsed.Ticks))
+                    Assert-EmptyReply ($client.StartNew($Route, $remember)) Busy
+                }
+                Assert-ClientFixture ($state.Calls -eq 0) 'A pending or failed turnover issued a new ID.'
+            }
+            elseif ($Role -ceq 'IssuedRetired') {
+                foreach ($key in $Request, $ForeignRequest) {
+                    Assert-NoIssuedStart $key
+                    foreach ($reply in $client.Status($key), $client.Cancel($key), $client.StatusWithCleanup($key)) {
+                        Assert-EmptyReply $reply Unknown
+                    }
+                    $other = $connect.Invoke($owner)
+                    try { Assert-IssuedRefusal $other $Route $key }
+                    finally { $other.Dispose() }
+                }
+            }
+            elseif ($Role -ceq 'IssuedPeer') {
+                foreach ($reply in $client.Status($Request), $client.Cancel($Request), $client.StatusWithCleanup($Request)) {
+                    Assert-EmptyReply $reply Unknown
+                }
+                $other = $connect.Invoke($owner)
+                try { Assert-IssuedRefusal $other $Route $Request }
+                finally { $other.Dispose() }
+                $calls = @{ Value = 0 }
+                $record = [Action[guid]]({ param([guid]$Id) $calls.Value++ }.GetNewClosure())
+                $denied = $client.StartNew($Route, $record)
+                Assert-EmptyReply $denied Denied
+                Assert-ClientFixture ($calls.Value -eq 0) 'Unapproved caller received an ID.'
+            }
+            break
+        }
         { $_ -cin 'HistoryRead', 'CombinedHistory', 'ScheduledHistory' } {
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
             Wait-ClientSignal go

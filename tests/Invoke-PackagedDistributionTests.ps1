@@ -864,6 +864,8 @@ try {
                 }
                 if ($env:GITHUB_ACTIONS -ceq 'true') {
                     $workerWitnesses['PackagedScanCoordinatorFixture.ps1'] = @(
+                        'PASS packaged Windows coordinator rejected detached offers and recovered an issued request after reply loss'
+                        'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
                         'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
                         'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'

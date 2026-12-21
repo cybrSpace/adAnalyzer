@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Security.Principal;
 using System.Text;
@@ -64,17 +65,24 @@ namespace ADAnalyzer.Assessment
         private const int MaximumRecord = 512;
         // Bound both retained histories and startup enumeration. Old IDs never become new work.
         private const int MaximumReceipts = 16384;
+        // Retain the newest completed batch when making room for the next one.
+        private const int BatchCapacity = MaximumReceipts / 2;
+        private const string Batches = "coordinator.batches";
+        private const string Turnover = "coordinator.turnover";
         private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
         private readonly CheckpointDirectory directory;
         private readonly SafeFileHandle lease;
         private readonly byte[] custody;
         private int receipts;
+        private Guid previous;
+        private Guid current;
 
-        private enum SealState { Empty, Ordinary, TransitionStarted, TransitionGap, Scheduling }
+        private enum SealState { Empty, Ordinary, TransitionStarted, TransitionGap, Scheduling, Issued }
 
         internal CoordinatorRecord Outstanding { get; private set; }
         internal CoordinatorRecord ScheduledPending { get; private set; }
         internal bool SchedulingEnabled { get; private set; }
+        internal bool IssuedRequests { get; private set; }
 
         internal static void Initialize(CheckpointProfile profile)
         {
@@ -96,6 +104,34 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        internal static void InitializeIssued(CheckpointProfile profile)
+        {
+            using (var directory = profile.OpenCoordinatorRoot())
+            using (var lease = Acquire(directory))
+            {
+                var mode = ReadSealState(directory);
+                if (mode == SealState.Issued)
+                    return;
+                if (mode != SealState.Empty)
+                    throw new InvalidOperationException("Issued requests require fresh coordinator storage.");
+
+                // The explicit initializer can resume after its first protected write.
+                foreach (string entry in Directory.EnumerateFileSystemEntries(directory.Root))
+                {
+                    var name = Path.GetFileName(entry);
+                    if (name != "scan.lease" && name != Batches)
+                        throw new IOException("An existing coordinator journal cannot be initialized again.");
+                }
+                var head = ReadBatchIds(directory, Batches);
+                if (head == null)
+                    CheckpointStore.EnsureProtected(directory, Batches,
+                        BatchIds(directory, Guid.Empty, Guid.NewGuid()), MaximumRecord);
+                else if (head[0] != Guid.Empty)
+                    throw InvalidBatches();
+                CheckpointStore.EnsureProtected(directory, Seal, IssuedSeal(directory), MaximumRecord);
+            }
+        }
+
         internal static void EnableScheduling(CheckpointProfile profile)
         {
             using (var directory = profile.OpenCoordinatorRoot())
@@ -104,6 +140,8 @@ namespace ADAnalyzer.Assessment
                 var state = ReadSealState(directory);
                 if (state == SealState.Scheduling)
                     return;
+                if (state == SealState.Issued)
+                    throw new InvalidOperationException("Issued coordinator storage cannot accept scheduled occurrences.");
                 if (state == SealState.Empty)
                     throw new InvalidOperationException("Initialize the approved coordinator journal first.");
                 if (CheckpointStore.ReadProtected(directory, Active, MaximumRecord) != null ||
@@ -131,13 +169,19 @@ namespace ADAnalyzer.Assessment
                 lease = Acquire(directory);
                 custody = CheckpointStore.HashCustody(directory);
                 var sealState = ReadSealState(directory);
-                if (sealState != SealState.Ordinary && sealState != SealState.Scheduling)
-                    throw new InvalidDataException("The approved coordinator storage seal is incomplete.");
-                SchedulingEnabled = sealState == SealState.Scheduling;
-                foreach (string entry in Directory.EnumerateFiles(directory.Root, "complete-*.receipt"))
+                IssuedRequests = sealState == SealState.Issued;
+                if (IssuedRequests)
+                    OpenIssued();
+                else
                 {
-                    if (++receipts > MaximumReceipts)
-                        throw new IOException("The coordinator receipt journal exceeds its size limit.");
+                    if (sealState != SealState.Ordinary && sealState != SealState.Scheduling)
+                        throw new InvalidDataException("The approved coordinator storage seal is incomplete.");
+                    SchedulingEnabled = sealState == SealState.Scheduling;
+                    foreach (string entry in Directory.EnumerateFiles(directory.Root, "complete-*.receipt"))
+                    {
+                        if (++receipts > MaximumReceipts)
+                            throw new IOException("The coordinator receipt journal exceeds its size limit.");
+                    }
                 }
                 Outstanding = Read(Active);
                 if (Outstanding != null)
@@ -145,7 +189,11 @@ namespace ADAnalyzer.Assessment
                     if (Outstanding.Progress.State != CoordinatorPhase.Preparing || Outstanding.Skipped ||
                         (Outstanding.Request.DueUtc.HasValue && !Outstanding.AdmittedUtc.HasValue))
                         throw new InvalidDataException("The active coordinator record is not a reservation.");
-                    var completed = FindCompleted(Outstanding.Request.Id);
+                    var completed = IssuedRequests ? FindIssued(current, Outstanding.Request.Id) :
+                        FindCompleted(Outstanding.Request.Id);
+                    if (IssuedRequests && (FindIssued(previous, Outstanding.Request.Id) != null ||
+                        (completed == null && !HasReceiptCapacity)))
+                        throw InvalidBatches();
                     if (completed != null)
                     {
                         if (completed.Skipped || !SameReservation(Outstanding, completed))
@@ -154,6 +202,8 @@ namespace ADAnalyzer.Assessment
                         Outstanding = null;
                     }
                 }
+                if (IssuedRequests)
+                    return;
                 ScheduledPending = Read(Pending);
                 if (ScheduledPending != null)
                 {
@@ -186,6 +236,8 @@ namespace ADAnalyzer.Assessment
         {
             byte[] ready = CheckpointStore.ReadProtected(directory, Seal, MaximumRecord);
             byte[] witness = CheckpointStore.ReadProtected(directory, ScheduledTransition, MaximumRecord);
+            if (witness == null && StructuralComparisons.StructuralEqualityComparer.Equals(ready, IssuedSeal(directory)))
+                return SealState.Issued;
             return ClassifySeal(ready, witness, SealBytes(directory), SealBytes(directory, scheduled: true),
                 TransitionBytes(directory));
         }
@@ -215,17 +267,228 @@ namespace ADAnalyzer.Assessment
             return Utf8.GetBytes("ADAnalyzer.ScanCoordinator.v1-to-v2|" + directory.OwnerSid + "|" + directory.StoreId);
         }
 
-        internal CoordinatorRecord FindCompleted(Guid id)
+        private static byte[] IssuedSeal(CheckpointDirectory directory)
         {
-            var record = Read(ReceiptName(id));
-            if (record != null && (record.Request.Id != id || !record.Progress.Settled))
+            return Utf8.GetBytes("ADAnalyzer.ScanCoordinator.v3|" + directory.OwnerSid + "|" + directory.StoreId);
+        }
+
+        private static InvalidDataException InvalidBatches()
+        {
+            return new InvalidDataException("The issued coordinator receipt history cannot be verified.");
+        }
+
+        // A head binds previous/current. A turnover witness binds previous/current/next.
+        private static byte[] BatchIds(CheckpointDirectory directory, params Guid[] ids)
+        {
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream))
+            {
+                writer.Write((byte)ids.Length);
+                writer.Write(CheckpointStore.HashCustody(directory));
+                foreach (var id in ids)
+                    writer.Write(id.ToByteArray());
+                return stream.ToArray();
+            }
+        }
+
+        private static Guid[] ReadBatchIds(CheckpointDirectory directory, string file)
+        {
+            var bytes = CheckpointStore.ReadProtected(directory, file, MaximumRecord);
+            if (bytes == null)
+                return null;
+            int count = file == Batches ? 2 : 3;
+            var custody = CheckpointStore.HashCustody(directory);
+            if (bytes.Length != 1 + custody.Length + 16 * count || bytes[0] != count)
+                throw InvalidBatches();
+            using (var input = new BinaryReader(new MemoryStream(bytes, 1, bytes.Length - 1, false)))
+            {
+                RequireBytes(input.ReadBytes(custody.Length), custody);
+                var ids = new Guid[count];
+                for (int i = 0; i < count; i++)
+                {
+                    ids[i] = new Guid(input.ReadBytes(16));
+                    if ((i != 0 && ids[i] == Guid.Empty) || Array.IndexOf(ids, ids[i], 0, i) >= 0)
+                        throw InvalidBatches();
+                }
+                return ids;
+            }
+        }
+
+        private void OpenIssued()
+        {
+            var move = ReadBatchIds(directory, Turnover);
+            if (move != null)
+            {
+                FinishTurnover(move);
+                return;
+            }
+            var head = ReadBatchIds(directory, Batches);
+            if (head == null)
+                throw InvalidBatches();
+            previous = head[0];
+            current = head[1];
+            receipts = InspectBatches(previous, current, BatchPhase.Startup);
+        }
+
+        private enum BatchPhase { Startup, Sealed, Draining, Drained }
+
+        // Keep this bounded index only during startup or turnover. A newly admitted
+        // request cannot reuse a key from either retained generation.
+        private int InspectBatches(Guid older, Guid newer, BatchPhase phase, List<Guid> retiring = null)
+        {
+            directory.RequireOwner();
+            var seen = new HashSet<Guid>();
+            int oldCount = 0, newCount = 0;
+            foreach (string entry in Directory.EnumerateFileSystemEntries(directory.Root))
+            {
+                string name = Path.GetFileName(entry);
+                if (name == Seal || name == Batches || name == "scan.lease" ||
+                    (phase == BatchPhase.Startup ? name == Active : name == Turnover))
+                    continue;
+                var parts = name.Split('-', '.');
+                Guid batch, id;
+                if (parts.Length != 4 || parts[0] != "complete" || parts[3] != "receipt" ||
+                    !Guid.TryParseExact(parts[1], "N", out batch) || !Guid.TryParseExact(parts[2], "N", out id) ||
+                    batch == Guid.Empty || id == Guid.Empty || name != IssuedName(batch, id) || !seen.Add(id))
+                    throw InvalidBatches();
+                if (batch == newer)
+                    newCount++;
+                else if (batch == older)
+                {
+                    oldCount++;
+                    if (retiring != null)
+                        retiring.Add(id);
+                }
+                else
+                    throw InvalidBatches();
+                if (oldCount > BatchCapacity || newCount > BatchCapacity)
+                    throw InvalidBatches();
+                if (retiring != null && FindIssued(batch, id) == null)
+                    throw InvalidBatches();
+            }
+            if ((older != Guid.Empty && phase != BatchPhase.Draining && oldCount != BatchCapacity) ||
+                (retiring != null && newCount != BatchCapacity))
+                throw InvalidBatches();
+            return seen.Count;
+        }
+
+        private void RequireIssuedHead()
+        {
+            if (!IssuedRequests || ReadSealState(directory) != SealState.Issued ||
+                ReadBatchIds(directory, Turnover) != null ||
+                CheckpointStore.ReadProtected(directory, Pending, MaximumRecord) != null)
+                throw InvalidBatches();
+            RequireBytes(CheckpointStore.ReadProtected(directory, Batches, MaximumRecord),
+                BatchIds(directory, previous, current));
+        }
+
+        internal Guid PrepareIssue()
+        {
+            if (!IssuedRequests || Outstanding != null)
+                throw new InvalidOperationException("An idle issued coordinator is required.");
+            RequireIssuedHead();
+            if (Read(Active) != null)
+                throw InvalidBatches();
+            if (!HasReceiptCapacity)
+            {
+                var move = new[] { previous, current, Guid.NewGuid() };
+                if (move[2] == Guid.Empty || move[2] == current || move[2] == previous)
+                    throw InvalidBatches();
+                CheckpointStore.EnsureProtected(directory, Turnover, BatchIds(directory, move), MaximumRecord);
+                FinishTurnover(move);
+            }
+            return current;
+        }
+
+        private void FinishTurnover(Guid[] move)
+        {
+            var head = ReadBatchIds(directory, Batches);
+            bool published = head != null && head[0] == move[1] && head[1] == move[2];
+            if (!published && head != null && (head[0] != move[0] || head[1] != move[1]))
+                throw InvalidBatches();
+
+            var retiring = new List<Guid>();
+            InspectBatches(move[0], move[1], published ? BatchPhase.Draining : BatchPhase.Sealed, retiring);
+            if (!published)
+            {
+                if (head != null)
+                    RetireControl(Batches, BatchIds(directory, head));
+                CheckpointStore.EnsureProtected(directory, Batches, BatchIds(directory, move[1], move[2]), MaximumRecord);
+            }
+
+            // Pin the authority to retire this generation through the last deletion.
+            var witness = BatchIds(directory, move);
+            using (var mode = CheckpointStore.OpenExisting(directory, Seal))
+            using (var activeHead = CheckpointStore.OpenExisting(directory, Batches))
+            using (var authorized = CheckpointStore.OpenExisting(directory, Turnover))
+            {
+                if (mode == null || activeHead == null || authorized == null)
+                    throw InvalidBatches();
+                RequireBytes(CheckpointStore.ReadProtected(mode, MaximumRecord), IssuedSeal(directory));
+                RequireBytes(CheckpointStore.ReadProtected(activeHead, MaximumRecord),
+                    BatchIds(directory, move[1], move[2]));
+                RequireBytes(CheckpointStore.ReadProtected(authorized, MaximumRecord), witness);
+                foreach (Guid id in retiring)
+                {
+                    if (!directory.DiscardAuthenticatedChild(IssuedName(move[0], id), input =>
+                        RequireTerminal(Decode(CheckpointStore.ReadProtected(input, MaximumRecord), move[0]), id)))
+                        throw InvalidBatches();
+                }
+                if (InspectBatches(move[1], move[2], BatchPhase.Drained) != BatchCapacity)
+                    throw InvalidBatches();
+            }
+            RetireControl(Turnover, witness);
+            previous = move[1];
+            current = move[2];
+            receipts = BatchCapacity;
+        }
+
+        private void RetireControl(string name, byte[] expected)
+        {
+            if (!directory.DiscardAuthenticatedChild(name,
+                input => RequireBytes(CheckpointStore.ReadProtected(input, MaximumRecord), expected)))
+                throw InvalidBatches();
+        }
+
+        private static string IssuedName(Guid generation, Guid id)
+        {
+            return "complete-" + generation.ToString("N") + "-" + id.ToString("N") + ".receipt";
+        }
+
+        private static CoordinatorRecord RequireTerminal(CoordinatorRecord record, Guid id)
+        {
+            if (record == null || record.Request.Id != id || !record.Progress.Settled)
                 throw new InvalidDataException("The coordinator terminal receipt has an invalid binding.");
             return record;
         }
 
+        private CoordinatorRecord FindIssued(Guid generation, Guid id)
+        {
+            if (generation == Guid.Empty)
+                return null;
+            var bytes = CheckpointStore.ReadProtected(directory, IssuedName(generation, id), MaximumRecord);
+            return bytes == null ? null : RequireTerminal(Decode(bytes, generation), id);
+        }
+
+        internal CoordinatorRecord FindCompleted(Guid id)
+        {
+            if (IssuedRequests)
+            {
+                RequireIssuedHead();
+                return FindIssued(current, id) ?? FindIssued(previous, id);
+            }
+            var record = Read(ReceiptName(id));
+            return record == null ? null : RequireTerminal(record, id);
+        }
+
         internal bool HasReceiptCapacity
         {
-            get { return receipts < MaximumReceipts - (ScheduledPending == null ? 0 : 1); }
+            get
+            {
+                if (IssuedRequests)
+                    return receipts < (previous == Guid.Empty ? BatchCapacity : MaximumReceipts);
+                return receipts < MaximumReceipts - (ScheduledPending == null ? 0 : 1);
+            }
         }
 
         internal bool HasScheduledReceiptCapacity { get { return SchedulingEnabled && receipts < MaximumReceipts; } }
@@ -259,6 +522,8 @@ namespace ADAnalyzer.Assessment
 
         internal void Reserve(CoordinatorRequest request, DateTimeOffset? admittedUtc)
         {
+            if (IssuedRequests)
+                throw new InvalidOperationException("Only coordinator-issued requests may be admitted.");
             bool scheduled = request.DueUtc.HasValue;
             bool matchesPending = ScheduledPending != null && ScheduledPending.Request.Matches(request);
             bool canReserve = scheduled
@@ -275,6 +540,19 @@ namespace ADAnalyzer.Assessment
             Outstanding = record;
             if (scheduled)
                 ClearScheduledPending();
+        }
+
+        internal void ReserveIssued(CoordinatorRequest request, Guid generation)
+        {
+            if (!IssuedRequests || current != generation || !HasReceiptCapacity || Outstanding != null ||
+                request == null || request.Id == Guid.Empty || request.Route == Guid.Empty || request.DueUtc.HasValue ||
+                request.Intent == null || request.Intent.Length != 32 || string.IsNullOrEmpty(request.OperatorSid))
+                throw new InvalidOperationException("The issued request cannot be admitted.");
+            if (FindCompleted(request.Id) != null || Read(Active) != null)
+                throw InvalidBatches();
+            var record = new CoordinatorRecord(request, new CoordinatorProgress(CoordinatorPhase.Preparing));
+            CheckpointStore.EnsureProtected(directory, Active, Encode(record), MaximumRecord);
+            Outstanding = record;
         }
 
         internal void SkipExpiredSchedule(DateTimeOffset now)
@@ -304,7 +582,14 @@ namespace ADAnalyzer.Assessment
 
         private void WriteTerminal(CoordinatorRecord receipt)
         {
-            CheckpointStore.EnsureProtected(directory, ReceiptName(receipt.Request.Id), Encode(receipt), MaximumRecord);
+            if (IssuedRequests)
+            {
+                if (Outstanding == null || !HasReceiptCapacity || FindCompleted(receipt.Request.Id) != null)
+                    throw InvalidBatches();
+                RequireBytes(CheckpointStore.ReadProtected(directory, Active, MaximumRecord), Encode(Outstanding));
+            }
+            var name = IssuedRequests ? IssuedName(current, receipt.Request.Id) : ReceiptName(receipt.Request.Id);
+            CheckpointStore.EnsureProtected(directory, name, Encode(receipt), MaximumRecord);
             ++receipts;
         }
 
@@ -353,8 +638,10 @@ namespace ADAnalyzer.Assessment
             using (var bytes = new MemoryStream())
             using (var writer = new BinaryWriter(bytes, Utf8))
             {
-                writer.Write((byte)(record.Request.DueUtc.HasValue ? 2 : 1));
+                writer.Write((byte)(IssuedRequests ? 3 : record.Request.DueUtc.HasValue ? 2 : 1));
                 writer.Write(custody);
+                if (IssuedRequests)
+                    writer.Write(current.ToByteArray());
                 writer.Write(record.Request.Id.ToByteArray());
                 writer.Write(record.Request.Route.ToByteArray());
                 writer.Write(record.Request.OperatorSid);
@@ -376,18 +663,40 @@ namespace ADAnalyzer.Assessment
             byte[] clear = CheckpointStore.ReadProtected(directory, name, MaximumRecord);
             if (clear == null)
                 return null;
-            return Decode(clear);
+            return Decode(clear, current);
         }
 
-        private CoordinatorRecord Decode(byte[] clear)
+        private CoordinatorRecord Decode(byte[] clear, Guid generation)
+        {
+            try
+            {
+                return ReadRecord(clear, generation);
+            }
+            catch (ArgumentException error)
+            {
+                if (!IssuedRequests)
+                    throw;
+                throw new InvalidDataException("The issued coordinator receipt is malformed.", error);
+            }
+            catch (FormatException error)
+            {
+                if (!IssuedRequests)
+                    throw;
+                throw new InvalidDataException("The issued coordinator receipt is malformed.", error);
+            }
+        }
+
+        private CoordinatorRecord ReadRecord(byte[] clear, Guid generation)
         {
             using (var bytes = new MemoryStream(clear, false))
             using (var reader = new BinaryReader(bytes, Utf8))
             {
                 byte version = reader.ReadByte();
-                if (version != 1 && version != 2)
+                if (IssuedRequests ? version != 3 : version != 1 && version != 2)
                     throw new InvalidDataException("The coordinator record version is unsupported.");
                 RequireBytes(reader.ReadBytes(custody.Length), custody);
+                if (IssuedRequests)
+                    RequireBytes(reader.ReadBytes(16), generation.ToByteArray());
                 var id = new Guid(reader.ReadBytes(16));
                 var route = new Guid(reader.ReadBytes(16));
                 string sid = new SecurityIdentifier(reader.ReadString()).Value;

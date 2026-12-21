@@ -17,7 +17,7 @@ namespace ADAnalyzer.Assessment
         internal const string Name = "ADAnalyzer.ScanCoordinator.v1";
 
         private const int FrameLimit = 4096;
-        private const int TimeoutMilliseconds = 5000;
+        internal const int TimeoutMilliseconds = 5000;
         private const uint Duplex = 0x00000003;
         private const uint FirstInstance = 0x00080000;
         private const uint Overlapped = 0x40000000;

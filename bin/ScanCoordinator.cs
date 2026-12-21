@@ -184,7 +184,11 @@ namespace ADAnalyzer.Assessment
     public sealed class ScanCoordinator : IDisposable
     {
         internal const int RequestLength = 34;
-        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup }
+        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm }
+        internal const int OfferLength = 18;
+        private int issuing;
+        private Task turnover;
+        private bool Retiring { get { return turnover != null && turnover.Status != TaskStatus.RanToCompletion; } }
         private enum ScheduleAction { Queue, Advance, Observe, Cancel }
 
         private const int MaximumRoutes = 64;
@@ -239,6 +243,11 @@ namespace ADAnalyzer.Assessment
         public static void InitializeStorage()
         {
             CoordinatorJournal.Initialize(new CheckpointProfile(StoragePath));
+        }
+
+        public static void InitializeIssuedStorage()
+        {
+            CoordinatorJournal.InitializeIssued(new CheckpointProfile(StoragePath));
         }
 
         public static void EnableScheduledStorage()
@@ -510,9 +519,16 @@ namespace ADAnalyzer.Assessment
                     accepted = true;
                     byte[] frame = await CoordinatorPipe.ReadFrame(listener, RequestLength, stopping.Token).ConfigureAwait(false);
                     string caller = CoordinatorPipe.GetClientSid(listener).Value;
-                    var response = Dispatch(frame, caller);
-                    var reply = response.ToFrame(frame[1] == (byte)Command.StatusWithCleanup);
-                    await CoordinatorPipe.WriteFrame(listener, reply, stopping.Token).ConfigureAwait(false);
+                    if (frame[0] == 2 && frame[1] == (byte)Command.Issue)
+                    {
+                        await IssueAsync(listener, frame, caller).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        var response = Dispatch(frame, caller);
+                        var reply = response.ToFrame(frame[1] == (byte)Command.StatusWithCleanup);
+                        await CoordinatorPipe.WriteFrame(listener, reply, stopping.Token).ConfigureAwait(false);
+                    }
 
                     // Disconnect discards unread data. The client closes after consuming the response.
                     await CoordinatorPipe.WaitForPeerClose(listener, stopping.Token).ConfigureAwait(false);
@@ -550,6 +566,117 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        // Only this connection can confirm its offer. Neither lookup nor replay of an ID
+        // can admit work, even after the batch containing that ID has been retired.
+        private async Task IssueAsync(NamedPipeServerStream listener, byte[] frame, string caller)
+        {
+            // Routes are fixed from listener startup through the last connection's drain.
+            Route selected;
+            bool authorized = ParseGuid(frame, 18) == Guid.Empty &&
+                routes.TryGetValue(ParseGuid(frame, 2), out selected) && selected.OperatorSid == caller;
+            bool acquired = authorized && Interlocked.CompareExchange(ref issuing, 1, 0) == 0;
+            try
+            {
+                using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token))
+                {
+                    deadline.CancelAfter(CoordinatorPipe.TimeoutMilliseconds);
+                    var reply = new byte[OfferLength];
+                    reply[0] = 2;
+                    Route route = null;
+                    Guid generation = Guid.Empty;
+                    Guid request = Guid.Empty;
+                    var phase = authorized ? CoordinatorPhase.Busy : CoordinatorPhase.Denied;
+                    if (acquired)
+                        phase = PrepareOffer(ParseGuid(frame, 2), caller, out route, out generation, out request);
+                    reply[1] = (byte)phase;
+                    Buffer.BlockCopy(request.ToByteArray(), 0, reply, 2, 16);
+                    await CoordinatorPipe.WriteFrame(listener, reply, deadline.Token).ConfigureAwait(false);
+                    if (request == Guid.Empty)
+                        return;
+
+                    var answer = await CoordinatorPipe.ReadFrame(listener, RequestLength, deadline.Token).ConfigureAwait(false);
+                    bool matches = answer[0] == 2 && answer[1] == (byte)Command.Confirm &&
+                        ParseGuid(answer, 2) == route.Id && ParseGuid(answer, 18) == request &&
+                        CoordinatorPipe.GetClientSid(listener).Value == caller;
+                    deadline.Token.ThrowIfCancellationRequested();
+                    var status = matches ? ConfirmOffer(route, request, caller, generation, deadline.Token) :
+                        new CoordinatorProgress(CoordinatorPhase.Denied);
+                    await CoordinatorPipe.WriteFrame(listener, status.ToFrame(), stopping.Token).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                if (acquired)
+                    Interlocked.Exchange(ref issuing, 0);
+            }
+        }
+
+        private CoordinatorPhase PrepareOffer(Guid id, string caller, out Route route, out Guid generation, out Guid request)
+        {
+            route = null;
+            generation = Guid.Empty;
+            request = Guid.Empty;
+            if (!Monitor.TryEnter(gate))
+                return CoordinatorPhase.Unavailable;
+            try
+            {
+                if (closing || faulted)
+                    return CoordinatorPhase.Unavailable;
+                if (!journal.IssuedRequests || !routes.TryGetValue(id, out route) || route.OperatorSid != caller)
+                    return CoordinatorPhase.Denied;
+                if (Reservation != null)
+                    return CoordinatorPhase.Busy;
+                if (Retiring)
+                    return turnover.IsFaulted || turnover.IsCanceled ? CoordinatorPhase.Unavailable : CoordinatorPhase.Busy;
+                if (!journal.HasReceiptCapacity)
+                {
+                    // Only this task owns the journal while it authenticates and retires a batch.
+                    // No ID is offered. The operator must make a new request after capacity returns.
+                    turnover = Task.Run(new Action(() => { journal.PrepareIssue(); }));
+                    return CoordinatorPhase.Busy;
+                }
+                generation = journal.PrepareIssue();
+                var fresh = Guid.NewGuid();
+                if (generation == Guid.Empty || fresh == Guid.Empty || journal.FindCompleted(fresh) != null)
+                    return CoordinatorPhase.Unavailable;
+                request = fresh;
+                return CoordinatorPhase.Unknown;
+            }
+            catch (Exception error)
+            {
+                if (!IsJournalFailure(error) && !(error is InvalidOperationException))
+                    throw;
+                faulted = true;
+                return CoordinatorPhase.Unavailable;
+            }
+            finally
+            {
+                Monitor.Exit(gate);
+            }
+        }
+
+        private CoordinatorProgress ConfirmOffer(Route route, Guid request, string caller, Guid generation,
+            CancellationToken deadline)
+        {
+            if (!Monitor.TryEnter(gate))
+                return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+            try
+            {
+                Route current;
+                if (closing || faulted || Retiring || !journal.IssuedRequests)
+                    return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+                if (!routes.TryGetValue(route.Id, out current) || current != route || route.OperatorSid != caller)
+                    return new CoordinatorProgress(CoordinatorPhase.Denied);
+                if (Reservation != null)
+                    return new CoordinatorProgress(CoordinatorPhase.Busy);
+                return BeginRoute(route, new CoordinatorRequest(request, route.Id, caller, route.Intent), null, generation, deadline);
+            }
+            finally
+            {
+                Monitor.Exit(gate);
+            }
+        }
+
         private CoordinatorProgress Dispatch(byte[] frame, string caller)
         {
             var command = (Command)frame[1];
@@ -574,7 +701,7 @@ namespace ADAnalyzer.Assessment
 
             try
             {
-                if (closing)
+                if (closing || Retiring)
                     return new CoordinatorProgress(CoordinatorPhase.Unavailable);
                 return command == Command.Start ? Start(route, request, caller, true) :
                     Observe(request, caller, command == Command.Cancel, true);
@@ -653,6 +780,8 @@ namespace ADAnalyzer.Assessment
                 return new CoordinatorProgress(CoordinatorPhase.Busy);
             if (faulted)
                 return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+            if (journal.IssuedRequests)
+                return new CoordinatorProgress(CoordinatorPhase.Unknown);
             if (journal.ScheduledPending != null)
             {
                 var pending = journal.ScheduledPending;
@@ -672,7 +801,8 @@ namespace ADAnalyzer.Assessment
         }
 
         private CoordinatorProgress BeginRoute(Route route, CoordinatorRequest request,
-            Func<DateTimeOffset?> observeSlotAcquisition = null)
+            Func<DateTimeOffset?> observeSlotAcquisition = null, Guid? generation = null,
+            CancellationToken deadline = default(CancellationToken))
         {
             CheckpointDirectory heldStore;
             try
@@ -694,8 +824,14 @@ namespace ADAnalyzer.Assessment
                 // Reserve after local admission checks and before the worker can dispatch.
                 var admitted = route.Begin(heldStore, () => RecordSlotAdmission(observeSlotAcquisition, admittedUtc =>
                 {
+                    // Once reservation starts, the saved ID owns any uncertain reply.
+                    if (deadline.IsCancellationRequested)
+                        throw new InvalidOperationException("The coordinator offer expired before admission.");
                     reservationAttempted = true;
-                    journal.Reserve(request, admittedUtc);
+                    if (generation.HasValue)
+                        journal.ReserveIssued(request, generation.Value);
+                    else
+                        journal.Reserve(request, admittedUtc);
                 }));
                 heldStore = null;
                 lock (controls)
@@ -892,7 +1028,10 @@ namespace ADAnalyzer.Assessment
                 await Task.WhenAny(listener).ConfigureAwait(false);
             }
 
+            if (turnover != null)
+                await Task.WhenAny(turnover).ConfigureAwait(false);
             var fault = listener == null ? null : listener.Exception;
+            var retirementFault = turnover == null ? null : turnover.Exception;
             if (journal != null)
                 journal.Dispose();
             foreach (var route in routes.Values)
@@ -902,9 +1041,11 @@ namespace ADAnalyzer.Assessment
             stopping.Dispose();
             if (fault != null)
                 throw new IOException("The coordinator listener ended unexpectedly.", fault);
+            if (retirementFault != null)
+                throw new IOException("The coordinator could not retire its completed request batch.", retirementFault);
         }
 
-        private static Guid ParseGuid(byte[] frame, int offset)
+        internal static Guid ParseGuid(byte[] frame, int offset)
         {
             var bytes = new byte[16];
             Buffer.BlockCopy(frame, offset, bytes, 0, bytes.Length);
@@ -1197,6 +1338,40 @@ namespace ADAnalyzer.Assessment
         public CoordinatorProgress Start(Guid route, Guid request)
         {
             return Send(ScanCoordinator.Command.Start, route, request);
+        }
+
+        // Retain the ID before confirming. If the final reply is lost, query Status with
+        // that exact ID. Disconnection or timeout never causes an automatic second send.
+        public CoordinatorProgress StartNew(Guid route, Action<Guid> recordId)
+        {
+            if (route == Guid.Empty || recordId == null)
+                throw new ArgumentException("Select an approved route and retain the request ID before dispatch.");
+            using (var pipe = CoordinatorPipe.Connect(owner))
+            {
+                var frame = new byte[ScanCoordinator.RequestLength];
+                frame[0] = 2;
+                frame[1] = (byte)ScanCoordinator.Command.Issue;
+                Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
+                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
+                var offer = CoordinatorPipe.ReadFrame(pipe, ScanCoordinator.OfferLength,
+                    CancellationToken.None).GetAwaiter().GetResult();
+                var phase = (CoordinatorPhase)offer[1];
+                var id = ScanCoordinator.ParseGuid(offer, 2);
+                if (offer[0] != 2 || (id == Guid.Empty ?
+                    phase != CoordinatorPhase.Busy && phase != CoordinatorPhase.Unavailable && phase != CoordinatorPhase.Denied :
+                    phase != CoordinatorPhase.Unknown))
+                    throw new InvalidDataException("The coordinator offer is invalid.");
+                if (id == Guid.Empty)
+                    return new CoordinatorProgress(phase);
+
+                recordId(id);
+                frame[1] = (byte)ScanCoordinator.Command.Confirm;
+                Buffer.BlockCopy(id.ToByteArray(), 0, frame, 18, 16);
+                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
+                var result = CoordinatorPipe.ReadFrame(pipe, CoordinatorProgress.FrameLength,
+                    CancellationToken.None).GetAwaiter().GetResult();
+                return CoordinatorProgress.FromFrame(result);
+            }
         }
 
         public CoordinatorProgress Status(Guid request)
