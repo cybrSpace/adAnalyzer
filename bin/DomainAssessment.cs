@@ -1628,6 +1628,8 @@ namespace ADAnalyzer.Assessment
             var requests = plan.DomainRequests;
             Guid collectionId = Guid.NewGuid();
             PopulationSnapshot[] references = null;
+            string sourceCohort = null;
+            bool conflictingCohorts = false;
             string[] failures = null;
             if (requested.Population != null)
             {
@@ -1645,14 +1647,14 @@ namespace ADAnalyzer.Assessment
                     references[i] = PopulationSnapshot.Read(request, authority);
                     failures[i] = request.Failure;
                     budget.ChargeReference(request.CapturePeak);
-                }
-                // These account families share one source. Independent snapshots
-                // from different cohorts cannot certify the same population.
-                if (references.Length == 2 && references[0] != null && references[1] != null &&
-                    references[0].Cohort != references[1].Cohort)
-                {
-                    Array.Clear(references, 0, references.Length);
-                    failures[0] = failures[1] = "PopulationCoverageUnverified";
+                    if (references[i] == null)
+                        continue;
+
+                    // These families share a source, but each owns its observation window and roster.
+                    if (sourceCohort == null)
+                        sourceCohort = references[i].Cohort;
+                    else if (sourceCohort != references[i].Cohort)
+                        conflictingCohorts = true;
                 }
             }
             for (int index = 0; index < requests.Count; index++)
@@ -1682,8 +1684,9 @@ namespace ADAnalyzer.Assessment
                         return page == null ? null : page.Evidence;
                     };
                 }
+                var reference = references == null ? null : references[index];
                 var family = CaptureFamily(name, requests[index], requested, pageLimit, buffer,
-                    readPage, rows, batches, execution, budget, references == null ? null : references[index]);
+                    readPage, rows, batches, execution, budget, reference, conflictingCohorts ? null : sourceCohort);
                 families.Add(family);
                 if (!requested.UsesAutomaticPaging())
                     pagesRemaining -= family.ProviderPageCalls;
@@ -1696,7 +1699,11 @@ namespace ADAnalyzer.Assessment
             {
                 var now = DateTimeOffset.UtcNow;
                 for (int i = 0; i < families.Count; i++)
-                    families[i].Reconcile(references[i], rows, ambiguousSubjects, failures[i], now);
+                {
+                    // Disagreement prevents closure. Keep the per-family checks during acquisition.
+                    families[i].Reconcile(conflictingCohorts ? null : references[i], rows, ambiguousSubjects,
+                        conflictingCohorts ? "PopulationCoverageUnverified" : failures[i], now);
+                }
             }
             return new DomainCollection(runId, rows, batches, families, budget, ambiguousSubjects, collectionId);
         }
@@ -1704,8 +1711,9 @@ namespace ADAnalyzer.Assessment
         private static DomainFamilyEvidence CaptureFamily(string family, DirectoryRequest issuedRequest,
             DomainSettings requested, int pageLimit, DomainBufferBudget buffer, Func<DirectoryRequest, DomainPage> readPage,
             List<DomainRow> rows, List<DomainBatch> batches, ScanOperation execution, DomainBudget budget,
-            PopulationSnapshot reference)
+            PopulationSnapshot reference, string sourceCohort)
         {
+            string cohort = reference == null ? sourceCohort : reference.Cohort;
             int checkCount = budget == null ? 0 :
                 System.Linq.Enumerable.Count(requested.Checks, check => check.ObjectFamily == family);
             int firstRow = rows.Count;
@@ -1743,7 +1751,7 @@ namespace ADAnalyzer.Assessment
                 if (requested.Population != null)
                 {
                     if (page.SourceId != requested.Population.SourceId || page.CohortId == null ||
-                        (reference != null && page.CohortId != reference.Cohort))
+                        (cohort != null && page.CohortId != cohort))
                     {
                         reason = "PopulationSourceUnverified";
                         break;
@@ -1817,6 +1825,9 @@ namespace ADAnalyzer.Assessment
                         roster = page.Roster;
                     consistentRoster &= roster != null && roster.Matches(page.Roster);
                 }
+                // Without a roster the first admitted page can constrain later pages, never prove closure.
+                if (cohort == null)
+                    cohort = page.CohortId;
                 readerViewVerified = page.ReaderViewVerified && (batches.Count == firstBatch || readerViewVerified);
                 batches.Add(new DomainBatch(batches.Count + 1, rows.Count, page));
                 if (page.Inventory != null)

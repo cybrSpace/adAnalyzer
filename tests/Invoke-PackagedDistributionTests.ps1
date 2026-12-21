@@ -692,6 +692,7 @@ try {
                 "PASS packaged Domain declared policy and disabled checks via $case"
                 "PASS packaged Domain catalog definitions via $case"
                 "PASS packaged Domain catalog family coverage via $case"
+                "PASS packaged Domain direct cohort and family window admission via $case"
                 "PASS packaged Domain phase reservations before evaluation via $case"
                 "PASS packaged Domain mixed direct collection and owner isolation via $case"
                 "PASS packaged Domain captured page resisted input and synchronization root changes via $case"
@@ -721,6 +722,7 @@ try {
                 $domainMarkers += 'PASS packaged Domain declared worker and coordinator intent'
                 $domainMarkers += 'PASS packaged Domain catalog worker rebind'
                 $domainMarkers += 'PASS packaged Domain worker four catalog checks over two pages and exact rebind'
+                $domainMarkers += 'PASS packaged Domain worker cohort and family window admission'
                 $domainMarkers += 'PASS packaged Domain worker exact allocation and one-byte refusal'
                 $domainMarkers += 'PASS packaged Domain worker mixed population and decisions'
                 $domainMarkers += 'PASS packaged Domain worker retained captured row decisions after mutation'
