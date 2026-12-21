@@ -1,5 +1,6 @@
 using System;
 using System.Collections.ObjectModel;
+using System.IO;
 
 namespace ADAnalyzer.Assessment
 {
@@ -10,11 +11,32 @@ namespace ADAnalyzer.Assessment
 
         public ReadOnlyCollection<DirectoryRequest> Requests { get; private set; }
         internal object Owner { get; private set; }
+        internal Guid Cohort { get; private set; }
+        internal bool IsExpiry { get { return Cohort != Guid.Empty; } }
+
+        // The existing ordered subject fingerprints bind both exact selectors and their settings.
+        internal void WriteEvidenceBinding(BinaryWriter output)
+        {
+            if (IsExpiry)
+            {
+                output.Write(SavedAccountEvidence.PasswordExpiryRuleVersion);
+                output.Write(Cohort.ToByteArray());
+            }
+        }
 
         internal CheckpointScanPlan(object owner, Profile first, Profile second,
             DirectoryReadApproval firstApproval, DirectoryReadApproval secondApproval)
         {
-            if (first == null || second == null ||
+            if (firstApproval != null)
+                Cohort = firstApproval.Cohort;
+            if (IsExpiry)
+            {
+                if (first == null || second == null || secondApproval == null ||
+                    secondApproval.Cohort != Cohort || firstApproval.CheckpointSubject == secondApproval.CheckpointSubject ||
+                    !first.Matches(second))
+                    throw new ArgumentException("Select two distinct expiry subjects under one approved profile and cohort.");
+            }
+            else if (first == null || second == null ||
                 !first.AccountRule.IsDisabledState || !second.AccountRule.IsDisabledState ||
                 !first.SubjectGuid.HasValue || !second.SubjectGuid.HasValue ||
                 first.SubjectGuid == second.SubjectGuid)
@@ -29,16 +51,24 @@ namespace ADAnalyzer.Assessment
             if (secondApproval == null)
                 throw new ArgumentNullException("secondApproval");
 
-            firstApproval.Validate(first);
-            secondApproval.Validate(second);
             Owner = owner;
             approvals = new[] { firstApproval, secondApproval };
-            subjects = new[]
+            subjects = new[] { Select(first, firstApproval), Select(second, secondApproval) };
+            Requests = Plan.Freeze(new[] { subjects[0].UserRequest, subjects[1].UserRequest });
+        }
+
+        private Plan Select(Profile profile, DirectoryReadApproval approval)
+        {
+            if (!IsExpiry)
             {
-                new Plan(first, owner, authorizedRead: true),
-                new Plan(second, owner, authorizedRead: true)
-            };
-            Requests = Array.AsReadOnly(new[] { subjects[0].UserRequest, subjects[1].UserRequest });
+                approval.Validate(profile);
+                return new Plan(profile, Owner, authorizedRead: true);
+            }
+
+            var plan = new Plan(profile, Owner, approval.CheckpointSubject, authorizedRead: true);
+            if (!approval.MatchesCheckpoint(plan))
+                throw new ArgumentException("The checkpoint approval does not match this expiry profile.", "approval");
+            return plan;
         }
 
         internal Plan Subject(int index)

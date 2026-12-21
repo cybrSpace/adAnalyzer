@@ -632,6 +632,15 @@ namespace ADAnalyzer.Assessment
             PSCredential credential, Action<DirectoryRequest, object, DirectoryReadResponse> dispatch,
             ScanOperation execution)
         {
+            if (approval.Cohort != Guid.Empty)
+            {
+                if (credential == null || !StringComparer.OrdinalIgnoreCase.Equals(
+                    selected.Profile.ReaderIdentity, credential.UserName))
+                    throw new ArgumentException("The checkpoint requires the approved reader.", "credential");
+                var reader = new AuthorizedDirectoryReader(selected, approval, dispatch);
+                var captured = reader.Collect(selected, credential, CancellationToken.None, execution);
+                return EvaluateCaptured(selected, captured, new AccountSettingEvaluator());
+            }
             var assessment = new Operations(selected.Profile,
                 input =>
                 {
@@ -1043,7 +1052,7 @@ namespace ADAnalyzer.Assessment
             if (evidence.Domain != null)
                 return DomainEvaluation.Evaluate(plan, evidence.Domain, evaluator);
             if (evidence.ReadRefusal != null)
-                return Limited(plan, evidence.ReadRefusal, null, null);
+                return Limited(plan, evidence.ReadRefusal, null, evidence.Collection);
             if (!evidence.SourceMatches)
             {
                 var reason = evidence.Identity == null || !evidence.Identity.Available

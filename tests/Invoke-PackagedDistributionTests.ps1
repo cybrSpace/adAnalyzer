@@ -824,6 +824,9 @@ try {
                     )
                     'PackagedCheckpointResumeFixture.ps1' = @(
                         'PASS packaged checkpoint sparse retention across Start and Resume'
+                        'PASS packaged fixed expiry recovered committed set and evaluated it before one approved clear read'
+                        'PASS packaged fixed expiry resumed only pending work after lost reply and refused precommit and stale replay'
+                        'PASS packaged fixed expiry refused foreign visibility and retained first findings after missing or denied evidence'
                         'PASS packaged checkpoint acknowledged exact subject work'
                         'PASS packaged checkpoint independent first subject readback'
                         'PASS packaged checkpoint same-host Resume dispatched pending subject only'

@@ -807,6 +807,23 @@ $prepared = $worker.PrepareCheckpointEvidence(
 
 Preparation checks the protected completion while holding the store and returns the original recorded decision as in-memory report bytes. It performs no directory acquisition or publication. A selected row without verified reader visibility remains Unknown and Limited. The route requires a recordable account observation and refuses an unfinished run or a store with an outstanding claim. Obtain separate Save approval for the exact returned digest and destination before publishing. A later recorded report requires its independently approved artifact selection.
 
+### Recover two approved password expiry checks
+
+For the Windows checkpoint worker, use the same `ACCOUNT.PASSWORD_NEVER_EXPIRES` profile for both accounts. Supply two independently approved subject GUIDs and one approved observation cohort. Keep the subject order, profile, source, reader and cohort unchanged on restart. Each approval definition contains the profile, its read window and the maximum read duration.
+
+```powershell
+$worker = (New-ADAnalyzer -UseScanWorker -WorkerProfile $expiryProfile).Assessment
+$first = [ADAnalyzer.Assessment.DirectoryReadApproval]::ForCheckpoint(
+    $firstDefinition, $firstSubject, $cohort)
+$second = [ADAnalyzer.Assessment.DirectoryReadApproval]::ForCheckpoint(
+    $secondDefinition, $secondSubject, $cohort)
+$plan = $worker.PlanCheckpoint($first, $expiryProfile, $second)
+```
+
+Use the same StartCheckpoint, ReadCheckpoint and explicit Resume steps above. A fresh read approval for unfinished work does not change the earlier observation. The ordinary expiry Plan still selects a population. This checkpoint binds exactly two subjects and uses a separate record format. Keep a compatible reader available for unfinished work.
+
+Read the recorded result from `$recorded.Completed[0].Result` after the first step. Calling `$recorded.Completed[0].Evaluate()` explicitly evaluates the committed expiry facts again without a directory read. Missing facts prevent reevaluation. A successful directory call alone cannot prove visibility. The native reader leaves those results Limited and Unknown without independent visibility evidence. A checkpoint receipt is not a saved report.
+
 ### Plan the separately approved directory reader
 
 The foreground authorized reader accepts one exact `ACCOUNT.DISABLED_STATE` user or `COMPUTER.DISABLED_STATE` computer profile. Supply an independent approval that matches the profile, source, reader view, scope, and selected subject. Use the computer's approved OU and GUID for both the selected and approved computer profiles. `-DirectoryReadApproval` belongs to the ordinary `-DirectoryProfile` and `-ProfilePath` parameter sets. A factory call selects either this foreground reader or the worker. The same packaged manifest and safe startup settings apply.

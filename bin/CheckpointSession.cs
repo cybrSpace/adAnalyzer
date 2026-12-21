@@ -252,18 +252,26 @@ namespace ADAnalyzer.Assessment
                 admission.RequestId, admission.RunId, intent);
         }
 
+        internal static void WriteSubjects(BinaryWriter writer, CheckpointScanPlan plan)
+        {
+            // Reauthorization can renew the approval window, never the frozen requests or acquisition generation.
+            if (plan.IsExpiry)
+                plan.WriteEvidenceBinding(writer);
+            for (int index = 0; index < 2; index++)
+            {
+                writer.Write(CheckpointStore.Fingerprint(plan.Subject(index)));
+                writer.Write(plan.Approval(index).MaximumDuration.Ticks);
+            }
+        }
+
         internal static byte[] Fingerprint(CheckpointScanPlan plan)
         {
             using (var stream = new MemoryStream())
             {
                 using (var writer = new BinaryWriter(stream, Bytes, true))
                 {
-                    writer.Write("ADAnalyzer.CheckpointedScan.v1");
-                    for (int index = 0; index < 2; index++)
-                    {
-                        writer.Write(CheckpointStore.Fingerprint(plan.Subject(index)));
-                        writer.Write(plan.Approval(index).MaximumDuration.Ticks);
-                    }
+                    writer.Write(plan.IsExpiry ? "ADAnalyzer.CheckpointedScan.v2" : "ADAnalyzer.CheckpointedScan.v1");
+                    WriteSubjects(writer, plan);
                 }
                 using (var hash = SHA256.Create())
                     return hash.ComputeHash(stream.GetBuffer(), 0, (int)stream.Length);
