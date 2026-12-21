@@ -307,8 +307,19 @@ namespace ADAnalyzer.Assessment
             var collectionId = recheckRunId.HasValue ? Guid.NewGuid() : Guid.Empty;
             if (budget == null)
                 budget = execution == null ? DomainBudget.Start(plan.Domain) : execution.Budget;
-            var identity = DomainBudget.TryDispatch(execution, budget, 0)
-                ? readIdentity(plan.IdentityRequest, credential) : null;
+            DirectoryIdentity identity = null;
+            if (DomainBudget.TryDispatch(execution, budget, 0))
+            {
+                try
+                {
+                    identity = readIdentity(plan.IdentityRequest, credential);
+                }
+                finally
+                {
+                    if (execution != null)
+                        execution.EndRead();
+                }
+            }
             if (budget != null && !budget.CheckDeadline())
                 identity = null;
             bool sourceMatches = identity != null && identity.Available &&
@@ -342,7 +353,15 @@ namespace ADAnalyzer.Assessment
                     userReadStartedAt = readTimeBeforeDispatch;
                     if (execution != null)
                         execution.BeforeDirectoryRead();
-                    page = readUsers(request, credential);
+                    try
+                    {
+                        page = readUsers(request, credential);
+                    }
+                    finally
+                    {
+                        if (execution != null)
+                            execution.EndRead();
+                    }
                     if (recordUserInterval)
                         userReadCompletedAt = readTime();
                     if (page != null && page.PopulationDispatch != null &&

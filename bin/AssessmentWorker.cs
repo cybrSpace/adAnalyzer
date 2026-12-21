@@ -19,8 +19,10 @@ namespace ADAnalyzer.Assessment
         public string CleanupState { get; private set; }
         public int Admissions { get { return 1; } }
 
+        internal bool ReadOutstanding { get; private set; }
+
         internal ScanProgress(string phase, int attempts, bool cancelled, bool settled,
-            bool resultAvailable, string cleanupState)
+            bool resultAvailable, string cleanupState, bool readOutstanding)
         {
             Phase = phase;
             DirectoryReadAttempts = attempts;
@@ -28,6 +30,7 @@ namespace ADAnalyzer.Assessment
             Settled = settled;
             ResultAvailable = resultAvailable;
             CleanupState = cleanupState;
+            ReadOutstanding = readOutstanding;
         }
     }
 
@@ -42,6 +45,7 @@ namespace ADAnalyzer.Assessment
         private Guid workerRunspace;
         private ScanResult result;
         private int attempts;
+        private int outstandingReads;
         private bool cancelled;
         private bool settled;
 
@@ -70,7 +74,7 @@ namespace ADAnalyzer.Assessment
         internal ScanProgress Snapshot()
         {
             lock (gate)
-                return new ScanProgress(phase, attempts, cancelled, settled, result != null, cleanupState);
+                return new ScanProgress(phase, attempts, cancelled, settled, result != null, cleanupState, outstandingReads != 0);
         }
 
         internal void BindRunspace(Runspace runspace)
@@ -161,8 +165,16 @@ namespace ADAnalyzer.Assessment
                     return false;
                 phase = "Collecting";
                 attempts++;
+                outstandingReads++;
                 return true;
             }
+        }
+
+        // A cancelled handoff still owns its synchronous read until the provider returns or throws.
+        internal void EndRead()
+        {
+            lock (gate)
+                outstandingReads--;
         }
 
         internal void BeforeEvaluation()

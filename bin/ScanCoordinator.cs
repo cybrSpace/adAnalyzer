@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
@@ -82,6 +83,12 @@ namespace ADAnalyzer.Assessment
         public int? DirectoryReadAttempts { get; private set; }
         public bool CancellationRequested { get; private set; }
         public bool ResultAvailable { get; private set; }
+        // Only detailed observations of the live operation carry an independent cleanup state.
+        private enum Cleanup : byte { Unknown, NotStarted, Running, Pending, Complete }
+        private const int ReadOutstandingBit = 32;
+        private Cleanup cleanup;
+        public bool? ReadOutstanding { get; private set; }
+        public string CleanupState { get { return cleanup == Cleanup.Unknown ? null : cleanup.ToString(); } }
         public bool Settled
         {
             get
@@ -100,35 +107,75 @@ namespace ADAnalyzer.Assessment
             ResultAvailable = resultAvailable;
         }
 
-        internal static CoordinatorProgress Observe(ScanProgress progress, bool terminal)
+        internal static CoordinatorProgress Observe(ScanProgress progress, bool terminal, bool faulted = false)
         {
             CoordinatorPhase phase;
-            if (!Enum.TryParse(progress.Phase, out phase) || (progress.Settled && !terminal))
+            if (faulted || !Enum.TryParse(progress.Phase, out phase) || (progress.Settled && !terminal))
                 phase = CoordinatorPhase.Unresolved;
-            return new CoordinatorProgress(phase, progress.DirectoryReadAttempts,
+            var view = new CoordinatorProgress(phase, progress.DirectoryReadAttempts,
                 progress.CancellationRequested, progress.ResultAvailable);
+            if (!terminal && Enum.TryParse(progress.CleanupState, out view.cleanup))
+                view.ReadOutstanding = progress.ReadOutstanding;
+            return view;
         }
 
-        internal byte[] ToFrame()
+        internal byte[] ToFrame(bool includeCleanup = false)
         {
             var frame = new byte[FrameLength];
             frame[0] = 1;
             frame[1] = (byte)State;
             frame[2] = (byte)((CancellationRequested ? 1 : 0) | (ResultAvailable ? 2 : 0));
+            // Old clients and persisted receipts use the original seven bytes without the extension.
+            if (includeCleanup)
+            {
+                frame[2] |= (byte)((int)cleanup << 2);
+                if (ReadOutstanding == true)
+                    frame[2] |= ReadOutstandingBit;
+            }
             Buffer.BlockCopy(BitConverter.GetBytes(DirectoryReadAttempts ?? -1), 0, frame, 3, 4);
             return frame;
         }
 
-        internal static CoordinatorProgress FromFrame(byte[] frame)
+        internal static CoordinatorProgress FromFrame(byte[] frame, bool includeCleanup = false)
         {
-            if (frame.Length != FrameLength || frame[0] != 1 || frame[1] > (byte)CoordinatorPhase.Failed || frame[2] > 3)
+            if (frame.Length != FrameLength || frame[0] != 1 || frame[1] > (byte)CoordinatorPhase.Failed)
                 throw new InvalidDataException("The coordinator progress frame is invalid.");
             var phase = (CoordinatorPhase)frame[1];
             int attempts = BitConverter.ToInt32(frame, 3);
             if (attempts < 0 && (attempts != -1 || phase != CoordinatorPhase.Unresolved))
                 throw new InvalidDataException("The coordinator progress attempt count is invalid.");
-            return new CoordinatorProgress(phase, attempts < 0 ? (int?)null : attempts,
-                (frame[2] & 1) != 0, (frame[2] & 2) != 0);
+            bool outstanding = (frame[2] & ReadOutstandingBit) != 0;
+            var state = (Cleanup)((frame[2] & ~ReadOutstandingBit) >> 2);
+            if (outstanding && (state != Cleanup.NotStarted || attempts < 1 || (frame[2] & 2) != 0 ||
+                (phase != CoordinatorPhase.Collecting && phase != CoordinatorPhase.Cancelling &&
+                 phase != CoordinatorPhase.Unresolved)))
+                throw new InvalidDataException("The coordinator read state is invalid.");
+            bool cancelled = (frame[2] & 1) != 0;
+            bool available = (frame[2] & 2) != 0;
+            if (state != Cleanup.Unknown)
+            {
+                if (!includeCleanup || attempts < 0 || state > Cleanup.Complete || (cancelled && available))
+                    throw new InvalidDataException("The coordinator progress frame is invalid.");
+
+                // A journal fault can hide any live phase, without changing the worker snapshot.
+                if (phase != CoordinatorPhase.Unresolved)
+                {
+                    bool cancelling = phase == CoordinatorPhase.Cancelling;
+                    bool cleaning = phase == CoordinatorPhase.Settling;
+                    if (phase < CoordinatorPhase.Preparing || phase > CoordinatorPhase.Cancelling ||
+                        (phase == CoordinatorPhase.Preparing && attempts != 0) ||
+                        (phase == CoordinatorPhase.Collecting && attempts == 0) ||
+                        cancelling != cancelled || state > Cleanup.Running ||
+                        (cleaning && state != Cleanup.Running) ||
+                        (!cleaning && !cancelling && state != Cleanup.NotStarted))
+                        throw new InvalidDataException("The coordinator cleanup state is invalid.");
+                }
+            }
+            return new CoordinatorProgress(phase, attempts < 0 ? (int?)null : attempts, cancelled, available)
+            {
+                cleanup = state,
+                ReadOutstanding = state == Cleanup.Unknown ? (bool?)null : outstanding
+            };
         }
     }
 
@@ -137,7 +184,7 @@ namespace ADAnalyzer.Assessment
     public sealed class ScanCoordinator : IDisposable
     {
         internal const int RequestLength = 34;
-        internal enum Command : byte { Start = 1, Status, Cancel }
+        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup }
         private enum ScheduleAction { Queue, Advance, Observe, Cancel }
 
         private const int MaximumRoutes = 64;
@@ -159,7 +206,7 @@ namespace ADAnalyzer.Assessment
         private CheckpointScanProgress lastCheckpoint;
         private volatile bool faulted;
         private bool closing;
-        private bool disposed;
+        private Task shutdown;
 
         // The journal can clear Outstanding before its writer returns to the coordinator.
         private CoordinatorRecord Reservation { get { return settling ?? journal.Outstanding; } }
@@ -464,7 +511,8 @@ namespace ADAnalyzer.Assessment
                     byte[] frame = await CoordinatorPipe.ReadFrame(listener, RequestLength, stopping.Token).ConfigureAwait(false);
                     string caller = CoordinatorPipe.GetClientSid(listener).Value;
                     var response = Dispatch(frame, caller);
-                    await CoordinatorPipe.WriteFrame(listener, response.ToFrame(), stopping.Token).ConfigureAwait(false);
+                    var reply = response.ToFrame(frame[1] == (byte)Command.StatusWithCleanup);
+                    await CoordinatorPipe.WriteFrame(listener, reply, stopping.Token).ConfigureAwait(false);
 
                     // Disconnect discards unread data. The client closes after consuming the response.
                     await CoordinatorPipe.WaitForPeerClose(listener, stopping.Token).ConfigureAwait(false);
@@ -507,7 +555,7 @@ namespace ADAnalyzer.Assessment
             var command = (Command)frame[1];
             var route = ParseGuid(frame, 2);
             var request = ParseGuid(frame, 18);
-            if (frame[0] != 1 || request == Guid.Empty || command < Command.Start || command > Command.Cancel ||
+            if (frame[0] != 1 || request == Guid.Empty || command < Command.Start || command > Command.StatusWithCleanup ||
                 ((command == Command.Start) != (route != Guid.Empty)))
                 return new CoordinatorProgress(CoordinatorPhase.Denied);
 
@@ -710,11 +758,7 @@ namespace ADAnalyzer.Assessment
                 activeWork.Operation.RequestCancellation();
 
             // The matched worker still owns cancellation and its result while journal settlement is uncertain.
-            var progress = activeWork.Operation.Snapshot();
-            if (faulted)
-                return new CoordinatorProgress(CoordinatorPhase.Unresolved, progress.DirectoryReadAttempts,
-                    progress.CancellationRequested, progress.ResultAvailable);
-            return CoordinatorProgress.Observe(progress, false);
+            return CoordinatorProgress.Observe(activeWork.Operation.Snapshot(), false, faulted);
         }
 
         private CoordinatorProgress CompletedProgress(CoordinatorRecord record)
@@ -802,35 +846,60 @@ namespace ADAnalyzer.Assessment
 
         public void Dispose()
         {
-            Task listener;
-            lock (gate)
+            var elapsed = Stopwatch.StartNew();
+            var budget = TimeSpan.FromSeconds(6);
+            const string timeout = "The coordinator listener did not stop within its shutdown budget.";
+            Task drain;
+            if (!Monitor.TryEnter(gate, budget))
+                throw new InvalidOperationException(timeout);
+            try
             {
-                if (disposed)
-                    return;
                 if (activeWork != null)
                     throw new InvalidOperationException("The coordinator still owns unsettled work.");
-                closing = true;
-                stopping.Cancel();
-                CloseListeners();
-                listener = server;
+                if (shutdown == null)
+                {
+                    closing = true;
+                    shutdown = Task.Run(DrainAsync);
+                }
+                drain = shutdown;
+            }
+            finally
+            {
+                Monitor.Exit(gate);
             }
 
-            if (listener != null && !((IAsyncResult)listener).AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(6)))
-                throw new InvalidOperationException("The coordinator listener did not stop within its shutdown budget.");
-            AggregateException fault = listener == null ? null : listener.Exception;
-            lock (gate)
+            // Timing out stops this wait only. Repeated disposals join the single owner of shutdown.
+            var remaining = budget - elapsed.Elapsed;
+            try
             {
-                if (disposed)
-                    return;
-                if (journal != null)
-                    journal.Dispose();
-                foreach (var route in routes.Values)
-                    route.Dispose();
-                if (listener != null)
-                    listener.Dispose();
-                stopping.Dispose();
-                disposed = true;
+                if (!drain.Wait(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero))
+                    throw new InvalidOperationException(timeout);
             }
+            catch (AggregateException)
+            {
+                drain.GetAwaiter().GetResult();
+            }
+        }
+
+        private async Task DrainAsync()
+        {
+            stopping.Cancel();
+            CloseListeners();
+            var listener = server;
+            if (listener != null)
+            {
+                // Observe a listener fault after the journal and route resources have drained.
+                await Task.WhenAny(listener).ConfigureAwait(false);
+            }
+
+            var fault = listener == null ? null : listener.Exception;
+            if (journal != null)
+                journal.Dispose();
+            foreach (var route in routes.Values)
+                route.Dispose();
+            if (listener != null)
+                listener.Dispose();
+            stopping.Dispose();
             if (fault != null)
                 throw new IOException("The coordinator listener ended unexpectedly.", fault);
         }
@@ -1135,6 +1204,11 @@ namespace ADAnalyzer.Assessment
             return Send(ScanCoordinator.Command.Status, Guid.Empty, request);
         }
 
+        public CoordinatorProgress StatusWithCleanup(Guid request)
+        {
+            return Send(ScanCoordinator.Command.StatusWithCleanup, Guid.Empty, request);
+        }
+
         public CoordinatorProgress Cancel(Guid request)
         {
             return Send(ScanCoordinator.Command.Cancel, Guid.Empty, request);
@@ -1154,7 +1228,7 @@ namespace ADAnalyzer.Assessment
                 CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
                 var result = CoordinatorPipe.ReadFrame(pipe, CoordinatorProgress.FrameLength,
                     CancellationToken.None).GetAwaiter().GetResult();
-                return CoordinatorProgress.FromFrame(result);
+                return CoordinatorProgress.FromFrame(result, command == ScanCoordinator.Command.StatusWithCleanup);
             }
         }
     }

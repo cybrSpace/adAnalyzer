@@ -71,7 +71,8 @@ function Wait-ClientSettlement {
 }
 
 function Assert-EmptyReply($Progress, [string]$Phase) {
-    Assert-ClientFixture ($Progress.Phase -ceq $Phase -and $Progress.DirectoryReadAttempts -eq 0 -and
+    Assert-ClientFixture ($Progress.Phase -ceq $Phase -and $null -eq $Progress.CleanupState -and $null -eq $Progress.ReadOutstanding -and
+        $Progress.DirectoryReadAttempts -eq 0 -and
         -not $Progress.Settled -and -not $Progress.CancellationRequested -and -not $Progress.ResultAvailable) (
         'The coordinator did not preserve the empty ' + $Phase + ' reply.'
     )
@@ -119,6 +120,7 @@ try {
             Wait-ClientSignal go
             foreach ($id in $Request, $ForeignRequest, $probe) {
                 Assert-EmptyReply ($client.Status($id)) Unavailable
+                Assert-EmptyReply ($client.StatusWithCleanup($id)) Unavailable
                 Assert-EmptyReply ($client.Cancel($id)) Unavailable
             }
             [IO.File]::WriteAllText($phaseFile + '.checked', '')
@@ -150,6 +152,7 @@ try {
             $expected = if ($Role -ceq 'HistoryPeer') { 'Unavailable' } else { 'Unknown' }
             foreach ($id in $Request, $ForeignRequest) {
                 Assert-EmptyReply ($client.Status($id)) $expected
+                Assert-EmptyReply ($client.StatusWithCleanup($id)) $expected
                 Assert-EmptyReply ($client.Cancel($id)) $expected
             }
             Assert-EmptyReply ($client.Start($Route, $ForeignRequest)) Denied
@@ -197,6 +200,9 @@ try {
                     [IO.File]::WriteAllText($phaseFile + '.ticks', ('{0}|{1}' -f $statusTicks, $cancelTicks))
                 }
                 Assert-HeldControl ($client.Status($Request)) $true
+                $detail = $client.StatusWithCleanup($Request)
+                Assert-HeldControl $detail $true
+                Assert-ClientFixture ($detail.CleanupState -ceq 'NotStarted' -and $detail.ReadOutstanding -eq $true) 'The outstanding page reported premature cleanup.'
                 Assert-EmptyReply ($client.Start($Route, $ForeignRequest)) Busy
                 if ($null -ne $partial) {
                     $partial.Write($bytes, 1, $bytes.Length - 1)
@@ -318,9 +324,9 @@ try {
             $recorded = $client.Status($Request)
             $repeat = $client.Start($Route, $Request)
             $preserved = $client.Status($Request)
-            foreach ($snapshot in $recorded, $preserved) {
+            foreach ($snapshot in $recorded, $preserved, $client.StatusWithCleanup($Request)) {
                 Assert-ClientFixture ($snapshot.Phase -ceq 'Completed' -and $snapshot.DirectoryReadAttempts -eq 3 -and
-                    -not $snapshot.ResultAvailable -and -not $snapshot.CancellationRequested) (
+                    $null -eq $snapshot.CleanupState -and $null -eq $snapshot.ReadOutstanding -and -not $snapshot.ResultAvailable -and -not $snapshot.CancellationRequested) (
                     'The restarted broker lost the durable Domain receipt or claimed a retained result.'
                 )
             }
@@ -346,6 +352,7 @@ try {
             $probe = [guid]::NewGuid()
             foreach ($id in $Request, $probe) {
                 Assert-EmptyReply ($client.Status($id)) Unavailable
+                Assert-EmptyReply ($client.StatusWithCleanup($id)) Unavailable
                 Assert-EmptyReply ($client.Cancel($id)) Unavailable
             }
             Assert-EmptyReply ($client.Start($ownerRoute, $probe)) Denied
@@ -354,9 +361,15 @@ try {
         }
         'DomainSettling' {
             $latency = [Diagnostics.Stopwatch]::StartNew()
+            $detail = $client.StatusWithCleanup($Request)
+            Assert-ClientFixture ($detail.Phase -ceq 'Unresolved' -and $detail.CleanupState -ceq 'Complete' -and
+                $detail.ReadOutstanding -eq $false -and
+                $detail.ResultAvailable -and -not $detail.Settled -and $detail.DirectoryReadAttempts -eq 3 -and
+                -not $detail.CancellationRequested) 'The owner could not distinguish worker cleanup from durable settlement.'
             foreach ($view in $client.Status($Request), $client.Cancel($Request),
                 $client.Start($Route, $Request), $client.Status($Request)) {
-                Assert-ClientFixture ($view.Phase -ceq 'Unresolved' -and $view.DirectoryReadAttempts -eq 3 -and
+                Assert-ClientFixture ($view.Phase -ceq 'Unresolved' -and $null -eq $view.CleanupState -and $null -eq $view.ReadOutstanding -and
+                    $view.DirectoryReadAttempts -eq 3 -and
                     $view.ResultAvailable -and -not $view.CancellationRequested -and -not $view.Settled) (
                     'Terminal delay lost the issued result or allowed late cancellation or replay.'
                 )
@@ -374,6 +387,12 @@ try {
             Assert-ClientFixture ($client.Start($Route, $ForeignRequest).Phase -ceq 'Denied') 'A peer gained the owner route.'
         }
         { $_ -cin 'FaultCancel', 'FaultHeld' } {
+            $detail = $client.StatusWithCleanup($Request)
+            $expectedCleanup = if ($Role -ceq 'FaultHeld') { 'Complete' } else { 'NotStarted' }
+            Assert-ClientFixture ($detail.Phase -ceq 'Unresolved' -and $detail.CleanupState -ceq $expectedCleanup -and
+                $detail.ReadOutstanding -eq ($Role -ceq 'FaultCancel') -and
+                $detail.DirectoryReadAttempts -eq 2 -and $detail.CancellationRequested -eq ($Role -ceq 'FaultHeld') -and
+                -not $detail.ResultAvailable -and -not $detail.Settled) 'A journal fault obscured the actual cleanup state.'
             $before = $client.Status($Request)
             Assert-ClientFixture ($before.Phase -ceq 'Unresolved' -and $before.DirectoryReadAttempts -eq 2 -and
                 $before.CancellationRequested -eq ($Role -ceq 'FaultHeld') -and -not $before.Settled -and

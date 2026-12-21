@@ -1641,10 +1641,19 @@ namespace ADAnalyzer.Assessment
                     failures[i] = "PopulationCoverageUnverified";
                     if (authority == null || !DomainBudget.TryDispatch(execution, budget, 0))
                         continue;
-                    var request = new CatalogPopulationRequest(plan.Profile,
-                        selectedFamilies[i] == "Users" ? "User" : "Computer", collectionId,
-                        budget.ReferenceCapacity, new CatalogDeadline(budget.Remaining));
-                    references[i] = PopulationSnapshot.Read(request, authority);
+                    CatalogPopulationRequest request;
+                    try
+                    {
+                        request = new CatalogPopulationRequest(plan.Profile,
+                            selectedFamilies[i] == "Users" ? "User" : "Computer", collectionId,
+                            budget.ReferenceCapacity, new CatalogDeadline(budget.Remaining));
+                        references[i] = PopulationSnapshot.Read(request, authority);
+                    }
+                    finally
+                    {
+                        if (execution != null)
+                            execution.EndRead();
+                    }
                     failures[i] = request.Failure;
                     budget.ChargeReference(request.CapturePeak);
                     if (references[i] == null)
@@ -1736,9 +1745,19 @@ namespace ADAnalyzer.Assessment
                     break;
                 }
 
-                var request = issuedRequest.ForContinuation(token);
-                calls++;
-                var page = readPage(request);
+                DirectoryRequest request;
+                DomainPage page;
+                try
+                {
+                    request = issuedRequest.ForContinuation(token);
+                    calls++;
+                    page = readPage(request);
+                }
+                finally
+                {
+                    if (execution != null)
+                        execution.EndRead();
+                }
                 if (budget != null && !budget.CheckDeadline())
                 {
                     reason = budget.Refusal;

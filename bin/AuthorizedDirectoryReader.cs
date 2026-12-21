@@ -113,7 +113,15 @@ namespace ADAnalyzer.Assessment
                 {
                     if (execution != null)
                         execution.BeforeDirectoryRead();
-                    dispatch(request, credential, response);
+                    try
+                    {
+                        dispatch(request, credential, response);
+                    }
+                    finally
+                    {
+                        if (execution != null)
+                            execution.EndRead();
+                    }
                 }
             }
             finally

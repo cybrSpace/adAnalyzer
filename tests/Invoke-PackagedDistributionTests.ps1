@@ -868,6 +868,11 @@ try {
                         'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
                         'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
                         'PASS packaged Windows coordinator preserved an issued result and its slot during a delayed terminal write'
+                        'PASS packaged Windows coordinator reported live worker cleanup separately from terminal persistence to its owner'
+                        'PASS packaged Windows coordinator bounded shutdown waits at broker admission and at directory drain'
+                        'PASS packaged Windows journal recovered one terminal receipt after authenticated retirement was blocked'
+                        'PASS packaged Windows journal refused admission at the injected 16384 receipt counter boundary'
+                        'PASS packaged Windows journal refused admission before and after reopen with 16384 protected terminal receipts'
                         'PASS packaged Windows coordinator kept active controls responsive during a blocked historical read'
                         'PASS packaged Windows coordinator kept active controls responsive during an incomplete client frame'
                         'PASS packaged Windows coordinator served concurrent owner controls through held history and a split frame'
@@ -931,6 +936,10 @@ try {
                 $cleanupOutput = @(& $engine @cleanupArguments)
                 $cleanupExit = $LASTEXITCODE
                 $cleanupOutput | Write-Host
+                $cleanupStateMarker = 'PASS packaged cleanup-pending worker status round-tripped through the detailed coordinator codec'
+                if (@($cleanupOutput | Where-Object { $_ -ceq $cleanupStateMarker }).Count -ne 1) {
+                    throw 'The worker cleanup-pending codec fixture did not execute exactly once.'
+                }
                 $marker = 'PASS packaged worker cleanup fault retires the credential and retains capacity'
                 if ($cleanupExit -ne 0 -or @($cleanupOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
                     throw 'The unpacked scan worker cleanup fault fixture did not execute successfully.'

@@ -153,6 +153,133 @@ function New-CoordinatorDirectory([string]$Path, [Security.Principal.SecurityIde
     [ScanCoordinatorFixtureState]::CreateOwnedDirectory($Path, $acl.GetSecurityDescriptorBinaryForm())
 }
 
+function Assert-PhysicalReceiptCapacity([string]$ProgramData) {
+    # The owning fixture has already verified the disposable Windows host and runner identity.
+    $limit = 16384
+    $volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($ProgramData))
+    # Leave one extra protected-record size per receipt for allocation and staging.
+    Assert-CoordinatorFixture ($volume.AvailableFreeSpace -ge (2 * $limit * 8KB)) (
+        'Insufficient disposable space to qualify the protected receipt ceiling.'
+    )
+    $root = Join-Path $ProgramData ('ADAnalyzer.ScanCoordinator.Fixture-' + [guid]::NewGuid().ToString('N'))
+    $owned = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $null = $owned.Add('coordinator.ready')
+    $null = $owned.Add('scan.lease')
+    $static = [Reflection.BindingFlags]'NonPublic,Static'
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $assembly = [ADAnalyzer.Assessment.ScanCoordinator].Assembly
+    $journalType = $assembly.GetType('ADAnalyzer.Assessment.CoordinatorJournal', $true)
+    $requestType = $assembly.GetType('ADAnalyzer.Assessment.CoordinatorRequest', $true)
+    $phaseType = $assembly.GetType('ADAnalyzer.Assessment.CoordinatorPhase', $true)
+    $recordType = $assembly.GetType('ADAnalyzer.Assessment.CoordinatorRecord', $true)
+    $constructRequest = $requestType.GetConstructor(
+        $instance, $null, [type[]]@([guid], [guid], [string], [byte[]]), $null
+    )
+    $constructRecord = $recordType.GetConstructors($instance)[0]
+    $completed = [ADAnalyzer.Assessment.CoordinatorProgress].GetConstructors($instance)[0].Invoke(
+        [object[]]@([Enum]::Parse($phaseType, 'Completed'), 3, $false, $false)
+    )
+    $constructor = $journalType.GetConstructor(
+        $instance, $null, [type[]]@([ADAnalyzer.Assessment.CheckpointProfile]), $null
+    )
+    $reserve = $journalType.GetMethod('Reserve', $instance)
+    $issue = $journalType.GetMethod('WriteTerminal', $instance)
+    $find = $journalType.GetMethod('FindCompleted', $instance)
+    $capacity = $journalType.GetProperty('HasReceiptCapacity', $instance)
+    $count = $journalType.GetField('receipts', $instance)
+    $route = [guid]::NewGuid()
+    $intent = [byte[]]::new(32)
+    $journal = $null
+    $scenarioError = $null
+    New-CoordinatorDirectory $root @() $null
+    try {
+        $profile = [ADAnalyzer.Assessment.CheckpointProfile]::new($root)
+        $journalType.GetMethod('Initialize', $static).Invoke($null, [object[]]@($profile))
+        $journal = $constructor.Invoke([object[]]@($profile))
+        # Use the real protected terminal writer to seed the old history without provider calls.
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        for ($n = 1; $n -le $limit; $n++) {
+            $id = [guid]::NewGuid()
+            if ($n -eq 1) { $first = $id }
+            $request = $constructRequest.Invoke([object[]]@($id, $route, $ownerSid.Value, $intent))
+            Assert-CoordinatorFixture ($owned.Add('complete-' + $id.ToString('N') + '.receipt')) (
+                'The fixture selected a duplicate synthetic receipt.'
+            )
+            if ($n -eq $limit) {
+                Assert-CoordinatorFixture ($count.GetValue($journal) -eq ($limit - 1) -and
+                    $capacity.GetValue($journal, $null)) 'The last receipt slot was lost.'
+                $reserve.Invoke($journal, [object[]]@($request, $null))
+                $journalType.GetMethod('Complete', $instance).Invoke($journal, [object[]]@($completed))
+            }
+            else {
+                $record = $constructRecord.Invoke([object[]]@($request, $completed, $null, $false, $null))
+                $issue.Invoke($journal, [object[]]@($record))
+            }
+        }
+        $issueMs = $timer.ElapsedMilliseconds
+        $nextId = [guid]::NewGuid()
+        Assert-CoordinatorFixture (-not $owned.Contains('complete-' + $nextId.ToString('N') + '.receipt')) (
+            'The refusal request must be distinct from all previous receipts.'
+        )
+        $next = $constructRequest.Invoke([object[]]@($nextId, $route, $ownerSid.Value, $intent))
+        foreach ($reopen in $false, $true) {
+            if ($reopen) {
+                $journal.Dispose()
+                $timer.Restart()
+                $journal = $constructor.Invoke([object[]]@($profile))
+                $reopenMs = $timer.ElapsedMilliseconds
+            }
+            $full = $false
+            try { $reserve.Invoke($journal, [object[]]@($next, $null)) }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                $full = $cause -is [InvalidOperationException] -and
+                    $cause.Message -ceq 'The coordinator cannot admit another operation.'
+            }
+            Assert-CoordinatorFixture ($full -and $count.GetValue($journal) -eq $limit -and
+                -not $capacity.GetValue($journal, $null) -and -not [IO.File]::Exists((Join-Path $root 'coordinator.active'))) (
+                'A full protected receipt history did not refuse admission.'
+            )
+            foreach ($prior in $first, $id) {
+                $terminal = $find.Invoke($journal, [object[]]@($prior))
+                $progress = $recordType.GetField('Progress', $instance).GetValue($terminal)
+                Assert-CoordinatorFixture ($progress.Phase -ceq 'Completed' -and $progress.DirectoryReadAttempts -eq 3) (
+                    'A full protected history lost a terminal receipt.'
+                )
+            }
+        }
+    }
+    catch {
+        $scenarioError = $_.Exception
+        throw
+    }
+    finally {
+        try {
+            $drain = [Diagnostics.Stopwatch]::StartNew()
+            if ($null -ne $journal) { $journal.Dispose() }
+            Assert-OrdinaryDirectory $root
+            $entries = [IO.Directory]::GetFileSystemEntries($root)
+            foreach ($entry in $entries) {
+                Assert-CoordinatorFixture ($owned.Contains([IO.Path]::GetFileName($entry)) -and
+                    -not ([IO.File]::GetAttributes($entry) -band
+                        ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory))) (
+                    'Unexpected child in the controlled receipt store. Preserve it for recovery.'
+                )
+            }
+            foreach ($entry in $entries) { [IO.File]::Delete($entry) }
+            [IO.Directory]::Delete($root)
+            $drain.Stop()
+        }
+        catch {
+            if ($null -ne $scenarioError) {
+                throw [AggregateException]::new('Receipt boundary and cleanup failed.', [Exception[]]@($scenarioError, $_.Exception))
+            }
+            throw
+        }
+    }
+    'Protected receipt boundary issueMs={0} reopenMs={1} cleanupMs={2}' -f $issueMs, $reopenMs, $drain.ElapsedMilliseconds
+}
+
 function Assert-ScheduledStorageCutover([string]$ProgramData, [bool]$RetireLegacySeal) {
     $root = Join-Path $ProgramData ('ADAnalyzer.ScanCoordinator.Fixture-' + [guid]::NewGuid().ToString('N'))
     $requestId = [guid]::NewGuid()
@@ -183,7 +310,82 @@ function Assert-ScheduledStorageCutover([string]$ProgramData, [bool]$RetireLegac
     $journal = $constructor.Invoke([object[]]@($profile))
     try {
         $journalType.GetMethod('Reserve', $instance).Invoke($journal, [object[]]@($request, $null))
-        $journalType.GetMethod('Complete', $instance).Invoke($journal, [object[]]@($completed))
+        $complete = $journalType.GetMethod('Complete', $instance)
+        if (-not $RetireLegacySeal) {
+            $complete.Invoke($journal, [object[]]@($completed))
+        }
+        else {
+            # The terminal write succeeds, then the reservation retirement loses a real sharing race.
+            $activePath = Join-Path $root 'coordinator.active'
+            $receiptPath = Join-Path $root $receiptName
+            $activeBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($activePath))
+            Assert-CoordinatorFixture (-not [IO.File]::Exists($receiptPath)) 'The reservation was already receipted.'
+            $held = [IO.File]::Open($activePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try {
+                $retirementBlocked = $false
+                try { $complete.Invoke($journal, [object[]]@($completed)) }
+                catch {
+                    $cause = $_.Exception.GetBaseException()
+                    $retirementBlocked = $cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 32
+                }
+                $outstanding = $journalType.GetProperty('Outstanding', $instance)
+                $counter = $journalType.GetField('receipts', $instance)
+                Assert-CoordinatorFixture ($retirementBlocked -and $null -ne $outstanding.GetValue($journal, $null) -and
+                    $counter.GetValue($journal) -eq 1 -and [IO.File]::Exists($receiptPath) -and
+                    [Convert]::ToBase64String([IO.File]::ReadAllBytes($activePath)) -ceq $activeBytes) (
+                    'The failed reservation retirement was hidden or dropped the active claim.'
+                )
+                $beforeReopen = [Convert]::ToBase64String([IO.File]::ReadAllBytes($receiptPath))
+                $secondOwnerDenied = $false
+                try {
+                    $unexpected = $constructor.Invoke([object[]]@($profile))
+                    $unexpected.Dispose()
+                }
+                catch {
+                    $secondOwnerDenied = $_.Exception.GetBaseException().Message -ceq
+                        'This machine already has a coordinator storage owner.'
+                }
+                Assert-CoordinatorFixture $secondOwnerDenied 'A second journal opened during uncertain retirement.'
+            }
+            finally { $held.Dispose() }
+            $previousOwner = $journal
+            $journal.Dispose()
+            $journal = $constructor.Invoke([object[]]@($profile))
+            $staleRefused = $false
+            try { $complete.Invoke($previousOwner, [object[]]@($completed)) }
+            catch { $staleRefused = $_.Exception.GetBaseException() -is [ObjectDisposedException] }
+            Assert-CoordinatorFixture ($staleRefused -and $null -eq $outstanding.GetValue($journal, $null) -and
+                -not [IO.File]::Exists($activePath) -and $counter.GetValue($journal) -eq 1 -and
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($receiptPath)) -ceq $beforeReopen) (
+                'Recovery lost or rewrote the terminal receipt or left a matching reservation active.'
+            )
+
+            # Inject only the capacity counter. No retention, expiry or generation authority is implied.
+            $capacity = $journalType.GetProperty('HasReceiptCapacity', $instance)
+            $other = $requestType.GetConstructor(
+                $instance, $null, [type[]]@([guid], [guid], [string], [byte[]]), $null
+            ).Invoke(
+                [object[]]@([guid]::NewGuid(), [guid]::NewGuid(), $ownerSid.Value, [byte[]]::new(32))
+            )
+            $originalCount = $counter.GetValue($journal)
+            try {
+                $counter.SetValue($journal, 16383)
+                Assert-CoordinatorFixture ($capacity.GetValue($journal, $null)) 'The final receipt slot was not available.'
+                $counter.SetValue($journal, 16384)
+                $full = $false
+                try { $journalType.GetMethod('Reserve', $instance).Invoke($journal, [object[]]@($other, $null)) }
+                catch {
+                    $full = $_.Exception.GetBaseException().Message -ceq 'The coordinator cannot admit another operation.'
+                }
+                $terminal = $journalType.GetMethod('FindCompleted', $instance).Invoke($journal, [object[]]@($requestId))
+                Assert-CoordinatorFixture ($full -and -not $capacity.GetValue($journal, $null) -and $null -ne $terminal -and
+                    $null -eq $outstanding.GetValue($journal, $null) -and -not [IO.File]::Exists($activePath) -and
+                    [Convert]::ToBase64String([IO.File]::ReadAllBytes($receiptPath)) -ceq $beforeReopen) (
+                    'Exhaustion admitted a new operation or made an existing receipt unavailable.'
+                )
+            }
+            finally { $counter.SetValue($journal, $originalCount) }
+        }
     }
     finally {
         $journal.Dispose()
@@ -1573,7 +1775,60 @@ function Invoke-CoordinatorUserReply {
         'Ordinary storage accepted scheduling or allowed its live owner to be bypassed.'
     )
     Assert-SyntheticTrace $domainTrace
+    $brokerGate = $coordinator.GetType().GetField('gate', $instance).GetValue($coordinator)
+    $leaseHandle = $journal.GetType().GetField('lease', $instance).GetValue($journal)
+    $draining = $coordinator.GetType().GetField('shutdown', $instance)
+    foreach ($barrier in $brokerGate, $journalGate) {
+        $ready = [Threading.ManualResetEventSlim]::new()
+        $resume = [Threading.ManualResetEventSlim]::new()
+        $delay = [ScanCoordinatorFixtureState]::HoldJournal($barrier, $ready, $resume)
+        try {
+            Assert-CoordinatorFixture ($ready.Wait(6000)) 'The shutdown barrier did not arm.'
+            $timedOut = $false
+            $elapsed = [Diagnostics.Stopwatch]::StartNew()
+            try { $coordinator.Dispose() }
+            catch {
+                $timedOut = $_.Exception.GetBaseException().Message -ceq
+                    'The coordinator listener did not stop within its shutdown budget.'
+            }
+            $elapsed.Stop()
+            $waiter = $draining.GetValue($coordinator)
+            $ownsDrain = if ([object]::ReferenceEquals($barrier, $brokerGate)) {
+                $null -eq $waiter
+            }
+            else {
+                $null -ne $waiter -and -not $waiter.IsCompleted
+            }
+            Assert-CoordinatorFixture ($timedOut -and $elapsed.ElapsedMilliseconds -ge 5000 -and
+                $elapsed.ElapsedMilliseconds -lt 8000 -and $ownsDrain -and -not $leaseHandle.IsClosed -and
+                -not $delay.IsCompleted -and [IO.File]::Exists($domainReceipt)) (
+                'A bounded shutdown wait lost custody, consumed the watchdog or reported false completion.'
+            )
+        }
+        finally {
+            $resume.Set()
+            try {
+                Assert-CoordinatorFixture ($delay.Wait(6000)) 'The shutdown barrier did not release.'
+            }
+            finally {
+                if ($delay.IsCompleted) {
+                    $ready.Dispose()
+                    $resume.Dispose()
+                    $delay.Dispose()
+                }
+            }
+        }
+        Assert-CoordinatorFixture ([object]::ReferenceEquals($scan, $coordinator.GetScanResult($requestDomain))) (
+            'Shutdown erased the issued scan.'
+        )
+    }
     $coordinator.Dispose()
+    $coordinator.Dispose()
+    Assert-CoordinatorFixture ($leaseHandle.IsClosed -and $waiter.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion -and
+        [object]::ReferenceEquals($waiter, $draining.GetValue($coordinator))) (
+        'Repeated disposal did not rejoin the same shutdown or retained the lease after confirmed drain.'
+    )
+    Assert-SyntheticTrace $domainTrace
     $coordinator = $null
     Assert-ScheduledStorageCutover $programData $false
     Assert-ScheduledStorageCutover $programData $true
@@ -2362,6 +2617,9 @@ function Invoke-CoordinatorUserReply {
     $orphanObserved = $true
     $coordinator.Dispose()
     $coordinator = $null
+    # Keep the history fill outside all live approvals and provider barriers.
+    Assert-PhysicalReceiptCapacity $programData
+    Assert-SyntheticTrace $domainTrace
 }
 catch {
     $primaryFailure = $_.Exception
@@ -2472,6 +2730,11 @@ finally {
 'PASS packaged Windows coordinator served concurrent owner controls through held history and a split frame'
 'PASS packaged Windows coordinator concealed a scheduled occurrence during a blocked historical read'
 'PASS packaged Windows coordinator preserved an issued result and its slot during a delayed terminal write'
+'PASS packaged Windows coordinator reported live worker cleanup separately from terminal persistence to its owner'
+'PASS packaged Windows coordinator bounded shutdown waits at broker admission and at directory drain'
+'PASS packaged Windows journal recovered one terminal receipt after authenticated retirement was blocked'
+'PASS packaged Windows journal refused admission at the injected 16384 receipt counter boundary'
+'PASS packaged Windows journal refused admission before and after reopen with 16384 protected terminal receipts'
 'PASS packaged Windows coordinator preserved a bounded scheduled occurrence through journal reopen and settled it once'
 'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
 'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
