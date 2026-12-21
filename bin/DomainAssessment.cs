@@ -1199,6 +1199,16 @@ namespace ADAnalyzer.Assessment
             return observation == null ? (Guid?)null : observation.Id;
         }
 
+        // Rehydrate only the already-admitted first terminal Users batch.
+        internal DomainBatch(int rowCount, DateTimeOffset observedAt)
+        {
+            Ordinal = 1;
+            FirstRowIndex = 0;
+            RowCount = rowCount;
+            ObservedAt = observedAt;
+            ReaderViewVerified = true;
+        }
+
         internal DomainBatch(int ordinal, int firstRowIndex, DomainPage page)
         {
             population = page.Population;
@@ -1207,6 +1217,214 @@ namespace ADAnalyzer.Assessment
             RowCount = page.RowCount;
             ObservedAt = page.ObservedAt;
             ReaderViewVerified = page.ReaderViewVerified;
+        }
+    }
+
+    // One private checkpoint for a verified terminal Users page. The outer journal
+    // binds the complete plan, owner, run, generation, collection and next family.
+    internal static class CommittedUsers
+    {
+        internal const int MaximumBytes = DomainCheckpointSession.MaximumPayload;
+        private const int Version = 1;
+        private const string Invalid = "The committed Users evidence does not qualify for this assessment.";
+        private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+
+        internal static void RequirePlan(Plan plan)
+        {
+            var settings = plan.Domain;
+            if (settings == null || settings.Population == null || !settings.UsesAutomaticPaging() ||
+                settings.OneLevel || settings.ReadsMembership || settings.ExplicitFamilies == null ||
+                settings.ExplicitFamilies.Count != 2 || settings.ExplicitFamilies[0] != "Users" ||
+                settings.ExplicitFamilies[1] != "Computers" || settings.Checks.Count != settings.GetDeclaredChecks().Count)
+                throw new ArgumentException("Select a bounded Users and Computers checkpoint profile.", "plan");
+            var limits = settings.GetLimits();
+            if (limits != null && (limits.MaximumProviderAttempts.HasValue || limits.DeadlineMilliseconds.HasValue))
+                throw new ArgumentException("This checkpoint cannot renew a whole-scan attempt or time limit.", "plan");
+            foreach (var check in settings.Checks)
+                if (check.Catalog == null || check.Rule == null || check.Rule.ReadsPasswordLastSet)
+                    throw new ArgumentException("A checkpoint must retain every configured account field.", "plan");
+        }
+
+        internal static void RequireReferences(Plan plan, PopulationSnapshot[] references, DateTimeOffset now)
+        {
+            RequirePlan(plan);
+            if (references == null || references.Length != 2 || references[0] == null || references[1] == null ||
+                references[0].Subjects.Length == 0 || references[0].Cohort != references[1].Cohort)
+                throw new InvalidDataException("The checkpoint requires independent matching population references.");
+            // Reserve the largest supported row shape and the two identity lists before reading a page.
+            long bytes = 24 + 1158 + 34 + 378L * references[0].Subjects.Length;
+            foreach (var proof in references)
+            {
+                bytes += 16L * proof.Subjects.Length;
+                if (proof.Source != plan.Profile.SourceId || proof.Subjects.Length > plan.Domain.PageSize ||
+                    proof.Subjects.Length > byte.MaxValue || bytes > MaximumBytes || proof.InventoryExpired ||
+                    proof.Positions != null || now < proof.From || now >= proof.Until)
+                    throw new InvalidDataException("The checkpoint requires current bounded population references.");
+            }
+        }
+
+        private static void WriteText(BinaryWriter writer, string value, int limit)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length > limit || Utf8.GetByteCount(value) > limit)
+                throw new InvalidDataException("A Users checkpoint field is outside its supported size.");
+            var encoded = Utf8.GetBytes(value);
+            writer.Write((ushort)encoded.Length);
+            writer.Write(encoded);
+        }
+
+        private static string ReadText(BinaryReader reader, int limit)
+        {
+            int count = reader.ReadUInt16();
+            if (count == 0 || count > limit)
+                throw new InvalidDataException(Invalid);
+            var encoded = reader.ReadBytes(count);
+            if (encoded.Length != count)
+                throw new InvalidDataException(Invalid);
+            return Utf8.GetString(encoded);
+        }
+
+        private static void CheckUser(UserRecord user, Plan plan, PopulationSnapshot proof, HashSet<Guid> seen)
+        {
+            if (user == null || !user.ObjectGuid.HasValue || !seen.Add(user.ObjectGuid.Value) ||
+                Array.BinarySearch(proof.Subjects, user.ObjectGuid.Value.ToString("D"), StringComparer.Ordinal) < 0 ||
+                !DirectoryName.IsDomainObject(user.DistinguishedName, plan.Profile.SearchBase) ||
+                AccountSettingEvaluator.ClassifyAccount(user) != AccountKind.User ||
+                user.ObjectClasses.Count > 4 || user.Membership != null || user.PrimaryGroupId.HasValue ||
+                user.PasswordLastSet != PasswordLastSetState.Missing)
+                throw new InvalidDataException(Invalid);
+        }
+
+        internal static byte[] Encode(Plan plan, PopulationSnapshot[] references, DomainFamilyEvidence family,
+            List<DomainRow> rows, List<DomainBatch> batches, DateTimeOffset now)
+        {
+            RequireReferences(plan, references, now);
+            if (family.ObjectFamily != "Users" || family.FirstRowIndex != 0 || family.ProviderPageCalls != 1 ||
+                family.AcceptedBatchCount != 1 || family.Reason != null || !family.ReaderViewVerified ||
+                !family.TerminalPage || batches.Count != 1 || rows.Count != references[0].Subjects.Length ||
+                family.ObservedRowCount != rows.Count)
+                throw new InvalidDataException("The checkpoint requires one complete verified Users batch.");
+            var batch = batches[0];
+            if (batch.Ordinal != 1 || batch.FirstRowIndex != 0 || batch.RowCount != rows.Count ||
+                !batch.ReaderViewVerified || batch.ObservedAt != family.ObservedAt || batch.ObservedAt > now ||
+                batch.ObservedAt == DateTimeOffset.MinValue || batch.ObservedAt < references[0].From)
+                throw new InvalidDataException(Invalid);
+
+            using (var stream = new MemoryStream(MaximumBytes))
+            using (var writer = new BinaryWriter(stream, Utf8))
+            {
+                writer.Write(Version);
+                writer.Write(family.TerminalPage);
+                writer.Write(batch.ReaderViewVerified);
+                writer.Write(batch.ObservedAt.Ticks);
+                writer.Write((short)batch.ObservedAt.Offset.TotalMinutes);
+                writer.Write(now.UtcTicks);
+                WriteText(writer, plan.Profile.SourceId, 384);
+                WriteText(writer, plan.Domain.Population.AuthorityId, 384);
+                WriteText(writer, references[0].Cohort, 384);
+                foreach (var proof in references)
+                {
+                    writer.Write(proof.From.UtcTicks);
+                    writer.Write(proof.Until.UtcTicks);
+                    writer.Write((byte)proof.Subjects.Length);
+                    foreach (var id in proof.Subjects)
+                        writer.Write(new Guid(id).ToByteArray());
+                }
+
+                var seen = new HashSet<Guid>();
+                foreach (var item in rows)
+                {
+                    var row = item as DomainAccountRow;
+                    if (row == null || !row.ReaderViewVerified || row.Observation != null ||
+                        row.Replayed || row.Counted || row.Matched)
+                        throw new InvalidDataException(Invalid);
+                    var user = row.Account;
+                    CheckUser(user, plan, references[0], seen);
+                    writer.Write(user.ObjectGuid.Value.ToByteArray());
+                    WriteText(writer, user.DistinguishedName, 192);
+                    WriteText(writer, user.ObjectCategory, 56);
+                    writer.Write((byte)user.ObjectClasses.Count);
+                    foreach (var name in user.ObjectClasses)
+                        WriteText(writer, name, 24);
+                    writer.Write((byte)(user.UserAccountControl.HasValue ? 2 : user.HasAccountControl ? 1 : 0));
+                    if (user.UserAccountControl.HasValue)
+                        writer.Write(user.UserAccountControl.Value);
+                }
+                writer.Flush();
+                if (stream.Length > MaximumBytes)
+                    throw new InvalidDataException(Invalid);
+                return stream.ToArray();
+            }
+        }
+
+        internal static DomainFamilyEvidence Restore(byte[] payload, Plan plan, PopulationSnapshot[] references,
+            List<DomainRow> rows, List<DomainBatch> batches, DateTimeOffset now,
+            out DateTimeOffset computerFrom, out DateTimeOffset validUntil)
+        {
+            RequireReferences(plan, references, now);
+            if (payload == null || payload.Length > MaximumBytes || rows.Count != 0 || batches.Count != 0)
+                throw new InvalidDataException(Invalid);
+            computerFrom = references[1].From;
+            validUntil = DateTimeOffset.MaxValue;
+            using (var reader = new BinaryReader(new MemoryStream(payload, false), Utf8))
+            {
+                if (reader.ReadInt32() != Version || reader.ReadByte() != 1 || reader.ReadByte() != 1)
+                    throw new InvalidDataException(Invalid);
+                var observed = new DateTimeOffset(reader.ReadInt64(), TimeSpan.FromMinutes(reader.ReadInt16()));
+                long committed = reader.ReadInt64();
+                if (observed == DateTimeOffset.MinValue || observed.UtcTicks > committed || committed > now.UtcTicks ||
+                    observed < references[0].From || ReadText(reader, 384) != plan.Profile.SourceId ||
+                    ReadText(reader, 384) != plan.Domain.Population.AuthorityId ||
+                    ReadText(reader, 384) != references[0].Cohort)
+                    throw new InvalidDataException(Invalid);
+
+                // New grants must name the same rosters. Renewal never lengthens a committed grant.
+                for (int index = 0; index < 2; index++)
+                {
+                    var proof = references[index];
+                    var from = new DateTimeOffset(reader.ReadInt64(), TimeSpan.Zero);
+                    var until = new DateTimeOffset(reader.ReadInt64(), TimeSpan.Zero);
+                    if (from.UtcTicks > committed || (index == 0 && observed < from) ||
+                        now >= until || reader.ReadByte() != proof.Subjects.Length)
+                        throw new InvalidDataException(Invalid);
+                    if (index == 1 && from > computerFrom)
+                        computerFrom = from;
+                    if (until < validUntil) validUntil = until;
+                    if (proof.Until < validUntil) validUntil = proof.Until;
+                    foreach (var id in proof.Subjects)
+                        if (new Guid(reader.ReadBytes(16)).ToString("D") != id)
+                            throw new InvalidDataException(Invalid);
+                }
+
+                var seen = new HashSet<Guid>();
+                var restored = new List<DomainRow>(references[0].Subjects.Length);
+                foreach (var unused in references[0].Subjects)
+                {
+                    var id = new Guid(reader.ReadBytes(16));
+                    var dn = ReadText(reader, 192);
+                    var category = ReadText(reader, 56);
+                    int count = reader.ReadByte();
+                    if (count == 0 || count > 4)
+                        throw new InvalidDataException(Invalid);
+                    var classes = new string[count];
+                    for (int i = 0; i < count; i++)
+                        classes[i] = ReadText(reader, 24);
+                    int state = reader.ReadByte();
+                    if (state > 2)
+                        throw new InvalidDataException(Invalid);
+                    // UserRecord normalizes a present, non-integral value to Invalid instead of Missing.
+                    object control = state == 2 ? (object)reader.ReadUInt32() : state == 1 ? new object() : null;
+                    var user = new UserRecord(id, dn, classes, category, control);
+                    CheckUser(user, plan, references[0], seen);
+                    restored.Add(new DomainAccountRow(user, true, plan.DomainRequests[0], null));
+                }
+                if (reader.BaseStream.Position != payload.Length)
+                    throw new InvalidDataException(Invalid);
+
+                // Reconciliation runs over both families only after pending acquisition.
+                rows.AddRange(restored);
+                batches.Add(new DomainBatch(restored.Count, observed));
+                return new DomainFamilyEvidence("Users", 0, restored.Count, 1, 1, observed, null, true, true);
+            }
         }
     }
 
@@ -1332,9 +1550,30 @@ namespace ADAnalyzer.Assessment
 
         internal bool TryBeginRead(int pageSize, int checks)
         {
+            return ReservePage(pageSize, checks, true);
+        }
+
+        internal void ReserveUsers(int pageSize, int checks)
+        {
+            if (!ReservePage(pageSize, checks, false))
+                throw new InvalidOperationException("The approved budget cannot restore the Users checkpoint.");
+        }
+
+        internal void CommitUsers(List<DomainRow> rows)
+        {
+            // A restored terminal page has no continuation and incurs no new provider attempt.
+            long charge = 256L;
+            foreach (DomainAccountRow row in rows)
+                charge += DomainBufferBudget.EstimateAccount(row.Account);
+            if (!TryCommit(charge, rows.Count))
+                throw new InvalidOperationException("The approved budget cannot retain the Users checkpoint.");
+        }
+
+        private bool ReservePage(int pageSize, int checks, bool dispatch)
+        {
             if (!CheckDeadline())
                 return false;
-            if (limits != null && limits.MaximumProviderAttempts.HasValue && attempts >= limits.MaximumProviderAttempts.Value)
+            if (dispatch && limits != null && limits.MaximumProviderAttempts.HasValue && attempts >= limits.MaximumProviderAttempts.Value)
             {
                 Refusal = "ProviderAttemptLimitExceeded";
                 return false;
@@ -1358,7 +1597,8 @@ namespace ADAnalyzer.Assessment
 
             peakScratch = Math.Max(peakScratch, scratch);
             peakReserved = Math.Max(peakReserved, reservation);
-            attempts++;
+            if (dispatch)
+                attempts++;
             return true;
         }
 
@@ -1474,19 +1714,20 @@ namespace ADAnalyzer.Assessment
             else
             {
                 foreach (var account in page.Accounts)
-                {
-                    charge += 1024L;
-                    if (account == null)
-                        continue;
-
-                    charge += TextBytes(account.DistinguishedName) + TextBytes(account.ObjectCategory);
-                    foreach (var name in account.ObjectClasses)
-                    {
-                        charge += 32L + TextBytes(name);
-                    }
-                }
+                    charge += EstimateAccount(account);
             }
 
+            return charge;
+        }
+
+        internal static long EstimateAccount(UserRecord account)
+        {
+            long charge = 1024L;
+            if (account == null)
+                return charge;
+            charge += TextBytes(account.DistinguishedName) + TextBytes(account.ObjectCategory);
+            foreach (var name in account.ObjectClasses)
+                charge += 32L + TextBytes(name);
             return charge;
         }
 
@@ -1609,7 +1850,8 @@ namespace ADAnalyzer.Assessment
             var rows = new List<DomainRow>();
             var batches = new List<DomainBatch>();
             var families = new List<DomainFamilyEvidence>();
-            var runId = execution == null ? Guid.NewGuid() : execution.Id;
+            var step = execution == null ? null : execution.DomainStep;
+            var runId = step != null ? step.Session.RunId : execution == null ? Guid.NewGuid() : execution.Id;
             var requested = plan.Domain;
             var selectedFamilies = requested.GetObjectFamilies();
             if (!sourceMatches)
@@ -1620,13 +1862,16 @@ namespace ADAnalyzer.Assessment
                     reason = budget.Refusal;
                 foreach (string family in selectedFamilies)
                     families.Add(new DomainFamilyEvidence(family, 0, 0, 0, 0, null, reason, false, false));
-                return new DomainCollection(runId, rows, batches, families, budget);
+                if (step != null && step.Resume)
+                    throw new InvalidOperationException("The checkpoint source could not be reverified. " + reason);
+                return new DomainCollection(runId, rows, batches, families, budget,
+                    collectionId: step == null ? Guid.Empty : step.Session.CollectionId);
             }
 
             var buffer = requested.UsesAutomaticPaging() || requested.ReadsMembership ? new DomainBufferBudget() : null;
             int pagesRemaining = requested.MaximumPages;
             var requests = plan.DomainRequests;
-            Guid collectionId = Guid.NewGuid();
+            Guid collectionId = step == null ? Guid.NewGuid() : step.Session.CollectionId;
             PopulationSnapshot[] references = null;
             string sourceCohort = null;
             bool conflictingCohorts = false;
@@ -1666,7 +1911,36 @@ namespace ADAnalyzer.Assessment
                         conflictingCohorts = true;
                 }
             }
-            for (int index = 0; index < requests.Count; index++)
+            DateTimeOffset preparedAt = DateTimeOffset.MinValue;
+            DateTimeOffset computerFrom = DateTimeOffset.MinValue;
+            DateTimeOffset validUntil = DateTimeOffset.MaxValue;
+            if (step != null)
+            {
+                execution.RequireActive();
+                preparedAt = DateTimeOffset.UtcNow;
+                CommittedUsers.RequireReferences(plan, references, preparedAt);
+                if (step.Resume)
+                {
+                    int checks = System.Linq.Enumerable.Count(requested.Checks, item => item.ObjectFamily == "Users");
+                    budget.ReserveUsers(requested.PageSize, checks);
+                    var payload = step.Session.ReadCommitted();
+                    try
+                    {
+                        families.Add(CommittedUsers.Restore(payload, plan, references, rows, batches,
+                            preparedAt, out computerFrom, out validUntil));
+                        budget.CommitUsers(rows);
+                    }
+                    catch (InvalidDataException error)
+                    {
+                        throw new InvalidOperationException("The checkpoint population approval changed or expired.", error);
+                    }
+                    finally
+                    {
+                        Array.Clear(payload, 0, payload.Length);
+                    }
+                }
+            }
+            for (int index = families.Count; index < requests.Count; index++)
             {
                 // A populated first family cannot consume the remaining families' first request.
                 int pageLimit = !requested.UsesAutomaticPaging() ? pagesRemaining - (requests.Count - index - 1) : 0;
@@ -1693,10 +1967,45 @@ namespace ADAnalyzer.Assessment
                         return page == null ? null : page.Evidence;
                     };
                 }
+                if (step != null)
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    if (now < preparedAt || now >= validUntil)
+                        throw new InvalidOperationException("The checkpoint population approval changed or expired.");
+                    CommittedUsers.RequireReferences(plan, references, now);
+                    execution.RequireActive();
+                    if (step.Resume)
+                    {
+                        step.Session.BeginComputers();
+                        now = DateTimeOffset.UtcNow;
+                        if (now < preparedAt || now >= validUntil)
+                            throw new InvalidOperationException("The checkpoint population approval changed or expired.");
+                    }
+                }
                 var reference = references == null ? null : references[index];
                 var family = CaptureFamily(name, requests[index], requested, pageLimit, buffer,
-                    readPage, rows, batches, execution, budget, reference, conflictingCohorts ? null : sourceCohort);
+                    readPage, rows, batches, execution, budget, reference, conflictingCohorts ? null : sourceCohort,
+                    computerFrom, validUntil);
                 families.Add(family);
+                if (step != null && !step.Resume)
+                {
+                    if (family.Reason == null && family.TerminalPage && family.ReaderViewVerified)
+                    {
+                        var payload = CommittedUsers.Encode(plan, references, family, rows, batches, DateTimeOffset.UtcNow);
+                        try
+                        {
+                            execution.RequireActive();
+                            step.Session.CommitUsers(payload);
+                        }
+                        finally
+                        {
+                            Array.Clear(payload, 0, payload.Length);
+                        }
+                    }
+                    families.Add(new DomainFamilyEvidence("Computers", rows.Count, 0, 0, 0, null,
+                        family.Reason ?? "CheckpointPending", false, false));
+                    break;
+                }
                 if (!requested.UsesAutomaticPaging())
                     pagesRemaining -= family.ProviderPageCalls;
             }
@@ -1707,6 +2016,8 @@ namespace ADAnalyzer.Assessment
             if (references != null)
             {
                 var now = DateTimeOffset.UtcNow;
+                if (step != null && (now < preparedAt || now >= validUntil))
+                    throw new InvalidOperationException("The checkpoint population approval changed or expired.");
                 for (int i = 0; i < families.Count; i++)
                 {
                     // Disagreement prevents closure. Keep the per-family checks during acquisition.
@@ -1720,7 +2031,8 @@ namespace ADAnalyzer.Assessment
         private static DomainFamilyEvidence CaptureFamily(string family, DirectoryRequest issuedRequest,
             DomainSettings requested, int pageLimit, DomainBufferBudget buffer, Func<DirectoryRequest, DomainPage> readPage,
             List<DomainRow> rows, List<DomainBatch> batches, ScanOperation execution, DomainBudget budget,
-            PopulationSnapshot reference, string sourceCohort)
+            PopulationSnapshot reference, string sourceCohort,
+            DateTimeOffset approvedFrom, DateTimeOffset approvedUntil)
         {
             string cohort = reference == null ? sourceCohort : reference.Cohort;
             int checkCount = budget == null ? 0 :
@@ -1775,7 +2087,8 @@ namespace ADAnalyzer.Assessment
                         reason = "PopulationSourceUnverified";
                         break;
                     }
-                    if (page.ObservedAt > DateTimeOffset.UtcNow ||
+                    if (page.ObservedAt > DateTimeOffset.UtcNow || page.ObservedAt < approvedFrom ||
+                        page.ObservedAt >= approvedUntil ||
                         (reference != null && (page.ObservedAt < reference.From || page.ObservedAt >= reference.Until)))
                     {
                         reason = "ObservationTimeUnverified";
@@ -1874,8 +2187,10 @@ namespace ADAnalyzer.Assessment
                         reason = "NoSubjectsObserved";
                     break;
                 }
-                token = page.NextToken;
                 reason = "PageBudgetExhausted";
+                if (execution != null && execution.DomainStep != null)
+                    break;
+                token = page.NextToken;
             }
             return new DomainFamilyEvidence(family, firstRow, rows.Count - firstRow, calls,
                 batches.Count - firstBatch, observedAt, reason, readerViewVerified, terminalPage);
@@ -2525,6 +2840,8 @@ namespace ADAnalyzer.Assessment
                     return "Establish the identity of the approved directory source before requesting another observation.";
                 case "DirectoryIdentityMismatch":
                     return "Confirm that the configured source is the approved directory before requesting another observation.";
+                case "CheckpointPending":
+                    return "Resume the approved checkpoint to assess the pending Computer population.";
                 case "DirectoryReadDenied":
                     return "Confirm authorized read access for the existing scope and reader before requesting another observation.";
                 case "DirectoryReadUnavailable":

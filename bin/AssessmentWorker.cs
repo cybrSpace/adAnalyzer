@@ -52,6 +52,7 @@ namespace ADAnalyzer.Assessment
         public Guid Id { get; private set; }
         internal object Owner { get; private set; }
         internal DomainBudget Budget { get; private set; }
+        internal DomainCheckpointStep DomainStep { get; private set; }
         internal Task Completion { get { return completion.Task; } }
 
         private readonly PopulationPin populationPin;
@@ -62,12 +63,14 @@ namespace ADAnalyzer.Assessment
                 populationPin.RequireCurrent();
         }
 
-        internal ScanOperation(object owner, Plan plan, PopulationPin populationPin = null)
+        internal ScanOperation(object owner, Plan plan, PopulationPin populationPin = null,
+            DomainCheckpointStep domainStep = null)
         {
             this.populationPin = populationPin;
             Owner = owner;
             callerPlan = plan;
             Budget = DomainBudget.Start(plan.Domain);
+            DomainStep = domainStep;
             Id = Guid.NewGuid();
         }
 
@@ -481,7 +484,7 @@ namespace ADAnalyzer.Assessment
         }
 
         internal ScanOperation Start(Plan plan, PSCredential credential, object owner, CheckpointStep checkpoint = null,
-            Action beforeDispatch = null, PopulationPin populationPin = null)
+            Action beforeDispatch = null, PopulationPin populationPin = null, DomainCheckpointStep domainStep = null)
         {
             RequireStartupPolicy();
             SecureString password = null;
@@ -504,7 +507,7 @@ namespace ADAnalyzer.Assessment
                     throw new InvalidOperationException("The packaged scan worker is at capacity.");
 
                 var workerCredential = new PSCredential(credential.UserName, password);
-                var operation = new ScanOperation(owner, plan, populationPin);
+                var operation = new ScanOperation(owner, plan, populationPin, domainStep);
                 var work = new ScanWork(plan, operation, checkpoint);
                 var task = new Task<WorkerCompletion>(() => Execute(work, workerCredential, operation));
                 task.ContinueWith(ended =>
@@ -583,6 +586,8 @@ namespace ADAnalyzer.Assessment
                     try
                     {
                         work.CompleteCheckpoint();
+                        if (operation.DomainStep != null)
+                            operation.DomainStep.Close(operation.Snapshot().ReadOutstanding);
                     }
                     catch (Exception error)
                     {

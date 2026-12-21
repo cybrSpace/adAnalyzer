@@ -781,6 +781,29 @@ namespace ADAnalyzer.Assessment
             return StartScan(plan, credential, "Start");
         }
 
+        public ScanOperation StartDomainCheckpoint(Plan plan, Guid requestId, CheckpointProfile storage,
+            PSCredential credential)
+        {
+            return RunDomainCheckpoint(plan, requestId, storage, credential, false);
+        }
+
+        public ScanOperation ResumeDomainCheckpoint(Plan plan, Guid requestId, CheckpointProfile storage,
+            PSCredential credential)
+        {
+            return RunDomainCheckpoint(plan, requestId, storage, credential, true);
+        }
+
+        private ScanOperation RunDomainCheckpoint(Plan plan, Guid requestId, CheckpointProfile storage,
+            PSCredential credential, bool resume)
+        {
+            var selected = RequireWorkerCredential(plan, credential, resume ? "ResumeDomainCheckpoint" : "StartDomainCheckpoint");
+            CommittedUsers.RequirePlan(plan);
+            if (storage == null || requestId == Guid.Empty)
+                throw new ArgumentException("Select an approved checkpoint store and request ID.");
+            var step = new DomainCheckpointStep(storage, requestId, resume);
+            return worker.Start(plan, selected, owner, domainStep: step);
+        }
+
         public ScanProgress Status(ScanOperation operation)
         {
             return RequireOperation(operation).Snapshot();
@@ -843,6 +866,11 @@ namespace ADAnalyzer.Assessment
                 (domainIntent != null && !domainIntent.MatchesDomainIntent(plan)))
                 throw new ArgumentException("The worker could not rebind the exact Domain plan.", "expected");
             ValidateCredential(credential);
+            if (execution.DomainStep != null)
+            {
+                execution.RequireActive();
+                execution.DomainStep.Open(plan, execution);
+            }
             DirectoryEvidence evidence;
             if (plan.Domain != null && plan.Domain.OneLevel)
             {

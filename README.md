@@ -824,6 +824,14 @@ Use the same StartCheckpoint, ReadCheckpoint and explicit Resume steps above. A 
 
 Read the recorded result from `$recorded.Completed[0].Result` after the first step. Calling `$recorded.Completed[0].Evaluate()` explicitly evaluates the committed expiry facts again without a directory read. Missing facts prevent reevaluation. A successful directory call alone cannot prove visibility. The native reader leaves those results Limited and Unknown without independent visibility evidence. A checkpoint receipt is not a saved report.
 
+### Resume a bounded Users and Computers assessment on Windows
+
+Use the packaged Command worker with an approved private checkpoint directory, the initiating Windows identity and an independently approved inventory for each family. This controlled route supports one terminal Users page followed by one Computers page, in that order. It accepts automatic subtree paging with account-control checks only. Each roster must fit the page and the protected record. Membership, password timestamps, whole-run time limits and attempt caps are outside this route.
+
+Call `StartDomainCheckpoint(plan, requestId, storage, credential)` on the worker and inspect the settled result. A committed Users batch leaves Computers pending and coverage Limited. To continue in a new process, recreate the worker with the same profile, issue its Plan and call `ResumeDomainCheckpoint(plan, requestId, storage, credential)` with the original request ID and store. Both steps verify the source and both inventories. Resume requires matching rosters, reader and cohort, and overlapping approvals covering the observations. It reads only the pending Computers page and evaluates both families together. Per-attempt read totals include renewed approvals. The resumed collection also counts the retained Users page.
+
+Use the final coverage and reasons before relying on any finding. A denied Computers page leaves the earlier evidence available in the Limited result. An unresolved handoff prevents automatic replay. A finished checkpoint cannot be started again under the same retained request ID. This is a private recovery workflow. It does not save a report.
+
 ### Plan the separately approved directory reader
 
 The foreground authorized reader accepts one exact `ACCOUNT.DISABLED_STATE` user or `COMPUTER.DISABLED_STATE` computer profile. Supply an independent approval that matches the profile, source, reader view, scope, and selected subject. Use the computer's approved OU and GUID for both the selected and approved computer profiles. `-DirectoryReadApproval` belongs to the ordinary `-DirectoryProfile` and `-ProfilePath` parameter sets. A factory call selects either this foreground reader or the worker. The same packaged manifest and safe startup settings apply.

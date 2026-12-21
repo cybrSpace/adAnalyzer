@@ -727,6 +727,12 @@ try {
                 $domainMarkers += 'PASS packaged Domain worker mixed population and decisions'
                 $domainMarkers += 'PASS packaged Domain worker retained captured row decisions after mutation'
                 $domainMarkers += 'PASS packaged Domain worker detached mixed object report and README'
+                if ($windows) {
+                    $domainMarkers += 'PASS packaged Domain worker fresh Resume preserved Users and read only pending Computers'
+                    $domainMarkers += 'PASS packaged Domain worker checkpoint retained Users after Computer denial'
+                    $domainMarkers += 'PASS packaged Domain worker checkpoint refused crossed approval intent reader and replay'
+                    $domainMarkers += 'PASS packaged Domain worker checkpoint released settled rejection and preserved original approval bounds'
+                }
                 $domainMarkers += 'PASS packaged Domain worker incremental object streams'
                 $domainMarkers += 'PASS packaged Domain worker distinguished name boundaries and retained peer evidence'
                 $domainMarkers += 'PASS packaged Domain worker catalog allocation before dispatch'

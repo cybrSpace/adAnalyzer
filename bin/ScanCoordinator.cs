@@ -1073,6 +1073,11 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        internal static byte[] FingerprintDomainPlan(Plan plan)
+        {
+            return Route.FingerprintDomainPlan(plan);
+        }
+
         private sealed class Route : IDisposable
         {
             internal readonly Guid Id;
@@ -1168,7 +1173,7 @@ namespace ADAnalyzer.Assessment
                 }
             }
 
-            private static byte[] FingerprintDomainPlan(Plan domainPlan)
+            internal static byte[] FingerprintDomainPlan(Plan domainPlan)
             {
                 var profile = domainPlan.Profile;
                 var domain = domainPlan.Domain;
