@@ -29,7 +29,11 @@ namespace ADAnalyzer.Assessment
         private const PipeAccessRights ClientRights = PipeAccessRights.ReadData | PipeAccessRights.WriteData |
             PipeAccessRights.ReadAttributes | PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize;
 
-        internal static NamedPipeServerStream CreateServer(SecurityIdentifier owner, IEnumerable<string> operatorSids)
+        // One history reader, one slow peer and concurrent Status and Cancel connections.
+        internal const int Instances = 4;
+
+        internal static NamedPipeServerStream CreateServer(SecurityIdentifier owner, IEnumerable<string> operatorSids,
+            bool first)
         {
             RequireWindows();
             if (owner == null)
@@ -71,8 +75,8 @@ namespace ADAnalyzer.Assessment
                     Length = Marshal.SizeOf(typeof(SecurityAttributes)),
                     Descriptor = pinned.AddrOfPinnedObject()
                 };
-                var handle = CreateNamedPipeW(@"\\.\pipe\" + Name, Duplex | FirstInstance | Overlapped, RejectRemote,
-                    1, FrameLimit, FrameLimit, TimeoutMilliseconds, ref attributes);
+                var handle = CreateNamedPipeW(@"\\.\pipe\" + Name, Duplex | Overlapped |
+                    (first ? FirstInstance : 0u), RejectRemote, Instances, FrameLimit, FrameLimit, TimeoutMilliseconds, ref attributes);
                 if (handle.IsInvalid)
                 {
                     int error = Marshal.GetLastWin32Error();

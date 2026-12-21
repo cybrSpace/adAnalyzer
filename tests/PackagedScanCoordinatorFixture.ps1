@@ -116,6 +116,7 @@ $requestA = [guid]::Empty
 $requestB = [guid]::Empty
 $requestBResume = [guid]::Empty
 $requestDomain = [guid]::Empty
+$controlRequests = [Collections.Generic.List[guid]]::new()
 $requestScheduled = [guid]::Empty
 $requestExpiredSchedule = [guid]::Empty
 $requestCancelledSchedule = [guid]::Empty
@@ -599,6 +600,7 @@ function Start-CoordinatorCrashChild([string]$Arguments) {
 }
 
 function Get-CoordinatorFixtureReceiptIds {
+    foreach ($controlId in $controlRequests) { $controlId }
     $requestA, $requestB, $requestBResume, $requestDomain,
     $requestScheduled, $requestExpiredSchedule, $requestCancelledSchedule, $requestExpiredWaiter,
     $requestAfterScheduledCancellation, $requestFamilies, $requestScheduledFamilies, $requestInteractiveInventory,
@@ -637,6 +639,122 @@ function Wait-CoordinatorFixtureSignal([string]$Path, [string]$MissingMessage, [
         Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt $TimeoutMilliseconds) $MissingMessage
         Start-Sleep -Milliseconds 25
     }
+}
+
+function Send-ControlSignal($Child, [string]$Name) {
+    [IO.File]::Open($Child.PhaseFile + '.' + $Name, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+}
+
+function Wait-ControlSignal($Child, [string]$Name, [int]$Limit = 18000) {
+    $path = $Child.PhaseFile + '.' + $Name
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [IO.File]::Exists($path)) {
+        if ($Child.Process.HasExited) {
+            Assert-CoordinatorClientExit $Child
+            Assert-CoordinatorFixture ([IO.File]::Exists($path)) ('Missing signal from ' + $Child.Role + '.')
+            break
+        }
+        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt $Limit) (
+            'No ' + $Name + ' signal from ' + $Child.Role + ' before the control deadline.'
+        )
+        Start-Sleep -Milliseconds 10
+    }
+}
+
+function Test-CoordinatorStall([string]$Mode, [string]$ExpectedTrace) {
+    $id = [guid]::NewGuid()
+    $controlRequests.Add($id)
+    $receipt = Join-Path $storagePath ('complete-' + $id.ToString('N') + '.receipt')
+    $before = $receipts.GetValue($journal)
+    $history = $null
+    $peer = $null
+    # Warm the real packaged clients before the five-second pipe deadline starts.
+    if ($Mode -ceq 'History') {
+        $history = Start-CoordinatorClient $a HistoryRead $pathA $pathB $routes.A.Id $requestA $id
+        Wait-ControlSignal $history ready
+    }
+    if ($Mode -cne 'Idle') {
+        $peer = Start-CoordinatorClient $a ($Mode + 'Peer') $pathA $pathB $domain.Id $id ([guid]::NewGuid())
+        Wait-ControlSignal $peer ready
+    }
+    $delay = $null
+    $ready = [Threading.ManualResetEventSlim]::new()
+    $resume = [Threading.ManualResetEventSlim]::new()
+    [ScanCoordinatorFixtureState]::HoldNextDomainPage()
+    try {
+        $owner = Start-CoordinatorClient $b ($Mode + 'Owner') $pathB $pathA $domain.Id $id ([guid]::NewGuid())
+        Wait-ControlSignal $owner ready
+        Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForHeldDomainPage()) 'Missing held control page.'
+        Assert-SyntheticTrace $ExpectedTrace
+        $reservation = [Convert]::ToBase64String([IO.File]::ReadAllBytes($domainActive))
+
+        if ($Mode -ceq 'History') {
+            # No other client is running a command. Confirm the unrelated read owns
+            # the broker gate before either control client leaves its barrier.
+            $gate = $coordinator.GetType().GetField('gate', $instance).GetValue($coordinator)
+            $delay = [ScanCoordinatorFixtureState]::HoldJournal($journalGate, $ready, $resume)
+            Assert-CoordinatorFixture ($ready.Wait(6000)) 'The historical read barrier did not arm.'
+            $window = [Diagnostics.Stopwatch]::StartNew()
+            Send-ControlSignal $history go
+            while ([Threading.Monitor]::TryEnter($gate)) {
+                [Threading.Monitor]::Exit($gate)
+                Assert-CoordinatorFixture ($window.ElapsedMilliseconds -lt 4500) 'History read did not enter.'
+                Start-Sleep -Milliseconds 10
+            }
+        }
+        if ($Mode -ceq 'Frame') {
+            Send-ControlSignal $owner go
+            Wait-ControlSignal $owner frame
+        }
+        if ($null -ne $peer) {
+            Send-ControlSignal $peer go
+            Wait-ControlSignal $peer checked 5000
+        }
+        if ($Mode -ceq 'Frame') { Send-ControlSignal $owner control }
+        else { Send-ControlSignal $owner go }
+        Wait-ControlSignal $owner checked 5000
+
+        if ($Mode -ceq 'History') {
+            Assert-CoordinatorFixture (
+                [object]::ReferenceEquals($resumed, $coordinator.GetCheckpointProgress($requestBResume)) -and
+                -not $history.Process.HasExited -and -not $delay.IsCompleted -and $window.ElapsedMilliseconds -lt 5000
+            ) 'The historical receipt blocked result retrieval or escaped its barrier before owner control.'
+            $resume.Set()
+            Assert-CoordinatorClientExit $history
+        }
+        if ($null -ne $peer) { Assert-CoordinatorClientExit $peer }
+        Assert-CoordinatorFixture ($receipts.GetValue($journal) -eq $before -and -not [IO.File]::Exists($receipt) -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($domainActive)) -ceq $reservation) (
+            'The charged reservation was released or replaced before the provider settled.'
+        )
+        Assert-SyntheticTrace $ExpectedTrace
+    }
+    finally {
+        $resume.Set()
+        [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage()
+        try {
+            if ($null -ne $delay) {
+                Assert-CoordinatorFixture ($delay.Wait(6000)) 'The historical read barrier did not release.'
+            }
+        }
+        finally {
+            if ($null -eq $delay -or $delay.IsCompleted) {
+                $ready.Dispose()
+                $resume.Dispose()
+                if ($null -ne $delay) { $delay.Dispose() }
+            }
+        }
+    }
+    Send-ControlSignal $owner settle
+    Assert-CoordinatorClientExit $owner
+    Assert-CoordinatorFixture ($receipts.GetValue($journal) -eq ($before + 1) -and
+        [IO.File]::Exists($receipt) -and -not [IO.File]::Exists($domainActive)) (
+        'The held control did not retire one reservation with exactly one receipt.'
+    )
+    Assert-SyntheticTrace $ExpectedTrace
+    $times = [IO.File]::ReadAllText($owner.PhaseFile + '.ticks')
+    Assert-CoordinatorFixture ($times -cmatch '^[0-9]+[|][0-9]+$') 'Missing owner control timings.'
+    Write-Host ('Coordinator {0} Status/Cancel (100 ns ticks) {1}' -f $Mode, $times)
 }
 
 function Wait-CoordinatorWitness($Child, [string]$Path, [string]$Barrier, [int]$TimeoutMilliseconds = 30000,
@@ -1278,15 +1396,21 @@ function Invoke-CoordinatorUserReply {
         $resumed.Completed[1].SubjectGuid -eq $secondSubject -and $resumed.Completed[1].Coverage -ceq 'Limited') (
         'Explicit coordinator Resume did not retain the exact already accepted work and settle only its pending subject.'
     )
-    $domainTrace = 'A.Identity|B.Identity|B.User|B.Identity|B.User|Domain.Identity|Domain.Page1|Domain.Page2'
-    # Reserve normally, then hold the real journal directory while the issued result awaits its receipt.
+    $domainTrace = 'A.Identity|B.Identity|B.User|B.Identity|B.User'
     $instance = [Reflection.BindingFlags]'NonPublic,Instance'
     $journal = $coordinator.GetType().GetField('journal', $instance).GetValue($coordinator)
     $directory = $journal.GetType().GetField('directory', $instance).GetValue($journal)
     $journalGate = $directory.GetType().GetField('gate', $instance).GetValue($directory)
     $receipts = $journal.GetType().GetField('receipts', $instance)
-    $beforeDomain = $receipts.GetValue($journal)
     $domainActive = Join-Path $storagePath 'coordinator.active'
+    foreach ($mode in 'History', 'Frame', 'Idle') {
+        $domainTrace += '|Domain.Identity|Domain.Page1'
+        Test-CoordinatorStall $mode $domainTrace
+    }
+
+    # Readmit after the control cases, then hold the real journal while the issued result awaits its receipt.
+    $domainTrace += '|Domain.Identity|Domain.Page1|Domain.Page2'
+    $beforeDomain = $receipts.GetValue($journal)
     $domainReceipt = Join-Path $storagePath ('complete-' + $requestDomain.ToString('N') + '.receipt')
     $journalReady = [Threading.ManualResetEventSlim]::new()
     $journalResume = [Threading.ManualResetEventSlim]::new()
@@ -2257,6 +2381,8 @@ finally {
 'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
 'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
 'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
+'PASS packaged Windows coordinator kept active controls responsive during a blocked historical read'
+'PASS packaged Windows coordinator kept active controls responsive during an incomplete client frame'
 'PASS packaged Windows coordinator preserved an issued result and its slot during a delayed terminal write'
 'PASS packaged Windows coordinator preserved a bounded scheduled occurrence through journal reopen and settled it once'
 'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'

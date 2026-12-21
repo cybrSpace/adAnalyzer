@@ -141,20 +141,23 @@ namespace ADAnalyzer.Assessment
         private enum ScheduleAction { Queue, Advance, Observe, Cancel }
 
         private const int MaximumRoutes = 64;
+        // Journal transitions take gate. Publish or retire the active view under both locks,
+        // always in that order. No storage access or admission while holding controls.
         private readonly object gate = new object();
+        private readonly object controls = new object();
         private readonly Dictionary<Guid, Route> routes = new Dictionary<Guid, Route>();
         private readonly CancellationTokenSource stopping = new CancellationTokenSource();
         private readonly Func<DateTimeOffset> scheduleClock;
         private DateTimeOffset? lastScheduleClock;
         private CoordinatorJournal journal;
-        private NamedPipeServerStream pipe;
+        private readonly List<NamedPipeServerStream> listeners = new List<NamedPipeServerStream>();
         private Task server;
         private Work activeWork;
         private CoordinatorRecord settling;
         private Guid lastResultId;
         private ScanResult lastScan;
         private CheckpointScanProgress lastCheckpoint;
-        private bool faulted;
+        private volatile bool faulted;
         private bool closing;
         private bool disposed;
 
@@ -255,14 +258,15 @@ namespace ADAnalyzer.Assessment
                     journal = new CoordinatorJournal(storage);
                     try
                     {
-                        pipe = CoordinatorPipe.CreateServer(identity.User,
-                            routes.Values.Select(route => route.OperatorSid).Distinct(StringComparer.Ordinal));
-                        server = ServeAsync(pipe);
+                        var operators = routes.Values.Select(route => route.OperatorSid).Distinct(StringComparer.Ordinal).ToArray();
+                        for (int i = 0; i < CoordinatorPipe.Instances; i++)
+                            listeners.Add(CoordinatorPipe.CreateServer(identity.User, operators, i == 0));
+
+                        server = Task.WhenAll(listeners.Select(listener => Task.Run(() => ServeAsync(listener))));
                     }
                     catch
                     {
-                        if (pipe != null)
-                            pipe.Dispose();
+                        CloseListeners();
                         journal.Dispose();
                         journal = null;
                         throw;
@@ -292,10 +296,39 @@ namespace ADAnalyzer.Assessment
             return SelectScheduledScan(approval, ScheduleAction.Cancel);
         }
 
+        private CoordinatorRequest ScheduleRequest(ScheduledScanApproval approval, out Route route)
+        {
+            if (!routes.TryGetValue(approval.RouteId, out route) || route.IsCheckpoint)
+                throw new ArgumentException("Select a registered ordinary read-only scan route.", "approval");
+            return new CoordinatorRequest(approval.OccurrenceId, route.Id, route.OperatorSid, route.Intent,
+                approval.DueUtc);
+        }
+
+        private ScheduledScanStatus ObserveOccurrence(ScheduledScanApproval approval, ScheduleAction action,
+            CoordinatorRecord active, CoordinatorRequest request)
+        {
+            return active.Request.Matches(request) ? ScheduleProgress(approval,
+                ObserveActive(action == ScheduleAction.Cancel), active.AdmittedUtc) :
+                new ScheduledScanStatus(approval, "Conflict");
+        }
+
         private ScheduledScanStatus SelectScheduledScan(ScheduledScanApproval approval, ScheduleAction action)
         {
             if (approval == null)
                 throw new ArgumentNullException("approval");
+
+            if (action == ScheduleAction.Observe || action == ScheduleAction.Cancel)
+            {
+                lock (controls)
+                {
+                    if (activeWork != null && journal.SchedulingEnabled &&
+                        Reservation.Request.Id == approval.OccurrenceId)
+                    {
+                        Route registered;
+                        return ObserveOccurrence(approval, action, Reservation, ScheduleRequest(approval, out registered));
+                    }
+                }
+            }
 
             lock (gate)
             {
@@ -305,18 +338,13 @@ namespace ADAnalyzer.Assessment
                     throw new InvalidOperationException("Enable scheduling on the approved coordinator storage first.");
 
                 Route route;
-                if (!routes.TryGetValue(approval.RouteId, out route) || route.IsCheckpoint)
-                    throw new ArgumentException("Select a registered ordinary read-only scan route.", "approval");
-                var request = new CoordinatorRequest(approval.OccurrenceId, route.Id, route.OperatorSid, route.Intent,
-                    approval.DueUtc);
+                var request = ScheduleRequest(approval, out route);
                 bool updatesJournal = action == ScheduleAction.Queue || action == ScheduleAction.Advance;
                 try
                 {
                     var active = Reservation;
                     if (active != null && active.Request.Id == request.Id)
-                        return active.Request.Matches(request) ? ScheduleProgress(approval,
-                            ObserveActive(action == ScheduleAction.Cancel), active.AdmittedUtc) :
-                            new ScheduledScanStatus(approval, "Conflict");
+                        return ObserveOccurrence(approval, action, active, request);
 
                     CoordinatorRecord terminal;
                     if (!TryFindCompleted(request.Id, out terminal))
@@ -417,6 +445,13 @@ namespace ADAnalyzer.Assessment
             return new ScheduledScanStatus(approval, progress.Phase, progress, admittedUtc);
         }
 
+        private void CloseListeners()
+        {
+            foreach (var listener in listeners)
+                listener.Dispose();
+            listeners.Clear();
+        }
+
         private async Task ServeAsync(NamedPipeServerStream listener)
         {
             while (!stopping.IsCancellationRequested)
@@ -476,23 +511,36 @@ namespace ADAnalyzer.Assessment
                 ((command == Command.Start) != (route != Guid.Empty)))
                 return new CoordinatorProgress(CoordinatorPhase.Denied);
 
-            lock (gate)
+            // Never queue another dispatch behind an unbounded receipt read. Only the
+            // current, authenticated operation can answer from memory during contention.
+            if (!Monitor.TryEnter(gate))
+            {
+                lock (controls)
+                {
+                    if (activeWork == null)
+                        return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+                    return command == Command.Start ? Start(route, request, caller, false) :
+                        Observe(request, caller, command == Command.Cancel, false);
+                }
+            }
+
+            try
             {
                 if (closing)
                     return new CoordinatorProgress(CoordinatorPhase.Unavailable);
-
-                try
-                {
-                    return command == Command.Start ? Start(route, request, caller) :
-                        Observe(request, caller, command == Command.Cancel);
-                }
-                catch (Exception error)
-                {
-                    if (!IsJournalFailure(error))
-                        throw;
-                    faulted = true;
-                    return new CoordinatorProgress(CoordinatorPhase.Unavailable);
-                }
+                return command == Command.Start ? Start(route, request, caller, true) :
+                    Observe(request, caller, command == Command.Cancel, true);
+            }
+            catch (Exception error)
+            {
+                if (!IsJournalFailure(error))
+                    throw;
+                faulted = true;
+                return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+            }
+            finally
+            {
+                Monitor.Exit(gate);
             }
         }
 
@@ -526,7 +574,7 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private CoordinatorProgress Start(Guid routeId, Guid requestId, string caller)
+        private CoordinatorProgress Start(Guid routeId, Guid requestId, string caller, bool allowJournal)
         {
             Route route;
             if (!routes.TryGetValue(routeId, out route) || route.OperatorSid != caller)
@@ -540,7 +588,7 @@ namespace ADAnalyzer.Assessment
                 return current.Request.Matches(request) ? ObserveActive() : new CoordinatorProgress(CoordinatorPhase.Conflict);
             }
 
-            if (settling != null)
+            if (!allowJournal || settling != null)
                 return new CoordinatorProgress(CoordinatorPhase.Busy);
 
             CoordinatorRecord completed;
@@ -596,12 +644,14 @@ namespace ADAnalyzer.Assessment
             try
             {
                 // Reserve after local admission checks and before the worker can dispatch.
-                activeWork = route.Begin(heldStore, () => RecordSlotAdmission(observeSlotAcquisition, admittedUtc =>
+                var admitted = route.Begin(heldStore, () => RecordSlotAdmission(observeSlotAcquisition, admittedUtc =>
                 {
                     reservationAttempted = true;
                     journal.Reserve(request, admittedUtc);
                 }));
                 heldStore = null;
+                lock (controls)
+                    activeWork = admitted;
                 activeWork.Operation.Completion.ContinueWith(WorkerEnded, CancellationToken.None,
                     TaskContinuationOptions.None, TaskScheduler.Default);
                 return ObserveActive();
@@ -631,7 +681,7 @@ namespace ADAnalyzer.Assessment
             reserve(admittedUtc);
         }
 
-        private CoordinatorProgress Observe(Guid requestId, string caller, bool cancel)
+        private CoordinatorProgress Observe(Guid requestId, string caller, bool cancel, bool allowJournal)
         {
             var current = Reservation;
             if (current != null && current.Request.Id == requestId && current.Request.OperatorSid == caller)
@@ -642,7 +692,7 @@ namespace ADAnalyzer.Assessment
             }
 
             CoordinatorRecord receipt;
-            if (!TryFindCompleted(requestId, out receipt))
+            if (!allowJournal || !TryFindCompleted(requestId, out receipt))
                 return new CoordinatorProgress(CoordinatorPhase.Unavailable);
             return receipt == null || receipt.Request.OperatorSid != caller || receipt.Request.DueUtc.HasValue ?
                 new CoordinatorProgress(CoordinatorPhase.Unknown) : CompletedProgress(receipt);
@@ -685,7 +735,8 @@ namespace ADAnalyzer.Assessment
                     return;
 
                 // Only this continuation owns the journal until it publishes settlement.
-                settling = journal.Outstanding;
+                lock (controls)
+                    settling = journal.Outstanding;
             }
 
             try
@@ -696,6 +747,7 @@ namespace ADAnalyzer.Assessment
                 journal.Complete(CoordinatorProgress.Observe(snapshot, true));
 
                 lock (gate)
+                lock (controls)
                 {
                     lastResultId = settling.Request.Id;
                     lastScan = scan;
@@ -707,6 +759,7 @@ namespace ADAnalyzer.Assessment
             catch (Exception error)
             {
                 lock (gate)
+                lock (controls)
                 {
                     // An uncertain write keeps the worker charged and its issued result available.
                     faulted = true;
@@ -725,7 +778,7 @@ namespace ADAnalyzer.Assessment
 
         public ScanResult GetScanResult(Guid requestId)
         {
-            lock (gate)
+            lock (controls)
             {
                 if (activeWork != null && activeWork.Checkpoint == null && Reservation.Request.Id == requestId)
                     return activeWork.Operation.GetAvailableResult();
@@ -735,7 +788,7 @@ namespace ADAnalyzer.Assessment
 
         public CheckpointScanProgress GetCheckpointProgress(Guid requestId)
         {
-            lock (gate)
+            lock (controls)
             {
                 if (activeWork != null && activeWork.Checkpoint != null && Reservation.Request.Id == requestId)
                     return activeWork.Checkpoint.LastCommittedProgress;
@@ -754,8 +807,7 @@ namespace ADAnalyzer.Assessment
                     throw new InvalidOperationException("The coordinator still owns unsettled work.");
                 closing = true;
                 stopping.Cancel();
-                if (pipe != null)
-                    pipe.Dispose();
+                CloseListeners();
                 listener = server;
             }
 
