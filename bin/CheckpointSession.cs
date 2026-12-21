@@ -547,6 +547,13 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        // Local custody is independent of the current directory read approval.
+        internal void RequirePage()
+        {
+            lock (gate)
+                Require(resume ? 3 : 1);
+        }
+
         // Called only by the owner after synchronous reads and worker cleanup have settled.
         internal void Settle()
         {
@@ -580,7 +587,10 @@ namespace ADAnalyzer.Assessment
         {
             if (stopped || lease.IsClosed || active == null || active.SafeFileHandle.IsClosed || position != expected)
                 throw new InvalidOperationException("The checkpoint no longer owns this transition.");
-            directory.RequireOwner();
+            // Read sharing pins each identity. Recheck its location and private ACL on the held handle.
+            directory.GetProtectedChildIdentity(active, CheckpointSession.ActiveFile);
+            for (int i = 0; i <= position; i++)
+                directory.GetProtectedChildIdentity(pins[i], Name(i));
             if (DateTimeOffset.UtcNow < committed)
                 throw new InvalidOperationException("The checkpoint clock moved backward.");
         }

@@ -732,6 +732,11 @@ try {
                     $domainMarkers += 'PASS packaged Domain worker checkpoint retained Users after Computer denial'
                     $domainMarkers += 'PASS packaged Domain worker checkpoint refused crossed approval intent reader and replay'
                     $domainMarkers += 'PASS packaged Domain worker checkpoint released settled rejection and preserved original approval bounds'
+                    $domainMarkers += 'PASS packaged Domain worker resumed two Computer pages with uninterrupted decisions'
+                    $domainMarkers += 'PASS packaged Domain worker preserved admitted Users and Computers after later denial'
+                    $domainMarkers += 'PASS packaged Domain worker refused a continuation after approval expired'
+                    $domainMarkers += 'PASS packaged Domain worker pinned interrupted Users and refused replay'
+                    $domainMarkers += 'PASS packaged Domain worker pinned interrupted Computers and refused replay'
                 }
                 $domainMarkers += 'PASS packaged Domain worker incremental object streams'
                 $domainMarkers += 'PASS packaged Domain worker distinguished name boundaries and retained peer evidence'

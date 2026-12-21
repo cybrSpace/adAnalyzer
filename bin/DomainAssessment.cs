@@ -1974,18 +1974,14 @@ namespace ADAnalyzer.Assessment
                         throw new InvalidOperationException("The checkpoint population approval changed or expired.");
                     CommittedUsers.RequireReferences(plan, references, now);
                     execution.RequireActive();
+                    preparedAt = now;
                     if (step.Resume)
-                    {
                         step.Session.BeginComputers();
-                        now = DateTimeOffset.UtcNow;
-                        if (now < preparedAt || now >= validUntil)
-                            throw new InvalidOperationException("The checkpoint population approval changed or expired.");
-                    }
                 }
                 var reference = references == null ? null : references[index];
                 var family = CaptureFamily(name, requests[index], requested, pageLimit, buffer,
                     readPage, rows, batches, execution, budget, reference, conflictingCohorts ? null : sourceCohort,
-                    computerFrom, validUntil);
+                    computerFrom, validUntil, ref preparedAt);
                 families.Add(family);
                 if (step != null && !step.Resume)
                 {
@@ -2032,8 +2028,9 @@ namespace ADAnalyzer.Assessment
             DomainSettings requested, int pageLimit, DomainBufferBudget buffer, Func<DirectoryRequest, DomainPage> readPage,
             List<DomainRow> rows, List<DomainBatch> batches, ScanOperation execution, DomainBudget budget,
             PopulationSnapshot reference, string sourceCohort,
-            DateTimeOffset approvedFrom, DateTimeOffset approvedUntil)
+            DateTimeOffset approvedFrom, DateTimeOffset approvedUntil, ref DateTimeOffset lastChecked)
         {
+            var step = execution == null ? null : execution.DomainStep;
             string cohort = reference == null ? sourceCohort : reference.Cohort;
             int checkCount = budget == null ? 0 :
                 System.Linq.Enumerable.Count(requested.Checks, check => check.ObjectFamily == family);
@@ -2051,6 +2048,15 @@ namespace ADAnalyzer.Assessment
             int emptyPages = 0;
             while (requested.UsesAutomaticPaging() || calls < pageLimit)
             {
+                if (step != null)
+                {
+                    // Keep storage I/O outside the operation lock and recheck approval after it returns.
+                    step.Session.RequirePage();
+                    var now = DateTimeOffset.UtcNow;
+                    if (now < lastChecked || now < approvedFrom || now >= approvedUntil || now >= reference.Until)
+                        throw new InvalidOperationException("The checkpoint population approval changed or expired.");
+                    lastChecked = now;
+                }
                 if (!DomainBudget.TryDispatch(execution, budget, issuedRequest.PageSize, checkCount))
                 {
                     reason = budget.Refusal;
@@ -2188,7 +2194,8 @@ namespace ADAnalyzer.Assessment
                     break;
                 }
                 reason = "PageBudgetExhausted";
-                if (execution != null && execution.DomainStep != null)
+                // Only a terminal Users batch can be saved. Computer continuations stay in this call.
+                if (step != null && !step.Resume)
                     break;
                 token = page.NextToken;
             }
