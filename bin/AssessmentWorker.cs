@@ -13,6 +13,8 @@ namespace ADAnalyzer.Assessment
     {
         public string Phase { get; private set; }
         public int DirectoryReadAttempts { get; private set; }
+        public int CatalogPopulationAttempts { get; private set; }
+        public int CatalogPageAttempts { get; private set; }
         public bool CancellationRequested { get; private set; }
         public bool Settled { get; private set; }
         public bool ResultAvailable { get; private set; }
@@ -22,10 +24,12 @@ namespace ADAnalyzer.Assessment
         internal bool ReadOutstanding { get; private set; }
 
         internal ScanProgress(string phase, int attempts, bool cancelled, bool settled,
-            bool resultAvailable, string cleanupState, bool readOutstanding)
+            bool resultAvailable, string cleanupState, bool readOutstanding, int populationAttempts, int pageAttempts)
         {
             Phase = phase;
             DirectoryReadAttempts = attempts;
+            CatalogPopulationAttempts = populationAttempts;
+            CatalogPageAttempts = pageAttempts;
             CancellationRequested = cancelled;
             Settled = settled;
             ResultAvailable = resultAvailable;
@@ -44,6 +48,14 @@ namespace ADAnalyzer.Assessment
         private string cleanupState = "NotStarted";
         private Guid workerRunspace;
         private ScanResult result;
+        private CatalogResult catalogResult;
+        private int populationAttempts;
+        private int pageAttempts;
+        private readonly CancellationTokenSource catalogCancellation;
+        private Task notification;
+        private bool notificationFailed;
+        // Child tasks keep the guard without retaining the operation or any catalog evidence.
+        private static readonly AsyncLocal<Guid> currentCatalog = new AsyncLocal<Guid>();
         private int attempts;
         private int outstandingReads;
         private bool cancelled;
@@ -74,10 +86,20 @@ namespace ADAnalyzer.Assessment
             Id = Guid.NewGuid();
         }
 
+        internal ScanOperation(CatalogProfile owner)
+        {
+            Owner = owner;
+            Id = Guid.NewGuid();
+            catalogCancellation = new CancellationTokenSource();
+        }
+
+        private bool ResultAvailable { get { return result != null || catalogResult != null; } }
+
         internal ScanProgress Snapshot()
         {
             lock (gate)
-                return new ScanProgress(phase, attempts, cancelled, settled, result != null, cleanupState, outstandingReads != 0);
+                return new ScanProgress(phase, attempts, cancelled, settled, ResultAvailable, cleanupState,
+                    outstandingReads != 0, populationAttempts, pageAttempts);
         }
 
         internal void BindRunspace(Runspace runspace)
@@ -91,7 +113,7 @@ namespace ADAnalyzer.Assessment
             var caller = Runspace.DefaultRunspace;
             lock (gate)
             {
-                if (caller != null && caller.InstanceId == workerRunspace)
+                if ((!settled && currentCatalog.Value == Id) || (caller != null && caller.InstanceId == workerRunspace))
                     throw new InvalidOperationException("The scan worker cannot wait for or dispose of its own operation.");
             }
         }
@@ -126,12 +148,89 @@ namespace ADAnalyzer.Assessment
         {
             lock (gate)
             {
-                if (settled || cancelled || result != null || cleanupState == "Pending")
+                if (settled || cancelled || ResultAvailable || cleanupState == "Pending" ||
+                    (catalogCancellation != null && cleanupState == "Running"))
                     return false;
+                // Token registrations can block. Notify outside the caller and retain capacity until they return.
+                if (catalogCancellation != null)
+                    notification = Task.Run((Action)NotifyCatalogCancellation);
                 cancelled = true;
                 phase = "Cancelling";
                 return true;
             }
+        }
+
+        private void NotifyCatalogCancellation()
+        {
+            var previous = currentCatalog.Value;
+            currentCatalog.Value = Id;
+            try { catalogCancellation.Cancel(); }
+            catch (AggregateException)
+            {
+                // Cancel has invoked every registration. Surface the fault without retaining a settled slot.
+                notificationFailed = true;
+            }
+            finally { currentCatalog.Value = previous; }
+        }
+
+        internal TReply ReadCatalog<TRequest, TReply>(Func<TRequest, TReply> reader,
+            TRequest request, bool population)
+        {
+            lock (gate)
+            {
+                RequireActive();
+                phase = "Collecting";
+                if (population)
+                    populationAttempts++;
+                else
+                    pageAttempts++;
+                outstandingReads++;
+            }
+            try { return reader(request); }
+            finally { EndRead(); }
+        }
+
+        internal WorkerCompletion ExecuteCatalog(CatalogProfile profile)
+        {
+            var outcome = new WorkerCompletion();
+            var previous = currentCatalog.Value;
+            currentCatalog.Value = Id;
+            try
+            {
+                ScanWorker.RequireStartupPolicy();
+                var evaluation = profile.Execute(this, catalogCancellation.Token);
+                lock (gate)
+                {
+                    RequireActive();
+                    catalogResult = evaluation;
+                }
+            }
+            catch (Exception)
+            {
+                // A provider's exception can carry opaque evidence and does not prove user cancellation.
+                outcome.Error = new InvalidOperationException("The packaged catalog worker failed.");
+            }
+            finally
+            {
+                BeginCleanup();
+                try
+                {
+                    if (notification != null)
+                        notification.GetAwaiter().GetResult();
+                }
+                finally
+                {
+                    currentCatalog.Value = previous;
+                    catalogCancellation.Dispose();
+                }
+            }
+            return outcome;
+        }
+
+        internal CatalogResult GetCatalogResult()
+        {
+            WaitForResult(null, null, null);
+            return catalogResult;
         }
 
         internal bool CancellationRequested
@@ -289,7 +388,7 @@ namespace ADAnalyzer.Assessment
                 else
                 {
                     settled = true;
-                    cleanupState = "Complete";
+                    cleanupState = notificationFailed ? "NotificationFailed" : "Complete";
                     if (cancelled)
                     {
                         outcome.Result = null;
@@ -303,6 +402,12 @@ namespace ADAnalyzer.Assessment
         }
 
         internal ScanResult GetResult(Action observeCaller, Action<string, string> emit,
+            Action<InformationRecord> emitInformation)
+        {
+            return WaitForResult(observeCaller, emit, emitInformation).Result;
+        }
+
+        private WorkerCompletion WaitForResult(Action observeCaller, Action<string, string> emit,
             Action<InformationRecord> emitInformation)
         {
             RequireIndependentCaller();
@@ -331,7 +436,7 @@ namespace ADAnalyzer.Assessment
 
             if (outcome.Error != null)
                 throw outcome.Error;
-            return outcome.Result;
+            return outcome;
         }
     }
 
@@ -477,10 +582,46 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static void RequireStartupPolicy()
+        internal static void RequireStartupPolicy()
         {
             if (Environment.GetEnvironmentVariable("ADPS_LoadDefaultDrive") != "0")
                 throw new InvalidOperationException("Set ADPS_LoadDefaultDrive to 0 before using the packaged scan worker.");
+        }
+
+        internal static ScanOperation StartCatalog(CatalogProfile profile)
+        {
+            RequireStartupPolicy();
+            var reservation = ReserveForegroundRead();
+            try
+            {
+                var operation = new ScanOperation(profile);
+                Queue(operation, () => operation.ExecuteCatalog(profile), reservation.Dispose, null);
+                return operation;
+            }
+            catch
+            {
+                reservation.Dispose();
+                throw;
+            }
+        }
+
+        private static void Queue(ScanOperation operation, Func<WorkerCompletion> execute, Action release,
+            Action beforeDispatch)
+        {
+            var task = new Task<WorkerCompletion>(execute);
+            task.ContinueWith(ended =>
+            {
+                var outcome = ended.Status == TaskStatus.RanToCompletion ? ended.Result : new WorkerCompletion
+                {
+                    Error = new InvalidOperationException("The scan worker ended without confirming cleanup.",
+                        operation.Owner is CatalogProfile ? null : ended.Exception),
+                    CleanupPending = true
+                };
+                operation.Complete(outcome, release);
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            if (beforeDispatch != null)
+                beforeDispatch();
+            task.Start(TaskScheduler.Default);
         }
 
         internal ScanOperation Start(Plan plan, PSCredential credential, object owner, CheckpointStep checkpoint = null,
@@ -509,19 +650,7 @@ namespace ADAnalyzer.Assessment
                 var workerCredential = new PSCredential(credential.UserName, password);
                 var operation = new ScanOperation(owner, plan, populationPin, domainStep);
                 var work = new ScanWork(plan, operation, checkpoint);
-                var task = new Task<WorkerCompletion>(() => Execute(work, workerCredential, operation));
-                task.ContinueWith(ended =>
-                {
-                    var outcome = ended.Status == TaskStatus.RanToCompletion ? ended.Result : new WorkerCompletion
-                    {
-                        Error = new InvalidOperationException("The scan worker ended without confirming cleanup.", ended.Exception),
-                        CleanupPending = true
-                    };
-                    operation.Complete(outcome, () => Capacity.Release());
-                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-                if (beforeDispatch != null)
-                    beforeDispatch();
-                task.Start(TaskScheduler.Default);
+                Queue(operation, () => Execute(work, workerCredential, operation), () => Capacity.Release(), beforeDispatch);
                 return operation;
             }
             catch

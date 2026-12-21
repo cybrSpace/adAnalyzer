@@ -16,6 +16,7 @@ else {
     . (Join-Path $PackageRoot 'bin/ADAnalyzer.ps1')
 }
 
+. (Join-Path $PSScriptRoot 'CatalogWorkerFixture.ps1')
 $templates = @(
     foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $PackageRoot 'profiles') -Filter 'Catalog-*.psd1' | Sort-Object Name)) {
         $part = Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $file.FullName
@@ -889,6 +890,22 @@ foreach ($rule in $templates) {
             ValidFrom = $now.AddMinutes(-1); ValidUntil = $now.AddMinutes(5)
         })
     }.GetNewClosure()
+    # Stored scalars cannot replace the two authorities on a managed scan.
+    $blocked = @{}
+    foreach ($id in 'playbook.hygiene.membership.threshold','user.personal.privileged.membership',
+        'user.service.privileged.membership','user.admincount.without.privileged.membership') {
+        $blocked.Add($id, 'MembershipAuthorityMissing')
+    }
+    foreach ($id in 'resultant.length','resultant.complexity','resultant.history','resultant.age.minimum',
+        'resultant.age.maximum','resultant.reversible','resultant.lockout.attempts','resultant.lockout.duration',
+        'resultant.lockout.reset','playbook.password.policy.length','playbook.password.policy.history',
+        'playbook.password.policy.complexity','playbook.hygiene.lockout.threshold','playbook.hygiene.lockout.auto.unlock',
+        'playbook.attributes.reversible.storage.policy','playbook.service.credential.complexity.policy',
+        'playbook.service.credential.minimum.length','playbook.service.fine.grained.password.policy',
+        'playbook.tier.fgpp.identity','playbook.tier.fgpp.exact.property') {
+        $blocked.Add($id, 'PolicyAuthorityMissing')
+    }
+    $familyInputs = @{}
     $familyPages = {
         param($request)
         $name = $request.Family
@@ -899,7 +916,10 @@ foreach ($rule in $templates) {
         $direct = $pageInputs[$name].Clone()
         if ($name -ceq 'Domain') { $direct.Facts = @{machineAccountQuota = 1} }
         if ($name -ceq 'Group') { $direct.Facts = @{'orgUnit.L0' = 'Accounts'; 'members.count' = 0} }
-        if ($name -ceq 'Group' -and $control.Case -ceq 'deniedGroup') { return $request.Denied() }
+        if ($name -ceq 'Group' -and $control.Case -ceq 'deniedGroup') {
+            $familyInputs["$name/"] = @{ Reply = 'Denied' }
+            return $request.Denied()
+        }
         $rows = @($direct)
         if (($name -ceq 'HostService' -and $control.Case -ceq 'omitInventory') -or
             ($name -ceq 'Group' -and $control.Case -ceq 'emptyGroup')) { $rows = @() }
@@ -912,6 +932,7 @@ foreach ($rule in $templates) {
             if ($control.Case -ceq 'markersOnly') { $rows = @() }
             $rows += @($marker, $marker.Clone(), $dependency)
         }
+        $familyInputs["$name/"] = @{ Reply = 'CompleteFrom'; Source = $origin; Rows = [hashtable[]]$rows }
         return $request.CompleteFrom($rows, $origin, 'sample')
     }.GetNewClosure()
     $fullInputs = @{
@@ -945,6 +966,7 @@ foreach ($rule in $templates) {
     foreach ($mode in 'all', 'omitInventory', 'noForestProof', 'emptyGroup', 'markersOnly', 'deniedGroup', 'directAndMarkers') {
         $control.Case = $mode
         $control.Collection = $null
+        $familyInputs.Clear()
         $familyCalls.Clear()
         $report = $familyOwner.ScanReport()
         $evaluation = $report.Evaluation
@@ -1004,8 +1026,42 @@ foreach ($rule in $templates) {
                 throw "Wrong family authority, denominator or coverage for $name in $mode."
             }
         }
+        $authorized = $rosters.Clone()
+        if ($mode -ceq 'emptyGroup') { $authorized.Group = [string[]]@() }
+        $work = New-CatalogWorkerCase $pageDefinition $enrollment $authorized $familyInputs
+        if ($mode -ceq 'all') {
+            $foreign = @{ ServiceIdentity = @{ SourceId = 'other'; AuthorityId = 'authority-ServiceIdentity' } }
+            $withPolicy = @{ ProfileId = 'foreign-policy'; ScopeId = 'approved'; ReaderViewId = 'reader'
+                Families = @('ServiceIdentity'); Rules = @($source['playbook.service.credential.complexity.policy'])
+                PolicyAuthority = @{ ForestId = 'forest'; DomainId = 'domain'; SourceId = 'domain-source' } }
+            $valid = [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker($withPolicy, $work.Pages.Callback,
+                $work.Proofs.Callback, @{ ServiceIdentity = $enrollment.ServiceIdentity })
+            if ($valid.Assessment.Plan().ActiveChecks.Count -ne 1) { throw 'No eligible service policy control.' }
+            Assert-CatalogRefusal {
+                [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker($withPolicy, $work.Pages.Callback,
+                    $work.Proofs.Callback, $foreign)
+            } 'crossed service policy source'
+            if ($work.Order.Count) { throw 'Read before service policy admission.' }
+        }
+        if ($mode -ceq 'noForestProof') { $work.Proofs.Inputs.Forest.Reply = 'Missing' }
+        $managed = Invoke-CatalogWorkerCase $work @($pageFamilies | ForEach-Object { "$_/" })
+        Assert-CatalogWorkerParity $managed.Evaluation $evaluation $blocked
+        $captured = $managed.Evaluation.Evidence
+        if ($managed.Evaluation.PopulationCoverage -cne $coverage -or $captured.Dependencies -ne $markers -or
+            $captured.Excluded -ne (2 * $markers) -or $managed.FindingsByObject.Count -ne $report.FindingsByObject.Count -or
+            $managed.Totals['Finding'] -ne (1 + [int]$hasGroup) -or $familyCalls.Count -ne 104 -or
+            -not $runs.Add($captured.CollectionId)) { throw "Unexpected managed coverage in $mode." }
+        foreach ($name in $pageFamilies) {
+            if ($captured.FamilyStatus[$name] -cne $evidence.FamilyStatus[$name]) { throw "Wrong terminal $name in $mode." }
+            foreach ($field in 'Observed','Expected','Matched','Reason','RepeatedRows','UnqualifiedPositions') {
+                if ($captured.Population[$name].$field -cne $evidence.Population[$name].$field) {
+                    throw "Unexpected $field for $name in $mode."
+                }
+            }
+        }
     }
     Write-Host "PASS catalog 52 independent family rosters and inventory gaps via $Loader"
+    Write-Host "PASS CatalogWorkerFamilies $Loader 7 arms, 52 independent rosters and 52 pages per arm"
 
 
     # A short page and an empty page both have successors. A duplicate crosses pages.
@@ -5276,6 +5332,7 @@ foreach ($rule in $templates) {
     Add-JointCase missing-default Default $null Unknown Unknown
 
     $reads = [Collections.Generic.List[guid]]::new()
+    $jointInputs = @{}
     $jointSource = {
         param($request)
         $reads.Add($request.CollectionId)
@@ -5307,6 +5364,7 @@ foreach ($rule in $templates) {
             if ($null -ne $item.Graph) { $row.Membership = $binding + $item.Graph }
             $row
         }
+        $jointInputs['User/'] = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]$rows }
         return $request.Complete($rows)
     }.GetNewClosure()
 
@@ -5339,9 +5397,22 @@ foreach ($rule in $templates) {
     if ($reads.Count -or $attempts.Count) { throw 'Unexpected joint planning read.' }
     Assert-JointDecisions ($jointOwner.Scan($jointPlan))
     $jointEvidence = $jointOwner.Collect($jointPlan)
-    Assert-JointDecisions ($jointOwner.Evaluate($jointPlan, $jointEvidence))
+    $jointSerial = $jointOwner.Evaluate($jointPlan, $jointEvidence)
+    Assert-JointDecisions $jointSerial
     if ($reads.Count -ne 2 -or $reads[0] -eq $reads[1] -or $attempts.Count) { throw 'Unexpected joint reader call.' }
     Write-Host "PASS CatalogMembershipPolicy $Loader 10 users, 20 decisions, primary edge limit and policy closure"
+
+    $bindings = @{ User = @{ SourceId = 'dc1'; AuthorityId = 'user-inventory' } }
+    $roster = @{ User = [string[]]@('at-limit','over-limit','closed-default','unattested','unresolved-group',
+        'unresolved-default','unresolved-direct','unresolved-constructed','missing-group','missing-default') }
+    $jointWork = New-CatalogWorkerCase $jointProfile $bindings $roster $jointInputs
+    $workerReport = Invoke-CatalogWorkerCase $jointWork @('User/')
+    Assert-JointDecisions $workerReport.Evaluation
+    Assert-CatalogWorkerParity $workerReport.Evaluation $jointSerial
+    if ($workerReport.Evaluation.PopulationCoverage -cne 'Complete' -or
+        $workerReport.Evaluation.Evidence.Population['User'].Matched -ne 10 -or $reads.Count -ne 2) {
+        throw 'Joint worker failed to reconcile ten independently approved users.'
+    }
 
     # Reconcile visible aliases across admitted pages without letting a disputed
     # branch mask a separately qualified path or a raw account decision.
@@ -5369,6 +5440,7 @@ foreach ($rule in $templates) {
     }
     $right = [ordered]@{ c = @($alias); d = @($collision); replay = @($alias) }
     foreach ($reverse in $false, $true) {
+        $aliasInputs = @{}
         $pageLog = [Collections.Generic.List[guid]]::new()
         $read = {
             param($request)
@@ -5404,6 +5476,10 @@ foreach ($rule in $templates) {
                     Facts = @{ enabled = $true; acctType = 'personal'; passwordNeverExpires = $true }
                 }
             }
+            $aliasInputs['User/' + $request.ContinuationToken] = @{
+                Reply = if ($last) { 'CompleteFrom' } else { 'ContinueFrom' }
+                Rows = [hashtable[]]$rows; Source = 'dc1'; Next = 'again'
+            }
             if (!$last) { return $request.ContinueWith(@($rows), 'again') }
             return $request.Complete(@($rows))
         }.GetNewClosure()
@@ -5435,8 +5511,304 @@ foreach ($rule in $templates) {
             $answers.Remove($key)
         }
         if ($answers.Count) { throw 'Missing membership outcomes.' }
+        $reference = @{ User = [string[]]@('a','b','replay','survivor','partial','isolated','inherited','c','d') }
+        $work = New-CatalogWorkerCase $profile $bindings $reference $aliasInputs
+        $worker = Invoke-CatalogWorkerCase $work @('User/','User/again')
+        Assert-CatalogWorkerParity $worker.Evaluation $report.Evaluation
+        if ($pageLog.Count -ne 2 -or $attempts.Count -or $worker.Evaluation.Evidence.FamilyStatus['User'] -cne 'Terminal') {
+            throw 'Joint worker took an alternate path.'
+        }
     }
     Write-Host "PASS CatalogGroupIdentity $Loader 2 page orders, 54 decisions, alias and path isolation"
+    Write-Host "PASS CatalogWorkerJoint $Loader 74 decisions, independent roster and disputed aliases"
+    # Keep the roster fixed. Scalar hints on every row deliberately contradict
+    # the graph and policy. Neither the hints nor an attestation replace a read.
+    function New-ControlRow([string]$Name, [string]$Basis, [int]$Number) {
+        $row = $jointInputs['User/'].Rows[2].Clone()
+        $row.SubjectId = $Name
+        $row.EvidenceId = "input-$Name"
+        $row.Facts = @{ enabled = $true; passwordNeverExpires = $true
+            membershipComplete = $true; distinctQualifyingGroupLowerBound = 2; 'resultant.lockoutThreshold' = 4 }
+        foreach ($key in 'Membership','Policy') {
+            $row[$key] = $row[$key].Clone()
+            $row[$key].SubjectId = $Name
+            $row[$key].EvidenceId = $row.EvidenceId
+        }
+        $row.Policy.DefaultProven = ($Basis -ceq 'Default')
+        $row.Policy.Candidates = @(@{ Kind = $Basis; PolicyId = New-LinkId $Number; Version = 1
+            Precedence = 1; Visible = $true; Values = @{ 'resultant.lockoutThreshold' = 7 } })
+        return $row
+    }
+    $bases = @('Group','Default','Direct','Constructed')
+    $targets = @{ User = [string[]]@('case0','case1','case2','case3') }
+    foreach ($mode in 'Joint','PolicyOnly','NoPolicy','NoGraph','Neither','PolicyWithGraph','NoGraphEvidence') {
+        $policy = $mode -cnotin 'NoPolicy','Neither'
+        $graph = $mode -cnotin 'NoGraph','PolicyOnly','Neither'
+        $withGraphRule = $mode -cnotin 'PolicyOnly','PolicyWithGraph'
+        $useGraph = $graph -and $mode -cne 'NoGraphEvidence'
+        $definition = $jointProfile.Clone()
+        $definition.Rules = @($Lookup['account.expiry.flag'], $lockout)
+        if ($withGraphRule) { $definition.Rules += $threshold }
+        if (-not $policy) { $definition.Remove('PolicyAuthority') }
+        if (-not $graph) { $definition.Remove('MembershipAuthority') }
+        $rows = foreach ($i in 0..3) {
+            $row = New-ControlRow "case$i" $bases[$i] (8100 + $i)
+            if (-not $policy) { $row.Remove('Policy') }
+            if (-not $useGraph) { $row.Remove('Membership') }
+            $row
+        }
+        $inputPages = @{ 'User/' = @{ Reply = 'CompleteFrom'; Rows = [hashtable[]]$rows; Source = 'dc1' } }
+        $job = New-CatalogWorkerCase $definition $bindings $targets $inputPages
+        $definition.ReaderViewId = 'changed-after-plan'
+        $definition.Rules = @()
+        $answer = (Invoke-CatalogWorkerCase $job @('User/')).Evaluation
+        $fields = $job.Pages.Calls.ToArray()[0].RequiredFacts
+        if ($answer.PopulationCoverage -cne 'Complete' -or $answer.Decisions.Count -ne (8 + 4 * [int]$withGraphRule) -or
+            ($fields -ccontains 'resultant.lockoutThreshold') -ne $policy -or
+            ($fields -ccontains 'distinctQualifyingGroupLowerBound') -ne ($graph -and $withGraphRule)) {
+            throw "Worker requested an unapproved field or lost a position for $mode."
+        }
+        $ledger = @{}
+        foreach ($item in $answer.Decisions) { $ledger.Add("$($item.SubjectId)/$($item.CheckId)", $item) }
+        foreach ($i in 0..3) {
+            $expiry = $ledger["case$i/account.expiry.flag"]
+            if ($expiry.Outcome -cne 'Finding' -or $expiry.EvidenceId -cne "input-case$i") {
+                throw "Unrelated finding changed for case$i in $mode."
+            }
+            $effective = $ledger["case$i/resultant.lockout.attempts"]
+            if ($policy -and ($useGraph -or $i -ge 2)) {
+                if ($effective.Outcome -cne 'Finding' -or $effective.EvidenceId -cne "input-case$i" -or
+                    $effective.Policy.Basis -cne $bases[$i] -or $effective.Policy.PolicyId -ne (New-LinkId (8100 + $i)) -or
+                    $effective.Policy.CollectionId -ne $answer.Evidence.CollectionId) { throw "Wrong policy for case$i in $mode." }
+            } else {
+                $expected = if ($policy) { 'PolicyUnverified' } else { 'PolicyAuthorityMissing' }
+                if ($effective.Outcome -cne 'Unknown' -or $effective.Reason -cne $expected -or
+                    $null -ne $effective.EvidenceId -or $null -ne $effective.Policy) {
+                    throw "Unqualified policy for case$i in $mode ($($effective.Outcome)/$($effective.Reason))."
+                }
+            }
+            if (-not $withGraphRule) { continue }
+            $links = $ledger["case$i/playbook.hygiene.membership.threshold"]
+            if ($useGraph) {
+                if ($links.Outcome -cne 'ScopedNonfinding' -or $links.EvidenceId -cne "input-case$i") {
+                    throw "Wrong managed graph for case$i in $mode."
+                }
+            } elseif ($links.Outcome -cne 'Unknown' -or $null -ne $links.EvidenceId -or
+                (-not $graph -and $links.Reason -cne 'MembershipAuthorityMissing')) {
+                throw "Unqualified membership for case$i in $mode."
+            }
+        }
+    }
+
+    # The later identity contradicts both graph and policy. Only a page from
+    # the same authorized acquisition may dispute the first subject.
+    foreach ($mode in 'Bound','WrongSource','WrongCohort','WrongView') {
+        $first = New-ControlRow lead Group 8200
+        $last = New-ControlRow tail Group 8200
+        $alias = $ordinary.Clone()
+        $alias.Sid = $target.Sid
+        $last.Membership.Nodes = @($alias)
+        $last.Policy.Candidates[0].Values['resultant.lockoutThreshold'] = 2
+        $definition = $jointProfile.Clone()
+        $definition.Rules = @($Lookup['account.expiry.flag'], $lockout, $threshold)
+        $inputPages = @{
+            'User/' = @{ Reply = 'ContinueFrom'; Source = 'dc1'; Next = 'tail'; Rows = [hashtable[]]@($first) }
+            'User/tail' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]@($last) }
+        }
+        if ($mode -ceq 'WrongSource') { $inputPages['User/tail'].Source = 'dc2' }
+        if ($mode -ceq 'WrongCohort') { $inputPages['User/tail'].Cohort = 'different' }
+        $job = New-CatalogWorkerCase $definition $bindings @{User = @('lead','tail')} $inputPages
+        if ($mode -ceq 'WrongView') { $job.Proofs.Inputs.User.Grant.ReaderViewId = 'different' }
+        $view = (Invoke-CatalogWorkerCase $job @('User/','User/tail')).Evaluation
+        if ($view.Decisions.Count -ne 6 -or $view.Status -cne 'Limited' -or
+            ($view.PopulationCoverage -ceq 'Complete') -ne ($mode -ceq 'Bound')) { throw "Wrong closure for $mode." }
+        $ledger = @{}
+        foreach ($item in $view.Decisions) { $ledger.Add("$($item.SubjectId)/$($item.CheckId)", $item) }
+        foreach ($who in 'lead','tail') {
+            $expiry = $ledger["$who/account.expiry.flag"]
+            $policy = $ledger["$who/resultant.lockout.attempts"]
+            $links = $ledger["$who/playbook.hygiene.membership.threshold"]
+            if ($expiry.Outcome -cne 'Finding' -or $expiry.EvidenceId -cne "input-$who") { throw 'Lost independent finding.' }
+            if ($who -ceq 'lead' -and $mode -cin 'WrongSource','WrongCohort') {
+                if ($policy.Outcome -cne 'Finding' -or $policy.Policy.Basis -cne 'Group' -or
+                    $links.Outcome -cne 'ScopedNonfinding') { throw "A foreign page invalidated $who in $mode." }
+            } elseif ($policy.Outcome -cne 'Unknown' -or $null -ne $policy.EvidenceId -or $null -ne $policy.Policy -or
+                $links.Outcome -cne 'Unknown' -or $null -ne $links.EvidenceId -or
+                ($mode -cne 'Bound' -and ($policy.Reason -cne 'PolicyUnverified' -or $links.Reason -cne 'MembershipUnverified'))) {
+                throw "An unqualified join survived for $who in $mode ($($policy.Reason)/$($links.Reason))."
+            }
+        }
+    }
+    if ($attempts.Count -or $reads.Count -ne 2) { throw 'Unexpected fallback on authority controls.' }
+    Write-Host "PASS CatalogWorkerAuthority $Loader 7 authority combinations and 4 disputed-page controls"
+    # Use a fresh pair of managed readers for each operation. Hold the issuing
+    # authority and the continuation separately, after the slot was reserved.
+    $twoPages = @{
+        'User/' = @{ Reply = 'ContinueFrom'; Source = 'dc1'; Next = 'tail'
+            Rows = [hashtable[]]@($jointInputs['User/'].Rows[2]) }
+        'User/tail' = @{ Reply = 'CompleteFrom'; Source = 'dc1'
+            Rows = [hashtable[]]@($jointInputs['User/'].Rows | Where-Object { $_.SubjectId -cne 'closed-default' }) }
+    }
+    function Assert-WorkerRefusal([scriptblock]$Action, [string]$Busy = '') {
+        try { $null = & $Action }
+        catch {
+            $errorRecord = $_.Exception.GetBaseException()
+            if ($Busy -and $errorRecord -is [InvalidOperationException] -and $errorRecord.Message -match $Busy) { return }
+            if (-not $Busy -and $errorRecord -is [ArgumentException]) { return }
+            throw
+        }
+        throw 'Unexpected successful worker action.'
+    }
+    $next = New-CatalogWorkerCase $jointProfile $bindings $roster $jointInputs
+    $control = New-CatalogWorkerCase $jointProfile $bindings $roster $twoPages
+    $readPages = $control.Pages.Callback
+    $issueProof = $control.Proofs.Callback
+    $wrong = @{ User = @{ SourceId = 'dc2'; AuthorityId = 'user-inventory' } }
+    $multicast = [Delegate]::Combine($readPages, $readPages)
+    Assert-WorkerRefusal { [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker($jointProfile, $multicast, $issueProof, $bindings) }
+    Assert-WorkerRefusal { [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker($jointProfile, $readPages, $issueProof, $wrong) }
+    Assert-WorkerRefusal { [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker($jointProfile, $jointSource, $issueProof, $bindings) }
+    Assert-WorkerRefusal { [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker($jointProfile, $readPages, $issueProof, @{}) }
+    Assert-WorkerRefusal { $control.Owner.Start($next.Plan) }
+    Assert-WorkerRefusal { $control.Owner.Collect($control.Plan) }
+    Assert-WorkerRefusal { $control.Owner.Evaluate($control.Plan, $jointEvidence) }
+    Assert-WorkerRefusal { $jointOwner.Start($jointPlan) }
+    if ($control.Order.Count -or $next.Order.Count -or $attempts.Count -or $reads.Count -ne 2) {
+        throw 'A rejected worker route dispatched.'
+    }
+
+    foreach ($mode in 'Proof','Tail') {
+        $job = New-CatalogWorkerCase $jointProfile $bindings $roster $twoPages
+        $gate = $job.Proofs
+        $sent = 0
+        if ($mode -ceq 'Tail') {
+            $gate = $job.Pages
+            $sent = 2
+            $gate.Notifying = [Threading.ManualResetEventSlim]::new()
+            $gate.FinishNotification = [Threading.ManualResetEventSlim]::new()
+        }
+        if ($mode -ceq 'Proof') {
+            $gate.TrySelfWait = [Threading.ManualResetEventSlim]::new()
+            $gate.CheckedSelfWait = [Threading.ManualResetEventSlim]::new()
+        }
+        $gate.Entered = [Threading.ManualResetEventSlim]::new()
+        $gate.Release = [Threading.ManualResetEventSlim]::new()
+        $gate.HoldAt = [Math]::Max(1, $sent)
+        $op = $job.Owner.Start($job.Plan)
+        try {
+            if (-not $gate.Entered.Wait(20000)) { throw "Worker did not reach $mode." }
+            if ($mode -ceq 'Proof') {
+                $gate.Owner = $job.Owner
+                $gate.Operation = $op
+                $gate.TrySelfWait.Set()
+                if (-not $gate.CheckedSelfWait.Wait(15000) -or -not $gate.RejectedSelfWait) {
+                    throw 'A child task was allowed to wait for its own worker.'
+                }
+            }
+            $status = $job.Owner.Status($op)
+            if ($status.Phase -cne 'Collecting' -or $status.Settled -or $status.ResultAvailable -or
+                $status.CatalogPopulationAttempts -ne 1 -or $status.CatalogPageAttempts -ne $sent -or
+                $status.DirectoryReadAttempts -or $status.Admissions -ne 1) { throw "Incorrect held progress at $mode." }
+            Assert-WorkerRefusal { $next.Owner.Status($op) }
+            Assert-WorkerRefusal { $next.Owner.Cancel($op) }
+            Assert-WorkerRefusal { $next.Owner.GetResult($op) }
+            Assert-WorkerRefusal { $next.Owner.Start($next.Plan) } 'at capacity'
+            if (-not $job.Owner.Cancel($op) -or $job.Owner.Cancel($op)) { throw 'Expected a single cancellation.' }
+            $active = $job.Owner.Shutdown($op, [timespan]::Zero)
+            if ($active.Settled -or $active.ResultAvailable -or -not $active.CancellationRequested -or
+                $active.Phase -cne 'Cancelling' -or $gate.TimedOut -or $gate.Release.IsSet) {
+                throw "Worker released $mode before its response."
+            }
+            Assert-WorkerRefusal { $next.Owner.Start($next.Plan) } 'at capacity'
+            $expectedCleanup = 'Complete'
+            if ($mode -ceq 'Tail') {
+                if (-not $gate.Notifying.Wait(20000)) { throw 'No cancellation notification.' }
+                $gate.Release.Set()
+                $wait = [Diagnostics.Stopwatch]::StartNew()
+                while ($job.Owner.Status($op).CleanupState -ne 'Running' -and $wait.ElapsedMilliseconds -lt 20000) {
+                    [Threading.Thread]::Sleep(10)
+                }
+                $pending = $job.Owner.Status($op)
+                if ($pending.Settled -or $pending.CleanupState -cne 'Running' -or $gate.TimedOut) {
+                    throw 'The worker did not retain cleanup ownership.'
+                }
+                Assert-WorkerRefusal { $next.Owner.Start($next.Plan) } 'at capacity'
+                $gate.FinishNotification.Set()
+                $expectedCleanup = 'NotificationFailed'
+            }
+            else { $gate.Release.Set() }
+            try {
+                $null = $job.Owner.GetResult($op)
+                throw 'Unexpected success after cancellation.'
+            } catch {
+                if ($_.Exception.GetBaseException() -isnot [OperationCanceledException] -or
+                    $_.Exception.ToString() -match 'Synthetic observer fault') { throw }
+            }
+            $final = $job.Owner.Status($op)
+            if (-not $final.Settled -or $final.ResultAvailable -or $final.Phase -cne 'Cancelled' -or
+                $final.CleanupState -cne $expectedCleanup -or $final.CatalogPageAttempts -ne $sent -or
+                $final.CatalogPopulationAttempts -ne 1 -or $gate.TimedOut -or $gate.WrongThread -or
+                $gate.Notifications -ne [int]($mode -ceq 'Tail') -or $job.Pages.Calls.Count -ne $sent -or
+                $job.Proofs.Calls.Count -ne 1 -or $next.Order.Count) { throw "Unsettled or repeated $mode." }
+        } finally {
+            $gate.Release.Set()
+            if ($null -ne $gate.TrySelfWait) { $gate.TrySelfWait.Set() }
+            if ($null -ne $gate.FinishNotification) { $gate.FinishNotification.Set() }
+            if (-not $job.Owner.Status($op).Settled) { $null = $job.Owner.Shutdown($op, [timespan]::FromSeconds(20)) }
+            $op.Dispose()
+            foreach ($signal in $gate.Release,$gate.Entered,$gate.Notifying,$gate.FinishNotification,$gate.TrySelfWait,$gate.CheckedSelfWait) {
+                if ($null -ne $signal) { $signal.Dispose() }
+            }
+        }
+    }
+    $fresh = Invoke-CatalogWorkerCase $next @('User/')
+    Assert-JointDecisions $fresh.Evaluation
+
+    foreach ($reason in 'Denied','SourceFailure','PageAttemptLimitExceeded') {
+        $definition = $jointProfile.Clone()
+        $partial = $twoPages.Clone()
+        $expectedPages = @('User/','User/tail')
+        if ($reason -ceq 'PageAttemptLimitExceeded') {
+            $definition.MaximumPageAttempts = 1
+            $expectedPages = @('User/')
+        } else {
+            $partial['User/tail'] = @{ Reply = if ($reason -ceq 'Denied') { 'Denied' } else { 'Failure' } }
+        }
+        $job = New-CatalogWorkerCase $definition $bindings $roster $partial
+        $view = (Invoke-CatalogWorkerCase $job $expectedPages).Evaluation
+        if ($view.PopulationCoverage -cne 'Limited' -or $view.Status -cne 'Limited' -or
+            $view.Evidence.Population['User'].Reason -cne $reason -or $view.Evidence.FamilyStatus['User'] -cne $reason -or
+            $view.Evidence.Population['User'].Matched -ne 1 -or $view.Decisions.Count -ne 2 -or
+            ($view.Decisions.SubjectId -join '|') -cne 'closed-default|closed-default' -or
+            ($view.Decisions.Outcome -join '|') -cne 'ScopedNonfinding|Finding' -or
+            $view.Decisions[1].Policy.Basis -cne 'Default') { throw "Wrong scoped answers after $reason." }
+    }
+    $control.Proofs.Inputs.User.Grant.ReaderViewId = 'different'
+    $limited = (Invoke-CatalogWorkerCase $control @('User/','User/tail')).Evaluation
+    if ($limited.PopulationCoverage -cne 'Limited' -or $limited.Evidence.Population.User.Reason -cne 'PopulationCoverageUnverified' -or
+        $null -ne $limited.Evidence.Population.User.Expected -or $limited.Decisions.Count -ne 20 -or
+        $attempts.Count -or $reads.Count -ne 2) { throw 'Unapproved roster closed worker coverage or triggered fallback.' }
+    foreach ($exception in [OperationCanceledException]::new('private-token'),
+        [Management.Automation.PipelineStoppedException]::new('private-token')) {
+        $job = New-CatalogWorkerCase $jointProfile $bindings $roster @{ 'User/' = @{ Reply = 'Throw' } }
+        $job.Pages.ProviderFailure = $exception
+        $op = $job.Owner.Start($job.Plan)
+        try {
+            try { $null = $job.Owner.GetResult($op); throw 'A stopped provider issued a result.' }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause -isnot [InvalidOperationException] -or $cause.Message -cne 'The packaged catalog worker failed.' -or
+                    $_.Exception.ToString() -match 'private-token') { throw }
+            }
+            $failed = $job.Owner.Status($op)
+            if (-not $failed.Settled -or $failed.Phase -cne 'Failed' -or $failed.CleanupState -cne 'Complete' -or
+                $failed.ResultAvailable -or $failed.CancellationRequested -or $failed.CatalogPopulationAttempts -ne 1 -or
+                $failed.CatalogPageAttempts -ne 1 -or ($job.Order.ToArray() -join '|') -cne 'proof/User|page/User/') {
+                throw 'Provider cancellation was confused with owner cancellation.'
+            }
+        } finally { $op.Dispose() }
+    }
+    Write-Host "PASS CatalogWorkerControls $Loader admission, denial, held proof and continuation, cancellation and recovery"
 } $lookup $Loader
 
 # A signed duration sentinel must never validate a stored attempt count.

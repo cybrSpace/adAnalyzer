@@ -217,6 +217,19 @@ namespace ADAnalyzer.Assessment
         internal readonly bool NeedsApproval;
         internal DomainRoles RoleOverrides;
 
+        internal string ManagedBlock { get; private set; }
+        private bool usesMembership;
+
+        internal void BindManaged(CatalogPlan plan)
+        {
+            usesMembership = Family == "User" && (Fields.Any(CatalogMembership.IsField) ||
+                (RoleOverrides != null && RoleOverrides.Fields.Any(CatalogMembership.IsField)));
+            if (UsesPolicy && plan.PolicyAuthority == null)
+                ManagedBlock = "PolicyAuthorityMissing";
+            else if (usesMembership && plan.MembershipAuthority == null)
+                ManagedBlock = "MembershipAuthorityMissing";
+        }
+
         internal bool RequiresCurrentInventory
         {
             get { return NeedsApproval || (RoleOverrides != null && RoleOverrides.NeedsInventory); }
@@ -228,6 +241,8 @@ namespace ADAnalyzer.Assessment
                 return BlockReason;
             if (RoleOverrides != null && RoleOverrides.BlockReason != null)
                 return RoleOverrides.BlockReason;
+            if (ManagedBlock != null)
+                return ManagedBlock;
             if (expired && RequiresCurrentInventory)
                 return "InventoryExpired";
             return null;
@@ -809,6 +824,8 @@ namespace ADAnalyzer.Assessment
                 return new CatalogDecision(this, row, "Unknown", "MissingDimension");
             if (!row.Qualified || row.Conflict)
                 return new CatalogDecision(this, row, "Unknown", row.Conflict ? "ConflictingIdentity" : "UnqualifiedEvidence");
+            if (row.UnboundPage && (UsesPolicy || usesMembership))
+                return new CatalogDecision(this, row, "Unknown", UsesPolicy ? "PolicyUnverified" : "MembershipUnverified");
 
             // Do not expose another rule's inputs or allow observed facts to overwrite approved policy.
             var facts = scratch ?? new Dictionary<string, object>(StringComparer.Ordinal);
@@ -1087,6 +1104,7 @@ namespace ADAnalyzer.Assessment
         internal const int MaximumDeclarations = 4096;
 
         internal readonly DomainPolicy Domain;
+        internal readonly bool ManagedWorker;
         public string DomainId { get { return Domain == null ? null : Domain.DomainId; } }
         public string InventorySourceId { get { return Domain == null ? null : Domain.Inventory.PinnedSource; } }
         public int? InventoryVersion { get { return Domain == null ? null : Domain.Inventory.PinnedVersion; } }
@@ -1095,8 +1113,9 @@ namespace ADAnalyzer.Assessment
         internal CatalogPlan(string profile, string scope, string view, string[] families, object[] declarations,
             int? maximumPageAttempts = null, int maximumRetainedBytes = DefaultRetainedBytes,
             PolicyAuthority policyAuthority = null, PolicyAuthority membershipAuthority = null,
-            DomainPolicy domain = null, object bindings = null)
+            DomainPolicy domain = null, object bindings = null, bool managedWorker = false)
         {
+            ManagedWorker = managedWorker;
             Domain = domain;
             PolicyAuthority = policyAuthority;
             MembershipAuthority = membershipAuthority;
@@ -1146,6 +1165,8 @@ namespace ADAnalyzer.Assessment
                     throw CatalogInput.Invalid();
             }
             PopulationBindings = approved.Freeze();
+            if (managedWorker && PopulationBindings.Count != Families.Count)
+                throw CatalogInput.Invalid();
             var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var active = new List<string>();
             var disabled = new List<string>();
@@ -1197,7 +1218,13 @@ namespace ADAnalyzer.Assessment
                     r.BlockReason == null || r.BlockReason == "PolicyAuthorityMissing"), domain != null);
                 DimensionChecks.Add(family.Key, family.Value.Count(item =>
                     item.ExpectedPositions != 0 || PositionChecks.ContainsKey(item.CheckId)));
+                if (managedWorker)
+                    foreach (var rule in family.Value)
+                        rule.BindManaged(this);
                 var fields = SelectFields(family.Value);
+                if (managedWorker && policyAuthority != null && fields.Any(ResultantPolicy.IsField) &&
+                    PopulationBindings[family.Key].SourceId != policyAuthority.SourceId)
+                    throw CatalogInput.Invalid();
                 projections.Add(family.Key, fields);
                 if (domain != null && family.Value.Any(rule => rule.RequiresCurrentInventory))
                     independentFields.Add(family.Key, SelectFields(family.Value.Where(rule => !rule.RequiresCurrentInventory)));
@@ -1218,6 +1245,8 @@ namespace ADAnalyzer.Assessment
             var fields = new SortedSet<string>(StringComparer.Ordinal);
             foreach (var rule in rules)
             {
+                if (rule.ManagedBlock != null)
+                    continue;
                 if (rule.RoleOverrides != null && (rule.BlockReason != null || rule.RoleOverrides.BlockReason != null))
                     continue;
                 fields.UnionWith(rule.Fields);
@@ -1277,6 +1306,7 @@ namespace ADAnalyzer.Assessment
         internal readonly string Family, Subject, EvidenceId;
         internal readonly bool Qualified;
         internal readonly bool RequiresPolicy;
+        internal readonly bool UnboundPage;
         internal PolicyReference Policy { get; private set; }
         internal bool Conflict;
         // Preserve the first row's qualification for its facts. A disputed
@@ -1367,12 +1397,14 @@ namespace ADAnalyzer.Assessment
             cells = new object[columns.Count];
             if (!Qualified)
                 return;
-            bool membershipSatisfied = true;
+            // A managed Group or Default candidate needs the graph, never a scalar completeness assertion.
+            UnboundPage = request != null && request.UnboundPage;
+            bool membershipSatisfied = !plan.ManagedWorker;
             if (request != null && request.MembershipAuthority != null)
             {
                 object links;
                 input.TryGetValue("Membership", out links);
-                membershipSatisfied = plan.Membership.Project(request, this, links, observed, out Links);
+                membershipSatisfied = plan.Membership.Project(request, this, UnboundPage ? null : links, observed, out Links);
             }
             var requested = request == null ? plan.RequiredFacts(Family) : request.RequiredFacts;
             RequiresPolicy = plan.PolicyAuthority != null && requested.Any(ResultantPolicy.IsField);
@@ -1385,7 +1417,7 @@ namespace ADAnalyzer.Assessment
                         observed.Remove(key);
                 }
                 object rawPolicy;
-                if (input.TryGetValue("Policy", out rawPolicy))
+                if (!UnboundPage && input.TryGetValue("Policy", out rawPolicy))
                     Policy = ResultantPolicy.Project(request, this, rawPolicy, observed, versions, membershipSatisfied);
             }
             foreach (string key in requested)
@@ -1616,14 +1648,19 @@ namespace ADAnalyzer.Assessment
         {
             if (!Object.ReferenceEquals(columns, other.columns))
                 return false;
-            bool hasLinks = Links != null || other.Links != null;
+            // An unbound page has no join evidence to contradict an earlier bound copy.
+            bool ignoreJoins = !UnboundPage && other.UnboundPage;
+            bool hasLinks = !ignoreJoins && (Links != null || other.Links != null);
             if (hasLinks && (other.linksDisputed || Links == null || !Links.Equivalent(other.Links)))
                 linksDisputed = true;
-            if (RequiresPolicy && !PolicyReference.Equivalent(Policy, other.Policy))
+            if (!ignoreJoins && RequiresPolicy && !PolicyReference.Equivalent(Policy, other.Policy))
                 UnbindPolicy();
             foreach (var column in columns)
             {
                 int slot = column.Value;
+                if (ignoreJoins && (ResultantPolicy.IsField(column.Key) ||
+                    (Family == "User" && CatalogMembership.IsField(column.Key))))
+                    continue;
                 if (SameValue(cells[slot], other.cells[slot]))
                     continue;
                 if (RequiresPolicy && ResultantPolicy.IsField(column.Key))
@@ -2207,6 +2244,9 @@ namespace ADAnalyzer.Assessment
         private readonly CatalogDeadline deadline;
         public int? RemainingMilliseconds { get { return deadline.Remaining; } }
         private readonly CatalogTransfer<CatalogEvidence> capture = new CatalogTransfer<CatalogEvidence>();
+        private readonly string expectedSource, expectedCohort;
+        private readonly DateTimeOffset validFrom, validUntil;
+        internal bool UnboundPage { get; private set; }
         internal readonly int RetainedByteLimit;
         private readonly CatalogPlan plan;
         private int consumed;
@@ -2226,7 +2266,8 @@ namespace ADAnalyzer.Assessment
         public CancellationToken CancellationToken { get; private set; }
 
         internal CatalogPageRequest(CatalogPlan plan, string family, string token, CancellationToken cancellation,
-            Guid collection, int retainedByteLimit, CatalogDeadline deadline, bool inventoryExpired)
+            Guid collection, int retainedByteLimit, CatalogDeadline deadline, bool inventoryExpired,
+            PopulationSnapshot reference = null)
         {
             this.deadline = deadline;
             RetainedByteLimit = retainedByteLimit;
@@ -2235,7 +2276,16 @@ namespace ADAnalyzer.Assessment
             StartedAt = DateTimeOffset.UtcNow;
             InventoryExpired = inventoryExpired || (plan.Domain != null && StartedAt >= plan.Domain.Inventory.ExpiresUtc);
             RequiredFacts = plan.FieldsForPage(family, InventoryExpired);
-            if (plan.Membership != null && family == "User" && RequiredFacts.Any(CatalogMembership.IsField))
+            if (plan.ManagedWorker && reference != null)
+            {
+                // Never retain the roster or hand it to the page adapter.
+                expectedSource = reference.Source;
+                expectedCohort = reference.Cohort;
+                validFrom = reference.From;
+                validUntil = reference.Until;
+            }
+            if (plan.Membership != null && family == "User" && (RequiredFacts.Any(CatalogMembership.IsField) ||
+                (plan.ManagedWorker && plan.PolicyAuthority != null && RequiredFacts.Any(ResultantPolicy.IsField))))
                 MembershipAuthority = plan.MembershipAuthority;
             this.plan = plan;
             Family = family;
@@ -2301,6 +2351,9 @@ namespace ADAnalyzer.Assessment
                     throw CatalogInput.Invalid();
                 if (more)
                     next = CatalogInput.Name(next, 1024);
+                // Quarantine the joins before projection so no disputed graph or policy reaches another page.
+                UnboundPage = plan.ManagedWorker && (expectedSource == null || expectedSource != source ||
+                    expectedCohort != cohort || StartedAt < validFrom || DateTimeOffset.UtcNow >= validUntil);
                 // Freeze the entire page before handing control back to its supplier.
                 var copy = new CatalogEvidence(plan, rows, CancellationToken, this);
                 return new CatalogPage(capture.Store(copy, copy.EstimatedBytes), next, null, source, cohort);
@@ -2506,7 +2559,7 @@ namespace ADAnalyzer.Assessment
                 // Remember observed expiry for this capture, even if the clock
                 // moves back before a continuation or offline evaluation.
                 var request = new CatalogPageRequest(Plan, family, token, cancellation, CollectionId,
-                    pageBudget, deadline, InventoryExpired);
+                    pageBudget, deadline, InventoryExpired, reference);
                 InventoryExpired = request.InventoryExpired;
                 if (deadline.Expired)
                     return "DeadlineExceeded";
@@ -2596,7 +2649,7 @@ namespace ADAnalyzer.Assessment
                 // Only admitted pages can change the reference for the family.
                 if (reply.Next != null)
                     continuations.Add(reply.Next);
-                if (reference != null && (reply.Source != reference.Source || reply.Cohort != reference.Cohort))
+                if (reference != null && (request.UnboundPage || reply.Source != reference.Source || reply.Cohort != reference.Cohort))
                     reference = null;
                 if (policies != null)
                     policies.Admit(page.pagePolicies);
@@ -2891,11 +2944,11 @@ namespace ADAnalyzer.Assessment
             var blocked = new CatalogMap<string>();
             var at = default(DateTimeOffset);
             bool inventoryActive = false;
-            if (Plan.Domain != null)
+            if (Plan.Domain != null || Plan.ManagedWorker)
             {
                 // One time boundary for the evaluation, including replay of an earlier collection.
                 at = DateTimeOffset.UtcNow;
-                inventoryActive = !evidence.InventoryExpired && at < Plan.Domain.Inventory.ExpiresUtc;
+                inventoryActive = Plan.Domain != null && !evidence.InventoryExpired && at < Plan.Domain.Inventory.ExpiresUtc;
                 foreach (CatalogRule rule in Plan.Rules.Values.SelectMany(list => list))
                 {
                     string reason = rule.ApprovalFailure(!inventoryActive);
@@ -3047,6 +3100,31 @@ namespace ADAnalyzer.Assessment
     {
         public CatalogProfile Assessment { get; private set; }
 
+        // The trusted host supplies managed adapters. PowerShell callbacks remain on their own caller.
+        public static CatalogAnalyzer CreateManagedWorker(object definition,
+            Func<CatalogPageRequest, CatalogPage> pages,
+            Func<CatalogPopulationRequest, CatalogPopulation> populations, object bindings)
+        {
+            RequireAdapter(pages);
+            RequireAdapter(populations);
+            if (bindings == null || Object.ReferenceEquals(pages.Target, populations.Target))
+                throw CatalogInput.Invalid();
+            return new CatalogAnalyzer(definition, pages, CancellationToken.None, populations, bindings, true);
+        }
+
+        private static void RequireAdapter<TRequest, TReply>(Func<TRequest, TReply> reader)
+        {
+            if (reader == null || reader.Target == null || reader.GetInvocationList().Length != 1)
+                throw CatalogInput.Invalid();
+            var target = reader.Target.GetType();
+            var method = reader.Method;
+            if (!target.IsClass || !target.IsSealed || !target.IsVisible || target.Assembly.IsDynamic ||
+                method.DeclaringType != target || !method.IsPublic || method.IsStatic ||
+                method.ReturnType != typeof(TReply) || method.GetParameters().Length != 1 ||
+                method.GetParameters()[0].ParameterType != typeof(TRequest))
+                throw CatalogInput.Invalid();
+        }
+
         public CatalogAnalyzer(object definition)
             : this(definition, null, CancellationToken.None)
         {
@@ -3061,6 +3139,13 @@ namespace ADAnalyzer.Assessment
         public CatalogAnalyzer(object definition, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation, Func<CatalogPopulationRequest, CatalogPopulation> populationSource,
             object bindings)
+            : this(definition, source, cancellation, populationSource, bindings, false)
+        {
+        }
+
+        private CatalogAnalyzer(object definition, Func<CatalogPageRequest, CatalogPage> source,
+            CancellationToken cancellation, Func<CatalogPopulationRequest, CatalogPopulation> populationSource,
+            object bindings, bool managedWorker)
         {
             if ((populationSource == null) != (bindings == null) || (populationSource != null && source == null))
                 throw CatalogInput.Invalid();
@@ -3116,7 +3201,7 @@ namespace ADAnalyzer.Assessment
                 CatalogInput.Name(CatalogInput.Require(fields, "ReaderViewId")),
                 CatalogInput.Names(CatalogInput.Require(fields, "Families")),
                 declarations, source, cancellation, attempts, bytes, authority, membership, domain, populationSource,
-                bindings, duration);
+                bindings, duration, managedWorker);
         }
 
         private static int Limit(Dictionary<string, object> fields, string key, int defaultValue)
@@ -3189,25 +3274,71 @@ namespace ADAnalyzer.Assessment
         private readonly Func<CatalogPopulationRequest, CatalogPopulation> populationSource;
         private readonly CancellationToken cancellation;
         private readonly int? deadlineMilliseconds;
+        private readonly bool managedWorker;
 
         internal CatalogProfile(string profileId, string scopeId, string readerViewId,
             string[] families, object[] definitions, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation, int? maximumPageAttempts, int maximumRetainedBytes,
             PolicyAuthority authority, PolicyAuthority membership, DomainPolicy domain,
             Func<CatalogPopulationRequest, CatalogPopulation> populationSource, object bindings,
-            int? deadlineMilliseconds)
+            int? deadlineMilliseconds, bool managedWorker = false)
         {
+            this.managedWorker = managedWorker;
             this.deadlineMilliseconds = deadlineMilliseconds;
             plan = new CatalogPlan(profileId, scopeId, readerViewId, families, definitions,
-                maximumPageAttempts, maximumRetainedBytes, authority, membership, domain, bindings);
+                maximumPageAttempts, maximumRetainedBytes, authority, membership, domain, bindings, managedWorker);
             this.source = source;
             this.populationSource = populationSource;
             this.cancellation = cancellation;
         }
 
+        public ScanOperation Start(CatalogPlan issued)
+        {
+            if (!managedWorker || !Object.ReferenceEquals(plan, issued))
+                throw CatalogInput.Invalid();
+            return ScanWorker.StartCatalog(this);
+        }
+
+        private ScanOperation Owned(ScanOperation operation)
+        {
+            if (!managedWorker || operation == null || !Object.ReferenceEquals(this, operation.Owner))
+                throw CatalogInput.Invalid();
+            return operation;
+        }
+
+        public ScanProgress Status(ScanOperation operation)
+        {
+            return Owned(operation).Snapshot();
+        }
+
+        public bool Cancel(ScanOperation operation)
+        {
+            return Owned(operation).RequestCancellation();
+        }
+
+        public ScanProgress Shutdown(ScanOperation operation, TimeSpan timeout)
+        {
+            return Owned(operation).Shutdown(timeout);
+        }
+
+        public CatalogResult GetResult(ScanOperation operation)
+        {
+            return Owned(operation).GetCatalogResult();
+        }
+
+        internal CatalogResult Execute(ScanOperation operation, CancellationToken token)
+        {
+            Owned(operation).RequireActive();
+            var evidence = new CatalogEvidence(plan,
+                request => operation.ReadCatalog(source, request, false), token,
+                request => operation.ReadCatalog(populationSource, request, true), deadlineMilliseconds);
+            operation.BeforeEvaluation();
+            return Evaluate(plan, evidence, token);
+        }
+
         public CatalogEvidence Collect(CatalogPlan issued)
         {
-            if (!Object.ReferenceEquals(plan, issued) || source == null)
+            if (managedWorker || !Object.ReferenceEquals(plan, issued) || source == null)
                 throw CatalogInput.Invalid();
             cancellation.ThrowIfCancellationRequested();
             return new CatalogEvidence(issued, source, cancellation, populationSource, deadlineMilliseconds);
@@ -3241,7 +3372,7 @@ namespace ADAnalyzer.Assessment
 
         public CatalogEvidence Collect(CatalogPlan issued, object[] observations, CancellationToken cancellation)
         {
-            if (!Object.ReferenceEquals(plan, issued) || plan.PolicyAuthority != null || plan.Membership != null)
+            if (managedWorker || !Object.ReferenceEquals(plan, issued) || plan.PolicyAuthority != null || plan.Membership != null)
                 throw CatalogInput.Invalid();
             cancellation.ThrowIfCancellationRequested();
             return new CatalogEvidence(issued, observations, cancellation);
