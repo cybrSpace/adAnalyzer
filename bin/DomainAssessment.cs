@@ -423,7 +423,9 @@ namespace ADAnalyzer.Assessment
             return limits;
         }
 
-        internal DomainSettings(IDictionary fields)
+        internal readonly PopulationBinding Population;
+
+        internal DomainSettings(IDictionary fields, Profile profile)
         {
             if (fields.Contains("Limits"))
             {
@@ -498,6 +500,19 @@ namespace ADAnalyzer.Assessment
                 fields.Remove("SearchScope");
                 OneLevel = true;
             }
+            if (fields.Contains("PopulationAuthorityId"))
+            {
+                if (OneLevel || ExplicitFamilies == null || IncludesGroups || IncludesGpos ||
+                    checks.Count == 0 || checks.Exists(check => check.Catalog == null))
+                    throw new ArgumentException("Population authority requires subtree account catalog checks.");
+                var issuer = Profile.TakeText(fields, "PopulationAuthorityId");
+                if (StringComparer.OrdinalIgnoreCase.Equals(issuer, profile.ReaderIdentity) ||
+                    StringComparer.OrdinalIgnoreCase.Equals(issuer, profile.DirectoryAuthority))
+                    throw new ArgumentException("Population evidence requires an independent authority.");
+                Population = new PopulationBinding(new Hashtable {
+                    { "SourceId", profile.SourceId }, { "AuthorityId", issuer }
+                }, profile.ReaderViewId);
+            }
             declarations = Plan.Freeze(declared);
             Checks = Plan.Freeze(checks);
             fields.Remove("Checks");
@@ -541,7 +556,10 @@ namespace ADAnalyzer.Assessment
 
         internal bool Matches(DomainSettings candidate)
         {
-            if (candidate == null || OneLevel != candidate.OneLevel || PageSize != candidate.PageSize || MaximumPages != candidate.MaximumPages ||
+            if (candidate == null || OneLevel != candidate.OneLevel ||
+                (Population == null ? candidate.Population != null :
+                    candidate.Population == null || Population.AuthorityId != candidate.Population.AuthorityId) ||
+                PageSize != candidate.PageSize || MaximumPages != candidate.MaximumPages ||
                 MaximumRows != candidate.MaximumRows || declarations.Count != candidate.declarations.Count ||
                 (limits == null ? candidate.limits != null : !limits.Matches(candidate.limits)) ||
                 (ExplicitFamilies == null) != (candidate.ExplicitFamilies == null))
@@ -580,12 +598,13 @@ namespace ADAnalyzer.Assessment
                 value.GetType() == typeof(OrderedDictionary)))
             {
                 var source = (IDictionary)value;
-                if (source.Count >= 15 && source.Count <= 17)
+                if (source.Count >= 15 && source.Count <= 18)
                 {
                     foreach (DictionaryEntry entry in source)
                     {
                         if (StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "ObjectFamilies") ||
                             StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "Limits") ||
+                            StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "PopulationAuthorityId") ||
                             StringComparer.OrdinalIgnoreCase.Equals(entry.Key as string, "SearchScope"))
                             maximumFields++;
                     }
@@ -598,6 +617,8 @@ namespace ADAnalyzer.Assessment
             if (fields.Contains("Limits"))
                 extraFields++;
             if (fields.Contains("SearchScope"))
+                extraFields++;
+            if (fields.Contains("PopulationAuthorityId"))
                 extraFields++;
             if (fields.Count > 13 + extraFields)
                 throw new ArgumentException("The Domain profile has too many fields.", "definition");
@@ -1094,6 +1115,8 @@ namespace ADAnalyzer.Assessment
         internal IReadOnlyList<IInventoryRecord> Inventory { get; private set; }
         internal int RowCount { get { return Inventory == null ? Accounts.Count : Inventory.Count; } }
 
+        internal string SourceId { get; private set; }
+        internal string CohortId { get; private set; }
         internal PopulationEvidence Population { get; private set; }
         internal PopulationRoster Roster { get; private set; }
 
@@ -1121,7 +1144,9 @@ namespace ADAnalyzer.Assessment
                 page.ObservedAt, page.NextToken, page.DomainPageRefusal, page.Rows, null)
             {
                 Population = page.Population,
-                Roster = page.Roster
+                Roster = page.Roster,
+                SourceId = page.SourceId,
+                CohortId = page.CohortId
             };
         }
 
@@ -1212,6 +1237,22 @@ namespace ADAnalyzer.Assessment
             TerminalPage = terminalPage;
         }
 
+        private CatalogCoverage population;
+
+        public CatalogCoverage GetPopulation()
+        {
+            return population;
+        }
+
+        internal void Reconcile(PopulationSnapshot snapshot, List<DomainRow> rows, HashSet<Guid> disputed,
+            string failure, DateTimeOffset now)
+        {
+            population = new CatalogCoverage(snapshot, this, rows, disputed, failure);
+            population.Seal(now);
+            if (population.Reason != "Complete")
+                Reason = population.Reason;
+        }
+
         internal DomainFamilyEvidence WithIdentityConflict(string reason = "SubjectIdentityAmbiguous")
         {
             if (Reason != null && Reason != "PopulationRosterMismatch")
@@ -1243,11 +1284,13 @@ namespace ADAnalyzer.Assessment
         private const long DecisionBytes = 512L;
         private readonly DomainLimits limits;
         private readonly bool expandedCatalog;
+        private readonly bool reconcilePopulation;
         private readonly int? allocationLimit;
         private readonly System.Diagnostics.Stopwatch clock;
         private int attempts;
         private long retained;
         private long indexScratch;
+        private long evaluationReserve;
         private long peakScratch;
         private long peakReserved;
         private long reservedPage;
@@ -1258,7 +1301,8 @@ namespace ADAnalyzer.Assessment
         private DomainBudget(DomainSettings settings)
         {
             limits = settings.GetLimits();
-            expandedCatalog = settings.ExpandedCatalog;
+            reconcilePopulation = settings.Population != null;
+            expandedCatalog = settings.ExpandedCatalog || reconcilePopulation;
             allocationLimit = limits == null ? (int?)null : limits.MaximumAllocationBytes;
             // Catalog decisions must fit even when only an attempt or page limit was supplied.
             if (expandedCatalog && !allocationLimit.HasValue)
@@ -1269,7 +1313,7 @@ namespace ADAnalyzer.Assessment
 
         internal static DomainBudget Start(DomainSettings settings)
         {
-            return settings == null || (!settings.ExpandedCatalog && settings.GetLimits() == null)
+            return settings == null || (!settings.ExpandedCatalog && settings.Population == null && settings.GetLimits() == null)
                 ? null : new DomainBudget(settings);
         }
 
@@ -1303,7 +1347,9 @@ namespace ADAnalyzer.Assessment
             decisionsPerRowBytes = DecisionBytes * checks;
             long retainedPerRow = 32L * 1024 + (expandedCatalog ? decisionsPerRowBytes : 0L);
             reservedPage = pageSize == 0 ? 0 : 16384L + retainedPerRow * pageSize;
-            long reservation = retained + scratch + reservedPage;
+            // Population references and reconciliation indexes leave scope before evaluation.
+            // Reserve the larger phase, plus the full next page, before sending a read.
+            long reservation = retained + Math.Max(scratch, evaluationReserve) + reservedPage;
             if (allocationLimit.HasValue && reservation > allocationLimit.Value)
             {
                 Refusal = "AllocationBudgetExhausted";
@@ -1314,6 +1360,29 @@ namespace ADAnalyzer.Assessment
             peakReserved = Math.Max(peakReserved, reservation);
             attempts++;
             return true;
+        }
+
+        internal long ReferenceCapacity
+        {
+            get { return allocationLimit.Value - retained - indexScratch - 128 * 1024; }
+        }
+
+        internal int? Remaining
+        {
+            get
+            {
+                if (clock == null)
+                    return null;
+                return (int)Math.Max(0L, limits.DeadlineMilliseconds.Value - clock.ElapsedMilliseconds);
+            }
+        }
+
+        internal void ChargeReference(long bytes)
+        {
+            indexScratch += bytes;
+            long scratch = indexScratch + 128 * 1024;
+            peakScratch = Math.Max(peakScratch, scratch);
+            peakReserved = Math.Max(peakReserved, retained + scratch);
         }
 
         internal void ExhaustEvidence()
@@ -1328,12 +1397,26 @@ namespace ADAnalyzer.Assessment
 
             // Include each decision and possible guidance even for Collect, since the
             // sealed evidence can be evaluated and reported later.
-            long kept = evidenceBytes + (256L + decisionsPerRowBytes) * rows;
+            long kept = evidenceBytes + 256L * rows;
+            long decisions = decisionsPerRowBytes * rows;
             long scratch = 512L * rows;
-            if (kept + scratch > reservedPage)
+            if (kept + decisions + scratch > reservedPage)
             {
                 Refusal = "AllocationBudgetExhausted";
                 return false;
+            }
+            if (reconcilePopulation)
+            {
+                // Of the existing index allowance, keep the dispute set with the
+                // sealed rows. Only the remaining temporary tables can be reused.
+                long disputes = 128L * rows;
+                scratch -= disputes;
+                kept += disputes;
+                evaluationReserve += decisions;
+            }
+            else
+            {
+                kept += decisions;
             }
             retained += kept;
             indexScratch += scratch;
@@ -1343,7 +1426,7 @@ namespace ADAnalyzer.Assessment
 
         internal DomainBudgetUsage Snapshot()
         {
-            return new DomainBudgetUsage(attempts, retained, peakScratch, peakReserved);
+            return new DomainBudgetUsage(attempts, retained + evaluationReserve, peakScratch, peakReserved);
         }
     }
 
@@ -1484,11 +1567,12 @@ namespace ADAnalyzer.Assessment
         }
 
         private DomainCollection(Guid runId, List<DomainRow> rows, List<DomainBatch> batches,
-            List<DomainFamilyEvidence> families, DomainBudget budget, HashSet<Guid> ambiguousSubjects = null)
+            List<DomainFamilyEvidence> families, DomainBudget budget, HashSet<Guid> ambiguousSubjects = null,
+            Guid collectionId = default(Guid))
         {
             usage = budget == null ? null : budget.Snapshot();
             RunId = runId;
-            CollectionId = Guid.NewGuid();
+            CollectionId = collectionId == Guid.Empty ? Guid.NewGuid() : collectionId;
             Batches = Plan.Freeze(batches);
             Rows = rows.AsReadOnly();
             Families = Plan.Freeze(families);
@@ -1519,7 +1603,8 @@ namespace ADAnalyzer.Assessment
         internal static DomainCollection Capture(Plan plan, object credential,
             Func<DirectoryRequest, object, UserPage> readAccounts, Func<DirectoryRequest, object, GroupPage> readGroups,
             Func<DirectoryRequest, object, GpoPage> readGpos, DirectoryIdentity identity,
-            bool sourceMatches, ScanOperation execution, DomainBudget budget)
+            bool sourceMatches, ScanOperation execution, DomainBudget budget,
+            Func<CatalogPopulationRequest, CatalogPopulation> authority = null)
         {
             var rows = new List<DomainRow>();
             var batches = new List<DomainBatch>();
@@ -1541,6 +1626,37 @@ namespace ADAnalyzer.Assessment
             var buffer = requested.UsesAutomaticPaging() || requested.ReadsMembership ? new DomainBufferBudget() : null;
             int pagesRemaining = requested.MaximumPages;
             var requests = plan.DomainRequests;
+            Guid collectionId = Guid.NewGuid();
+            PopulationSnapshot[] references = null;
+            string sourceCohort = null;
+            bool conflictingCohorts = false;
+            string[] failures = null;
+            if (requested.Population != null)
+            {
+                // Freeze both independent references before the page reader sees either family.
+                references = new PopulationSnapshot[requests.Count];
+                failures = new string[requests.Count];
+                for (int i = 0; i < references.Length; i++)
+                {
+                    failures[i] = "PopulationCoverageUnverified";
+                    if (authority == null || !DomainBudget.TryDispatch(execution, budget, 0))
+                        continue;
+                    var request = new CatalogPopulationRequest(plan.Profile,
+                        selectedFamilies[i] == "Users" ? "User" : "Computer", collectionId,
+                        budget.ReferenceCapacity, new CatalogDeadline(budget.Remaining));
+                    references[i] = PopulationSnapshot.Read(request, authority);
+                    failures[i] = request.Failure;
+                    budget.ChargeReference(request.CapturePeak);
+                    if (references[i] == null)
+                        continue;
+
+                    // These families share a source, but each owns its observation window and roster.
+                    if (sourceCohort == null)
+                        sourceCohort = references[i].Cohort;
+                    else if (sourceCohort != references[i].Cohort)
+                        conflictingCohorts = true;
+                }
+            }
             for (int index = 0; index < requests.Count; index++)
             {
                 // A populated first family cannot consume the remaining families' first request.
@@ -1568,8 +1684,9 @@ namespace ADAnalyzer.Assessment
                         return page == null ? null : page.Evidence;
                     };
                 }
+                var reference = references == null ? null : references[index];
                 var family = CaptureFamily(name, requests[index], requested, pageLimit, buffer,
-                    readPage, rows, batches, execution, budget);
+                    readPage, rows, batches, execution, budget, reference, conflictingCohorts ? null : sourceCohort);
                 families.Add(family);
                 if (!requested.UsesAutomaticPaging())
                     pagesRemaining -= family.ProviderPageCalls;
@@ -1578,13 +1695,25 @@ namespace ADAnalyzer.Assessment
                 ? null : MarkAmbiguousFamilies(rows, families);
             if (requested.IncludesGpos)
                 MarkAmbiguousPolicies(rows, families, ambiguousSubjects);
-            return new DomainCollection(runId, rows, batches, families, budget, ambiguousSubjects);
+            if (references != null)
+            {
+                var now = DateTimeOffset.UtcNow;
+                for (int i = 0; i < families.Count; i++)
+                {
+                    // Disagreement prevents closure. Keep the per-family checks during acquisition.
+                    families[i].Reconcile(conflictingCohorts ? null : references[i], rows, ambiguousSubjects,
+                        conflictingCohorts ? "PopulationCoverageUnverified" : failures[i], now);
+                }
+            }
+            return new DomainCollection(runId, rows, batches, families, budget, ambiguousSubjects, collectionId);
         }
 
         private static DomainFamilyEvidence CaptureFamily(string family, DirectoryRequest issuedRequest,
             DomainSettings requested, int pageLimit, DomainBufferBudget buffer, Func<DirectoryRequest, DomainPage> readPage,
-            List<DomainRow> rows, List<DomainBatch> batches, ScanOperation execution, DomainBudget budget)
+            List<DomainRow> rows, List<DomainBatch> batches, ScanOperation execution, DomainBudget budget,
+            PopulationSnapshot reference, string sourceCohort)
         {
+            string cohort = reference == null ? sourceCohort : reference.Cohort;
             int checkCount = budget == null ? 0 :
                 System.Linq.Enumerable.Count(requested.Checks, check => check.ObjectFamily == family);
             int firstRow = rows.Count;
@@ -1619,6 +1748,21 @@ namespace ADAnalyzer.Assessment
                 if (reason != null)
                     break;
 
+                if (requested.Population != null)
+                {
+                    if (page.SourceId != requested.Population.SourceId || page.CohortId == null ||
+                        (cohort != null && page.CohortId != cohort))
+                    {
+                        reason = "PopulationSourceUnverified";
+                        break;
+                    }
+                    if (page.ObservedAt > DateTimeOffset.UtcNow ||
+                        (reference != null && (page.ObservedAt < reference.From || page.ObservedAt >= reference.Until)))
+                    {
+                        reason = "ObservationTimeUnverified";
+                        break;
+                    }
+                }
                 // Accept a whole bound page or retain only the previously admitted batches.
                 if (!requested.UsesAutomaticPaging() && page.RowCount > requested.MaximumRows - rows.Count)
                 {
@@ -1681,6 +1825,9 @@ namespace ADAnalyzer.Assessment
                         roster = page.Roster;
                     consistentRoster &= roster != null && roster.Matches(page.Roster);
                 }
+                // Without a roster the first admitted page can constrain later pages, never prove closure.
+                if (cohort == null)
+                    cohort = page.CohortId;
                 readerViewVerified = page.ReaderViewVerified && (batches.Count == firstBatch || readerViewVerified);
                 batches.Add(new DomainBatch(batches.Count + 1, rows.Count, page));
                 if (page.Inventory != null)
@@ -1704,7 +1851,7 @@ namespace ADAnalyzer.Assessment
                         reason = "PopulationCoverageUnverified";
                     else if (requested.OneLevel && !roster.Covers(rows, firstRow))
                         reason = "PopulationRosterMismatch";
-                    else if (rows.Count == firstRow && !DomainSettings.IsInventoryFamily(family))
+                    else if (rows.Count == firstRow && requested.Population == null && !DomainSettings.IsInventoryFamily(family))
                         reason = "NoSubjectsObserved";
                     break;
                 }
@@ -1834,6 +1981,10 @@ namespace ADAnalyzer.Assessment
 
     internal sealed class DomainAccountRow : DomainRow
     {
+        // Only per-row membership survives the seal. Never retain the reference roster.
+        internal bool Replayed;
+        internal bool Counted;
+        internal bool Matched;
         internal readonly SubjectObservation Observation;
 
         internal DomainAccountRow(UserRecord account, bool readerViewVerified, DirectoryRequest request,
@@ -1864,14 +2015,21 @@ namespace ADAnalyzer.Assessment
 
     public sealed class DomainCheckResult
     {
-        public string CheckId { get; private set; }
-        public string RuleId { get; private set; }
+        public string CheckId { get { return Definition.CheckId; } }
+        public string RuleId { get { return Definition.RuleId; } }
         public ReadOnlyCollection<AccountResult> Results { get; private set; }
 
-        internal DomainCheckResult(DomainCheck check, List<AccountResult> results)
+        private readonly CatalogPositionCoverage coverage;
+        internal readonly RuleDefinition Definition;
+
+        public CatalogPositionCoverage GetCoverage() { return coverage; }
+        public int GetDefinitionVersion() { return Definition.DefinitionVersion; }
+
+        internal DomainCheckResult(RuleDefinition definition, List<AccountResult> results,
+            CatalogPositionCoverage coverage)
         {
-            CheckId = check.CheckId;
-            RuleId = check.RuleId;
+            this.coverage = coverage;
+            Definition = definition;
             Results = Plan.Freeze(results);
         }
     }
@@ -1883,6 +2041,8 @@ namespace ADAnalyzer.Assessment
         public string Status { get; private set; }
         public ReadOnlyCollection<DomainCheckResult> Checks { get; private set; }
         internal ReadOnlyCollection<DomainGuidance> Guidance { get; private set; }
+
+        internal Lazy<DomainReportSummary> ReportSummary;
 
         private DomainEvaluation(DomainCollection collection, string status, List<DomainCheckResult> checks,
             List<DomainGuidance> guidance)
@@ -1916,17 +2076,27 @@ namespace ADAnalyzer.Assessment
                 guidance.Add(new DomainGuidance(collection.Reason));
 
             var membership = plan.Domain.ReadsMembership ? new MembershipIndex(collection) : null;
-            foreach (var check in plan.Domain.Checks)
+            foreach (var definition in plan.Domain.GetDeclaredChecks())
             {
+                if (!definition.Enabled)
+                    continue;
+                var check = definition.Check;
                 var target = check.GetGroupGuid();
                 if (target.HasValue)
                     membership.Select(target.Value);
                 var family = System.Linq.Enumerable.First(collection.GetFamilyEvidence(),
                     candidate => candidate.ObjectFamily == check.ObjectFamily);
+                var population = family.GetPopulation();
+                var positions = population == null ? null : new CatalogPositionCoverage(population);
                 var decisions = new List<AccountResult>(family.ObservedRowCount);
                 for (int index = family.FirstRowIndex; index < family.FirstRowIndex + family.ObservedRowCount; index++)
                 {
                     var item = (DomainAccountRow)collection.Rows[index];
+                    if (positions != null && item.Replayed)
+                    {
+                        positions.Replay();
+                        continue;
+                    }
                     Guid? subject = item.ObjectGuid;
                     AccountResult decision;
                     if (subject.HasValue && duplicates.Contains(subject.Value))
@@ -1944,15 +2114,219 @@ namespace ADAnalyzer.Assessment
                     if (decision.Outcome != "Unknown" && item.Observation != null)
                         decision.AttachObservation(item.Observation);
                     decisions.Add(decision);
+                    if (positions != null && item.Counted)
+                    {
+                        // Each scalar declaration owes one answer per qualified subject.
+                        // Unknown is an answer. An absent or misbound subject is not.
+                        positions.Observe();
+                        if (item.Matched && decision.ObjectGuid == subject)
+                            positions.Match();
+                    }
                     if (decision.Outcome == "Unknown")
                     {
                         limited = true;
                         guidance.Add(new DomainGuidance(decision.Reason, check.CheckId, decisions.Count, decision.ObjectGuid));
                     }
                 }
-                checks.Add(new DomainCheckResult(check, decisions));
+                if (positions != null)
+                {
+                    positions.Seal();
+                    if (positions.Reason != "Complete")
+                        limited = true;
+                }
+                checks.Add(new DomainCheckResult(definition, decisions, positions));
             }
             return new ScanResult(plan, new DomainEvaluation(collection, limited ? "Limited" : "Complete", checks, guidance));
+        }
+    }
+
+    // Detached reporting values for inventory-bound subtree accounts. Never
+    // retain a plan, row, population reference or evaluator in a returned view.
+    public sealed class DomainReportCoverage
+    {
+        public string ObjectFamily { get; private set; }
+        public string CheckId { get; private set; }
+        public long? Expected { get; private set; }
+        public long Observed { get; private set; }
+        public long? Matched { get; private set; }
+        public long? Missing { get { return Expected - Matched; } }
+        public long? Unexpected { get { return Observed - Matched; } }
+        public string Reason { get; private set; }
+        public string NextSafeObservation { get; private set; }
+
+        internal DomainReportCoverage(DomainFamilyEvidence family)
+        {
+            ObjectFamily = family.ObjectFamily;
+            var proof = family.GetPopulation();
+            if (proof != null)
+            {
+                Expected = proof.Expected;
+                Observed = proof.Observed;
+                Matched = proof.Matched;
+            }
+            Explain(family.Reason);
+        }
+
+        internal DomainReportCoverage(DomainCheckResult check, string refusal)
+        {
+            ObjectFamily = check.Definition.Family;
+            CheckId = check.CheckId;
+            var proof = check.GetCoverage();
+            if (proof != null)
+            {
+                Expected = proof.Expected;
+                Observed = proof.Observed;
+                Matched = proof.Matched;
+            }
+            Explain(proof == null ? refusal : proof.Reason);
+        }
+
+        private void Explain(string reason)
+        {
+            if (reason == null || reason == "Complete")
+                return;
+            var gap = new DomainGuidance(reason);
+            Reason = gap.Reason;
+            NextSafeObservation = gap.NextSafeObservation;
+        }
+    }
+
+    public sealed class DomainReportAnswer
+    {
+        public string CheckId { get; private set; }
+        public string RuleId { get; private set; }
+        public int DefinitionVersion { get; private set; }
+        public string Operator { get; private set; }
+        public bool Expected { get; private set; }
+        public string Guidance { get; private set; }
+        public string Severity { get; private set; }
+        public string Outcome { get; private set; }
+        public string Reason { get; private set; }
+        public Guid? ObservationId { get; private set; }
+        public string NextSafeObservation { get; private set; }
+
+        internal DomainReportAnswer(RuleDefinition definition, AccountResult issued)
+        {
+            CheckId = definition.CheckId;
+            RuleId = definition.RuleId;
+            DefinitionVersion = definition.DefinitionVersion;
+            Operator = definition.Operator;
+            Expected = (bool)definition.Expected;
+            if (issued.Outcome == "Finding")
+                Guidance = definition.Guidance;
+            Severity = definition.Severity;
+            Outcome = issued.Outcome;
+            Reason = issued.Reason;
+            ObservationId = issued.GetObservationId();
+            if (Outcome == "Unknown")
+                NextSafeObservation = new DomainGuidance(Reason).NextSafeObservation;
+        }
+    }
+
+    public sealed class DomainReportObject
+    {
+        public string ObjectFamily { get; private set; }
+        public Guid ObjectGuid { get; private set; }
+        public Guid CollectionId { get; private set; }
+        public int BatchOrdinal { get; private set; }
+        public int RowIndex { get; private set; }
+        public DateTimeOffset ObservedAt { get; private set; }
+        public int Findings { get; private set; }
+        public int Unknown { get; private set; }
+        public ReadOnlyCollection<DomainReportAnswer> Checks { get; private set; }
+
+        internal DomainReportObject(DomainReport.Subject subject)
+        {
+            if (!subject.Visible)
+                throw new InvalidOperationException("The subject is unavailable.");
+            ObjectFamily = subject.Family;
+            ObjectGuid = subject.Id;
+            CollectionId = subject.CollectionId;
+            BatchOrdinal = subject.Batch.Ordinal;
+            RowIndex = subject.RowIndex;
+            ObservedAt = subject.Batch.ObservedAt;
+            var answers = new List<DomainReportAnswer>(subject.Columns.Count);
+            foreach (var check in subject.Columns)
+            {
+                var result = subject.Read(check);
+                if (result.Outcome == "Finding") Findings++;
+                if (result.Outcome == "Unknown") Unknown++;
+                answers.Add(new DomainReportAnswer(check.Definition, result));
+            }
+            Checks = Plan.Freeze(answers);
+        }
+    }
+
+    public sealed class DomainReportSummary
+    {
+        public Guid CollectionId { get; private set; }
+        public Guid EvaluationId { get; private set; }
+        public string Status { get; private set; }
+        public string Coverage { get; private set; }
+        public long Issued { get; private set; }
+        public long Unknown { get; private set; }
+        public int VisibleObjects { get; private set; }
+        public int WithheldObjects { get; private set; }
+        public long WithheldUnknown { get; private set; }
+        public ReadOnlyDictionary<string, long> Totals { get; private set; }
+        public ReadOnlyDictionary<string, long> FindingsBySeverity { get; private set; }
+        public ReadOnlyCollection<DomainReportObject> Affected { get; private set; }
+        public ReadOnlyCollection<DomainReportCoverage> Families { get; private set; }
+        public ReadOnlyCollection<DomainReportCoverage> Checks { get; private set; }
+
+        internal DomainReportSummary(DomainEvaluation evaluation, IEnumerable<DomainReport.Subject> subjects)
+        {
+            CollectionId = evaluation.Collection.CollectionId;
+            EvaluationId = evaluation.EvaluationId;
+            Status = evaluation.Status;
+            Coverage = evaluation.Collection.Coverage;
+            var families = new List<DomainReportCoverage>();
+            foreach (var family in evaluation.Collection.GetFamilyEvidence())
+                families.Add(new DomainReportCoverage(family));
+            Families = Plan.Freeze(families);
+            var checks = new List<DomainReportCoverage>();
+            foreach (var check in evaluation.Checks)
+                checks.Add(new DomainReportCoverage(check, evaluation.Collection.Reason));
+            Checks = Plan.Freeze(checks);
+
+            var totals = new CatalogMap<long>();
+            var severities = new CatalogMap<long>();
+            var preview = new List<DomainReportObject>();
+            foreach (var subject in subjects)
+            {
+                bool affected = false;
+                if (subject.Visible) VisibleObjects++;
+                else WithheldObjects++;
+                foreach (var check in subject.Columns)
+                {
+                    var result = subject.Read(check);
+                    Issued++;
+                    Count(totals, result.Outcome);
+                    if (result.Outcome == "Finding")
+                    {
+                        Count(severities, check.Definition.Severity);
+                        affected = true;
+                    }
+                    if (result.Outcome == "Unknown")
+                    {
+                        Unknown++;
+                        if (!subject.Visible) WithheldUnknown++;
+                        affected = true;
+                    }
+                }
+                if (subject.Visible && affected && preview.Count < 5)
+                    preview.Add(new DomainReportObject(subject));
+            }
+            Totals = totals.Freeze();
+            FindingsBySeverity = severities.Freeze();
+            Affected = Plan.Freeze(preview);
+        }
+
+        private static void Count(CatalogMap<long> counts, string name)
+        {
+            long count;
+            counts.TryGetValue(name, out count);
+            counts[name] = count + 1;
         }
     }
 
@@ -1967,6 +2341,126 @@ namespace ADAnalyzer.Assessment
             ScopeId = scan.Plan.Profile.ScopeId;
             NamingContext = scan.Plan.Profile.NamingContext;
             Evaluation = scan.Domain;
+            var settings = scan.Plan.Domain;
+            if (settings.Population != null && settings.ExplicitFamilies.Count == 2 &&
+                System.Linq.Enumerable.All(Evaluation.Checks, check => check.Definition.Expected is bool))
+            {
+                columns = new Dictionary<string, List<DomainCheckResult>>(StringComparer.Ordinal);
+                foreach (var family in Evaluation.Collection.GetFamilyEvidence())
+                    columns.Add(family.ObjectFamily, new List<DomainCheckResult>());
+                foreach (var check in Evaluation.Checks)
+                    columns[check.Definition.Family].Add(check);
+            }
+        }
+
+        private readonly Dictionary<string, List<DomainCheckResult>> columns;
+
+        public DomainReportSummary GetSummary()
+        {
+            RequireBoundAccounts();
+            return System.Threading.LazyInitializer.EnsureInitialized(ref Evaluation.ReportSummary,
+                () => new Lazy<DomainReportSummary>(() => new DomainReportSummary(Evaluation, Subjects()))).Value;
+        }
+
+        // Lookup includes subjects with no findings. Absence, unverified
+        // visibility and an identity dispute produce the same empty response.
+        public DomainReportObject GetObject(Guid objectGuid)
+        {
+            foreach (var subject in Subjects())
+                if (subject.Visible && subject.Id == objectGuid)
+                    return new DomainReportObject(subject);
+            return null;
+        }
+
+        public IEnumerable<DomainReportObject> GetObjects()
+        {
+            return ReadObjects(false);
+        }
+
+        public IEnumerable<DomainReportObject> GetFindingsByObject()
+        {
+            return ReadObjects(true);
+        }
+
+        private IEnumerable<DomainReportObject> ReadObjects(bool findingsOnly)
+        {
+            foreach (var subject in Subjects())
+            {
+                if (!subject.Visible)
+                    continue;
+                if (findingsOnly && !subject.HasFinding())
+                    continue;
+                yield return new DomainReportObject(subject);
+            }
+        }
+
+        private void RequireBoundAccounts()
+        {
+            if (columns == null)
+                throw new InvalidOperationException("Select a population-bound User and Computer assessment.");
+        }
+
+        // One result per non-replayed encounter. Advance even for a withheld
+        // subject, so a hidden row cannot shift subsequent issued answers.
+        internal struct Subject
+        {
+            internal Guid Id;
+            internal string Family;
+            internal Guid CollectionId;
+            internal DomainBatch Batch;
+            internal int RowIndex;
+            internal int Offset;
+            internal bool Visible;
+            internal List<DomainCheckResult> Columns;
+
+            internal AccountResult Read(DomainCheckResult check)
+            {
+                var answer = check.Results[Offset];
+                if (answer.ObjectGuid != Id || (!Visible && answer.Outcome != "Unknown"))
+                    throw new InvalidOperationException("The issued answer does not match its sealed subject.");
+                return answer;
+            }
+
+            internal bool HasFinding()
+            {
+                foreach (var check in Columns)
+                    if (Read(check).Outcome == "Finding")
+                        return true;
+                return false;
+            }
+        }
+
+        private IEnumerable<Subject> Subjects()
+        {
+            RequireBoundAccounts();
+            var collection = Evaluation.Collection;
+            int batchIndex = 0;
+            foreach (var family in collection.GetFamilyEvidence())
+            {
+                var checks = columns[family.ObjectFamily];
+                int offset = 0;
+                int end = batchIndex + family.AcceptedBatchCount;
+                while (batchIndex < end)
+                {
+                    var batch = collection.Batches[batchIndex++];
+                    int after = batch.FirstRowIndex + batch.RowCount;
+                    for (int rowIndex = batch.FirstRowIndex; rowIndex < after; rowIndex++)
+                    {
+                        var row = (DomainAccountRow)collection.Rows[rowIndex];
+                        if (row.Replayed)
+                            continue;
+                        Guid id = row.ObjectGuid.Value;
+                        yield return new Subject {
+                            Id = id, Family = family.ObjectFamily, Columns = checks, Offset = offset++,
+                            CollectionId = collection.CollectionId, Batch = batch, RowIndex = rowIndex,
+                            Visible = row.Counted && !collection.AmbiguousSubjects.Contains(id)
+                        };
+                    }
+                }
+                foreach (var check in checks)
+                    if (check.Results.Count != offset)
+                        throw new InvalidOperationException("The report requires all issued subjects.");
+            }
         }
 
         public ReadOnlyCollection<DomainGuidance> GetGuidance()
@@ -2066,6 +2560,12 @@ namespace ADAnalyzer.Assessment
                 case "UserAccountControlInvalid":
                 case "UserAccountControlMissing":
                     return "Obtain a usable account-control fact for the same subject and approved reader view.";
+                case "PopulationSourceUnverified":
+                    return "Verify the page source and cohort against the approved population.";
+                case "PopulationBudgetExhausted":
+                    return "Check the inventory size and the approved collection budget.";
+                case "PositionMismatch":
+                    return "Reconcile issued check positions with the approved population and check settings.";
                 case "PopulationRosterMismatch":
                     return "Reconcile returned identities with the sealed population before relying on aggregate coverage.";
                 case "PopulationCoverageUnverified":

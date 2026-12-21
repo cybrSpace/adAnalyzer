@@ -2727,6 +2727,7 @@ foreach ($rule in $templates) {
     $tls = 'playbook.legacy.tls10.11'
     $trace = [Collections.Generic.List[string]]::new()
     $collections = [Collections.Generic.HashSet[guid]]::new()
+    $selectorFailures = [Collections.Generic.List[string]]::new()
     $expiredChecks = 0
     $checked = 0
     $cases = @(
@@ -2735,6 +2736,8 @@ foreach ($rule in $templates) {
         @{ Mode = 'bad-check'; Peer = $ssl; Block = 'InventoryCheckInvalid' }
         @{ Mode = 'expired-at-plan'; Peer = $tls; Block = 'InventoryExpired' }
         @{ Mode = 'expired-before-seal'; Peer = $tls; Block = 'InventoryExpired' }
+        @{ Mode = 'expired-after-seal'; Peer = $tls; Block = 'InventoryExpired' }
+        @{ Mode = 'expired-between-pages'; Peer = $tls; Block = 'InventoryExpired' }
         @{ Mode = 'unapproved'; Peer = $tls; Block = 'InventoryUnapproved' }
         @{ Mode = 'wrong-version'; Peer = $tls; Block = 'InventoryVersionMismatch' }
         @{ Mode = 'disabled'; Peer = $tls }
@@ -2781,10 +2784,13 @@ foreach ($rule in $templates) {
             'wrong-version' { $inventory.Version = 4 }
             'disabled' { $definition.Rules[0].enabled = $false }
         }
-        $lateExpiry = $mode -ceq 'expired-before-seal'
+        $lateExpiry = $mode -cin 'expired-before-seal', 'expired-after-seal', 'expired-between-pages'
         $projection = if ($sample['Block'] -and -not $lateExpiry) { 'observedProtocols,selectedVariant' }
             else { 'configuredProtocols,observedProtocols,selectedVariant' }
-        $state = @{ Collection = $null; Fresh = $lateExpiry; Discard = $false }
+        $state = @{
+            Collection = $null; Fresh = $lateExpiry; Discard = $false
+            Authorized = $lateExpiry -or -not $sample['Block']; Reads = 0; Excess = $false; Injected = 0
+        }
         $issuer = {
             param($request)
             $trace.Add('proof')
@@ -2815,7 +2821,6 @@ foreach ($rule in $templates) {
             switch ($mode) {
                 'expired-before-seal' {
                     if (-not $state.Fresh) { $first.DefinitionVersion = 2 }
-                    if ($state.Discard) { $second.DefinitionVersion = 2 }
                 }
                 'stale-subject' { $first.SubjectId = 'outside' }
                 'stale-version' { $first.DefinitionVersion = 2; [array]::Reverse($grant.PositionContexts) }
@@ -2830,7 +2835,9 @@ foreach ($rule in $templates) {
             if ($mode -cin 'at-limit', 'over-limit') {
                 $grant.PositionContexts = @($second) + @($first) * (64 + [int]($mode -ceq 'over-limit'))
             }
+            if ($state.Discard) { $second.DefinitionVersion = 2 }
             $receipt = $request.Seal($grant)
+            if ($mode -ceq 'expired-after-seal' -and -not $state.Fresh) { & $state.Expire }
             if ($mode -ceq 'cancel') { $state.Stop.Cancel() }
             return $receipt
         }.GetNewClosure()
@@ -2838,14 +2845,26 @@ foreach ($rule in $templates) {
             param($request)
             $trace.Add('read/' + $request.ContinuationToken)
             if ($state.Collection -ne $request.CollectionId -or $request.Family -cne 'ServiceEndpoint' -or
-                $request.ScopeId -cne 'test.invalid' -or $request.ReaderViewId -cne 'reader' -or
-                ($request.RequiredFacts -join ',') -cne $projection) { throw 'Unexpected position projection.' }
+                $request.ScopeId -cne 'test.invalid' -or $request.ReaderViewId -cne 'reader') {
+                throw 'Unexpected position scope.'
+            }
             $slot = [int]($null -ne $request.ContinuationToken)
+            # Check the outgoing request before the independent reader guard.
+            # The fixed TLS check still needs selectedVariant on both pages.
+            $expected = if ($state.Authorized) { $projection } else { 'observedProtocols,selectedVariant' }
+            $outgoing = $request.RequiredFacts -join ','
+            if ($outgoing -cne $expected) { $selectorFailures.Add("$mode/page$slot/$outgoing") }
             if ($slot -and $request.ContinuationToken -cne 'second') { throw 'Changed cursor.' }
             $variant = $variants[$slot]
             $facts = @{ selectedVariant = $variant; observedProtocols = @($variants[-1]) }
-            if (($state.Fresh -or -not $lateExpiry) -and $request.RequiredFacts.Contains('configuredProtocols')) {
+            if ($state.Authorized -and $request.RequiredFacts.Contains('configuredProtocols')) {
+                $state.Reads++
                 $facts.configuredProtocols = @($variants[0])
+            }
+            elseif (-not $state.Authorized -and $state.Excess) {
+                # An unsolicited synthetic value requires no reader access.
+                $state.Injected++
+                $facts.configuredProtocols = @($variant)
             }
             $row = @{
                 Family = 'ServiceEndpoint'
@@ -2858,7 +2877,9 @@ foreach ($rule in $templates) {
                 Facts = $facts
             }
             if ($slot -eq 0 -and $variants.Count -eq 2) {
-                return $request.ContinueFrom(@($row), 'second', 'synthetic-pages', 'fixture')
+                $reply = $request.ContinueFrom(@($row), 'second', 'synthetic-pages', 'fixture')
+                if ($mode -ceq 'expired-between-pages' -and -not $state.Fresh) { & $state.Expire }
+                return $reply
             }
             return $request.CompleteFrom(@($row), 'synthetic-pages', 'fixture')
         }.GetNewClosure()
@@ -2919,7 +2940,7 @@ foreach ($rule in $templates) {
             # plan's expiry to simulate crossing the boundary in both directions.
             $before = $owner.Scan($plan)
             if ($effects.Count -or ($trace -join '|') -cne 'proof|read/|read/second' -or
-                $before.BlockedChecks.Count -or $before.Status -cne 'Complete' -or
+                $state.Reads -ne 2 -or $before.BlockedChecks.Count -or $before.Status -cne 'Complete' -or
                 $before.PositionCoverage[$peer].Matched -ne 2 -or $before.ActiveExceptions.Count -ne 1 -or
                 $before.ActiveExceptions[0].ApprovalId -cne 'synthetic-peer' -or
                 -not [object]::ReferenceEquals($before.ActiveExceptions[0].Finding, $before.Decisions[3])) {
@@ -2929,7 +2950,10 @@ foreach ($rule in $templates) {
             $domain = $plan.GetType().GetField('Domain', $flags).GetValue($plan)
             $pin = $domain.GetType().GetField('Inventory', $flags).GetValue($domain)
             $setExpiry = $pin.GetType().GetProperty('ExpiresUtc', $flags).GetSetMethod($true)
-            $null = $setExpiry.Invoke($pin, [object[]]@([DateTimeOffset]::MinValue))
+            $state.Expire = {
+                $null = $setExpiry.Invoke($pin, [object[]]@([DateTimeOffset]::MinValue))
+                $state.Authorized = $false
+            }.GetNewClosure()
             $state.Fresh = $false
         }
         # Mutating the caller's approval map cannot change the bound plan.
@@ -2944,6 +2968,14 @@ foreach ($rule in $templates) {
         foreach ($route in 'ScanReport', 'Collect', 'Replay') {
             $reason = $sample['Block']
             if ($route -cne 'Replay') { $trace.Clear() }
+            if ($lateExpiry -and $route -cne 'Replay') {
+                $null = $setExpiry.Invoke($pin, [object[]]@($expiry))
+                $state.Authorized = $true
+                $state.Reads = 0
+                $state.Excess = $route -ceq 'Collect'
+                $state.Injected = 0
+                if ($mode -ceq 'expired-before-seal') { & $state.Expire }
+            }
             if ($route -ceq 'ScanReport') { $report = $owner.ScanReport() }
             else {
                 if ($route -ceq 'Collect') { $sealed = $owner.Collect($plan) }
@@ -3011,6 +3043,19 @@ foreach ($rule in $templates) {
             }
             if ($lateExpiry) {
                 if ($result.ActiveExceptions.Count) { throw 'An expired inventory annotated the peer finding.' }
+                $permitted = [int]($mode -ceq 'expired-between-pages')
+                if ($state.Reads -ne $permitted -or $state.Injected -ne ([int]$state.Excess * (2 - $permitted)) -or
+                    $state.Authorized -or
+                    ($plan.RequiredFacts('ServiceEndpoint') -join ',') -cne $projection) {
+                    throw "Reader authority or immutable plan changed in $mode/$route."
+                }
+                # An Unknown decision does not prove the rejected data stayed out of sealed rows.
+                $rows = $result.Evidence.GetType().GetField('Rows', $flags).GetValue($result.Evidence)
+                for ($i = 0; $i -lt 2; $i++) {
+                    $arguments = [object[]]@('configuredProtocols', $null)
+                    $retained = $rows[$i].GetType().GetMethod('TryRead', $flags).Invoke($rows[$i], $arguments)
+                    if ($retained -ne ($i -lt $permitted)) { $selectorFailures.Add("$mode/$route/retained-$i") }
+                }
                 $expiredChecks++
             }
             else { $checked++ }
@@ -3046,17 +3091,20 @@ foreach ($rule in $templates) {
                     $again.PositionCoverage[$configured].Reason -cne 'InventoryExpired' -or
                     $null -ne $again.PositionCoverage[$configured].Expected -or
                     $again.Decisions[0].Outcome -cne 'Unknown' -or $again.Decisions[0].Reason -cne 'InventoryExpired' -or
-                    $null -ne $again.Decisions[0].EvidenceId) { $failures.Add($proof.Reason + '/Check') }
+                    $null -ne $again.Decisions[0].EvidenceId -or $again.Status -cne 'Limited' -or
+                    $again.Decisions[2].Outcome -cne 'Unknown' -or $again.Decisions[2].Reason -cne 'InventoryExpired' -or
+                    $null -ne $again.Decisions[2].EvidenceId) { $failures.Add($proof.Reason + '/Check') }
             }
             if ($failures.Count) {
-                Write-Host "REWIND $Loader $($failures -join ',')"
-                throw 'Replay revived expired inventory after a simulated clock rewind.'
+                $selectorFailures.Add("$mode/rewind/$($failures -join ',')")
             }
         }
     }
-    if ($expiredChecks -ne 3) { throw 'Incomplete expiry control.' }
+    if ($selectorFailures.Count) { throw "Unsafe catalog projection or replay via $Loader ($($selectorFailures -join '; '))." }
+    if ($expiredChecks -ne 9) { throw 'Incomplete expiry control.' }
+    Write-Host "PASS catalog field selection at expiry and continuation via $Loader"
     Write-Host "PASS catalog independent positions after approval expiry via $Loader"
-    if ($checked -ne 51 -or $collections.Count -ne 39 -or $effects.Count) { throw 'Incomplete position approval controls.' }
+    if ($checked -ne 51 -or $collections.Count -ne 47 -or $effects.Count) { throw 'Incomplete position approval controls.' }
     Write-Host "PASS catalog position approval isolation, 51 evaluations via $Loader"
 } $lookup $Loader
 

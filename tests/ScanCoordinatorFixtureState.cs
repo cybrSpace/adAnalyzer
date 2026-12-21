@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 public static class ScanCoordinatorFixtureState
 {
@@ -68,6 +69,44 @@ public static class ScanCoordinatorFixtureState
     public static void ReleaseHeldDomainPage()
     {
         domainPageRelease.Set();
+    }
+
+    // Only the disposable journal is delayed. This thread never owns the broker gate.
+    public static Task HoldJournal(object gate, ManualResetEventSlim ready, ManualResetEventSlim resume)
+    {
+        return Task.Factory.StartNew(() =>
+        {
+            if (!Monitor.TryEnter(gate, 5000))
+                throw new TimeoutException("The journal did not reach the fixture barrier.");
+            try
+            {
+                ready.Set();
+                if (!resume.Wait(65000))
+                    throw new TimeoutException("The journal delay exceeded its watchdog.");
+            }
+            finally { Monitor.Exit(gate); }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+
+    public static bool WaitForSettlementOwner(object broker, Guid id)
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var gate = broker.GetType().GetField("gate", flags).GetValue(broker);
+        var field = broker.GetType().GetField("settling", flags);
+        return SpinWait.SpinUntil(() =>
+        {
+            if (!Monitor.TryEnter(gate))
+                return false;
+            try
+            {
+                var record = field.GetValue(broker);
+                if (record == null)
+                    return false;
+                var request = record.GetType().GetField("Request", flags).GetValue(record);
+                return (Guid)request.GetType().GetField("Id", flags).GetValue(request) == id;
+            }
+            finally { Monitor.Exit(gate); }
+        }, 12000);
     }
 
     public static void SetScheduleClock(DateTimeOffset value)

@@ -150,12 +150,16 @@ namespace ADAnalyzer.Assessment
         private NamedPipeServerStream pipe;
         private Task server;
         private Work activeWork;
+        private CoordinatorRecord settling;
         private Guid lastResultId;
         private ScanResult lastScan;
         private CheckpointScanProgress lastCheckpoint;
         private bool faulted;
         private bool closing;
         private bool disposed;
+
+        // The journal can clear Outstanding before its writer returns to the coordinator.
+        private CoordinatorRecord Reservation { get { return settling ?? journal.Outstanding; } }
 
         public ScanCoordinator() : this(() => DateTimeOffset.UtcNow)
         {
@@ -308,9 +312,7 @@ namespace ADAnalyzer.Assessment
                 bool updatesJournal = action == ScheduleAction.Queue || action == ScheduleAction.Advance;
                 try
                 {
-                    if (updatesJournal)
-                        Refresh();
-                    var active = journal.Outstanding;
+                    var active = Reservation;
                     if (active != null && active.Request.Id == request.Id)
                         return active.Request.Matches(request) ? ScheduleProgress(approval,
                             ObserveActive(action == ScheduleAction.Cancel), active.AdmittedUtc) :
@@ -479,7 +481,6 @@ namespace ADAnalyzer.Assessment
                 if (closing)
                     return new CoordinatorProgress(CoordinatorPhase.Unavailable);
 
-                Refresh();
                 try
                 {
                     return command == Command.Start ? Start(route, request, caller) :
@@ -499,6 +500,12 @@ namespace ADAnalyzer.Assessment
         // that lookup without disabling cancellation or settlement of the local worker.
         private bool TryFindCompleted(Guid requestId, out CoordinatorRecord receipt)
         {
+            if (settling != null)
+            {
+                receipt = null;
+                return false;
+            }
+
             try
             {
                 receipt = journal.FindCompleted(requestId);
@@ -525,13 +532,16 @@ namespace ADAnalyzer.Assessment
             if (!routes.TryGetValue(routeId, out route) || route.OperatorSid != caller)
                 return new CoordinatorProgress(CoordinatorPhase.Denied);
             var request = new CoordinatorRequest(requestId, routeId, caller, route.Intent);
-            var current = journal.Outstanding;
+            var current = Reservation;
             if (current != null && current.Request.Id == requestId)
             {
                 if (current.Request.OperatorSid != caller)
                     return new CoordinatorProgress(CoordinatorPhase.Busy);
                 return current.Request.Matches(request) ? ObserveActive() : new CoordinatorProgress(CoordinatorPhase.Conflict);
             }
+
+            if (settling != null)
+                return new CoordinatorProgress(CoordinatorPhase.Busy);
 
             CoordinatorRecord completed;
             if (!TryFindCompleted(requestId, out completed))
@@ -623,13 +633,14 @@ namespace ADAnalyzer.Assessment
 
         private CoordinatorProgress Observe(Guid requestId, string caller, bool cancel)
         {
-            var current = journal.Outstanding;
+            var current = Reservation;
             if (current != null && current.Request.Id == requestId && current.Request.OperatorSid == caller)
             {
                 if (current.Request.DueUtc.HasValue)
-                    return new CoordinatorProgress(CoordinatorPhase.Unknown);
+                    return new CoordinatorProgress(settling == null ? CoordinatorPhase.Unknown : CoordinatorPhase.Unavailable);
                 return ObserveActive(cancel);
             }
+
             CoordinatorRecord receipt;
             if (!TryFindCompleted(requestId, out receipt))
                 return new CoordinatorProgress(CoordinatorPhase.Unavailable);
@@ -639,11 +650,17 @@ namespace ADAnalyzer.Assessment
 
         private CoordinatorProgress ObserveActive(bool cancel = false)
         {
-            if (faulted || activeWork == null)
+            if (activeWork == null)
                 return new CoordinatorProgress(CoordinatorPhase.Unresolved, null);
             if (cancel)
                 activeWork.Operation.RequestCancellation();
-            return CoordinatorProgress.Observe(activeWork.Operation.Snapshot(), false);
+
+            // The matched worker still owns cancellation and its result while journal settlement is uncertain.
+            var progress = activeWork.Operation.Snapshot();
+            if (faulted)
+                return new CoordinatorProgress(CoordinatorPhase.Unresolved, progress.DirectoryReadAttempts,
+                    progress.CancellationRequested, progress.ResultAvailable);
+            return CoordinatorProgress.Observe(progress, false);
         }
 
         private CoordinatorProgress CompletedProgress(CoordinatorRecord record)
@@ -655,41 +672,48 @@ namespace ADAnalyzer.Assessment
 
         private void WorkerEnded(Task completion)
         {
+            Work work;
+            ScanProgress snapshot;
             lock (gate)
             {
-                if (!closing)
-                    Refresh();
-            }
-        }
+                work = activeWork;
+                if (closing || faulted || settling != null || work == null || work.Operation.Completion != completion)
+                    return;
 
-        private void Refresh()
-        {
-            if (activeWork == null || faulted)
-                return;
-            var snapshot = activeWork.Operation.Snapshot();
-            if (!snapshot.Settled || snapshot.CleanupState != "Complete")
-                return;
+                snapshot = work.Operation.Snapshot();
+                if (!snapshot.Settled || snapshot.CleanupState != "Complete")
+                    return;
+
+                // Only this continuation owns the journal until it publishes settlement.
+                settling = journal.Outstanding;
+            }
 
             try
             {
-                // The worker owns provider and module cleanup. The coordinator also pins the
-                // approved checkpoint store until the worker relinquishes its reservation.
-                var scan = activeWork.Checkpoint == null ? activeWork.Operation.GetAvailableResult() : null;
-                var progress = activeWork.Checkpoint == null ? null : activeWork.Checkpoint.LastCommittedProgress;
-                activeWork.Dispose();
-                var requestId = journal.Outstanding.Request.Id;
+                var scan = work.Checkpoint == null ? work.Operation.GetAvailableResult() : null;
+                var progress = work.Checkpoint == null ? null : work.Checkpoint.LastCommittedProgress;
+                work.Dispose();
                 journal.Complete(CoordinatorProgress.Observe(snapshot, true));
-                lastResultId = requestId;
-                lastScan = scan;
-                lastCheckpoint = progress;
-                activeWork = null;
+
+                lock (gate)
+                {
+                    lastResultId = settling.Request.Id;
+                    lastScan = scan;
+                    lastCheckpoint = progress;
+                    activeWork = null;
+                    settling = null;
+                }
             }
             catch (Exception error)
             {
+                lock (gate)
+                {
+                    // An uncertain write keeps the worker charged and its issued result available.
+                    faulted = true;
+                    settling = null;
+                }
                 if (!IsJournalFailure(error) && !(error is InvalidOperationException))
                     throw;
-                // An uncertain terminal write never reopens the machine-wide slot.
-                faulted = true;
             }
         }
 
@@ -703,7 +727,7 @@ namespace ADAnalyzer.Assessment
         {
             lock (gate)
             {
-                if (activeWork != null && activeWork.Checkpoint == null && journal.Outstanding.Request.Id == requestId)
+                if (activeWork != null && activeWork.Checkpoint == null && Reservation.Request.Id == requestId)
                     return activeWork.Operation.GetAvailableResult();
                 return lastResultId == requestId ? lastScan : null;
             }
@@ -713,7 +737,7 @@ namespace ADAnalyzer.Assessment
         {
             lock (gate)
             {
-                if (activeWork != null && activeWork.Checkpoint != null && journal.Outstanding.Request.Id == requestId)
+                if (activeWork != null && activeWork.Checkpoint != null && Reservation.Request.Id == requestId)
                     return activeWork.Checkpoint.LastCommittedProgress;
                 return lastResultId == requestId ? lastCheckpoint : null;
             }
@@ -726,7 +750,6 @@ namespace ADAnalyzer.Assessment
             {
                 if (disposed)
                     return;
-                Refresh();
                 if (activeWork != null)
                     throw new InvalidOperationException("The coordinator still owns unsettled work.");
                 closing = true;
@@ -889,9 +912,17 @@ namespace ADAnalyzer.Assessment
                     {
                         // Preserve the exact bytes of previously admitted implicit Domain requests.
                         var families = domain.ExplicitFamilies;
-                        writer.Write(families == null
-                            ? "ADAnalyzer.CoordinatorRoute.Domain.v1"
-                            : "ADAnalyzer.CoordinatorRoute.Domain.Families.v1");
+                        if (domain.Population != null)
+                        {
+                            writer.Write("ADAnalyzer.CoordinatorRoute.Domain.Population.v1");
+                            writer.Write(domain.Population.AuthorityId);
+                        }
+                        else
+                        {
+                            writer.Write(families == null
+                                ? "ADAnalyzer.CoordinatorRoute.Domain.v1"
+                                : "ADAnalyzer.CoordinatorRoute.Domain.Families.v1");
+                        }
                         writer.Write(profile.ProfileId);
                         WriteOptionalText(writer, profile.CheckId);
                         WriteOptionalText(writer, profile.RuleId);

@@ -493,6 +493,11 @@ try {
                 if ($childExit -ne 0 -or $matched.Count -ne 1) {
                     throw ('The unpacked account assessment {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
                 }
+                if ($scopeCase -ceq 'PasswordExpiryPackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq ('PASS unpacked package retained issued account result via ' + $case)
+                        }).Count -ne 1) {
+                    throw ('The issued account immutability check via ' + $case + ' did not execute.')
+                }
                 if ($windows -and $scopeCase -ceq 'PairedOriginPackaged' -and @($childOutput | Where-Object {
                             $_ -ceq 'PASS direct approved Limited original selection and scoped linkage'
                         }).Count -ne 1) {
@@ -641,6 +646,7 @@ try {
                 "PASS catalog mixed roster and direct group coverage via $case"
                 "PASS catalog position approval isolation, 51 evaluations via $case"
                 "PASS catalog independent positions after approval expiry via $case"
+                "PASS catalog field selection at expiry and continuation via $case"
                 "PASS catalog unverified selector gap via $case"
                 "PASS catalog unapproved list selector via $case"
                 "PASS catalog scalar positions, 8 evaluations via $case"
@@ -686,9 +692,16 @@ try {
                 "PASS packaged Domain declared policy and disabled checks via $case"
                 "PASS packaged Domain catalog definitions via $case"
                 "PASS packaged Domain catalog family coverage via $case"
+                "PASS packaged Domain direct cohort and family window admission via $case"
+                "PASS packaged Domain phase reservations before evaluation via $case"
+                "PASS packaged Domain mixed direct collection and owner isolation via $case"
+                "PASS packaged Domain captured page resisted input and synchronization root changes via $case"
+                "PASS packaged Domain detached mixed object report and README via $case"
+                "PASS packaged Domain incremental object streams via $case"
                 "PASS packaged Domain four catalog checks and sealed evaluation via $case"
                 "PASS packaged Domain configured settings and dependent facts via $case"
                 "PASS packaged Domain standalone Collect and Evaluate via $case"
+                "PASS packaged Domain distinguished name boundaries and retained peer evidence via $case"
                 "PASS packaged Domain retained accepted reader and terminal metadata via $case"
                 "PASS packaged Domain bounded partial and refused acquisition via $case"
                 "PASS packaged Domain request-bound admission and selector coverage via $case"
@@ -709,6 +722,13 @@ try {
                 $domainMarkers += 'PASS packaged Domain declared worker and coordinator intent'
                 $domainMarkers += 'PASS packaged Domain catalog worker rebind'
                 $domainMarkers += 'PASS packaged Domain worker four catalog checks over two pages and exact rebind'
+                $domainMarkers += 'PASS packaged Domain worker cohort and family window admission'
+                $domainMarkers += 'PASS packaged Domain worker exact allocation and one-byte refusal'
+                $domainMarkers += 'PASS packaged Domain worker mixed population and decisions'
+                $domainMarkers += 'PASS packaged Domain worker retained captured row decisions after mutation'
+                $domainMarkers += 'PASS packaged Domain worker detached mixed object report and README'
+                $domainMarkers += 'PASS packaged Domain worker incremental object streams'
+                $domainMarkers += 'PASS packaged Domain worker distinguished name boundaries and retained peer evidence'
                 $domainMarkers += 'PASS packaged Domain worker catalog allocation before dispatch'
                 $domainMarkers += 'PASS packaged Domain worker stopped at its admitted attempt budget'
                 $domainMarkers += 'PASS packaged Domain cancellation retained the last admitted send'
@@ -847,11 +867,13 @@ try {
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
                         'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
                         'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
+                        'PASS packaged Windows coordinator preserved an issued result and its slot during a delayed terminal write'
                         'PASS packaged Windows coordinator preserved a bounded scheduled occurrence through journal reopen and settled it once'
                         'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
                         'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
                         'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'
                         'PASS packaged Windows coordinator settled the held scan despite unrelated receipt sharing violations'
+                        'PASS packaged Windows coordinator kept owner cancellation and the active charge after waiter retirement failed'
                         'PASS packaged Windows coordinator replayed exact family scans and refused reordered intent'
                         'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'
                         'PASS packaged Windows coordinator retained scheduled admission across abrupt broker loss without redispatch'

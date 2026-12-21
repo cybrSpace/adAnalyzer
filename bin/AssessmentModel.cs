@@ -103,7 +103,7 @@ namespace ADAnalyzer.Assessment
                 if (!DomainSettings.IsRequested(definition))
                     throw new ArgumentException("The Domain profile requires a bounded native map.", "definition");
                 fields.Remove("Scope");
-                Domain = new DomainSettings(fields);
+                Domain = new DomainSettings(fields, this);
                 if (fields.Count != 0)
                     throw new ArgumentException("The Domain profile contains unsupported fields.");
                 if (Uri.CheckHostName(Server) != UriHostNameType.Dns || Server.IndexOf('.') < 0)
@@ -495,6 +495,14 @@ namespace ADAnalyzer.Assessment
             return UserPage.Capture(this, rows, terminal, readerViewVerified, observedAt, nextToken);
         }
 
+        public UserPage CaptureDomainPage(UserRecord[] rows, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, string nextToken, string sourceId, string cohortId)
+        {
+            var page = CaptureDomainPage(rows, terminal, readerViewVerified, observedAt, nextToken);
+            page.BindSource(sourceId, cohortId);
+            return page;
+        }
+
         public UserPage RefuseDomainPage(bool denied)
         {
             RequireDomainPageRequest();
@@ -707,6 +715,15 @@ namespace ADAnalyzer.Assessment
 
         internal PopulationRoster Roster { get; private set; }
 
+        internal string SourceId { get; private set; }
+        internal string CohortId { get; private set; }
+
+        internal void BindSource(string sourceId, string cohortId)
+        {
+            SourceId = CatalogInput.Name(sourceId);
+            CohortId = CatalogInput.Name(cohortId);
+        }
+
         internal void BindPopulation(bool verified, PopulationEvidence evidence, PopulationRoster roster)
         {
             Roster = roster;
@@ -780,7 +797,7 @@ namespace ADAnalyzer.Assessment
         public UserPage(UserRecord[] rows, bool available, bool terminal,
             bool readerViewVerified, DateTimeOffset observedAt, string reason, DecisiveAccountObservation decisiveObservation)
         {
-            Rows = Array.AsReadOnly(rows == null ? new UserRecord[0] : (UserRecord[])rows.Clone());
+            Rows = Plan.Freeze(rows ?? new UserRecord[0]);
             Available = available;
             Denied = !available && reason == "DirectoryReadDenied";
             Terminal = terminal;
@@ -833,9 +850,13 @@ namespace ADAnalyzer.Assessment
             return Domain;
         }
 
+        private readonly object issuer;
+
         internal DirectoryEvidence(Plan plan, DomainCollection domain)
         {
             Profile = plan.Profile;
+            if (plan.Domain.Population != null)
+                issuer = plan.Owner;
             Domain = domain;
         }
 
@@ -895,7 +916,8 @@ namespace ADAnalyzer.Assessment
 
         internal bool Matches(Plan plan)
         {
-            return AuthorizedRead == plan.AuthorizedRead && SubjectGuid == plan.SubjectGuid &&
+            return (issuer == null || ReferenceEquals(issuer, plan.Owner)) &&
+                AuthorizedRead == plan.AuthorizedRead && SubjectGuid == plan.SubjectGuid &&
                 OriginalSubjectGuid == plan.OriginalSubjectGuid && Profile.Matches(plan.Profile);
         }
     }
@@ -999,7 +1021,7 @@ namespace ADAnalyzer.Assessment
         {
             Plan = plan;
             Status = status;
-            Results = new List<AccountResult>(results).AsReadOnly();
+            Results = Plan.Freeze(results);
             ObservedAt = observedAt;
             Collection = evidence == null ? collection : evidence.Collection;
             if (evidence != null || Collection != null)
@@ -1151,23 +1173,24 @@ namespace ADAnalyzer.Assessment
 
             var parts = new List<string>();
             int start = 0;
-            bool escaped = false;
             for (int i = 0; i < name.Length; i++)
             {
                 char c = name[i];
-                if (char.IsControl(c))
-                    return null;
-                if (escaped)
-                {
-                    escaped = false;
-                    continue;
-                }
                 if (c == '\\')
                 {
-                    escaped = true;
+                    // Consume one escaped literal or a full hex pair before looking for separators.
+                    if (++i == name.Length)
+                        return null;
+                    if (Uri.IsHexDigit(name[i]))
+                    {
+                        if (++i == name.Length || !Uri.IsHexDigit(name[i]))
+                            return null;
+                    }
+                    else if (" ,=+<>#;\"\\/".IndexOf(name[i]) < 0)
+                        return null;
                     continue;
                 }
-                if (c == '"' || c == '+')
+                if (char.IsControl(c) || c == '"' || c == '+' || c == ';' || c == '<' || c == '>')
                     return null;
                 if (c == ',')
                 {
@@ -1176,7 +1199,7 @@ namespace ADAnalyzer.Assessment
                     start = i + 1;
                 }
             }
-            return !escaped && AddRdn(parts, name.Substring(start)) ? parts : null;
+            return AddRdn(parts, name.Substring(start)) ? parts : null;
         }
 
         private static bool AddRdn(ICollection<string> parts, string rdn)

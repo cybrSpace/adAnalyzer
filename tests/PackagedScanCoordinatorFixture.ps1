@@ -14,7 +14,8 @@ param(
     [guid]$CrashOccurrence = [guid]::Empty,
     [guid]$CrashWaiter = [guid]::Empty,
     [string]$CrashDueTime,
-    [string]$CrashStorageSha256
+    [string]$CrashStorageSha256,
+    [string]$FaultPeer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -630,10 +631,10 @@ function Add-CoordinatorFixturePhase([string]$Root, [string]$Phase) {
     $stream.Dispose()
 }
 
-function Wait-CoordinatorFixtureSignal([string]$Path, [string]$MissingMessage) {
+function Wait-CoordinatorFixtureSignal([string]$Path, [string]$MissingMessage, [int]$TimeoutMilliseconds = 25000) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while (-not [IO.File]::Exists($Path)) {
-        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 25000) $MissingMessage
+        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt $TimeoutMilliseconds) $MissingMessage
         Start-Sleep -Milliseconds 25
     }
 }
@@ -667,6 +668,28 @@ function Wait-CoordinatorWitness($Child, [string]$Path, [string]$Barrier, [int]$
     }
     Assert-CoordinatorFixture $observed ('The owned broker did not reach {0}, deadlineMs={1}.' -f $summary, $TimeoutMilliseconds)
     Write-Host ('COORDINATOR_FIXTURE_WITNESS ' + $summary)
+}
+
+function Send-CoordinatorFaultSignal($Root, $Phase, $Challenge) {
+    $path = Join-Path $Root ('fault-' + $Phase)
+    [IO.File]::WriteAllText(($path + '.writing'), ($Challenge + '|' + $Phase))
+    [IO.File]::Move(($path + '.writing'), $path)
+}
+
+function Wait-CoordinatorFaultSignal($Root, $Phase, $Challenge, $Broker = $null) {
+    $path = Join-Path $Root ('fault-' + $Phase)
+    if ($null -eq $Broker) {
+        # Before release the parent observes two sequential clients, each with an 18 second watchdog.
+        $limit = if ($Phase -ceq 'release') { 45000 } else { 25000 }
+        Wait-CoordinatorFixtureSignal $path ('Missing fault signal ' + $Phase) $limit
+    }
+    else {
+        $limit = if ($Phase -ceq 'ready') { 60000 } else { 30000 }
+        Wait-CoordinatorWitness $Broker $path ('fault-' + $Phase) -TimeoutMilliseconds $limit
+    }
+    Assert-CoordinatorFixture ([IO.File]::ReadAllText($path) -ceq ($Challenge + '|' + $Phase)) (
+        'Mismatched broker, request or phase in fault signal ' + $Phase
+    )
 }
 
 function Wait-CoordinatorScheduledSettlement($Coordinator, $Approval) {
@@ -739,9 +762,59 @@ try {
             )
             $coordinator = $clockConstructor.Invoke([object[]]@([ScanCoordinatorFixtureState]::ScheduleClock))
             $coordinator.RegisterScan($CrashRoute, $CrashOperator, $selected.Assessment, $selected.Plan, $selected.Credential)
+            if ($FaultPeer) {
+                # The existing second account may connect but does not own the selected route.
+                $coordinator.RegisterScan([guid]::NewGuid(), $FaultPeer, $selected.Assessment, $selected.Plan, $selected.Credential)
+            }
             $coordinator.StartListening()
             Add-CoordinatorFixturePhase $FixtureRoot 'scheduled-listening'
             Assert-SyntheticTrace ''
+            if ($FaultPeer) {
+                $challenge = '{0}|{1:D}' -f $PID, $CrashOccurrence
+                Send-CoordinatorFaultSignal $FixtureRoot 'ready' $challenge
+                Wait-CoordinatorFaultSignal $FixtureRoot 'started' $challenge
+                # An ordinary pipe client owns the active scan. Fail retirement of a separate
+                # expired waiter after the broker creates its authentic terminal receipt.
+                Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForHeldDomainPage()) 'Missing first page.'
+                $waiter = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($CrashRoute, $CrashWaiter, $dueUtc)
+                Assert-CoordinatorFixture ($coordinator.QueueScheduledScan($waiter).Phase -ceq 'Pending') 'Missing waiter.'
+                $pending = Join-Path $selectedStore 'coordinator.pending'
+                $pin = [IO.File]::Open($pending, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+                try {
+                    [ScanCoordinatorFixtureState]::SetScheduleClock($waiter.DeadlineUtc)
+                    $failed = $coordinator.AdvanceScheduledScan($waiter)
+                }
+                finally { $pin.Dispose() }
+                Assert-CoordinatorFixture ($failed.Phase -ceq 'Unresolved' -and [IO.File]::Exists($pending) -and
+                    $coordinator.GetScheduledScanStatus($waiter).Phase -ceq 'Skipped') 'Wrong retirement fault.'
+                Assert-SyntheticTrace 'Domain.Identity|Domain.Page1'
+                Send-CoordinatorFaultSignal $FixtureRoot 'held' $challenge
+                Wait-CoordinatorFaultSignal $FixtureRoot 'release' $challenge
+
+                # Observe the already owned worker only. All control requests travel over the real pipe.
+                $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+                $work = $coordinator.GetType().GetField('activeWork', $flags).GetValue($coordinator)
+                $operation = $work.GetType().GetField('Operation', $flags).GetValue($work)
+                $completion = $operation.GetType().GetProperty('Completion', $flags).GetValue($operation, $null)
+                $live = $selected.Assessment.Status($operation)
+                Assert-CoordinatorFixture ($live.CancellationRequested -and -not $live.Settled -and
+                    $live.DirectoryReadAttempts -eq 2) 'Cancellation did not reach the held operation.'
+                [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage()
+                Assert-CoordinatorFixture ($completion.Wait(12000)) 'Cancelled local worker did not finish.'
+                $local = $selected.Assessment.Status($operation)
+                Assert-CoordinatorFixture ($local.Phase -ceq 'Cancelled' -and $local.CancellationRequested -and
+                    $local.DirectoryReadAttempts -eq 2 -and $local.Settled -and $local.CleanupState -ceq 'Complete' -and
+                    -not $local.ResultAvailable) 'Local cancellation did not settle without a second page.'
+                Assert-SyntheticTrace 'Domain.Identity|Domain.Page1'
+                Send-CoordinatorFaultSignal $FixtureRoot 'settled' $challenge
+                Wait-CoordinatorFaultSignal $FixtureRoot 'replayed' $challenge
+                Assert-SyntheticTrace 'Domain.Identity|Domain.Page1'
+                Send-CoordinatorFaultSignal $FixtureRoot 'verified' $challenge
+                # The still-faulted coordinator cannot be disposed or reused. The parent contains this child.
+                Start-Sleep -Seconds 65
+                throw 'The fixture did not terminate the faulted broker process.'
+            }
+
             $ready = Join-Path $FixtureRoot 'scheduled-ready'
             $temporaryReady = Join-Path $FixtureRoot 'scheduled-ready-writing'
             [IO.File]::WriteAllText($temporaryReady, [string]$PID)
@@ -1205,10 +1278,77 @@ function Invoke-CoordinatorUserReply {
         $resumed.Completed[1].SubjectGuid -eq $secondSubject -and $resumed.Completed[1].Coverage -ceq 'Limited') (
         'Explicit coordinator Resume did not retain the exact already accepted work and settle only its pending subject.'
     )
-    Assert-CoordinatorClientExit (Start-CoordinatorClient $b DomainComplete $pathB $pathA $domain.Id $requestDomain $requestA)
     $domainTrace = 'A.Identity|B.Identity|B.User|B.Identity|B.User|Domain.Identity|Domain.Page1|Domain.Page2'
+    # Reserve normally, then hold the real journal directory while the issued result awaits its receipt.
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $journal = $coordinator.GetType().GetField('journal', $instance).GetValue($coordinator)
+    $directory = $journal.GetType().GetField('directory', $instance).GetValue($journal)
+    $journalGate = $directory.GetType().GetField('gate', $instance).GetValue($directory)
+    $receipts = $journal.GetType().GetField('receipts', $instance)
+    $beforeDomain = $receipts.GetValue($journal)
+    $domainActive = Join-Path $storagePath 'coordinator.active'
+    $domainReceipt = Join-Path $storagePath ('complete-' + $requestDomain.ToString('N') + '.receipt')
+    $journalReady = [Threading.ManualResetEventSlim]::new()
+    $journalResume = [Threading.ManualResetEventSlim]::new()
+    $journalDelay = $null
+    $pageReleased = $false
+    [ScanCoordinatorFixtureState]::HoldNextDomainPage()
+    try {
+        Assert-CoordinatorClientExit (Start-CoordinatorClient $b DomainStart $pathB $pathA $domain.Id $requestDomain $requestA)
+        Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForHeldDomainPage()) 'Missing first Domain page.'
+        $reservation = [Convert]::ToBase64String([IO.File]::ReadAllBytes($domainActive))
+        $work = $coordinator.GetType().GetField('activeWork', $instance).GetValue($coordinator)
+        $operation = $work.GetType().GetField('Operation', $instance).GetValue($work)
+        $journalDelay = [ScanCoordinatorFixtureState]::HoldJournal($journalGate, $journalReady, $journalResume)
+        Assert-CoordinatorFixture ($journalReady.Wait(6000)) 'The journal barrier did not arm.'
+        [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage()
+        $pageReleased = $true
+        Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForSettlementOwner($coordinator, $requestDomain)) (
+            'The coordinator did not retain this request through its pending terminal write.'
+        )
+        $local = $domain.Assessment.Status($operation)
+        Assert-CoordinatorFixture ($local.Phase -ceq 'Completed' -and $local.Settled -and $local.ResultAvailable -and
+            $local.DirectoryReadAttempts -eq 3 -and -not $local.CancellationRequested -and
+            $local.CleanupState -ceq 'Complete') 'The exact worker did not issue its result and settle locally.'
+        Assert-SyntheticTrace $domainTrace
+        Assert-CoordinatorClientExit (
+            Start-CoordinatorClient $a DomainSettlingPeer $pathA $pathB $routes.A.Id $requestDomain $domain.Id
+        )
+        Assert-CoordinatorClientExit (
+            Start-CoordinatorClient $b DomainSettling $pathB $pathA $domain.Id $requestDomain ([guid]::NewGuid())
+        )
+        $issued = $coordinator.GetScanResult($requestDomain)
+        Assert-CoordinatorFixture ($null -ne $issued -and
+            [object]::ReferenceEquals($issued, $domain.Assessment.GetAvailableResult($operation)) -and
+            -not $journalDelay.IsCompleted -and
+            $receipts.GetValue($journal) -eq $beforeDomain -and -not [IO.File]::Exists($domainReceipt) -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($domainActive)) -ceq $reservation) (
+            'A pending write released or replaced the reservation, hid the issued result, or published early.'
+        )
+        Assert-SyntheticTrace $domainTrace
+    }
+    finally {
+        if (-not $pageReleased) { [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage() }
+        $journalResume.Set()
+        try {
+            if ($null -ne $journalDelay) {
+                Assert-CoordinatorFixture ($journalDelay.Wait(6000)) 'The journal barrier did not release.'
+            }
+        }
+        finally {
+            if ($null -eq $journalDelay -or $journalDelay.IsCompleted) {
+                $journalReady.Dispose()
+                $journalResume.Dispose()
+                if ($null -ne $journalDelay) { $journalDelay.Dispose() }
+            }
+        }
+    }
+    Assert-CoordinatorClientExit (Start-CoordinatorClient $b DomainComplete $pathB $pathA $domain.Id $requestDomain $requestA)
     Assert-SyntheticTrace $domainTrace
     $scan = $coordinator.GetScanResult($requestDomain)
+    Assert-CoordinatorFixture ([object]::ReferenceEquals($scan, $issued) -and
+        $receipts.GetValue($journal) -eq ($beforeDomain + 1) -and [IO.File]::Exists($domainReceipt) -and
+        -not [IO.File]::Exists($domainActive)) 'Replay lost the issued result or did not settle exactly once.'
     $evaluation = $scan.GetDomainEvaluation()
     $collection = $evaluation.Collection
     Assert-CoordinatorFixture ([object]::ReferenceEquals($scan.Plan, $domain.Plan) -and
@@ -1945,6 +2085,73 @@ function Invoke-CoordinatorUserReply {
     $orphanObserved = $true
     $coordinator.Dispose()
     $coordinator = $null
+
+    # Keep the preceding broker-loss case intact. Start a fresh journal owned by this fixture.
+    Remove-CoordinatorFixtureStorage -ReceiptIds @($scheduledCrashWaiterId) -ObservedOrphan
+    $storageOwned = $false
+    $crashAttempted = $false
+    $orphanObserved = $false
+    $settlementObserved = $false
+    $scheduledCrashWaiterId = [guid]::NewGuid()
+    $faultRequest = [guid]::NewGuid()
+    $faultRoot = Join-Path $FixtureRoot 'owned fault broker'
+    New-CoordinatorDirectory $storagePath @() $null
+    $storageOwned = $true
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeStorage()
+    [ADAnalyzer.Assessment.ScanCoordinator]::EnableScheduledStorage()
+    $seal = (Get-FileHash -LiteralPath $scheduledSeal -Algorithm SHA256).Hash
+    $faultArguments = ('-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -CrashBroker ' +
+        '-PackageRoot "{1}" -FixtureRoot "{2}" -CrashOperator "{3}" -FaultPeer "{4}" -CrashRoute "{5:D}" ' +
+        '-CrashOccurrence "{6:D}" -CrashDueTime "{7}" -CrashStorageSha256 "{8}" -CrashWaiter "{9:D}"') -f
+        $PSCommandPath, $serverRoot, $faultRoot, $b.Sid.Value, $a.Sid.Value, $scheduledCrashRoute, $faultRequest,
+        $crashDueUtc.ToString('o', $culture), $seal, $scheduledCrashWaiterId
+    $crashAttempted = $true
+    $faultChild = Start-CoordinatorCrashChild $faultArguments
+    $challenge = '{0}|{1:D}' -f $faultChild.Process.Id, $faultRequest
+    Wait-CoordinatorFaultSignal $faultRoot 'ready' $challenge $faultChild
+    Assert-CoordinatorFixture (-not [IO.File]::Exists($activePath) -and
+        -not [IO.File]::Exists($pendingPath)) 'Unexpected fault broker state.'
+    $probe = [guid]::NewGuid()
+    Assert-CoordinatorClientExit (Start-CoordinatorClient $b FaultStart $pathB $pathA $scheduledCrashRoute $faultRequest $probe)
+    $activeBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($activePath))
+    Assert-CoordinatorFixture ($activeBytes.Length -gt 0 -and -not [IO.File]::Exists($pendingPath)) 'Missing original reservation.'
+    Send-CoordinatorFaultSignal $faultRoot 'started' $challenge
+    Wait-CoordinatorFaultSignal $faultRoot 'held' $challenge $faultChild
+    Assert-CoordinatorClientExit (Start-CoordinatorClient $a FaultPeer $pathA $pathB $scheduledCrashRoute $faultRequest ([guid]::NewGuid()))
+    Assert-CoordinatorClientExit (Start-CoordinatorClient $b FaultCancel $pathB $pathA $scheduledCrashRoute $faultRequest $probe)
+    Send-CoordinatorFaultSignal $faultRoot 'release' $challenge
+    Wait-CoordinatorFaultSignal $faultRoot 'settled' $challenge $faultChild
+    Assert-CoordinatorClientExit (Start-CoordinatorClient $b FaultHeld $pathB $pathA $scheduledCrashRoute $faultRequest ([guid]::NewGuid()))
+    Send-CoordinatorFaultSignal $faultRoot 'replayed' $challenge
+    Wait-CoordinatorFaultSignal $faultRoot 'verified' $challenge $faultChild
+    $faultReceipt = Join-Path $storagePath ('complete-' + $faultRequest.ToString('N') + '.receipt')
+    Assert-CoordinatorFixture (-not [IO.File]::Exists($faultReceipt) -and
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($activePath)) -ceq $activeBytes) (
+        'Fault, cancellation or replay changed the original reservation.'
+    )
+    $faultChild.Process.Kill()
+    Assert-CoordinatorFixture ($faultChild.Process.WaitForExit(8000) -and $faultChild.Out.Wait(2000) -and
+        $faultChild.Error.Wait(2000) -and $faultChild.Error.Result.Trim().Length -eq 0 -and
+        $faultChild.Out.Result.Trim().Length -eq 0) 'The exact fault broker did not stop cleanly.'
+
+    $coordinator = [ADAnalyzer.Assessment.ScanCoordinator]::new()
+    $coordinator.RegisterScan($scheduledCrashRoute, $b.Sid.Value, $reopenedRoute.Assessment, $reopenedRoute.Plan,
+        $reopenedRoute.Credential)
+    $coordinator.RegisterScan($otherRoute.Id, $a.Sid.Value, $otherRoute.Assessment, $otherRoute.Plan, $otherRoute.Credential)
+    $coordinator.StartListening()
+    Assert-CoordinatorClientExit (Start-CoordinatorClient $b OrphanedOwner $pathB $pathA $scheduledCrashRoute $faultRequest $probe)
+    Assert-CoordinatorClientExit (Start-CoordinatorClient $a Blocked $pathA $pathB $otherRoute.Id $probe $faultRequest)
+    $waiter = [ADAnalyzer.Assessment.ScheduledScanApproval]::new($scheduledCrashRoute, $scheduledCrashWaiterId, $crashDueUtc)
+    Assert-CoordinatorFixture ($coordinator.GetScheduledScanStatus($waiter).Phase -ceq 'Skipped' -and
+        -not [IO.File]::Exists($pendingPath) -and
+        -not [IO.File]::Exists($faultReceipt) -and
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($activePath)) -ceq $activeBytes) (
+        'Restart retired or replaced a live charge, or lost the waiter receipt.'
+    )
+    Assert-SyntheticTrace $domainTrace
+    $orphanObserved = $true
+    $coordinator.Dispose()
+    $coordinator = $null
 }
 catch {
     $primaryFailure = $_.Exception
@@ -2050,11 +2257,13 @@ finally {
 'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
 'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
 'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
+'PASS packaged Windows coordinator preserved an issued result and its slot during a delayed terminal write'
 'PASS packaged Windows coordinator preserved a bounded scheduled occurrence through journal reopen and settled it once'
 'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
 'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
 'PASS packaged Windows coordinator cancelled the exact held scan and expired its waiter without dispatch'
 'PASS packaged Windows coordinator settled the held scan despite unrelated receipt sharing violations'
+'PASS packaged Windows coordinator kept owner cancellation and the active charge after waiter retirement failed'
 'PASS packaged Windows coordinator replayed exact family scans and refused reordered intent'
 'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'
 'PASS packaged Windows coordinator retained scheduled admission across abrupt broker loss without redispatch'

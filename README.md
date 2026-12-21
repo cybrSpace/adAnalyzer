@@ -322,6 +322,35 @@ A qualified typed page provider admits each reply through the active request, wh
 
 The package includes an internal LDAP paging adapter. The synthetic fixture compiles it with a raw provider and uses the packaged scan worker. There is no production connection setting. A successful page alone leaves reader visibility unverified.
 
+**Independent account inventory.** For a subtree Domain profile with explicit Users or Computers families and only account catalog checks, set `PopulationAuthorityId` to the independent inventory authority configured for that source. The host must supply a trusted inventory reader. Without one, coverage stays Limited. Each family needs its own request-bound snapshot for the same source, scope, reader view and collection period. The scanner compares stable identities after paging. Equal counts alone cannot establish coverage. Inspect `GetPopulation()` on each family and `GetCoverage()` on each check separately from individual findings. An Unknown decision still needs investigation even when every expected object was observed.
+
+**Memory during a mixed scan.** The scanner reserves space for the next whole page before it reads it. Inventory references and temporary indexes are only needed during collection. The scanner budgets for the larger of that work and later evaluation. It retains enough space for admitted evidence and identity disputes throughout. A refused page leaves earlier observations available and the scan Limited. The allocation limit controls estimated working storage. It does not constrain actual process memory or the size of an array created by a report consumer.
+
+**Findings by object.** For an issued subtree scan with both Users and Computers and an independent inventory binding, reuse the result returned by the owning worker’s `GetResult($operation)` as `$scan` for both the summary and findings. These commands read issued answers without another directory request or rule evaluation.
+
+<!-- mixed-account-summary -->
+```powershell
+$report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)
+$summary = $report.GetSummary()
+$summary
+$report.GetFindingsByObject()
+```
+
+Use only the summary and object views when presenting these results. The original scan, report wrapper, evaluation and raw guidance can contain identifiers withheld from these views. Keep them private. Protect the visible findings and identifiers too.
+
+Check assessment status and population coverage separately. Inspect `$summary.Families` for missed identities and `$summary.Checks` for missed check positions. A blank expected count means the denominator is unknown. Zero means the approved population was empty. `Unknown` includes uncertain answers for withheld identities. `WithheldObjects` counts positions by family, so a disputed identity seen in both families counts twice. A visible object can be missing from the approved roster and still appear in the report. `FindingsBySeverity` counts findings only. `Affected` previews up to five visible objects with findings or uncertainty.
+
+For bulk inspection, stream `$report.GetObjects()` once. It includes visible objects with no findings. Repeated single-object lookups each search from the start of the report. To inspect a single object, set `$objectGuid` to its directory GUID and reuse the report.
+
+<!-- mixed-account-detail -->
+```powershell
+$object = $report.GetObject($objectGuid)
+$object
+if ($null -ne $object) { $object.Checks }
+```
+
+Each object's `CollectionId`, `BatchOrdinal`, `RowIndex` and `ObservedAt` identify its admitted evidence. Batch ordinals start at one. The row index starts at zero across the collection. A blank `ObservationId` means no individual observation reference was issued. Missing, unverified or disputed identities return no detail. Read each check's `Operator`, `Expected`, `Outcome` and `Reason` together. Follow `Guidance` for a finding or `NextSafeObservation` for an uncertain answer or coverage gap.
+
 **Controlled OU population scan.** With the synthetic provider, use the Domain profile above with an explicit Users selection, an approved OU immediately below or nested in the naming context, and the Password never expires check. The example requires the Windows manifest worker. It only creates a Plan.
 
 ```powershell
@@ -461,7 +490,7 @@ For checks with these additional dimensions, the trusted host can list the enabl
 
 Inspect `Evaluation.PositionCoverage` by configured ID. Replays do not fill gaps. Check the reason and the expected, observed, matched, missing, unexpected and replayed counts alongside the family status. A missing or unusable reference leaves the expected count unknown for the affected check. Obtain a current reference for the same scope and reader before claiming coverage. Hidden subjects contribute to counts without gaining invented results. A complete set of positions can still include unknown decisions.
 
-If inventory approval expires after planning, the affected check stays unknown. When approval has already expired at entry to reference validation, stale context values for that exact blocked check cannot invalidate an independently qualified peer. The reader remains responsible for authorizing the requested fields.
+If inventory approval expires after planning, the affected check stays unknown. When approval has already expired at entry to reference validation, stale context values for that exact blocked check cannot invalidate an independently qualified peer. The Plan shows the initial field list. Each page request, including a continuation, drops fields needed only by checks whose inventory approval has expired. Fields still needed by an independent check remain available to that check. A later replay cannot revive an approval observed to have expired during collection. The reader must independently authorize each field before reading it.
 
 An unlisted check has no independent position proof. For such checks the existing dimension gaps describe only contexts that were observed. Neither zero gaps nor a complete population proves that every applicable rule context was present.
 
@@ -668,6 +697,10 @@ $progress = $client.Cancel($approvedRequestId)
 ```
 
 Only one coordinated scan or checkpoint step can run at a time across Windows operators and stores. A competing start receives Busy before opening a store or invoking a provider. Cancel and client exit preserve that charge until the worker confirms settlement and the coordinator records it durably. Repeating the same request reads its reserved or terminal state. A broker restart keeps unresolved work charged and makes no new dispatch for it. The protected journal keeps a bounded history of 16,384 terminal receipts and refuses new work when that history is full. Preserve an unresolved journal for investigation. Broker-owned output can be read through `GetScanResult` or `GetCheckpointProgress` for the latest settled operation. Dispose the coordinator only after its locally owned work settles.
+
+If the journal fails during an active scan, the owner can still check progress or request cancellation while the coordinator holds the original worker. `Unresolved` means the host cannot confirm durable settlement. Check `CancellationRequested` to see whether the worker received the request. A true `ResultAvailable` means the broker has a local result, even if the journal could not record completion. Neither flag frees the slot. After a broker restart, an unresolved reservation without a worker has no current attempt count. Preserve the journal and investigate before starting another scan.
+
+While the coordinator records a finished scan, the owner can still call Status, Cancel or Start with the same request. The result stays available to the broker. Cancellation cannot withdraw an issued result. Wait for a settled status before disposal. Another start receives `Busy`. Other receipt lookups may temporarily return `Unavailable` or, for scheduled requests, `Unresolved`. Check the original request again after settlement. A slow earlier receipt lookup or a stalled pipe client can still delay control requests.
 
 The supported managed configuration directs operators through the coordinator and keeps provider credentials with the broker. Existing direct, standalone and legacy routes have their own supported behavior. Native AD and physical SYSVOL settlement, service installation and production credentials require separate qualification.
 
