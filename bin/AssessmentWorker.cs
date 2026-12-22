@@ -448,6 +448,7 @@ namespace ADAnalyzer.Assessment
         private readonly Plan domainIntent;
         private readonly ScanOperation operation;
         private readonly CheckpointStep checkpoint;
+        private readonly Action beforeExecution;
         private int executed;
 
         public Profile Profile { get; private set; }
@@ -456,8 +457,9 @@ namespace ADAnalyzer.Assessment
         public bool UsesCheckpoint { get { return checkpoint != null; } }
         internal CheckpointStep CheckpointOwnership { get { return checkpoint; } }
 
-        internal ScanWork(Plan plan, ScanOperation operation, CheckpointStep checkpoint = null)
+        internal ScanWork(Plan plan, ScanOperation operation, CheckpointStep checkpoint = null, Action beforeExecution = null)
         {
+            this.beforeExecution = beforeExecution;
             Profile = plan.Profile;
             subject = plan.SubjectGuid;
             originalSubject = plan.OriginalSubjectGuid;
@@ -480,6 +482,11 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("The worker requires one new assessment execution.");
 
             operation.RequireActive();
+            if (beforeExecution != null)
+            {
+                beforeExecution();
+                operation.RequireActive();
+            }
             var result = assessment.ScanInWorker(Profile, subject, originalSubject, credential, operation, domainIntent, openPopulation);
             return operation.PublishResult(result);
         }
@@ -625,7 +632,8 @@ namespace ADAnalyzer.Assessment
         }
 
         internal ScanOperation Start(Plan plan, PSCredential credential, object owner, CheckpointStep checkpoint = null,
-            Action beforeDispatch = null, PopulationPin populationPin = null, DomainCheckpointStep domainStep = null)
+            Action beforeDispatch = null, PopulationPin populationPin = null, DomainCheckpointStep domainStep = null,
+            Action beforeExecution = null)
         {
             RequireStartupPolicy();
             SecureString password = null;
@@ -649,7 +657,7 @@ namespace ADAnalyzer.Assessment
 
                 var workerCredential = new PSCredential(credential.UserName, password);
                 var operation = new ScanOperation(owner, plan, populationPin, domainStep);
-                var work = new ScanWork(plan, operation, checkpoint);
+                var work = new ScanWork(plan, operation, checkpoint, beforeExecution);
                 Queue(operation, () => Execute(work, workerCredential, operation), () => Capacity.Release(), beforeDispatch);
                 return operation;
             }

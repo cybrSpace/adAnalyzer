@@ -5,6 +5,7 @@ param(
         'DomainAttestationRejected', 'ReceiptUnavailable', 'DomainStart', 'DomainSettling', 'DomainSettlingPeer',
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
+        'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
     [string]$Role,
@@ -66,10 +67,10 @@ function New-ClientPipeDelegate([type]$PipeType, [string]$Name) {
     $method.CreateDelegate([System.Linq.Expressions.Expression]::GetDelegateType($signature))
 }
 
-function Wait-ClientSettlement {
+function Wait-ClientSettlement([guid]$OperationId = $Request) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $progress = $client.Status($Request)
+        $progress = $client.Status($OperationId)
         if ($progress.Settled) {
             return $progress
         }
@@ -103,7 +104,113 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
+    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent') {
+        $rawDenied = $false
+        try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
+        catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
+        Assert-ClientFixture $rawDenied 'Direct operator approval must leave raw storage private.'
+    }
     switch -CaseSensitive ($Role) {
+        'RestrictedOwner' {
+            $state = @{
+                Id = [guid]::Empty
+                Calls = 0
+                Hold = $false
+                Entered = $phaseFile + '.recording'
+                Continue = $phaseFile + '.withdrawn'
+            }
+            $remember = [Action[guid]]({
+                param([guid]$Id)
+                $state.Id = $Id
+                $state.Calls++
+                if ($state.Hold) {
+                    # The parent withdraws membership before this same pipe can confirm the ID.
+                    [IO.File]::WriteAllText($state.Entered, '')
+                    $timer = [Diagnostics.Stopwatch]::StartNew()
+                    while (-not [IO.File]::Exists($state.Continue)) {
+                        if ($timer.ElapsedMilliseconds -ge 3500) { throw 'No withdrawal while holding the offer.' }
+                        [Threading.Thread]::Sleep(5)
+                    }
+                }
+            }.GetNewClosure())
+            Assert-EmptyReply ($client.Start($Route, $Request)) Denied
+            Assert-EmptyReply ($client.Status($Request)) Denied
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            foreach ($stage in 'Offer', 'DiscloseOffer', 'Confirm', 'Admit') {
+                Wait-ClientSignal $stage
+                $state.Calls = 0
+                $state.Id = [guid]::Empty
+                $state.Hold = $stage -ceq 'Confirm'
+                Assert-EmptyReply ($client.StartNew($Route, $remember)) Denied
+                $offered = $stage -cin 'Confirm', 'Admit'
+                Assert-ClientFixture ($state.Calls -eq [int]$offered -and ($state.Id -ne [guid]::Empty) -eq $offered) (
+                    'An invalid authority disclosed an ID or missed its expected confirmation.'
+                )
+                [IO.File]::WriteAllText($phaseFile + '.' + $stage + 'Done', '')
+            }
+            Wait-ClientSignal rejectDispatch
+            $state.Calls = 0
+            $initial = $client.StartNew($Route, $remember)
+            Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -ne [guid]::Empty -and
+                $initial.Phase -cin 'Preparing','Settling','Unresolved','Failed') 'Missing admitted request before dispatch.'
+            $failed = Wait-ClientSettlement $state.Id
+            Assert-ClientFixture ($failed.Phase -ceq 'Failed' -and $failed.DirectoryReadAttempts -eq 0 -and
+                -not $failed.ResultAvailable -and -not $failed.CancellationRequested) 'Unapproved worker made a read.'
+            [IO.File]::WriteAllText($phaseFile + '.failed', $state.Id.ToString('D'))
+            [IO.File]::WriteAllText($phaseFile + '.failedDispatch', '')
+            Wait-ClientSignal start
+            $state.Calls = 0
+            $progress = $client.StartNew($Route, $remember)
+            Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -ne [guid]::Empty -and
+                $progress.Phase -cin 'Preparing','Collecting') 'The verified direct operator did not start.'
+            $id = $state.Id
+            [IO.File]::WriteAllText($phaseFile + '.issued', $id.ToString('D'))
+            [IO.File]::WriteAllText($phaseFile + '.started', '')
+            Wait-ClientSignal held
+            Assert-HeldControl ($client.Status($id)) $false
+            [IO.File]::WriteAllText($phaseFile + '.qualified', '')
+            foreach ($mode in 'Replay','OtherGroup','OtherRoute','OtherRevision','OtherIntent','Stale','Future',
+                'Indirect','Partial','Malformed','Missing','Unavailable','RemoveAtDisclose') {
+                Wait-ClientSignal $mode
+                Assert-EmptyReply ($client.StatusWithCleanup($id)) Denied
+                [IO.File]::WriteAllText($phaseFile + '.' + $mode + 'Done', '')
+            }
+            Wait-ClientSignal revoked
+            Assert-EmptyReply ($client.Status($id)) Denied
+            Assert-EmptyReply ($client.Cancel($id)) Denied
+            [IO.File]::WriteAllText($phaseFile + '.refused', '')
+            Wait-ClientSignal restored
+            Assert-HeldControl ($client.StatusWithCleanup($id)) $false
+            Assert-HeldControl ($client.Cancel($id)) $true
+            [IO.File]::WriteAllText($phaseFile + '.cancelled', '')
+            Wait-ClientSignal settled
+            $terminal = Wait-ClientSettlement $id
+            Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and $terminal.Settled -and
+                $terminal.DirectoryReadAttempts -eq 2 -and $terminal.CancellationRequested -and
+                -not $terminal.ResultAvailable) 'The exact cancelled receipt was lost.'
+            [IO.File]::WriteAllText($phaseFile + '.verified', '')
+            Wait-ClientSignal retired
+            Assert-EmptyReply ($client.StatusWithCleanup($id)) Denied
+        }
+        'RestrictedPeer' {
+            foreach ($result in ($client.Status($Request)), ($client.StatusWithCleanup($Request)), ($client.Cancel($Request))) {
+                Assert-EmptyReply $result Denied
+            }
+            Assert-EmptyReply ($client.Start($Route, $ForeignRequest)) Denied
+            $record = [Action[guid]]{ param([guid]$Id) throw 'The peer received an offer on a different route.' }
+            Assert-EmptyReply ($client.StartNew($Route, $record)) Denied
+        }
+        'RestrictedCurrent' {
+            $status = $client.StatusWithCleanup($Request)
+            Assert-ClientFixture ($status.Phase -ceq 'Completed' -and $status.DirectoryReadAttempts -eq 3 -and
+                $status.Settled -and -not $status.ResultAvailable) 'A valid owner lost the exact retained receipt.'
+        }
+        'RestrictedPrevious' {
+            Assert-EmptyReply ($client.Status($Request)) Denied
+            Assert-EmptyReply ($client.StatusWithCleanup($Request)) Denied
+            Assert-EmptyReply ($client.Cancel($Request)) Denied
+            Assert-EmptyReply ($client.Start($Route, $Request)) Denied
+        }
         { $_ -cin 'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired' } {
             $pipe = $client.GetType().Assembly.GetType('ADAnalyzer.Assessment.CoordinatorPipe', $true)
             $owner = [Security.Principal.SecurityIdentifier]::new($CoordinatorSid)

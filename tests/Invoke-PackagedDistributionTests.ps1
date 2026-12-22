@@ -898,6 +898,10 @@ try {
                 if ($env:GITHUB_ACTIONS -ceq 'true') {
                     $workerWitnesses['PackagedScanCoordinatorFixture.ps1'] = @(
                         'PASS packaged Windows coordinator rejected detached offers and recovered an issued request after reply loss'
+                        'PASS packaged Windows coordinator bound two authenticated pipe clients to direct synthetic operator approvals'
+                        'PASS packaged Windows coordinator refused withdrawn offers, stale authority, and unapproved receipt disclosure'
+                        'PASS packaged Windows coordinator rechecked operator approval after admission and denied worker dispatch before any reads'
+                        'PASS packaged Windows coordinator kept raw storage and checkpoint Resume private across operator mode and revision changes'
                         'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
                         'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'

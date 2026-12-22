@@ -15,6 +15,57 @@ using System.Threading.Tasks;
 
 namespace ADAnalyzer.Assessment
 {
+    public sealed class OperatorGrant
+    {
+        internal readonly OperatorRequest Request;
+
+        internal OperatorGrant(OperatorRequest request)
+        {
+            Request = request;
+        }
+    }
+
+    public sealed class OperatorRequest
+    {
+        public string CallerSid { get; private set; }
+        public Guid RouteId { get; private set; }
+        public Guid Revision { get; private set; }
+        public string Intent { get; private set; }
+        public string Purpose { get; private set; }
+        public DateTimeOffset StartedAt { get; private set; }
+
+        internal OperatorRequest(string caller, Guid route, Guid revision, string intent, string purpose)
+        {
+            CallerSid = caller;
+            RouteId = route;
+            Revision = revision;
+            Intent = intent;
+            Purpose = purpose;
+            StartedAt = DateTimeOffset.UtcNow;
+        }
+
+        // The trusted host supplies a fresh complete direct roster and independent profile approval.
+        // A token group, a matching display name or a grant for an earlier request is insufficient.
+        public OperatorGrant Bind(string groupSid, Guid approvedRoute, Guid approvedRevision, string approvedIntent,
+            string[] directMembers, bool complete, DateTimeOffset observedAt)
+        {
+            if (!complete || directMembers == null || groupSid != "S-1-5-32-544" ||
+                approvedRoute != RouteId || approvedRevision != Revision || approvedIntent != Intent ||
+                observedAt < StartedAt || observedAt > DateTimeOffset.UtcNow)
+                return null;
+
+            bool listed = false;
+            foreach (var member in directMembers)
+            {
+                if (string.IsNullOrEmpty(member) || new SecurityIdentifier(member).Value != member)
+                    return null;
+                if (member == CallerSid)
+                    listed = true;
+            }
+            return listed ? new OperatorGrant(this) : null;
+        }
+    }
+
     public sealed class ScheduledScanApproval
     {
         internal static readonly TimeSpan WaitLimit = TimeSpan.FromHours(4);
@@ -226,6 +277,73 @@ namespace ADAnalyzer.Assessment
             this.scheduleClock = scheduleClock;
         }
 
+        private static readonly AsyncLocal<bool> resolvingOperator = new AsyncLocal<bool>();
+        private readonly Guid operatorRevision;
+        private readonly Func<OperatorRequest, OperatorGrant> operatorReader;
+
+        private ScanCoordinator(Guid revision, Func<OperatorRequest, OperatorGrant> reader) : this()
+        {
+            operatorRevision = revision;
+            operatorReader = reader;
+        }
+
+        public static ScanCoordinator CreateRestricted(Guid revision, Func<OperatorRequest, OperatorGrant> read)
+        {
+            if (revision == Guid.Empty || read == null || read.Target == null || read.GetInvocationList().Length != 1)
+                throw new ArgumentException("Select an independent profile revision and a trusted operator reader.");
+            var target = read.Target.GetType();
+            var method = read.Method;
+            var parameters = method.GetParameters();
+            if (!target.IsClass || !target.IsVisible || !target.IsSealed || target.Assembly.IsDynamic ||
+                method.DeclaringType != target || !method.IsPublic || method.IsStatic ||
+                method.ReturnType != typeof(OperatorGrant) || parameters.Length != 1 ||
+                parameters[0].ParameterType != typeof(OperatorRequest))
+                throw new ArgumentException("Use a synchronous managed operator reader.", "read");
+            return new ScanCoordinator(revision, read);
+        }
+
+        public string GetApprovedIntent(Guid routeId)
+        {
+            lock (gate)
+            {
+                Route route;
+                if (operatorReader == null || server != null || closing || !routes.TryGetValue(routeId, out route))
+                    throw new InvalidOperationException("Select a registered restricted route before listening.");
+                return Convert.ToBase64String(route.Intent);
+            }
+        }
+
+        // Only the server calls this reader. Never run it while holding the journal or active-control lock.
+        private bool Approved(Route route, string caller, string purpose)
+        {
+            if (route.OperatorSid != caller)
+                return false;
+            if (operatorReader == null)
+                return true;
+            if (resolvingOperator.Value)
+                return false;
+            var elapsed = Stopwatch.StartNew();
+            var request = new OperatorRequest(caller, route.Id, operatorRevision,
+                Convert.ToBase64String(route.Intent), purpose);
+            try
+            {
+                resolvingOperator.Value = true;
+                var grant = operatorReader(request);
+                return grant != null && Object.ReferenceEquals(grant.Request, request) &&
+                    elapsed.ElapsedMilliseconds < CoordinatorPipe.TimeoutMilliseconds &&
+                    DateTimeOffset.UtcNow >= request.StartedAt;
+            }
+            catch (Exception)
+            {
+                // A failed authority supplies no permission. Never relay its exception to a client.
+                return false;
+            }
+            finally
+            {
+                resolvingOperator.Value = false;
+            }
+        }
+
         public static string StoragePath
         {
             get
@@ -248,6 +366,11 @@ namespace ADAnalyzer.Assessment
         public static void InitializeIssuedStorage()
         {
             CoordinatorJournal.InitializeIssued(new CheckpointProfile(StoragePath));
+        }
+
+        public static void InitializeRestrictedStorage()
+        {
+            CoordinatorJournal.InitializeIssued(new CheckpointProfile(StoragePath), true);
         }
 
         public static void EnableScheduledStorage()
@@ -277,6 +400,8 @@ namespace ADAnalyzer.Assessment
         {
             if (assessment == null)
                 throw new ArgumentNullException("assessment");
+            if (operatorReader != null)
+                throw new InvalidOperationException("Private checkpoints require an owner-only coordinator.");
             assessment.ValidateCheckpoint(plan, checkpointRequestId, storage);
             assessment.RequireWorkerCredential(plan.Subject(0), credential, "RegisterCheckpoint");
             Register(new Route(route, operatorSid, assessment, null, plan, checkpointRequestId, storage, resume, credential));
@@ -290,6 +415,8 @@ namespace ADAnalyzer.Assessment
                 {
                     if (closing || server != null || routes.Count >= MaximumRoutes || routes.ContainsKey(route.Id))
                         throw new InvalidOperationException("Configure a distinct approved route before starting the coordinator.");
+                    if (operatorReader != null)
+                        route.BindRevision(operatorRevision);
                     routes.Add(route.Id, route);
                 }
                 catch
@@ -311,7 +438,7 @@ namespace ADAnalyzer.Assessment
                 {
                     if (identity.User == null || routes.Values.Any(route => route.OperatorSid == identity.User.Value))
                         throw new UnauthorizedAccessException("The coordinator must be run by a separate Windows account.");
-                    journal = new CoordinatorJournal(storage);
+                    journal = new CoordinatorJournal(storage, operatorReader != null);
                     try
                     {
                         var operators = routes.Values.Select(route => route.OperatorSid).Distinct(StringComparer.Ordinal).ToArray();
@@ -571,9 +698,9 @@ namespace ADAnalyzer.Assessment
         private async Task IssueAsync(NamedPipeServerStream listener, byte[] frame, string caller)
         {
             // Routes are fixed from listener startup through the last connection's drain.
-            Route selected;
+            Route selected = null;
             bool authorized = ParseGuid(frame, 18) == Guid.Empty &&
-                routes.TryGetValue(ParseGuid(frame, 2), out selected) && selected.OperatorSid == caller;
+                routes.TryGetValue(ParseGuid(frame, 2), out selected) && Approved(selected, caller, "Offer");
             bool acquired = authorized && Interlocked.CompareExchange(ref issuing, 1, 0) == 0;
             try
             {
@@ -588,6 +715,11 @@ namespace ADAnalyzer.Assessment
                     var phase = authorized ? CoordinatorPhase.Busy : CoordinatorPhase.Denied;
                     if (acquired)
                         phase = PrepareOffer(ParseGuid(frame, 2), caller, out route, out generation, out request);
+                    if (authorized && !Approved(selected, caller, "DiscloseOffer"))
+                    {
+                        phase = CoordinatorPhase.Denied;
+                        request = Guid.Empty;
+                    }
                     reply[1] = (byte)phase;
                     Buffer.BlockCopy(request.ToByteArray(), 0, reply, 2, 16);
                     await CoordinatorPipe.WriteFrame(listener, reply, deadline.Token).ConfigureAwait(false);
@@ -597,10 +729,13 @@ namespace ADAnalyzer.Assessment
                     var answer = await CoordinatorPipe.ReadFrame(listener, RequestLength, deadline.Token).ConfigureAwait(false);
                     bool matches = answer[0] == 2 && answer[1] == (byte)Command.Confirm &&
                         ParseGuid(answer, 2) == route.Id && ParseGuid(answer, 18) == request &&
-                        CoordinatorPipe.GetClientSid(listener).Value == caller;
+                        CoordinatorPipe.GetClientSid(listener).Value == caller &&
+                        Approved(route, caller, "Confirm") && Approved(route, caller, "Admit");
                     deadline.Token.ThrowIfCancellationRequested();
                     var status = matches ? ConfirmOffer(route, request, caller, generation, deadline.Token) :
                         new CoordinatorProgress(CoordinatorPhase.Denied);
+                    if (matches && !Approved(route, caller, "Disclose"))
+                        status = new CoordinatorProgress(CoordinatorPhase.Denied);
                     await CoordinatorPipe.WriteFrame(listener, status.ToFrame(), stopping.Token).ConfigureAwait(false);
                 }
             }
@@ -686,6 +821,10 @@ namespace ADAnalyzer.Assessment
                 ((command == Command.Start) != (route != Guid.Empty)))
                 return new CoordinatorProgress(CoordinatorPhase.Denied);
 
+            if (operatorReader != null)
+                return command == Command.Start ? new CoordinatorProgress(CoordinatorPhase.Denied) :
+                    RestrictedControl(request, caller, command == Command.Cancel);
+
             // Never queue another dispatch behind an unbounded receipt read. Only the
             // current, authenticated operation can answer from memory during contention.
             if (!Monitor.TryEnter(gate))
@@ -717,6 +856,72 @@ namespace ADAnalyzer.Assessment
             {
                 Monitor.Exit(gate);
             }
+        }
+
+        private CoordinatorProgress RestrictedControl(Guid id, string caller, bool cancel)
+        {
+            var unavailable = new CoordinatorProgress(CoordinatorPhase.Unavailable);
+            var denied = new CoordinatorProgress(CoordinatorPhase.Denied);
+            CoordinatorRecord record;
+            CoordinatorProgress response = null;
+            lock (controls)
+            {
+                record = activeWork != null ? Reservation : null;
+            }
+            if (record == null || record.Request.Id != id)
+            {
+                if (!Monitor.TryEnter(gate))
+                    return unavailable;
+                try
+                {
+                    if (closing || Retiring)
+                        return unavailable;
+                    record = Reservation;
+                    if (record != null && record.Request.Id == id)
+                    {
+                        if (activeWork == null)
+                            response = new CoordinatorProgress(CoordinatorPhase.Unresolved, null);
+                    }
+                    else
+                    {
+                        if (!TryFindCompleted(id, out record))
+                            return unavailable;
+                        if (record == null)
+                            return denied;
+                        response = CompletedProgress(record);
+                    }
+                }
+                catch (Exception error)
+                {
+                    if (!IsJournalFailure(error))
+                        throw;
+                    faulted = true;
+                    return unavailable;
+                }
+                finally
+                {
+                    Monitor.Exit(gate);
+                }
+            }
+
+            Route route;
+            var request = record.Request;
+            if (!routes.TryGetValue(request.Route, out route) || route.IsCheckpoint ||
+                !request.Matches(new CoordinatorRequest(id, route.Id, caller, route.Intent)) ||
+                !Approved(route, caller, cancel ? "Cancel" : "Status"))
+                return denied;
+
+            if (response == null)
+            {
+                // A delayed permission check must never act on the next occupant of the slot.
+                lock (controls)
+                {
+                    if (activeWork == null || Reservation != record)
+                        return unavailable;
+                    response = ObserveActive(cancel);
+                }
+            }
+            return Approved(route, caller, "Disclose") ? response : denied;
         }
 
         // A sharing violation on another receipt leaves its disposition unknown. Refuse
@@ -821,6 +1026,15 @@ namespace ADAnalyzer.Assessment
             bool reservationAttempted = false;
             try
             {
+                // Reservation and engine startup may have stalled after the confirmation.
+                // Recheck the same authenticated route in the worker, outside both coordinator locks.
+                Action beforeExecution = null;
+                if (operatorReader != null)
+                    beforeExecution = () =>
+                    {
+                        if (!Approved(route, request.OperatorSid, "Dispatch"))
+                            throw new UnauthorizedAccessException("The operator approval is no longer current.");
+                    };
                 // Reserve after local admission checks and before the worker can dispatch.
                 var admitted = route.Begin(heldStore, () => RecordSlotAdmission(observeSlotAcquisition, admittedUtc =>
                 {
@@ -832,7 +1046,7 @@ namespace ADAnalyzer.Assessment
                         journal.ReserveIssued(request, generation.Value);
                     else
                         journal.Reserve(request, admittedUtc);
-                }));
+                }), beforeExecution);
                 heldStore = null;
                 lock (controls)
                     activeWork = admitted;
@@ -1082,7 +1296,7 @@ namespace ADAnalyzer.Assessment
         {
             internal readonly Guid Id;
             internal readonly string OperatorSid;
-            internal readonly byte[] Intent;
+            internal byte[] Intent { get; private set; }
             private readonly Operations assessment;
             private readonly Plan plan;
             private readonly CheckpointScanPlan checkpoint;
@@ -1138,6 +1352,14 @@ namespace ADAnalyzer.Assessment
                     return held;
                 held.Dispose();
                 throw new UnauthorizedAccessException("The coordinator checkpoint store identity changed.");
+            }
+
+            internal void BindRevision(Guid revision)
+            {
+                // Persist the authority revision in the existing receipt digest. Restored content
+                // or a legacy owner-only receipt cannot silently become a current authorization.
+                using (var hash = SHA256.Create())
+                    Intent = hash.ComputeHash(revision.ToByteArray().Concat(Intent).ToArray());
             }
 
             private byte[] Fingerprint()
@@ -1315,10 +1537,10 @@ namespace ADAnalyzer.Assessment
                     writer.Write(value.Value.ToByteArray());
             }
 
-            internal Work Begin(CheckpointDirectory heldStore, Action beforeDispatch)
+            internal Work Begin(CheckpointDirectory heldStore, Action beforeDispatch, Action beforeExecution)
             {
                 if (checkpoint == null)
-                    return new Work(assessment.StartScan(plan, credential, "Start", beforeDispatch));
+                    return new Work(assessment.StartScan(plan, credential, "Start", beforeDispatch, beforeExecution));
                 var operation = assessment.RunCheckpointStep(checkpoint, checkpointRequestId, storage, credential,
                     resume, beforeDispatch);
                 return new Work(operation.Operation, operation, heldStore);

@@ -77,7 +77,9 @@ namespace ADAnalyzer.Assessment
         private Guid previous;
         private Guid current;
 
-        private enum SealState { Empty, Ordinary, TransitionStarted, TransitionGap, Scheduling, Issued }
+        private enum SealState { Empty, Ordinary, TransitionStarted, TransitionGap, Scheduling, Issued, Restricted }
+        private readonly SealState issuedMode;
+        private int IssuedVersion { get { return issuedMode == SealState.Restricted ? 4 : 3; } }
 
         internal CoordinatorRecord Outstanding { get; private set; }
         internal CoordinatorRecord ScheduledPending { get; private set; }
@@ -104,13 +106,13 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal static void InitializeIssued(CheckpointProfile profile)
+        internal static void InitializeIssued(CheckpointProfile profile, bool restricted = false)
         {
             using (var directory = profile.OpenCoordinatorRoot())
             using (var lease = Acquire(directory))
             {
                 var mode = ReadSealState(directory);
-                if (mode == SealState.Issued)
+                if (mode == (restricted ? SealState.Restricted : SealState.Issued))
                     return;
                 if (mode != SealState.Empty)
                     throw new InvalidOperationException("Issued requests require fresh coordinator storage.");
@@ -128,7 +130,7 @@ namespace ADAnalyzer.Assessment
                         BatchIds(directory, Guid.Empty, Guid.NewGuid()), MaximumRecord);
                 else if (head[0] != Guid.Empty)
                     throw InvalidBatches();
-                CheckpointStore.EnsureProtected(directory, Seal, IssuedSeal(directory), MaximumRecord);
+                CheckpointStore.EnsureProtected(directory, Seal, IssuedSeal(directory, restricted), MaximumRecord);
             }
         }
 
@@ -140,7 +142,7 @@ namespace ADAnalyzer.Assessment
                 var state = ReadSealState(directory);
                 if (state == SealState.Scheduling)
                     return;
-                if (state == SealState.Issued)
+                if (state == SealState.Issued || state == SealState.Restricted)
                     throw new InvalidOperationException("Issued coordinator storage cannot accept scheduled occurrences.");
                 if (state == SealState.Empty)
                     throw new InvalidOperationException("Initialize the approved coordinator journal first.");
@@ -161,7 +163,11 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        internal CoordinatorJournal(CheckpointProfile profile)
+        internal CoordinatorJournal(CheckpointProfile profile) : this(profile, false)
+        {
+        }
+
+        internal CoordinatorJournal(CheckpointProfile profile, bool restricted)
         {
             directory = profile.OpenCoordinatorRoot();
             try
@@ -169,7 +175,11 @@ namespace ADAnalyzer.Assessment
                 lease = Acquire(directory);
                 custody = CheckpointStore.HashCustody(directory);
                 var sealState = ReadSealState(directory);
-                IssuedRequests = sealState == SealState.Issued;
+                // Reject a different operator boundary before recovery can settle or retire records.
+                if (restricted != (sealState == SealState.Restricted))
+                    throw new InvalidOperationException("The coordinator storage requires its original operator access mode.");
+                issuedMode = sealState;
+                IssuedRequests = sealState == SealState.Issued || sealState == SealState.Restricted;
                 if (IssuedRequests)
                     OpenIssued();
                 else
@@ -236,8 +246,13 @@ namespace ADAnalyzer.Assessment
         {
             byte[] ready = CheckpointStore.ReadProtected(directory, Seal, MaximumRecord);
             byte[] witness = CheckpointStore.ReadProtected(directory, ScheduledTransition, MaximumRecord);
-            if (witness == null && StructuralComparisons.StructuralEqualityComparer.Equals(ready, IssuedSeal(directory)))
-                return SealState.Issued;
+            if (witness == null)
+            {
+                if (StructuralComparisons.StructuralEqualityComparer.Equals(ready, IssuedSeal(directory, false)))
+                    return SealState.Issued;
+                if (StructuralComparisons.StructuralEqualityComparer.Equals(ready, IssuedSeal(directory, true)))
+                    return SealState.Restricted;
+            }
             return ClassifySeal(ready, witness, SealBytes(directory), SealBytes(directory, scheduled: true),
                 TransitionBytes(directory));
         }
@@ -267,9 +282,10 @@ namespace ADAnalyzer.Assessment
             return Utf8.GetBytes("ADAnalyzer.ScanCoordinator.v1-to-v2|" + directory.OwnerSid + "|" + directory.StoreId);
         }
 
-        private static byte[] IssuedSeal(CheckpointDirectory directory)
+        private static byte[] IssuedSeal(CheckpointDirectory directory, bool restricted)
         {
-            return Utf8.GetBytes("ADAnalyzer.ScanCoordinator.v3|" + directory.OwnerSid + "|" + directory.StoreId);
+            return Utf8.GetBytes((restricted ? "ADAnalyzer.ScanCoordinator.v4|" : "ADAnalyzer.ScanCoordinator.v3|") +
+                directory.OwnerSid + "|" + directory.StoreId);
         }
 
         private static InvalidDataException InvalidBatches()
@@ -374,7 +390,7 @@ namespace ADAnalyzer.Assessment
 
         private void RequireIssuedHead()
         {
-            if (!IssuedRequests || ReadSealState(directory) != SealState.Issued ||
+            if (!IssuedRequests || ReadSealState(directory) != issuedMode ||
                 ReadBatchIds(directory, Turnover) != null ||
                 CheckpointStore.ReadProtected(directory, Pending, MaximumRecord) != null)
                 throw InvalidBatches();
@@ -424,7 +440,8 @@ namespace ADAnalyzer.Assessment
             {
                 if (mode == null || activeHead == null || authorized == null)
                     throw InvalidBatches();
-                RequireBytes(CheckpointStore.ReadProtected(mode, MaximumRecord), IssuedSeal(directory));
+                RequireBytes(CheckpointStore.ReadProtected(mode, MaximumRecord),
+                    IssuedSeal(directory, issuedMode == SealState.Restricted));
                 RequireBytes(CheckpointStore.ReadProtected(activeHead, MaximumRecord),
                     BatchIds(directory, move[1], move[2]));
                 RequireBytes(CheckpointStore.ReadProtected(authorized, MaximumRecord), witness);
@@ -638,7 +655,7 @@ namespace ADAnalyzer.Assessment
             using (var bytes = new MemoryStream())
             using (var writer = new BinaryWriter(bytes, Utf8))
             {
-                writer.Write((byte)(IssuedRequests ? 3 : record.Request.DueUtc.HasValue ? 2 : 1));
+                writer.Write((byte)(IssuedRequests ? IssuedVersion : record.Request.DueUtc.HasValue ? 2 : 1));
                 writer.Write(custody);
                 if (IssuedRequests)
                     writer.Write(current.ToByteArray());
@@ -692,7 +709,7 @@ namespace ADAnalyzer.Assessment
             using (var reader = new BinaryReader(bytes, Utf8))
             {
                 byte version = reader.ReadByte();
-                if (IssuedRequests ? version != 3 : version != 1 && version != 2)
+                if (IssuedRequests ? version != IssuedVersion : version != 1 && version != 2)
                     throw new InvalidDataException("The coordinator record version is unsupported.");
                 RequireBytes(reader.ReadBytes(custody.Length), custody);
                 if (IssuedRequests)

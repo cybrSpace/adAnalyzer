@@ -837,10 +837,11 @@ namespace ADAnalyzer.Assessment
             return operation;
         }
 
-        internal ScanOperation StartScan(Plan plan, object credential, string operation, Action beforeDispatch = null)
+        internal ScanOperation StartScan(Plan plan, object credential, string operation, Action beforeDispatch = null,
+            Action beforeExecution = null)
         {
             var selected = RequireWorkerCredential(plan, credential, operation);
-            return worker.Start(plan, selected, owner, beforeDispatch: beforeDispatch);
+            return worker.Start(plan, selected, owner, beforeDispatch: beforeDispatch, beforeExecution: beforeExecution);
         }
 
         internal PSCredential RequireWorkerCredential(Plan plan, object credential, string operation)

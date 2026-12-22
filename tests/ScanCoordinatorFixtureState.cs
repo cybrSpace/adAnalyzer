@@ -150,3 +150,69 @@ public static class ScanCoordinatorFixtureState
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreateDirectoryW(string path, ref SecurityAttributes attributes);
 }
+
+// The synthetic reader never changes Windows groups. The pipe must authenticate
+// each account and ask about its exact, independently registered route.
+public sealed class CoordinatorRoster<TRequest, TGrant>
+{
+    public Guid Revision, RouteA, RouteB;
+    public string SidA, SidB, IntentA, IntentB;
+    public volatile string Mode = "Allow";
+    public readonly ConcurrentQueue<string> Dispatches = new ConcurrentQueue<string>();
+    public readonly ConcurrentQueue<string> Calls = new ConcurrentQueue<string>();
+    public Func<TRequest, TGrant> Callback { get { return Read; } }
+    private TGrant previous;
+
+    private static object Field(TRequest request, string name)
+    {
+        return typeof(TRequest).GetProperty(name).GetValue(request, null);
+    }
+
+    public TGrant Read(TRequest request)
+    {
+        var mode = Mode;
+        var caller = (string)Field(request, "CallerSid");
+        var purpose = (string)Field(request, "Purpose");
+        var primary = caller == SidA;
+        var route = primary ? RouteA : RouteB;
+        var intent = primary ? IntentA : IntentB;
+        if ((!primary && caller != SidB) || (Guid)Field(request, "Revision") != Revision ||
+            (Guid)Field(request, "RouteId") != route || (string)Field(request, "Intent") != intent)
+        {
+            Calls.Enqueue("Unexpected");
+            throw new InvalidOperationException("The authenticated request changed.");
+        }
+        // Worker execution and the initial pipe reply can complete in either order.
+        (purpose == "Dispatch" ? Dispatches : Calls).Enqueue((primary ? "A." : "B.") + purpose);
+        if (mode == "Unavailable")
+            throw new InvalidOperationException("Synthetic roster read failed.");
+        if (mode == "Missing")
+            return default(TGrant);
+        if (mode == "Replay")
+            return previous;
+
+        var members = new[] { SidA, SidB };
+        if (mode == "Removed" || mode == "RemoveAt" + purpose)
+            members = new string[0];
+        if (mode == "Indirect")
+            members = new[] { SidB, "S-1-5-32-545" }; // The first disposable client belongs to Users.
+        if (mode == "Malformed")
+            members = new[] { SidA, "invalid" };
+        var observed = DateTimeOffset.UtcNow;
+        if (mode == "Stale")
+            observed = ((DateTimeOffset)Field(request, "StartedAt")).AddSeconds(-1);
+        if (mode == "Future")
+            observed = observed.AddDays(1);
+
+        var grant = (TGrant)typeof(TRequest).GetMethod("Bind").Invoke(request, new object[] {
+            mode == "OtherGroup" ? "S-1-5-32-545" : "S-1-5-32-544",
+            mode == "OtherRoute" ? RouteB : route,
+            mode == "OtherRevision" ? RouteB : Revision,
+            mode == "OtherIntent" ? IntentB : intent,
+            members, mode != "Partial", observed
+        });
+        if (mode == "Allow" && purpose == "Status")
+            previous = grant;
+        return grant;
+    }
+}

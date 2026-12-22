@@ -153,6 +153,245 @@ function New-CoordinatorDirectory([string]$Path, [Security.Principal.SecurityIde
     [ScanCoordinatorFixtureState]::CreateOwnedDirectory($Path, $acl.GetSecurityDescriptorBinaryForm())
 }
 
+function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId, [guid]$FailedId = [guid]::Empty) {
+    # The disposable fixed root may contain only this mode and the exact two completed receipts.
+    Assert-OrdinaryDirectory $storagePath
+    $issuedFiles = @(Get-ChildItem -LiteralPath $storagePath -Force)
+    $firstFile = @($issuedFiles | Where-Object { $_.Name.EndsWith('-' + $FirstId.ToString('N') + '.receipt', [StringComparison]::Ordinal) })
+    Assert-CoordinatorFixture ($firstFile.Count -eq 1 -and
+        $firstFile[0].Name -cmatch '^complete-[0-9a-f]{32}-[0-9a-f]{32}\.receipt$') 'Missing exact issued receipt.'
+    $batch = [guid]::ParseExact($firstFile[0].Name.Substring(9, 32), 'N')
+    $expectedFiles = @('scan.lease', 'coordinator.ready', 'coordinator.batches', $firstFile[0].Name,
+        ('complete-' + $batch.ToString('N') + '-' + $SecondId.ToString('N') + '.receipt'))
+    if ($FailedId -ne [guid]::Empty) {
+        $expectedFiles += 'complete-' + $batch.ToString('N') + '-' + $FailedId.ToString('N') + '.receipt'
+    }
+    Assert-CoordinatorFixture ($batch -ne [guid]::Empty -and $issuedFiles.Count -eq $expectedFiles.Count -and
+        @($issuedFiles | Where-Object {
+            $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $_.Name -cnotin $expectedFiles
+        }).Count -eq 0) 'Unrecognized child in the fresh issued fixture store.'
+    [pscustomobject]@{ Batch = $batch; Files = $issuedFiles; First = $firstFile; Names = $expectedFiles }
+}
+
+function New-OperatorRoster($RouteA, $RouteB) {
+    $type = [ScanCoordinatorFixtureState].Assembly.GetType('CoordinatorRoster`2', $true)
+    $closed = $type.MakeGenericType([type[]]@(
+        [ADAnalyzer.Assessment.OperatorRequest], [ADAnalyzer.Assessment.OperatorGrant]
+    ))
+    $roster = [Activator]::CreateInstance($closed)
+    $roster.SidA = $a.Sid.Value
+    $roster.SidB = $b.Sid.Value
+    $roster.Revision = [guid]::NewGuid()
+    $roster.RouteA = $RouteA.Id
+    $roster.RouteB = $RouteB.Id
+    $roster
+}
+
+function Assert-OperatorRefusal([scriptblock]$Action, [string]$Expected) {
+    $failure = $null
+    try { & $Action }
+    catch { $failure = $_.Exception.GetBaseException() }
+    Assert-CoordinatorFixture ($failure -is [InvalidOperationException] -and $failure.Message -ceq $Expected) (
+        'Missing operator boundary refusal. Expected ' + $Expected
+    )
+}
+
+function Assert-OperatorMode($Left, $Right, [bool]$Restricted) {
+    # A store cannot be upgraded or downgraded by selecting a different broker.
+    $seal = [IO.Path]::Combine($storagePath, 'coordinator.ready')
+    $original = [Convert]::ToBase64String([IO.File]::ReadAllBytes($seal))
+    if ($Restricted) {
+        Assert-OperatorRefusal { [ADAnalyzer.Assessment.ScanCoordinator]::InitializeStorage() } (
+            'Finish the approved coordinator storage transition.'
+        )
+        Assert-OperatorRefusal { [ADAnalyzer.Assessment.ScanCoordinator]::InitializeIssuedStorage() } (
+            'Issued requests require fresh coordinator storage.'
+        )
+        Assert-OperatorRefusal { [ADAnalyzer.Assessment.ScanCoordinator]::EnableScheduledStorage() } (
+            'Issued coordinator storage cannot accept scheduled occurrences.'
+        )
+        $other = [ADAnalyzer.Assessment.ScanCoordinator]::new()
+    }
+    else {
+        Assert-OperatorRefusal { [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage() } (
+            'Issued requests require fresh coordinator storage.'
+        )
+        $roster = New-OperatorRoster $Left $Right
+        $other = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+    }
+    try {
+        $other.RegisterScan($Left.Id, $a.Sid.Value, $Left.Assessment, $Left.Plan, $Left.Credential)
+        Assert-OperatorRefusal { $other.StartListening() } (
+            'The coordinator storage requires its original operator access mode.'
+        )
+    }
+    finally { $other.Dispose() }
+    Assert-CoordinatorFixture ([Convert]::ToBase64String([IO.File]::ReadAllBytes($seal)) -ceq $original) (
+        'The rejected startup changed the protected coordinator mode.'
+    )
+    Assert-SyntheticTrace ''
+}
+
+function Assert-RosterReads([string]$Expected) {
+    $actual = [Collections.Generic.List[string]]::new()
+    [string]$item = ''
+    while ($roster.Calls.TryDequeue([ref]$item)) { $actual.Add($item) }
+    Assert-CoordinatorFixture (($actual -join '|') -ceq $Expected) (
+        'Unexpected roster consultations for ' + $roster.Mode + ' (' + ($actual -join '|') + ').'
+    )
+}
+
+function Test-RestrictedOperators {
+    $left = New-CoordinatorDomainRoute ([guid]::NewGuid()) 2
+    $right = New-CoordinatorDomainRoute ([guid]::NewGuid()) 3
+    Assert-OperatorMode $left $right $true
+    $roster = New-OperatorRoster $left $right
+    $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+    try {
+        $broker.RegisterScan($left.Id, $a.Sid.Value, $left.Assessment, $left.Plan, $left.Credential)
+        $broker.RegisterScan($right.Id, $b.Sid.Value, $right.Assessment, $right.Plan, $right.Credential)
+        $roster.IntentA = $broker.GetApprovedIntent($left.Id)
+        $roster.IntentB = $broker.GetApprovedIntent($right.Id)
+        Assert-CoordinatorFixture ($roster.IntentA -and $roster.IntentB -and $roster.IntentA -cne $roster.IntentB) (
+            'Independent operator approvals need distinct scopes.'
+        )
+        $privateRoute = New-CoordinatorFixtureRoute A ([DateTimeOffset]::UtcNow)
+        $privateStore = [ADAnalyzer.Assessment.CheckpointProfile]::new($checkpointA)
+        foreach ($resume in $false, $true) {
+            Assert-OperatorRefusal {
+                $broker.RegisterCheckpoint($privateRoute.Id, $a.Sid.Value, $privateRoute.Assessment, $privateRoute.Plan,
+                    $privateRoute.CheckpointRequest, $privateStore, $resume, $privateRoute.Credential)
+            } 'Private checkpoints require an owner-only coordinator.'
+        }
+        Assert-EmptyCheckpointStore $checkpointA
+        $broker.StartListening()
+        $first = Start-CoordinatorClient $a RestrictedOwner $pathA $pathB $left.Id ([guid]::NewGuid()) $right.Id
+        Wait-ControlSignal $first ready
+        Assert-RosterReads ''
+        $steps = [Collections.Generic.List[string]]::new()
+        foreach ($stage in 'Offer', 'DiscloseOffer', 'Confirm', 'Admit') {
+            $steps.Add('A.' + $stage)
+            $roster.Mode = if ($stage -ceq 'Confirm') { 'Allow' } else { 'RemoveAt' + $stage }
+            Send-ControlSignal $first $stage
+            if ($stage -ceq 'Confirm') {
+                Wait-ControlSignal $first recording
+                $roster.Mode = 'Removed'
+                Send-ControlSignal $first withdrawn
+            }
+            Wait-ControlSignal $first ($stage + 'Done')
+            Assert-RosterReads ($steps -join '|')
+            Assert-SyntheticTrace ''
+            Assert-CoordinatorFixture (-not [IO.File]::Exists($issuedActive) -and
+                [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 0) 'Refused authority charged a request.'
+        }
+
+        $roster.Mode = 'RemoveAtDispatch'
+        Send-ControlSignal $first rejectDispatch
+        Wait-ControlSignal $first failedDispatch
+        $failedId = [guid]::ParseExact([IO.File]::ReadAllText($first.PhaseFile + '.failed'), 'D')
+        $trace = $roster.Calls.ToArray() -join '|'
+        Assert-CoordinatorFixture ($trace -cmatch ('^A[.]Offer[|]A[.]DiscloseOffer[|]A[.]Confirm[|]A[.]Admit[|]A[.]Disclose[|]' +
+            '(A[.]Status[|](A[.]Disclose[|])?)*A[.]Status[|]A[.]Disclose$') -and
+            ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch' -and
+            $null -eq $broker.GetScanResult($failedId) -and -not [IO.File]::Exists($issuedActive) -and
+            [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 1) 'The denied dispatch lost its receipt.'
+        Assert-RosterReads $trace
+        Assert-SyntheticTrace ''
+
+        [ScanCoordinatorFixtureState]::HoldNextDomainPage()
+        try {
+            $roster.Mode = 'Allow'
+            Send-ControlSignal $first start
+            Wait-ControlSignal $first started
+            $leftId = [guid]::ParseExact([IO.File]::ReadAllText($first.PhaseFile + '.issued'), 'D')
+            Assert-RosterReads 'A.Offer|A.DiscloseOffer|A.Confirm|A.Admit|A.Disclose'
+            Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForHeldDomainPage()) 'Missing operator page.'
+            Assert-SyntheticTrace 'Domain.Identity|Domain.Page1'
+            $reserved = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
+            # Both clients are on the synthetic direct roster. The route still belongs to A.
+            Assert-CoordinatorClientExit (Start-CoordinatorClient $b RestrictedPeer $pathB $pathA $left.Id $leftId $right.Id)
+            Assert-RosterReads ''
+            Send-ControlSignal $first held
+            Wait-ControlSignal $first qualified
+            Assert-RosterReads 'A.Status|A.Disclose'
+
+            foreach ($mode in 'Replay','OtherGroup','OtherRoute','OtherRevision','OtherIntent','Stale','Future',
+                'Indirect','Partial','Malformed','Missing','Unavailable','RemoveAtDisclose') {
+                $roster.Mode = $mode
+                Send-ControlSignal $first $mode
+                Wait-ControlSignal $first ($mode + 'Done')
+                if ($mode -ceq 'RemoveAtDisclose') { Assert-RosterReads 'A.Status|A.Disclose' }
+                else { Assert-RosterReads 'A.Status' }
+            }
+            $roster.Mode = 'Removed'
+            Send-ControlSignal $first revoked
+            Wait-ControlSignal $first refused
+            Assert-RosterReads 'A.Status|A.Cancel'
+            $roster.Mode = 'Allow'
+            Send-ControlSignal $first restored
+            Wait-ControlSignal $first cancelled
+            Assert-RosterReads 'A.Status|A.Disclose|A.Cancel|A.Disclose'
+            Assert-SyntheticTrace 'Domain.Identity|Domain.Page1'
+            Assert-CoordinatorFixture ([Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $reserved -and
+                [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 1) 'The held operation lost its reservation.'
+        }
+        finally { [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage() }
+
+        Send-ControlSignal $first settled
+        Wait-ControlSignal $first verified
+        $trace = $roster.Calls.ToArray() -join '|'
+        Assert-CoordinatorFixture ($trace -cmatch '^(A[.]Status[|](A[.]Disclose[|])?)*A[.]Status[|]A[.]Disclose$') (
+            'The settled owner receipt was not reauthorized.'
+        )
+        Assert-RosterReads $trace
+        $roster.Mode = 'Removed'
+        Send-ControlSignal $first retired
+        Assert-CoordinatorClientExit $first
+        Assert-RosterReads 'A.Status'
+        Assert-SyntheticTrace 'Domain.Identity|Domain.Page1'
+
+        $roster.Mode = 'Allow'
+        $second = Start-CoordinatorClient $b IssuedAccepted $pathB $pathA $right.Id ([guid]::NewGuid()) $leftId
+        Assert-CoordinatorClientExit $second
+        $rightId = [guid]::ParseExact([IO.File]::ReadAllText($second.PhaseFile + '.issued'), 'D')
+        $trace = $roster.Calls.ToArray() -join '|'
+        Assert-CoordinatorFixture ($trace -cmatch ('^B[.]Offer[|]B[.]DiscloseOffer[|]B[.]Confirm[|]B[.]Admit[|]B[.]Disclose[|]' +
+            '(B[.]Status[|](B[.]Disclose[|])?)*B[.]Status[|]B[.]Disclose$') -and
+            $leftId -ne $rightId -and $null -ne $broker.GetScanResult($rightId)) (
+            'Second direct operator did not complete on the independently approved route.'
+        )
+        Assert-RosterReads $trace
+        Assert-SyntheticTrace ('Domain.Identity|Domain.Page1|' + $issuedTrace)
+    }
+    finally { $broker.Dispose() }
+
+    $originalIntent = $roster.IntentB
+    foreach ($mode in 'RestrictedCurrent', 'RestrictedPrevious') {
+        if ($mode -ceq 'RestrictedPrevious') { $roster.Revision = [guid]::NewGuid() }
+        $reopened = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+        try {
+            $reopened.RegisterScan($right.Id, $b.Sid.Value, $right.Assessment, $right.Plan, $right.Credential)
+            $roster.IntentB = $reopened.GetApprovedIntent($right.Id)
+            Assert-CoordinatorFixture (($roster.IntentB -ceq $originalIntent) -eq ($mode -ceq 'RestrictedCurrent')) (
+                'The operator approval revision did not bind the retained route.'
+            )
+            $reopened.StartListening()
+            Assert-CoordinatorClientExit (Start-CoordinatorClient $b $mode $pathB $pathA $right.Id $rightId $leftId)
+            if ($mode -ceq 'RestrictedCurrent') { Assert-RosterReads 'B.Status|B.Disclose' }
+            else { Assert-RosterReads '' }
+            Assert-SyntheticTrace ('Domain.Identity|Domain.Page1|' + $issuedTrace)
+        }
+        finally { $reopened.Dispose() }
+    }
+
+    Assert-CoordinatorFixture (($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|A.Dispatch|B.Dispatch') (
+        'A worker missed or repeated its independent dispatch check.'
+    )
+    $pair = Get-IssuedFixturePair $leftId $rightId $failedId
+    foreach ($file in $pair.Files) { [IO.File]::Delete($file.FullName) }
+    [IO.Directory]::Delete($storagePath)
+}
+
 function Add-IssuedHistory([guid]$Batch, [guid]$Existing, $Names, [int]$ExpectedTotal) {
     # Seed only intervening history. Real packaged clients take both boundary slots and the next request.
     $static = [Reflection.BindingFlags]'NonPublic,Static'
@@ -168,7 +407,8 @@ function Add-IssuedHistory([guid]$Batch, [guid]$Existing, $Names, [int]$Expected
     $protect = $storeType.GetMethod('EnsureProtected', $static)
     $profile = [ADAnalyzer.Assessment.CheckpointProfile]::new($storagePath)
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $journal = $journalType.GetConstructors($instance)[0].Invoke([object[]]@($profile))
+    $constructor = $journalType.GetConstructor($instance, $null, [type[]]@([ADAnalyzer.Assessment.CheckpointProfile]), $null)
+    $journal = $constructor.Invoke([object[]]@($profile))
     try {
         $directory = $journalType.GetField('directory', $instance).GetValue($journal)
         Assert-CoordinatorFixture ($journalType.GetField('current', $instance).GetValue($journal) -eq $Batch -and
@@ -1711,6 +1951,7 @@ function Invoke-CoordinatorUserReply {
     $storageOwned = $true
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeIssuedStorage()
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeIssuedStorage()
+    Assert-OperatorMode $peerRoute $issuedRoute $false
     $refusedSchedule = $false
     try { [ADAnalyzer.Assessment.ScanCoordinator]::EnableScheduledStorage() }
     catch {
@@ -1755,19 +1996,10 @@ function Invoke-CoordinatorUserReply {
     $coordinator.Dispose()
     $coordinator = $null
 
-    # The disposable fixed root may contain only this mode and the exact two completed receipts.
-    Assert-OrdinaryDirectory $storagePath
-    $issuedFiles = @(Get-ChildItem -LiteralPath $storagePath -Force)
-    $firstFile = @($issuedFiles | Where-Object { $_.Name.EndsWith('-' + $lostId.ToString('N') + '.receipt', [StringComparison]::Ordinal) })
-    Assert-CoordinatorFixture ($firstFile.Count -eq 1 -and
-        $firstFile[0].Name -cmatch '^complete-[0-9a-f]{32}-[0-9a-f]{32}\.receipt$') 'Missing exact issued receipt.'
-    $batch = [guid]::ParseExact($firstFile[0].Name.Substring(9, 32), 'N')
-    $expectedFiles = @('scan.lease', 'coordinator.ready', 'coordinator.batches', $firstFile[0].Name,
-        ('complete-' + $batch.ToString('N') + '-' + $freshId.ToString('N') + '.receipt'))
-    Assert-CoordinatorFixture ($batch -ne [guid]::Empty -and $issuedFiles.Count -eq $expectedFiles.Count -and
-        @($issuedFiles | Where-Object {
-            $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $_.Name -cnotin $expectedFiles
-        }).Count -eq 0) 'Unrecognized child in the fresh issued fixture store.'
+    $pair = Get-IssuedFixturePair $lostId $freshId
+    $batch = $pair.Batch
+    $firstFile = $pair.First
+    $expectedFiles = $pair.Names
     # A v3 receipt is protected for this exact store and generation. Legacy records cannot be transplanted.
     $volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($storagePath))
     Assert-CoordinatorFixture ($volume.AvailableFreeSpace -ge (2 * 16384 * 8KB)) 'Insufficient space for issued receipts.'
@@ -1877,6 +2109,20 @@ function Invoke-CoordinatorUserReply {
     while ([ScanCoordinatorFixtureState]::Trace.TryDequeue([ref]$verifiedIssued)) {
         # Only the already-verified issued Domain executions precede the ordinary storage scenario.
     }
+
+    New-CoordinatorDirectory $storagePath @() $null
+    $storageOwned = $true
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    Test-RestrictedOperators
+    $storageOwned = $false
+    while ([ScanCoordinatorFixtureState]::Trace.TryDequeue([ref]$verifiedIssued)) {
+        # Drain the two asserted operator-bound executions before the ordinary scenarios.
+    }
+    'PASS packaged Windows coordinator bound two authenticated pipe clients to direct synthetic operator approvals'
+    'PASS packaged Windows coordinator refused withdrawn offers, stale authority, and unapproved receipt disclosure'
+    'PASS packaged Windows coordinator rechecked operator approval after admission and denied worker dispatch before any reads'
+    'PASS packaged Windows coordinator kept raw storage and checkpoint Resume private across operator mode and revision changes'
 
     # Start the ordinary approval window after the durable history trials.
     $routes = @{}
