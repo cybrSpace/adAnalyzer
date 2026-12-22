@@ -13,6 +13,7 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
     public ConcurrentQueue<string> Order;
     public Hashtable Inputs;
     public int HoldAt, ConfiguredReads;
+    public int HoldSeconds = 45;
     public ManualResetEventSlim Entered, Release;
     public bool WrongThread, TimedOut, RejectedSelfWait;
     public object Owner, Operation;
@@ -69,7 +70,7 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
                         TaskScheduler.Default).Wait(10000)) TimedOut = true;
                 CheckedSelfWait.Set();
             }
-            if (!Release.Wait(TimeSpan.FromSeconds(45)))
+            if (!Release.Wait(TimeSpan.FromSeconds(HoldSeconds)))
             {
                 TimedOut = true;
                 throw new TimeoutException();

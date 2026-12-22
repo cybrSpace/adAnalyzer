@@ -96,6 +96,7 @@ $accounts = [Collections.Generic.List[object]]::new()
 $children = [Collections.Generic.List[object]]::new()
 $foregroundClients = [Collections.Generic.List[object]]::new()
 $foregroundStorage = $false
+$foregroundReceipts = @()
 $pilotDrained = $true
 $cutoverStores = [Collections.Generic.List[object]]::new()
 $engine = (Get-Process -Id $PID).Path
@@ -545,9 +546,11 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
     $child
 }
 
-function Assert-ForegroundPilotExit($Child, [int]$Expected, [string]$Scenario, [string[]]$ExpectedText = @()) {
-    Assert-CoordinatorFixture ($Child.Process.WaitForExit(30000) -and $Child.Output.Wait(2000) -and
-        $Child.Error.Wait(2000)) "Foreground child or streams stalled for $Scenario."
+function Assert-ForegroundPilotExit($Child, [int]$Expected, [string]$Scenario, [string[]]$ExpectedText = @(),
+    [int]$ExitMilliseconds = 30000) {
+    Assert-CoordinatorFixture ($Child.Process.WaitForExit($ExitMilliseconds)) "Foreground child stalled for $Scenario."
+    Assert-CoordinatorFixture ($Child.Output.Wait(2000)) "Foreground stdout stalled for $Scenario."
+    Assert-CoordinatorFixture ($Child.Error.Wait(2000)) "Foreground stderr stalled for $Scenario."
     Assert-CoordinatorFixture ($Child.Job.Drain($false) -ge $Child.MinimumProcesses) (
         "Foreground $Scenario did not run the expected process tree."
     )
@@ -601,6 +604,37 @@ function Close-ForegroundClients {
     $foregroundClients.Clear()
 }
 
+function Get-ForegroundReceiptNames($Broker, $RouteId, $OperatorSid, $ApprovedIntent, $Clients) {
+    # Client output is only a lead. Require a terminal receipt from this fixture's single batch.
+    $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+    $journal = $Broker.GetType().GetField('journal', $flags).GetValue($Broker)
+    $type = $journal.GetType()
+    $batch = $type.GetField('current', $flags).GetValue($journal)
+    Assert-CoordinatorFixture ($batch -ne [guid]::Empty -and
+        $type.GetField('previous', $flags).GetValue($journal) -eq [guid]::Empty) 'Unexpected foreground batch.'
+    $find = $type.GetMethod('FindCompleted', $flags)
+    foreach ($client in $Clients) {
+        foreach ($reader in @($client.First, $client.Output)) {
+            if ($null -eq $reader -or $reader.Status -ne 'RanToCompletion') { continue }
+            foreach ($line in ($reader.Result -split '\r?\n')) {
+                if ($line -cnotmatch '^Request=([0-9a-f-]{36})$') { continue }
+                $id = [guid]::ParseExact($Matches[1], 'D')
+                $record = $find.Invoke($journal, [object[]]@($id))
+                if ($null -eq $record) { continue }
+                $request = $record.GetType().GetField('Request', $flags).GetValue($record)
+                $requestType = $request.GetType()
+                $intent = $requestType.GetField('Intent', $flags).GetValue($request)
+                Assert-CoordinatorFixture ($id -ne [guid]::Empty -and
+                    $requestType.GetField('Id', $flags).GetValue($request) -eq $id -and
+                    $requestType.GetField('Route', $flags).GetValue($request) -eq $RouteId -and
+                    $requestType.GetField('OperatorSid', $flags).GetValue($request) -ceq $OperatorSid -and
+                    [Convert]::ToBase64String($intent) -ceq $ApprovedIntent) 'Unexpected foreground receipt owner.'
+                'complete-' + $batch.ToString('N') + '-' + $id.ToString('N') + '.receipt'
+            }
+        }
+    }
+}
+
 function Test-ForegroundPilot {
     $rule = (Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1')).Rules[0]
     Assert-CoordinatorFixture ($rule.id -ceq 'account.expiry.flag' -and $rule.severity -ceq 'Review') 'Unexpected pilot rule.'
@@ -613,6 +647,9 @@ function Test-ForegroundPilot {
     $left = New-CatalogWorkerCase $definition $bindings @{ User = [string[]]@('u1') } $data
     $left.Id = [guid]::NewGuid()
     $left.Pages.HoldAt = 1
+    # This one barrier spans three serial cold shells, their stream and job drains, and the Busy exchange.
+    $defaultHold = $left.Pages.HoldSeconds
+    $left.Pages.HoldSeconds = 3 * 30 + $defaultHold
     $left.Pages.Entered = [Threading.ManualResetEventSlim]::new()
     $left.Pages.Release = [Threading.ManualResetEventSlim]::new()
     $left.Proofs.HoldAt = 2
@@ -650,15 +687,21 @@ function Test-ForegroundPilot {
         $phase = 'held page'
         $held = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Detail -FailOn Review'
         Assert-CoordinatorFixture ($left.Pages.Entered.Wait(30000)) 'Foreground worker missed the held page.'
+        $heldClock = [Diagnostics.Stopwatch]::StartNew()
         $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
         $phase = 'immediate busy'
         $busy = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 0'
         Assert-ForegroundPilotExit $busy 4 'immediate busy'
         $phase = 'bounded wait'
-        $timeout = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 1'
-        Assert-ForegroundPilotExit $timeout 4 'bounded busy'
-        Assert-CoordinatorFixture ($timeout.Output.Result.Contains('Waiting') -and
-            $timeout.Output.Result.Contains('Busy') -and -not $busy.Output.Result.Contains('Waiting')) (
+        $timeout = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 1' -ObserveRequest
+        Assert-CoordinatorFixture ($timeout.First.Wait(30000)) 'The bounded client stalled before its first line.'
+        $busyClock = [Diagnostics.Stopwatch]::StartNew()
+        $timeout.Output = $timeout.Process.StandardOutput.ReadToEndAsync()
+        Assert-CoordinatorFixture ($timeout.First.Result -ceq 'Waiting') 'The bounded client did not wait on the held slot.'
+        Assert-ForegroundPilotExit $timeout 4 'bounded busy' -ExitMilliseconds 5000
+        Write-Host ("Foreground bounded wait through exit and drain {0} ms, page held {1} ms." -f
+            $busyClock.ElapsedMilliseconds, $heldClock.ElapsedMilliseconds)
+        Assert-CoordinatorFixture ($timeout.Output.Result.Contains('Busy') -and -not $busy.Output.Result.Contains('Waiting')) (
             'The bounded wait did not exercise expiry separately from immediate Busy.'
         )
         Assert-CoordinatorFixture (-not $held.Process.HasExited -and $roster.Dispatches.Count -eq 1 -and
@@ -672,6 +715,11 @@ function Test-ForegroundPilot {
             'The waiting command did not report the busy slot.'
         )
         $command.Output = $command.Process.StandardOutput.ReadToEndAsync()
+        Assert-CoordinatorFixture (-not $left.Pages.TimedOut -and -not $left.Proofs.Entered.IsSet -and
+            -not $held.Process.HasExited -and $roster.Dispatches.Count -eq 1 -and $left.Order.Count -eq 2) (
+            'The waiting command did not preserve the initial page barrier.'
+        )
+        Write-Host ("Foreground held page across three cold clients {0} ms." -f $heldClock.ElapsedMilliseconds)
         $left.Pages.Release.Set()
         $expected = @('Coverage=Complete Evaluation=Complete', 'Findings=1', 'Severity=Review Count=1', 'Family=User Subject=u1')
         $phase = 'detail and severity'
@@ -695,6 +743,7 @@ function Test-ForegroundPilot {
         $left.Pages.Entered.Reset()
         $left.Pages.Release.Reset()
         $left.Pages.HoldAt = 3
+        $left.Pages.HoldSeconds = $defaultHold
         $phase = 'terminal loss'
         $abandoned = Start-ForegroundPilotClient $a $pathA '-Profile synthetic' -ObserveRequest
         Assert-CoordinatorFixture ($abandoned.First.Wait(30000) -and $abandoned.First.Result -clike 'Request=*') (
@@ -744,7 +793,8 @@ function Test-ForegroundPilot {
         )
         Assert-CoordinatorFixture (($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|A.Dispatch|A.Dispatch|A.Dispatch' -and
             ($left.Order.ToArray() -join '|') -ceq (('proof/User|page/User/|' * 4).TrimEnd('|')) -and
-            -not $left.Pages.TimedOut -and -not $left.Pages.WrongThread -and -not $left.Proofs.WrongThread) (
+            -not $left.Pages.TimedOut -and -not $left.Proofs.TimedOut -and
+            -not $left.Pages.WrongThread -and -not $left.Proofs.WrongThread) (
             'Foreground work timed out, bypassed the worker or issued unexpected reads.'
         )
         Assert-SyntheticTrace ''
@@ -753,10 +803,15 @@ function Test-ForegroundPilot {
         $pilotFailure = $_
         [Console]::Error.WriteLine(('Foreground phase {0}, line {1}, {2}.' -f $phase,
                 $_.InvocationInfo.ScriptLineNumber, $_.Exception.GetType().Name))
+        if ($phase -in 'immediate busy', 'bounded wait', 'cmd admission') {
+            [Console]::Error.WriteLine(('Held {0} ms, page timeout={1}, second proof entered={2}, dispatches={3}.' -f
+                    $heldClock.ElapsedMilliseconds, $left.Pages.TimedOut, $left.Proofs.Entered.IsSet, $roster.Dispatches.Count))
+        }
         throw
     }
     finally {
         $problems = [Collections.Generic.List[string]]::new()
+        $clients = $foregroundClients.ToArray()
         try { Close-ForegroundClients }
         catch { $problems.Add('client tree') }
         $left.Pages.Release.Set()
@@ -766,6 +821,15 @@ function Test-ForegroundPilot {
                 $drain = [Diagnostics.Stopwatch]::StartNew()
                 while ([IO.File]::Exists($issuedActive) -and $drain.ElapsedMilliseconds -lt 10000) {
                     Start-Sleep -Milliseconds 20
+                }
+            }
+            if ($clients.Count -gt 0 -and $foregroundClients.Count -eq 0 -and -not [IO.File]::Exists($issuedActive)) {
+                try {
+                    $script:foregroundReceipts = @(Get-ForegroundReceiptNames $broker $left.Id $a.Sid.Value $roster.IntentA $clients)
+                }
+                catch {
+                    $problems.Add(('receipt binding at line {0} ({1})' -f
+                        $_.InvocationInfo.ScriptLineNumber, $_.Exception.GetType().Name))
                 }
             }
             $broker.Dispose()
@@ -783,6 +847,11 @@ function Test-ForegroundPilot {
         }
     }
     $receipts = Get-IssuedFixturePair $threshold $normal $lost $limited
+    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 4 -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq 4 -and
+        @($foregroundReceipts | Where-Object { $_ -cnotin $receipts.Names }).Count -eq 0) (
+        'The client and broker did not agree on the four terminal receipts.'
+    )
     foreach ($file in $receipts.Files) { [IO.File]::Delete($file.FullName) }
     [IO.Directory]::Delete($storagePath)
     [IO.File]::Delete($config)
@@ -1732,7 +1801,7 @@ function Remove-CoordinatorFixtureStorage([guid[]]$ReceiptIds, [switch]$Observed
     $ownedNames = @('coordinator.ready', 'coordinator.schedule-v2', 'scan.lease')
     if ($foregroundStorage) {
         # Keep unexpected receipts and any unsettled reservation for diagnosis.
-        $ownedNames = @('coordinator.ready', 'coordinator.batches', 'scan.lease')
+        $ownedNames = @('coordinator.ready', 'coordinator.batches', 'scan.lease') + $foregroundReceipts
     }
     else {
         foreach ($receiptId in $ReceiptIds) {
