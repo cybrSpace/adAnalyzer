@@ -241,6 +241,145 @@ function Assert-RosterReads([string]$Expected) {
     )
 }
 
+function Test-RestrictedCatalog {
+    . (Join-Path $PSScriptRoot 'CatalogWorkerFixture.ps1')
+    $rule = (Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1')).Rules[0]
+    Assert-CoordinatorFixture ($rule.id -ceq 'account.expiry.flag') 'The catalog fixture needs the original check.'
+    $definition = @{ ProfileId = 'synthetic'; ScopeId = 'approved'; ReaderViewId = 'reader'; Families = @('User'); Rules = @($rule) }
+    $bindings = @{ User = @{ SourceId = 'authority-target'; AuthorityId = 'independent' } }
+    $data = @{ 'User/' = @{ Reply = 'CompleteFrom'; Source = 'authority-target'; Rows = [hashtable[]]@(
+        @{ Family = 'User'; SubjectId = 'u1'; EvidenceId = 'e1'; Qualified = $true; ScopeId = 'approved'; ReaderViewId = 'reader'
+            Facts = @{ enabled = $true; passwordNeverExpires = $true } }
+    ) } }
+    $left = New-CatalogWorkerCase $definition $bindings @{ User = [string[]]@('u1') } $data
+    $right = New-CatalogWorkerCase $definition $bindings @{ User = [string[]]@('u1') } $data
+    foreach ($job in $left, $right) {
+        $job.Id = [guid]::NewGuid()
+        $job.Pages.HoldAt = 1
+        $job.Pages.Entered = [Threading.ManualResetEventSlim]::new()
+        $job.Pages.Release = [Threading.ManualResetEventSlim]::new()
+    }
+    $left.Pages.Notifying = [Threading.ManualResetEventSlim]::new()
+    $left.Pages.FinishNotification = [Threading.ManualResetEventSlim]::new()
+    $roster = New-OperatorRoster $left $right
+    $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+    try {
+        $null = $broker.RegisterCatalog($left.Id, $a.Sid.Value, $definition, $left.Pages.Callback, $left.Proofs.Callback, $bindings)
+        $plan = $broker.RegisterCatalog($right.Id, $b.Sid.Value, $definition, $right.Pages.Callback, $right.Proofs.Callback, $bindings)
+        $roster.IntentA = $broker.GetApprovedIntent($left.Id)
+        $roster.IntentB = $broker.GetApprovedIntent($right.Id)
+        $rule.parameters.allowNeverExpires = $true
+        $roster.Mode = 'RemoveAtAdmit'
+        $broker.StartListening()
+        $first = Start-CoordinatorClient $a CatalogHeld $pathA $pathB $left.Id ([guid]::NewGuid()) $right.Id
+        Wait-ControlSignal $first withdrawn
+        Assert-RosterReads 'A.Offer|A.DiscloseOffer|A.Confirm|A.Admit'
+        Assert-CoordinatorFixture ($left.Order.Count -eq 0 -and $right.Order.Count -eq 0 -and
+            -not [IO.File]::Exists($issuedActive)) 'Withdrawn approval reached a reader or reserved a slot.'
+        $roster.Mode = 'RemoveAtDispatch'
+        Send-ControlSignal $first rejectDispatch
+        Wait-ControlSignal $first failedDispatch
+        $failedId = [guid]::ParseExact([IO.File]::ReadAllText($first.PhaseFile + '.failed'), 'D')
+        $failure = $broker.GetCatalogProgress($failedId)
+        Assert-CoordinatorFixture ($failure.Admissions -eq 1 -and $failure.Phase -ceq 'Failed' -and $failure.Settled -and
+            $failure.CleanupState -ceq 'Complete' -and -not $failure.CancellationRequested -and -not $failure.ResultAvailable -and
+            $failure.DirectoryReadAttempts -eq 0 -and $failure.CatalogPopulationAttempts -eq 0 -and $failure.CatalogPageAttempts -eq 0 -and
+            $null -eq $broker.GetCatalogResult($failedId) -and $left.Order.Count -eq 0 -and $right.Order.Count -eq 0 -and
+            ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch' -and -not [IO.File]::Exists($issuedActive) -and
+            [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 1) 'Denied catalog dispatch crossed the first read or lost settlement.'
+        Assert-SyntheticTrace ''
+        $roster.Mode = 'Allow'
+        Send-ControlSignal $first start
+        foreach ($job in $left, $right) {
+            $cancel = $job.Id -eq $left.Id
+            $child = if ($cancel) { $first } else {
+                Start-CoordinatorClient $b CatalogSuccess $pathB $pathA $right.Id ([guid]::NewGuid()) $leftId
+            }
+            Wait-ControlSignal $child started
+            $id = [guid]::ParseExact([IO.File]::ReadAllText($child.PhaseFile + '.issued'), 'D')
+            if ($cancel) { $leftId = $id } else { $rightId = $id }
+            Assert-CoordinatorFixture ($job.Pages.Entered.Wait(5000)) 'Managed page not observed.'
+            $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
+            $progress = $broker.GetCatalogProgress($id)
+            Assert-CoordinatorFixture ($progress.Admissions -eq 1 -and $progress.CatalogPopulationAttempts -eq 1 -and
+                $progress.CatalogPageAttempts -eq 1 -and $progress.Phase -ceq 'Collecting' -and -not $progress.DirectoryReadAttempts -and
+                -not $progress.Settled -and $null -eq $broker.GetCatalogResult($id)) 'Unbound managed progress or early result.'
+            Assert-OperatorRefusal { $broker.Dispose() } 'The coordinator still owns unsettled work.'
+            Send-ControlSignal $child held
+            if ($cancel) {
+                Wait-ControlSignal $child cancelled
+                Assert-CoordinatorFixture ($job.Pages.Notifying.Wait(5000)) 'Missing catalog cancellation.'
+                $job.Pages.Release.Set()
+                $timer = [Diagnostics.Stopwatch]::StartNew()
+                do {
+                    $progress = $broker.GetCatalogProgress($id)
+                    if ($progress.CleanupState -ceq 'Running') { break }
+                    Assert-CoordinatorFixture ($timer.ElapsedMilliseconds -lt 5000) 'Catalog cleanup did not start.'
+                    Start-Sleep -Milliseconds 10
+                } while ($true)
+                Assert-OperatorRefusal { $broker.Dispose() } 'The coordinator still owns unsettled work.'
+                Send-ControlSignal $child notifying
+            }
+            Wait-ControlSignal $child checked
+            Assert-CoordinatorFixture ([Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+                'Reservation changed before the callback returned.'
+            )
+            if ($cancel) { $job.Pages.FinishNotification.Set() } else { $job.Pages.Release.Set() }
+            Send-ControlSignal $child settle
+            Assert-CoordinatorClientExit $child
+            $settled = $broker.GetCatalogProgress($id)
+            Assert-CoordinatorFixture ($settled.Settled -and $settled.CleanupState -ceq $(if ($cancel) { 'NotificationFailed' } else { 'Complete' }) -and
+                -not $job.Pages.WrongThread -and -not $job.Proofs.WrongThread -and -not $job.Pages.TimedOut -and
+                ($job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/') 'Catalog settlement lost or repeated a read.'
+            if ($cancel) {
+                Assert-CoordinatorFixture ($settled.CleanupState -ceq 'NotificationFailed' -and $job.Pages.Notifications -eq 1 -and
+                    $null -eq $broker.GetCatalogResult($id)) 'The failed observer was hidden or exposed a false result.'
+            }
+        }
+        $result = $broker.GetCatalogResult($rightId)
+        Assert-CoordinatorFixture ($leftId -ne $rightId -and [object]::ReferenceEquals($plan, $result.Plan) -and
+            $result.Status -ceq 'Complete' -and $result.Decisions.Count -eq 1 -and $result.Decisions[0].Outcome -ceq 'Finding' -and
+            $null -eq $broker.GetCatalogResult($leftId) -and $null -eq $broker.GetScanResult($rightId)) (
+            'Result identity or frozen registered rule changed.'
+        )
+    }
+    finally {
+        $left.Pages.Release.Set()
+        $left.Pages.FinishNotification.Set()
+        $right.Pages.Release.Set()
+        $broker.Dispose()
+        foreach ($signal in $left.Pages.Entered, $left.Pages.Release, $left.Pages.Notifying, $left.Pages.FinishNotification,
+            $right.Pages.Entered, $right.Pages.Release) { $signal.Dispose() }
+    }
+
+    $originalIntent = $roster.IntentB
+    foreach ($mode in 'CatalogRetained', 'RestrictedPrevious') {
+        # Change the approved rule alone. Same revision and route cannot authorize the old receipt.
+        $rule.parameters.allowNeverExpires = $mode -ceq 'RestrictedPrevious'
+        $reopened = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+        try {
+            $null = $reopened.RegisterCatalog($right.Id, $b.Sid.Value, $definition, $right.Pages.Callback, $right.Proofs.Callback, $bindings)
+            $roster.IntentB = $reopened.GetApprovedIntent($right.Id)
+            Assert-CoordinatorFixture (($roster.IntentB -ceq $originalIntent) -eq ($mode -ceq 'CatalogRetained')) (
+                'Catalog fingerprint ignored a setting or changed at restart.'
+            )
+            $reopened.StartListening()
+            Assert-CoordinatorClientExit (Start-CoordinatorClient $b $mode $pathB $pathA $right.Id $rightId $leftId)
+            Assert-CoordinatorFixture ($null -eq $reopened.GetCatalogResult($rightId) -and $right.Order.Count -eq 2) (
+                'Receipt access invented a result or repeated collection.'
+            )
+        }
+        finally { $reopened.Dispose() }
+    }
+    Assert-SyntheticTrace ''
+    Assert-CoordinatorFixture (($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|A.Dispatch|B.Dispatch') (
+        'A catalog dispatch was repeated, skipped or performed while reopening a receipt.'
+    )
+    $pair = Get-IssuedFixturePair $leftId $rightId $failedId
+    foreach ($file in $pair.Files) { [IO.File]::Delete($file.FullName) }
+    [IO.Directory]::Delete($storagePath)
+}
+
 function Test-RestrictedOperators {
     $left = New-CoordinatorDomainRoute ([guid]::NewGuid()) 2
     $right = New-CoordinatorDomainRoute ([guid]::NewGuid()) 3
@@ -2123,6 +2262,15 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged Windows coordinator refused withdrawn offers, stale authority, and unapproved receipt disclosure'
     'PASS packaged Windows coordinator rechecked operator approval after admission and denied worker dispatch before any reads'
     'PASS packaged Windows coordinator kept raw storage and checkpoint Resume private across operator mode and revision changes'
+
+    New-CoordinatorDirectory $storagePath @() $null
+    $storageOwned = $true
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    Test-RestrictedCatalog
+    $storageOwned = $false
+    'PASS packaged Windows catalog rejected late authorization withdrawal before roster and page reads with one failed receipt'
+    'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
+    'PASS packaged Windows catalog retained only the exact approved receipt after restart'
 
     # Start the ordinary approval window after the durable history trials.
     $routes = @{}

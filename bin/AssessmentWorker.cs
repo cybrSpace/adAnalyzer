@@ -86,11 +86,11 @@ namespace ADAnalyzer.Assessment
             Id = Guid.NewGuid();
         }
 
-        internal ScanOperation(CatalogProfile owner)
+        internal ScanOperation(CatalogProfile owner, CancellationTokenSource source)
         {
             Owner = owner;
             Id = Guid.NewGuid();
-            catalogCancellation = new CancellationTokenSource();
+            catalogCancellation = source;
         }
 
         private bool ResultAvailable { get { return result != null || catalogResult != null; } }
@@ -144,6 +144,12 @@ namespace ADAnalyzer.Assessment
                 return result;
         }
 
+        internal CatalogResult GetAvailableCatalogResult()
+        {
+            lock (gate)
+                return catalogResult;
+        }
+
         internal bool RequestCancellation()
         {
             lock (gate)
@@ -190,7 +196,7 @@ namespace ADAnalyzer.Assessment
             finally { EndRead(); }
         }
 
-        internal WorkerCompletion ExecuteCatalog(CatalogProfile profile, bool overlap)
+        internal WorkerCompletion ExecuteCatalog(CatalogProfile profile, bool overlap, Action beforeExecution)
         {
             var outcome = new WorkerCompletion();
             var previous = currentCatalog.Value;
@@ -198,7 +204,7 @@ namespace ADAnalyzer.Assessment
             try
             {
                 ScanWorker.RequireStartupPolicy();
-                var evaluation = profile.Execute(this, catalogCancellation.Token, overlap);
+                var evaluation = profile.Execute(this, catalogCancellation.Token, overlap, beforeExecution);
                 lock (gate)
                 {
                     RequireActive();
@@ -595,18 +601,23 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("Set ADPS_LoadDefaultDrive to 0 before using the packaged scan worker.");
         }
 
-        internal static ScanOperation StartCatalog(CatalogProfile profile, bool overlap)
+        internal static ScanOperation StartCatalog(CatalogProfile profile, bool overlap, Action beforeDispatch = null,
+            Action beforeExecution = null)
         {
             RequireStartupPolicy();
             var reservation = ReserveForegroundRead();
+            CancellationTokenSource source = null;
             try
             {
-                var operation = new ScanOperation(profile);
-                Queue(operation, () => operation.ExecuteCatalog(profile, overlap), reservation.Dispose, null);
+                source = new CancellationTokenSource();
+                var operation = new ScanOperation(profile, source);
+                Queue(operation, () => operation.ExecuteCatalog(profile, overlap, beforeExecution), reservation.Dispose, beforeDispatch);
                 return operation;
             }
             catch
             {
+                if (source != null)
+                    source.Dispose();
                 reservation.Dispose();
                 throw;
             }

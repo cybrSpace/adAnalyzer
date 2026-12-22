@@ -2423,7 +2423,7 @@ namespace ADAnalyzer.Assessment
 
         internal CatalogEvidence(CatalogPlan plan, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation, Func<CatalogPopulationRequest, CatalogPopulation> populationSource,
-            int? deadlineMilliseconds)
+            int? deadlineMilliseconds, Action beforeFirstRead = null)
         {
             var deadline = new CatalogDeadline(deadlineMilliseconds);
             Plan = plan;
@@ -2457,6 +2457,14 @@ namespace ADAnalyzer.Assessment
                         RetainedByteLimit - EstimatedBytes - snapshotBytes, cancellation, deadline);
                     if (deadline.Expired)
                         break;
+                    // Keep permission failure outside the adapter that turns unavailable evidence into a gap.
+                    if (beforeFirstRead != null)
+                    {
+                        beforeFirstRead();
+                        beforeFirstRead = null;
+                        if (deadline.Expired)
+                            break;
+                    }
                     var reference = PopulationSnapshot.Read(request, populationSource);
                     // Scratch was live even if the callback returned a stale
                     // receipt, threw after capture or exceeded its deadline.
@@ -2492,7 +2500,7 @@ namespace ADAnalyzer.Assessment
                 if (reference != null && cohorts[reference.Source] == null)
                     reference = null;
                 string end = RetainedByteLimit == 0 ? "AllocationBudgetExhausted" :
-                    ReadFamily(family, source, cancellation, reserved, policies, groups, ref reference, deadline);
+                    ReadFamily(family, source, cancellation, reserved, policies, groups, ref reference, deadline, ref beforeFirstRead);
                 status.Add(family, end);
                 if (populationSource != null)
                 {
@@ -2530,7 +2538,7 @@ namespace ADAnalyzer.Assessment
 
         private string ReadFamily(string family, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation, int reserved, PolicyVersions policies, CatalogMembership.Bindings groups,
-            ref PopulationSnapshot reference, CatalogDeadline deadline)
+            ref PopulationSnapshot reference, CatalogDeadline deadline, ref Action beforeFirstRead)
         {
             // A validated page cannot contain another family. Only the authority
             // tables and accepted observations have to survive the family boundary.
@@ -2564,6 +2572,14 @@ namespace ADAnalyzer.Assessment
                 InventoryExpired = request.InventoryExpired;
                 if (deadline.Expired)
                     return "DeadlineExceeded";
+                // Budget or coverage can skip every roster. A page must never bypass the same check.
+                if (beforeFirstRead != null)
+                {
+                    beforeFirstRead();
+                    beforeFirstRead = null;
+                    if (deadline.Expired)
+                        return "DeadlineExceeded";
+                }
                 CatalogPage reply = null;
                 CatalogEvidence page;
                 try
@@ -3441,12 +3457,20 @@ namespace ADAnalyzer.Assessment
             return Owned(operation).GetCatalogResult();
         }
 
-        internal CatalogResult Execute(ScanOperation operation, CancellationToken token, bool overlap)
+        internal CatalogResult Execute(ScanOperation operation, CancellationToken token, bool overlap, Action beforeExecution)
         {
             Owned(operation).RequireActive();
+            Action dispatch = null;
+            if (beforeExecution != null)
+                dispatch = () =>
+                {
+                    operation.RequireActive();
+                    beforeExecution();
+                    operation.RequireActive();
+                };
             var evidence = new CatalogEvidence(plan,
                 request => operation.ReadCatalog(source, request, false), token,
-                request => operation.ReadCatalog(populationSource, request, true), deadlineMilliseconds);
+                request => operation.ReadCatalog(populationSource, request, true), deadlineMilliseconds, dispatch);
             operation.BeforeEvaluation();
             return Evaluate(plan, evidence, token, overlap);
         }

@@ -137,6 +137,9 @@ namespace ADAnalyzer.Assessment
         // Only detailed observations of the live operation carry an independent cleanup state.
         private enum Cleanup : byte { Unknown, NotStarted, Running, Pending, Complete }
         private const int ReadOutstandingBit = 32;
+        // A managed page or roster read is not a directory call.
+        private const int CatalogReadBit = 64;
+        private bool catalogRead;
         private Cleanup cleanup;
         public bool? ReadOutstanding { get; private set; }
         public string CleanupState { get { return cleanup == Cleanup.Unknown ? null : cleanup.ToString(); } }
@@ -166,7 +169,11 @@ namespace ADAnalyzer.Assessment
             var view = new CoordinatorProgress(phase, progress.DirectoryReadAttempts,
                 progress.CancellationRequested, progress.ResultAvailable);
             if (!terminal && Enum.TryParse(progress.CleanupState, out view.cleanup))
+            {
                 view.ReadOutstanding = progress.ReadOutstanding;
+                view.catalogRead = (phase == CoordinatorPhase.Collecting || progress.ReadOutstanding) &&
+                    (progress.CatalogPopulationAttempts > 0 || progress.CatalogPageAttempts > 0);
+            }
             return view;
         }
 
@@ -182,6 +189,8 @@ namespace ADAnalyzer.Assessment
                 frame[2] |= (byte)((int)cleanup << 2);
                 if (ReadOutstanding == true)
                     frame[2] |= ReadOutstandingBit;
+                if (catalogRead)
+                    frame[2] |= CatalogReadBit;
             }
             Buffer.BlockCopy(BitConverter.GetBytes(DirectoryReadAttempts ?? -1), 0, frame, 3, 4);
             return frame;
@@ -196,8 +205,12 @@ namespace ADAnalyzer.Assessment
             if (attempts < 0 && (attempts != -1 || phase != CoordinatorPhase.Unresolved))
                 throw new InvalidDataException("The coordinator progress attempt count is invalid.");
             bool outstanding = (frame[2] & ReadOutstandingBit) != 0;
-            var state = (Cleanup)((frame[2] & ~ReadOutstandingBit) >> 2);
-            if (outstanding && (state != Cleanup.NotStarted || attempts < 1 || (frame[2] & 2) != 0 ||
+            bool catalog = (frame[2] & CatalogReadBit) != 0;
+            var state = (Cleanup)((frame[2] & ~(ReadOutstandingBit | CatalogReadBit)) >> 2);
+            if (catalog && (!includeCleanup || attempts != 0 || state != Cleanup.NotStarted ||
+                (!outstanding && phase != CoordinatorPhase.Collecting) || (frame[2] & 2) != 0))
+                throw new InvalidDataException("The catalog read state is invalid.");
+            if (outstanding && (state != Cleanup.NotStarted || (!catalog && attempts < 1) || (frame[2] & 2) != 0 ||
                 (phase != CoordinatorPhase.Collecting && phase != CoordinatorPhase.Cancelling &&
                  phase != CoordinatorPhase.Unresolved)))
                 throw new InvalidDataException("The coordinator read state is invalid.");
@@ -215,7 +228,7 @@ namespace ADAnalyzer.Assessment
                     bool cleaning = phase == CoordinatorPhase.Settling;
                     if (phase < CoordinatorPhase.Preparing || phase > CoordinatorPhase.Cancelling ||
                         (phase == CoordinatorPhase.Preparing && attempts != 0) ||
-                        (phase == CoordinatorPhase.Collecting && attempts == 0) ||
+                        (phase == CoordinatorPhase.Collecting && attempts == 0 && !catalog) ||
                         cancelling != cancelled || state > Cleanup.Running ||
                         (cleaning && state != Cleanup.Running) ||
                         (!cleaning && !cancelling && state != Cleanup.NotStarted))
@@ -225,6 +238,7 @@ namespace ADAnalyzer.Assessment
             return new CoordinatorProgress(phase, attempts < 0 ? (int?)null : attempts, cancelled, available)
             {
                 cleanup = state,
+                catalogRead = catalog,
                 ReadOutstanding = state == Cleanup.Unknown ? (bool?)null : outstanding
             };
         }
@@ -258,6 +272,8 @@ namespace ADAnalyzer.Assessment
         private CoordinatorRecord settling;
         private Guid lastResultId;
         private ScanResult lastScan;
+        private CatalogResult lastCatalog;
+        private ScanProgress lastCatalogProgress;
         private CheckpointScanProgress lastCheckpoint;
         private volatile bool faulted;
         private bool closing;
@@ -392,6 +408,101 @@ namespace ADAnalyzer.Assessment
                 plan = approved;
             }
             Register(new Route(route, operatorSid, assessment, plan, null, Guid.Empty, null, false, credential));
+        }
+
+        // Freeze and fingerprint the same passive graph the broker will actually run.
+        // Never consult either page adapter to admit a route or resolve a prior receipt.
+        public CatalogPlan RegisterCatalog(Guid route, string operatorSid, object definition,
+            Func<CatalogPageRequest, CatalogPage> pages, Func<CatalogPopulationRequest, CatalogPopulation> populations,
+            object bindings)
+        {
+            if (operatorReader == null)
+                throw new InvalidOperationException("Catalog scans require a restricted coordinator.");
+
+            var wrapper = definition as PSObject;
+            var supplied = (wrapper == null ? definition : wrapper.ImmediateBaseObject) as DomainProfile.Inputs;
+            var inputs = DomainProfile.CopyInputs(new object[] {
+                supplied == null ? definition : supplied.Definition, bindings,
+                supplied == null ? null : supplied.Inventory
+            });
+            var intent = CatalogIntent(inputs, supplied != null);
+            var profile = supplied == null ? inputs[0] : DomainProfile.WithInventory(inputs[0], inputs[2]);
+            var catalog = CatalogAnalyzer.CreateManagedWorker(profile, pages, populations, inputs[1]).Assessment;
+            Register(new Route(route, operatorSid, catalog, intent));
+            return catalog.Plan();
+        }
+
+        private static byte[] CatalogIntent(object[] inputs, bool inventory)
+        {
+            using (var hash = SHA256.Create())
+            using (var stream = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write))
+            using (var writer = new BinaryWriter(stream, new UTF8Encoding(false, true)))
+            {
+                writer.Write("ADAnalyzer.CatalogRegistration.v1");
+                writer.Write(inventory);
+                WriteCatalogInput(writer, inputs);
+                stream.FlushFinalBlock();
+                return hash.Hash;
+            }
+        }
+
+        // Map insertion order is incidental. Family, rule and parameter array order is not.
+        private static void WriteCatalogInput(BinaryWriter writer, object value)
+        {
+            var map = value as System.Collections.Hashtable;
+            var array = value as object[];
+            if (map != null)
+            {
+                writer.Write((byte)1);
+                writer.Write(map.Count);
+                foreach (string key in map.Keys.Cast<string>().OrderBy(name => name, StringComparer.Ordinal))
+                {
+                    writer.Write(key);
+                    WriteCatalogInput(writer, map[key]);
+                }
+            }
+            else if (array != null)
+            {
+                writer.Write((byte)2);
+                writer.Write(array.Length);
+                foreach (var item in array)
+                    WriteCatalogInput(writer, item);
+            }
+            else if (value == null)
+                writer.Write((byte)0);
+            else if (value is string)
+            {
+                writer.Write((byte)3);
+                writer.Write((string)value);
+            }
+            else if (value is bool)
+            {
+                writer.Write((byte)4);
+                writer.Write((bool)value);
+            }
+            else if (value is Int32)
+            {
+                writer.Write((byte)5);
+                writer.Write((int)value);
+            }
+            else if (value is Int64)
+            {
+                writer.Write((byte)6);
+                writer.Write((long)value);
+            }
+            else if (value is decimal)
+            {
+                writer.Write((byte)7);
+                writer.Write((decimal)value);
+            }
+            else if (value is DateTimeOffset)
+            {
+                writer.Write((byte)8);
+                writer.Write(((DateTimeOffset)value).Ticks);
+                writer.Write(((DateTimeOffset)value).Offset.Ticks);
+            }
+            else
+                throw CatalogInput.Invalid();
         }
 
         public void RegisterCheckpoint(Guid route, string operatorSid, Operations assessment,
@@ -1115,7 +1226,7 @@ namespace ADAnalyzer.Assessment
         {
             var progress = record.Progress;
             return new CoordinatorProgress(progress.State, progress.DirectoryReadAttempts, progress.CancellationRequested,
-                lastResultId == record.Request.Id && (lastScan != null || lastCheckpoint != null));
+                lastResultId == record.Request.Id && (lastScan != null || lastCatalog != null || lastCheckpoint != null));
         }
 
         private void WorkerEnded(Task completion)
@@ -1129,7 +1240,10 @@ namespace ADAnalyzer.Assessment
                     return;
 
                 snapshot = work.Operation.Snapshot();
-                if (!snapshot.Settled || snapshot.CleanupState != "Complete")
+                // NotificationFailed is a completed callback with a fault, never a detached reader.
+                bool notified = work.Operation.Owner is CatalogProfile && snapshot.CancellationRequested &&
+                    snapshot.Phase == "Cancelled" && snapshot.CleanupState == "NotificationFailed";
+                if (!snapshot.Settled || snapshot.ReadOutstanding || (snapshot.CleanupState != "Complete" && !notified))
                     return;
 
                 // Only this continuation owns the journal until it publishes settlement.
@@ -1140,6 +1254,7 @@ namespace ADAnalyzer.Assessment
             try
             {
                 var scan = work.Checkpoint == null ? work.Operation.GetAvailableResult() : null;
+                var catalog = work.Operation.GetAvailableCatalogResult();
                 var progress = work.Checkpoint == null ? null : work.Checkpoint.LastCommittedProgress;
                 work.Dispose();
                 journal.Complete(CoordinatorProgress.Observe(snapshot, true));
@@ -1149,6 +1264,8 @@ namespace ADAnalyzer.Assessment
                 {
                     lastResultId = settling.Request.Id;
                     lastScan = scan;
+                    lastCatalog = catalog;
+                    lastCatalogProgress = work.Operation.Owner is CatalogProfile ? snapshot : null;
                     lastCheckpoint = progress;
                     activeWork = null;
                     settling = null;
@@ -1181,6 +1298,27 @@ namespace ADAnalyzer.Assessment
                 if (activeWork != null && activeWork.Checkpoint == null && Reservation.Request.Id == requestId)
                     return activeWork.Operation.GetAvailableResult();
                 return lastResultId == requestId ? lastScan : null;
+            }
+        }
+
+        // Only the trusted broker owns these objects. No pipe frame grants access to them.
+        public CatalogResult GetCatalogResult(Guid requestId)
+        {
+            lock (controls)
+            {
+                if (activeWork != null && Reservation.Request.Id == requestId)
+                    return activeWork.Operation.GetAvailableCatalogResult();
+                return lastResultId == requestId ? lastCatalog : null;
+            }
+        }
+
+        public ScanProgress GetCatalogProgress(Guid requestId)
+        {
+            lock (controls)
+            {
+                if (activeWork != null && Reservation.Request.Id == requestId)
+                    return activeWork.Operation.Owner is CatalogProfile ? activeWork.Operation.Snapshot() : null;
+                return lastResultId == requestId ? lastCatalogProgress : null;
             }
         }
 
@@ -1298,6 +1436,7 @@ namespace ADAnalyzer.Assessment
             internal readonly string OperatorSid;
             internal byte[] Intent { get; private set; }
             private readonly Operations assessment;
+            private readonly CatalogProfile catalog;
             private readonly Plan plan;
             private readonly CheckpointScanPlan checkpoint;
             private readonly Guid checkpointRequestId;
@@ -1307,9 +1446,7 @@ namespace ADAnalyzer.Assessment
             private readonly PSCredential credential;
             internal bool IsCheckpoint { get { return checkpoint != null; } }
 
-            internal Route(Guid id, string operatorSid, Operations assessment, Plan plan,
-                CheckpointScanPlan checkpoint, Guid checkpointRequestId, CheckpointProfile storage,
-                bool resume, PSCredential credential)
+            private Route(Guid id, string operatorSid)
             {
                 if (id == Guid.Empty)
                     throw new ArgumentException("Select a nonempty approved coordinator route.", "id");
@@ -1318,6 +1455,18 @@ namespace ADAnalyzer.Assessment
                     throw new ArgumentException("Select an explicit Windows operator account SID.", "operatorSid");
                 Id = id;
                 OperatorSid = sid.Value;
+            }
+
+            internal Route(Guid id, string operatorSid, CatalogProfile catalog, byte[] intent) : this(id, operatorSid)
+            {
+                this.catalog = catalog;
+                Intent = intent;
+            }
+
+            internal Route(Guid id, string operatorSid, Operations assessment, Plan plan,
+                CheckpointScanPlan checkpoint, Guid checkpointRequestId, CheckpointProfile storage,
+                bool resume, PSCredential credential) : this(id, operatorSid)
+            {
                 this.assessment = assessment;
                 this.plan = plan;
                 this.checkpoint = checkpoint;
@@ -1539,6 +1688,8 @@ namespace ADAnalyzer.Assessment
 
             internal Work Begin(CheckpointDirectory heldStore, Action beforeDispatch, Action beforeExecution)
             {
+                if (catalog != null)
+                    return new Work(ScanWorker.StartCatalog(catalog, false, beforeDispatch, beforeExecution));
                 if (checkpoint == null)
                     return new Work(assessment.StartScan(plan, credential, "Start", beforeDispatch, beforeExecution));
                 var operation = assessment.RunCheckpointStep(checkpoint, checkpointRequestId, storage, credential,
@@ -1548,7 +1699,8 @@ namespace ADAnalyzer.Assessment
 
             public void Dispose()
             {
-                credential.Password.Dispose();
+                if (credential != null)
+                    credential.Password.Dispose();
             }
         }
     }

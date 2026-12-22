@@ -5,6 +5,7 @@ param(
         'DomainAttestationRejected', 'ReceiptUnavailable', 'DomainStart', 'DomainSettling', 'DomainSettlingPeer',
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
+        'CatalogHeld', 'CatalogSuccess', 'CatalogRetained',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -111,6 +112,77 @@ try {
         Assert-ClientFixture $rawDenied 'Direct operator approval must leave raw storage private.'
     }
     switch -CaseSensitive ($Role) {
+        { $_ -cin 'CatalogHeld', 'CatalogSuccess' } {
+            $state = @{ Id = [guid]::Empty; Calls = 0 }
+            $remember = [Action[guid]]({
+                param([guid]$Id)
+                $state.Id = $Id
+                $state.Calls++
+            }.GetNewClosure())
+            if ($Role -ceq 'CatalogHeld') {
+                Assert-EmptyReply ($client.StartNew($Route, $remember)) Denied
+                Assert-ClientFixture ($state.Calls -eq 1) 'Expected withdrawal on the confirmed offer.'
+                [IO.File]::WriteAllText($phaseFile + '.withdrawn', '')
+                Wait-ClientSignal rejectDispatch
+                $state.Calls = 0
+                $unconfirmed = $state.Id
+                $initial = $client.StartNew($Route, $remember)
+                Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -ne [guid]::Empty -and $state.Id -ne $unconfirmed -and
+                    $initial.Phase -cin 'Preparing','Settling','Unresolved','Failed') 'Missing admitted catalog request.'
+                $failed = Wait-ClientSettlement $state.Id
+                Assert-ClientFixture ($failed.Phase -ceq 'Failed' -and $failed.DirectoryReadAttempts -eq 0 -and
+                    -not $failed.CancellationRequested -and -not $failed.ResultAvailable) 'Wrong late catalog refusal.'
+                [IO.File]::WriteAllText($phaseFile + '.failed', $state.Id.ToString('D'))
+                [IO.File]::WriteAllText($phaseFile + '.failedDispatch', '')
+                Wait-ClientSignal start
+                $state.Calls = 0
+            }
+            $initial = $client.StartNew($Route, $remember)
+            $id = $state.Id
+            Assert-ClientFixture ($state.Calls -eq 1 -and $id -ne [guid]::Empty -and
+                $initial.Phase -cin 'Preparing','Collecting') 'Catalog admission did not issue exactly one request.'
+            [IO.File]::WriteAllText($phaseFile + '.issued', $id.ToString('D'))
+            [IO.File]::WriteAllText($phaseFile + '.started', '')
+            Wait-ClientSignal held
+            $detail = $client.StatusWithCleanup($id)
+            Assert-ClientFixture ($detail.Phase -ceq 'Collecting' -and $detail.ReadOutstanding -and
+                $detail.DirectoryReadAttempts -eq 0 -and -not $detail.Settled -and -not $detail.ResultAvailable) (
+                'Catalog callbacks were hidden or charged as raw directory reads.'
+            )
+            if ($Role -ceq 'CatalogHeld') {
+                $cancelled = $client.Cancel($id)
+                Assert-ClientFixture ($cancelled.Phase -ceq 'Cancelling' -and $cancelled.CancellationRequested -and
+                    -not $cancelled.Settled) 'The held catalog worker reported false settlement.'
+                $detail = $client.StatusWithCleanup($id)
+                Assert-ClientFixture ($detail.Phase -ceq 'Cancelling' -and $detail.CancellationRequested -and
+                    $detail.ReadOutstanding -and $detail.CleanupState -ceq 'NotStarted' -and
+                    $detail.DirectoryReadAttempts -eq 0 -and -not $detail.Settled -and -not $detail.ResultAvailable) (
+                    'Cancellation lost the outstanding catalog page before release.'
+                )
+                Assert-EmptyReply ($client.StartNew($Route, $remember)) Busy
+                [IO.File]::WriteAllText($phaseFile + '.cancelled', '')
+                Wait-ClientSignal notifying
+                $detail = $client.StatusWithCleanup($id)
+                Assert-ClientFixture ($detail.Phase -ceq 'Cancelling' -and $detail.CleanupState -ceq 'Running' -and
+                    $detail.ReadOutstanding -eq $false -and -not $detail.Settled) 'Notification lost its charge.'
+                Assert-EmptyReply ($client.StartNew($Route, $remember)) Busy
+                Assert-ClientFixture ($state.Calls -eq 1) 'A busy request issued an ID.'
+            }
+            [IO.File]::WriteAllText($phaseFile + '.checked', '')
+            Wait-ClientSignal settle
+            $terminal = Wait-ClientSettlement $id
+            $success = $Role -ceq 'CatalogSuccess'
+            $expectedPhase = if ($success) { 'Completed' } else { 'Cancelled' }
+            Assert-ClientFixture ($terminal.Phase -ceq $expectedPhase -and $terminal.DirectoryReadAttempts -eq 0 -and
+                $terminal.ResultAvailable -eq $success -and $terminal.CancellationRequested -ne $success) (
+                'The managed receipt disagreed with the real terminal state.'
+            )
+        }
+        'CatalogRetained' {
+            $status = $client.StatusWithCleanup($Request)
+            Assert-ClientFixture ($status.Phase -ceq 'Completed' -and $status.DirectoryReadAttempts -eq 0 -and
+                $status.Settled -and -not $status.ResultAvailable) 'A retained receipt invented a live result.'
+        }
         'RestrictedOwner' {
             $state = @{
                 Id = [guid]::Empty
