@@ -635,6 +635,8 @@ try {
                 "PASS CatalogGroupIdentity $case 2 page orders, 54 decisions, alias and path isolation"
                 "PASS CatalogWorkerJoint $case 74 decisions, independent roster and disputed aliases"
                 "PASS CatalogWorkerFamilies $case 7 arms, 52 independent rosters and 52 pages per arm"
+                "PASS CatalogWorkerRoster $case 52 families, omission, substitution, denial and matched peer"
+                "PASS CatalogWorkerEndpoints $case 11 checks, 96 unapproved variants, changed grant, selectors, facts and expiry"
                 "PASS CatalogWorkerControls $case admission, denial, held proof and continuation, cancellation and recovery"
                 "PASS CatalogWorkerAuthority $case 7 authority combinations and 4 disputed-page controls"
                 "PASS CatalogMembership $case 56 users and one computer, 281 decisions, dependency isolation"

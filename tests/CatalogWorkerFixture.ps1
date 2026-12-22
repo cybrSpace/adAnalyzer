@@ -12,7 +12,7 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
     public readonly ConcurrentQueue<object> Calls = new ConcurrentQueue<object>();
     public ConcurrentQueue<string> Order;
     public Hashtable Inputs;
-    public int HoldAt;
+    public int HoldAt, ConfiguredReads;
     public ManualResetEventSlim Entered, Release;
     public bool WrongThread, TimedOut, RejectedSelfWait;
     public object Owner, Operation;
@@ -91,11 +91,26 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
         else if (method == "Denied") args = new object[0];
         else
         {
+            var projection = (string)response["Projection"];
+            var requested = (System.Collections.Generic.IEnumerable<string>)Field(request, "RequiredFacts");
+            if (projection != null && String.Join("|", requested) != projection)
+                throw new InvalidOperationException("Unexpected synthetic field request.");
             var rows = (Hashtable[])response["Rows"];
             object[] bound = new object[rows.Length];
             for (int i = 0; i < rows.Length; i++)
             {
                 var row = (Hashtable)rows[i].Clone();
+                if (projection != null)
+                {
+                    var facts = (Hashtable)((Hashtable)row["Facts"]).Clone();
+                    if (System.Linq.Enumerable.Contains(requested, "configuredProtocols"))
+                    {
+                        ConfiguredReads++;
+                        if (response.ContainsKey("Configured")) facts["configuredProtocols"] = response["Configured"];
+                    }
+                    else facts["configuredProtocols"] = new[] { "unsolicited" };
+                    row["Facts"] = facts;
+                }
                 // The synthetic graph and policy are fresh observations of this page.
                 foreach (string name in new[] { "Policy", "Membership" })
                 {
@@ -114,12 +129,17 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
                 ? new object[] { bound, response["Next"], response["Source"], cohort }
                 : new object[] { bound, response["Source"], cohort };
         }
-        return (TReply)typeof(TRequest).GetMethod(method).Invoke(request, args);
+        var result = (TReply)typeof(TRequest).GetMethod(method).Invoke(request, args);
+        // Advance only this fixture's inventory expiry between the two page requests.
+        if (response.ContainsKey("Expire"))
+            ((System.Reflection.MethodInfo)response["Expire"]).Invoke(response["Inventory"], new object[] { DateTimeOffset.MinValue });
+        return result;
     }
 }
 '@
 
-function New-CatalogWorkerCase($Definition, $Enrollment, $Rosters, $Inputs) {
+function New-CatalogWorkerCase($Definition, $Enrollment, $Rosters, $Inputs, $Inventory = $null,
+    $Scope = 'approved', $View = 'reader') {
     $order = [Collections.Concurrent.ConcurrentQueue[string]]::new()
     $reader = 'SyntheticCatalogSource`2' -as [type]
     $pages = [Activator]::CreateInstance($reader.MakeGenericType(
@@ -135,17 +155,19 @@ function New-CatalogWorkerCase($Definition, $Enrollment, $Rosters, $Inputs) {
             Reply = 'Seal'
             Grant = @{
                 Family = $name; SubjectIds = $Rosters[$name]; ProfileId = $Definition.ProfileId
-                ScopeId = 'approved'; ReaderViewId = 'reader'; CohortId = 'sample'
+                ScopeId = $Scope; ReaderViewId = $View; CohortId = 'sample'
                 SourceId = $Enrollment[$name].SourceId; AuthorityId = $Enrollment[$name].AuthorityId
                 ValidFrom = $at.AddMinutes(-1); ValidUntil = $at.AddMinutes(5)
             }
         }
     }
+    $profile = $Definition
+    if ($null -ne $Inventory) { $profile = [ADAnalyzer.Assessment.DomainProfile]::WithInventory($Definition, $Inventory) }
     $owner = [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker(
-        $Definition, $pages.Callback, $proofs.Callback, $Enrollment).Assessment
+        $profile, $pages.Callback, $proofs.Callback, $Enrollment).Assessment
     $plan = $owner.Plan()
     if ($order.Count -or $pages.Calls.Count -or $proofs.Calls.Count) { throw 'Worker read before admission.' }
-    @{ Owner = $owner; Plan = $plan; Pages = $pages; Proofs = $proofs; Order = $order
+    @{ Scope = $Scope; View = $View; Owner = $owner; Plan = $plan; Pages = $pages; Proofs = $proofs; Order = $order
         Policy = $Definition.Contains('PolicyAuthority'); Graph = $Definition.Contains('MembershipAuthority') }
 }
 
@@ -175,14 +197,17 @@ function Invoke-CatalogWorkerCase($Case, [string[]]$Pages) {
             $expected = $Case.Proofs.Inputs[$grant.Family].Grant
             if ($id -eq [guid]::Empty -or $grant.CollectionId -ne $id -or
                 -not [object]::ReferenceEquals($grant.Plan, $Case.Plan) -or
-                $grant.ScopeId -cne 'approved' -or $grant.ReaderViewId -cne 'reader' -or
+                $grant.ScopeId -cne $Case.Scope -or $grant.ReaderViewId -cne $Case.View -or
                 $grant.ProfileId -cne $expected.ProfileId -or $grant.SourceId -cne $expected.SourceId -or
                 $grant.AuthorityId -cne $expected.AuthorityId) { throw 'Unapproved population request.' }
         }
         foreach ($page in $Case.Pages.Calls) {
+            $key = $page.Family + '/' + $page.ContinuationToken
+            $projection = $Case.Pages.Inputs[$key]['Projection']
+            if ($null -eq $projection) { $projection = $Case.Plan.RequiredFacts($page.Family) -join '|' }
             if ($page.RequestId -eq [guid]::Empty -or -not $requests.Add($page.RequestId) -or
-                $page.CollectionId -ne $id -or $page.ScopeId -cne 'approved' -or $page.ReaderViewId -cne 'reader' -or
-                ($page.RequiredFacts -join '|') -cne ($Case.Plan.RequiredFacts($page.Family) -join '|')) {
+                $page.CollectionId -ne $id -or $page.ScopeId -cne $Case.Scope -or $page.ReaderViewId -cne $Case.View -or
+                ($page.RequiredFacts -join '|') -cne $projection) {
                 throw 'Worker changed page identity, scope or fields.'
             }
             if (($null -ne $page.PolicyAuthority) -ne $Case.Policy -or

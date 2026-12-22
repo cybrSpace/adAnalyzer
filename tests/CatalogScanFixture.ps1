@@ -1064,6 +1064,221 @@ foreach ($rule in $templates) {
     Write-Host "PASS CatalogWorkerFamilies $Loader 7 arms, 52 independent rosters and 52 pages per arm"
 
 
+    & {
+        # Rotate three independent faults and a healthy peer through each family,
+        # including inventory-only families which have no rule outcome to count.
+        foreach ($round in 0..3) {
+            $responses = @{}
+            $expectedSubjects = @{}
+            $expectedKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            for ($i = 0; $i -lt $pageFamilies.Count; $i++) {
+                $name = $pageFamilies[$i]
+                $fault = ($i + $round) % 4
+                $reply = @{ Reply = 'CompleteFrom'; Source = $enrollment[$name].SourceId; Rows = [hashtable[]]@() }
+                if ($fault -eq 3) { $reply.Reply = 'Denied' }
+                elseif ($fault -ne 1) {
+                    $copy = $pageInputs[$name].Clone()
+                    if ($fault -eq 2) { $copy.SubjectId = "replacement-$name"; $copy.EvidenceId = "other-$name" }
+                    $reply.Rows = [hashtable[]]@($copy)
+                    $expectedSubjects[$name] = $copy.SubjectId
+                }
+                $responses["$name/"] = $reply
+            }
+            foreach ($rule in $Templates) {
+                if ($rule.enabled -and $expectedSubjects.ContainsKey($rule.family)) {
+                    $null = $expectedKeys.Add($rule.family + '/' + $expectedSubjects[$rule.family] + '/' + $rule.configuredCheckId)
+                }
+            }
+            $work = New-CatalogWorkerCase $pageDefinition $enrollment $rosters $responses
+            $answer = (Invoke-CatalogWorkerCase $work @($pageFamilies | ForEach-Object { "$_/" })).Evaluation
+            if (-not $runs.Add($answer.Evidence.CollectionId) -or $answer.Status -cne 'Limited' -or
+                $answer.PopulationCoverage -cne 'Limited' -or $answer.Evidence.Observed -ne 26 -or
+                $answer.Evidence.Population.Count -ne 52) { throw "Worker family closure changed in rotation $round." }
+            for ($i = 0; $i -lt 52; $i++) {
+                $name = $pageFamilies[$i]
+                $fault = ($i + $round) % 4
+                $end = if ($fault -eq 3) { 'Denied' } else { 'Terminal' }
+                $reason = @('Complete','PopulationRosterMismatch','PopulationRosterMismatch','Denied')[$fault]
+                $coverage = $answer.Evidence.Population[$name]
+                if ($answer.Evidence.FamilyStatus[$name] -cne $end -or $coverage.Reason -cne $reason -or
+                    $coverage.Expected -ne 1 -or $coverage.Observed -ne [int]($fault -in 0,2) -or
+                    $coverage.Matched -ne [int]($fault -eq 0) -or $coverage.Unexpected -ne [int]($fault -eq 2)) {
+                    throw "Incorrect $name coverage in rotation $round."
+                }
+            }
+            foreach ($decision in $answer.Decisions) {
+                if (-not $expectedKeys.Remove($decision.Family + '/' + $decision.SubjectId + '/' + $decision.CheckId) -or
+                    $decision.Outcome -cne 'Unknown' -or $null -ne $decision.EvidenceId) {
+                    throw "Unexpected or repeated position for $($decision.CheckId) in rotation $round."
+                }
+            }
+            if ($expectedKeys.Count) { throw "Missing issued checks in rotation $round." }
+        }
+        Write-Host "PASS CatalogWorkerRoster $Loader 52 families, omission, substitution, denial and matched peer"
+
+        # A visible endpoint is not proof of every variant for every check. The
+        # selector belongs to the profile, while complementary axes need a grant.
+        $configured = 'playbook.legacy.configured.availability'
+        $tls = 'playbook.legacy.tls10.11'
+        $variants = 'SSL3','TLS1.0','TLS1.1','NTLMv1','SMBv1','LM','Digest','DES','3DES','RC4'
+        $selectors = [ordered]@{
+            'playbook.legacy.ssl' = @('SSL3')
+            'playbook.legacy.configured.availability' = @('SSL3')
+            'playbook.legacy.tls10.11' = @('TLS1.0','TLS1.1')
+            'playbook.legacy.ntlmv1' = @('NTLMv1')
+            'playbook.legacy.smbv1' = @('SMBv1')
+            'playbook.legacy.lm' = @('LM')
+            'playbook.legacy.digest' = @('Digest')
+            'playbook.weak.cipher.des' = @('DES')
+            'playbook.weak.cipher.configured.availability' = @('DES','3DES','RC4')
+            'playbook.weak.cipher.3des' = @('3DES')
+            'playbook.weak.cipher.rc4' = @('RC4')
+        }
+        $ids = [string[]]@($selectors.Keys)
+        $endpoints = @($Templates | Where-Object family -ceq ServiceEndpoint)
+        if (($endpoints.id -join '|') -cne ($ids -join '|')) { throw 'Unexpected endpoint inventory.' }
+        $bindings = @{ ServiceEndpoint = @{ SourceId = 'test'; AuthorityId = 'issuer'; PositionChecks = $ids } }
+        $proof = @(foreach ($id in $ids) {
+            $context = @{ role = 'position-role' }
+            if ($id -cnotlike '*.configured.availability') { $context.observationWindow = 'position-observationWindow' }
+            if ($id -clike '*.weak.cipher.*') { $context.protocol = 'position-protocol' }
+            @{ SubjectId = 'ServiceEndpoint-0'; CheckId = $id; DefinitionVersion = 1; Context = $context }
+        })
+        $scope = 'example.invalid'
+        $view = 'qualification'
+        $profile = [ADAnalyzer.Assessment.DomainProfile]::Create('endpoints', $scope, $view, $endpoints)
+        $profile.DomainPolicy.InventorySourceId = 'fixture'
+        $profile.DomainPolicy.InventoryVersion = 1
+        $fields = 'configuredCiphers|configuredProtocols|observedCiphers|observedProtocols|selectedVariant'
+        $limitedFields = 'configuredCiphers|observedCiphers|observedProtocols|selectedVariant'
+        foreach ($mode in 'base','extraContext','selector','configured','missing','expired','between') {
+            $expanded = $mode -cin 'selector','configured','missing'
+            $expired = $mode -cin 'expired','between'
+            $inventory = @{
+                SourceId = 'fixture'; DomainId = $scope; ScopeId = $scope; Version = 1; Approved = $true
+                ApprovalId = 'synthetic'; ExpiresUtc = [datetimeoffset]::UtcNow.AddMinutes(5); Checks = @{}
+            }
+            foreach ($id in 'playbook.legacy.ssl',$configured,'playbook.legacy.lm','playbook.legacy.digest') {
+                $inventory.Checks[$id] = @{ Parameters = @{ disallowedVariants = $selectors[$id].Clone() } }
+            }
+            if ($expanded) { $inventory.Checks[$configured].Parameters.disallowedVariants += 'TLS1.0' }
+            $rows = @(foreach ($variant in $variants) {
+                @{
+                    ReaderViewId = $view; ScopeId = $scope; Family = 'ServiceEndpoint'; SubjectId = 'ServiceEndpoint-0'
+                    Qualified = $true; EvidenceId = 'obs-ServiceEndpoint-0'
+                    Dimensions = @{ role = 'position-role'; observationWindow = 'position-observationWindow'
+                        protocol = 'position-protocol'; disallowedVariants = $variant }
+                    Facts = @{ selectedVariant = $variant; observedProtocols = @('SSL3')
+                        observedCiphers = @('DES'); configuredCiphers = @('DES') }
+                }
+            })
+            # Matched replies deliberately span the approval boundary.
+            $replies = @{
+                'ServiceEndpoint/' = @{ Reply = 'ContinueFrom'; Source = 'test'; Rows = [hashtable[]]$rows[0..4]
+                    Next = 'more'; Projection = $fields }
+                'ServiceEndpoint/more' = @{ Reply = 'CompleteFrom'; Source = 'test'; Rows = [hashtable[]]$rows[5..9]
+                    Projection = $fields }
+            }
+            foreach ($page in $replies.Values) {
+                $page.Configured = [string[]]@('SSL3')
+                if ($mode -ceq 'configured') { $page.Configured += 'TLS1.0' }
+                if ($mode -ceq 'missing') { $page.Remove('Configured') }
+            }
+            if ($mode -ceq 'expired') { $replies['ServiceEndpoint/'].Projection = $limitedFields }
+            if ($expired) { $replies['ServiceEndpoint/more'].Projection = $limitedFields }
+            $job = New-CatalogWorkerCase $profile $bindings @{ServiceEndpoint = @('ServiceEndpoint-0')} $replies $inventory $scope $view
+            $grant = $job.Proofs.Inputs.ServiceEndpoint.Grant
+            $grant.PositionContexts = $proof
+            if ($mode -ceq 'extraContext') {
+                $grant.PositionContexts += @{ SubjectId = 'ServiceEndpoint-0'; CheckId = $tls; DefinitionVersion = 1
+                    Context = @{ role = 'second-role'; observationWindow = 'position-observationWindow' } }
+            }
+            if ($expired) {
+                $flags = [Reflection.BindingFlags]'NonPublic, Instance'
+                $domain = $job.Plan.GetType().GetField('Domain', $flags).GetValue($job.Plan)
+                $pin = $domain.GetType().GetField('Inventory', $flags).GetValue($domain)
+                $setter = $pin.GetType().GetProperty('ExpiresUtc', $flags).GetSetMethod($true)
+                if ($mode -ceq 'expired') { $null = $setter.Invoke($pin, [object[]]@([DateTimeOffset]::MinValue)) }
+                else {
+                    $replies['ServiceEndpoint/'].Expire = $setter
+                    $replies['ServiceEndpoint/'].Inventory = $pin
+                }
+            }
+            $report = Invoke-CatalogWorkerCase $job @('ServiceEndpoint/','ServiceEndpoint/more')
+            $result = $report.Evaluation
+            $hits = if ($expired) { 2 } elseif ($mode -ceq 'configured') { 5 }
+                elseif ($mode -ceq 'missing') { 3 } else { 4 }
+            $clears = if ($expired) { 8 } elseif ($mode -ceq 'selector') { 11 } else { 10 }
+            $expectedReads = if ($mode -ceq 'expired') { 0 } elseif ($mode -ceq 'between') { 5 } else { 10 }
+            if ($job.Pages.ConfiguredReads -ne $expectedReads -or $result.Status -cne 'Limited' -or
+                $result.PopulationCoverage -cne 'Complete' -or $result.Evidence.Population['ServiceEndpoint'].Matched -ne 1 -or
+                $result.Decisions.Count -ne 110 -or $result.PositionCoverage.Count -ne 11 -or
+                $result.BlockedChecks.Count -ne (4 * [int]$expired) -or $result.DimensionGaps.Count -ne [int]($mode -ceq 'extraContext') -or
+                $report.FindingsByObject.Count -ne 1 -or $report.FindingsByObject[0].Findings.Count -ne $hits -or
+                $report.Totals.Finding -ne $hits -or $report.Totals.ScopedNonfinding -ne $clears -or
+                $report.Totals.Unknown -ne (110 - $hits - $clears) -or -not $runs.Add($result.Evidence.CollectionId)) {
+                throw "Unexpected endpoint report $mode ($($result.Status), $($report.Totals.Finding), $($report.Totals.ScopedNonfinding))."
+            }
+            if ($expired) {
+                # Inspect the sealed columns before restoring only the fixture's approval date.
+                $sealed = $result.Evidence.GetType().GetField('Rows', $flags).GetValue($result.Evidence)
+                for ($i = 0; $i -lt 10; $i++) {
+                    $retained = $sealed[$i].GetType().GetMethod('TryRead', $flags).Invoke($sealed[$i], [object[]]@('configuredProtocols',$null))
+                    if ($retained -ne ($i -lt $expectedReads)) { throw "Unexpected retention $mode/$i." }
+                }
+                $null = $setter.Invoke($pin, [object[]]@($inventory.ExpiresUtc))
+                $replay = $job.Owner.Evaluate($job.Plan, $result.Evidence)
+                if (-not [object]::ReferenceEquals($replay.Evidence, $result.Evidence) -or $replay.BlockedChecks.Count -ne 4 -or
+                    $replay.Decisions.Count -ne 110 -or $job.Order.Count -ne 3) { throw 'Replay changed the admitted capture.' }
+                for ($i = 0; $i -lt 110; $i++) {
+                    foreach ($key in 'CheckId','Outcome','Reason','EvidenceId') {
+                        if ($replay.Decisions[$i].$key -cne $result.Decisions[$i].$key) { throw "Approval revived on replay $i." }
+                    }
+                }
+            }
+            for ($j = 0; $j -lt 11; $j++) {
+                $id = $ids[$j]
+                $allowed = $selectors[$id].Clone()
+                if ($expanded -and $id -ceq $configured) { $allowed += 'TLS1.0' }
+                $unavailable = $expired -and $inventory.Checks.ContainsKey($id)
+                $coverage = $result.PositionCoverage[$id]
+                $missing = if ($mode -ceq 'extraContext' -and $id -ceq $tls) { 2 } else { 0 }
+                if ($coverage.Observed -ne 10 -or $coverage.Replayed) { throw "Lost or repeated variant $mode/$id." }
+                if ($unavailable) {
+                    if ($coverage.Reason -cne 'InventoryExpired' -or $null -ne $coverage.Expected -or $null -ne $coverage.Matched) {
+                        throw "Expired approval supplied coverage $mode/$id."
+                    }
+                } elseif ($coverage.Reason -cne 'PositionMismatch' -or $coverage.Expected -ne ($allowed.Count + $missing) -or
+                    $coverage.Matched -ne $allowed.Count -or $coverage.Unexpected -ne (10 - $allowed.Count)) {
+                    throw "Wrong endpoint coverage $mode/$id."
+                }
+                for ($i = 0; $i -lt 10; $i++) {
+                    $decision = $result.Decisions[11 * $i + $j]
+                    $variant = $variants[$i]
+                    $expected = 'Unknown'
+                    if ($unavailable) { $reason = 'InventoryExpired' }
+                    elseif ($allowed -cnotcontains $variant) { $reason = 'UnapprovedDimension' }
+                    elseif ($mode -ceq 'missing' -and $id -ceq $configured) { $reason = 'InsufficientEvidence' }
+                    elseif ($variant -cin 'SSL3','DES' -or ($mode -ceq 'configured' -and $id -ceq $configured)) {
+                        $expected = 'Finding'; $reason = 'ConditionMet'
+                    } else { $expected = 'ScopedNonfinding'; $reason = 'ConditionNotMet' }
+                    $ref = if ($expected -cne 'Unknown') { 'obs-ServiceEndpoint-0' }
+                    $axes = $proof[$j].Context
+                    if ($decision.SubjectId -cne 'ServiceEndpoint-0' -or $decision.Family -cne 'ServiceEndpoint' -or
+                        $decision.CheckId -cne $id -or $decision.RuleId -cne $id -or $decision.DefinitionVersion -ne 1 -or
+                        $decision.Dimensions['disallowedVariants'] -cne $variant -or $decision.Dimensions.Count -ne (1 + $axes.Count) -or
+                        $decision.Outcome -cne $expected -or $decision.Reason -cne $reason -or $decision.EvidenceId -cne $ref) {
+                        throw "Wrong endpoint outcome $mode/$id/$variant ($($decision.Outcome)/$($decision.Reason))."
+                    }
+                    foreach ($axis in $axes.Keys) {
+                        if ($decision.Dimensions[$axis] -cne $axes[$axis]) { throw "Changed $axis for $mode/$id/$variant." }
+                    }
+                }
+            }
+        }
+        Write-Host "PASS CatalogWorkerEndpoints $Loader 11 checks, 96 unapproved variants, changed grant, selectors, facts and expiry"
+    }
+
     # A short page and an empty page both have successors. A duplicate crosses pages.
     $disabledPageCheck = $source['playbook.attributes.password.not.required'].Clone()
     $disabledPageCheck.enabled = $false
