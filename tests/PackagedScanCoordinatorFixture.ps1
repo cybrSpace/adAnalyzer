@@ -94,6 +94,9 @@ Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ScanCoordinatorFixtureState.cs')
 
 $accounts = [Collections.Generic.List[object]]::new()
 $children = [Collections.Generic.List[object]]::new()
+$foregroundClients = [Collections.Generic.List[object]]::new()
+$foregroundStorage = $false
+$pilotDrained = $true
 $cutoverStores = [Collections.Generic.List[object]]::new()
 $engine = (Get-Process -Id $PID).Path
 $desktopClient = $null
@@ -484,16 +487,13 @@ function Test-RestrictedCatalog {
 
 function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
     [switch]$FromCmd, [switch]$ObserveRequest) {
-    # Run the real shell in every lane, including Windows PowerShell. No embedded runspace client.
-    $entry = Join-Path $assets 'bin/Invoke-ADAnalyzerForeground.ps1'
-    $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" {1}' -f $entry, $Options
-    $executable = $engine
-    if ($FromCmd) {
-        Assert-CoordinatorFixture (($engine + $entry) -notmatch '[%"\r\n]') 'Unsupported shell fixture path.'
-        $executable = Join-Path $env:WINDIR 'System32\cmd.exe'
-        $arguments = '/d /s /v:off /c ""{0}" {1}"' -f $engine, $arguments
-    }
-    $startup = [Diagnostics.ProcessStartInfo]::new($executable, $arguments)
+    # Change Windows identity only on the bootstrap. The child still runs the exact engine and -File.
+    $mode = if ($FromCmd) { 'cmd' } else { 'direct' }
+    Assert-CoordinatorFixture (($engine + $assets) -notmatch '[%"\r\n]' -and $Options -cmatch '^[-a-zA-Z0-9 ]+$') (
+        'Unsupported foreground shell fixture arguments.'
+    )
+    $arguments = '"{0}" {1} {2}' -f $engine, $mode, $Options
+    $startup = [Diagnostics.ProcessStartInfo]::new($foregroundHost, $arguments)
     $startup.UserName = $Account.Name
     $startup.Domain = [Environment]::MachineName
     $startup.Password = $Account.Password
@@ -522,14 +522,19 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
     $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = $scratch
     $startup.EnvironmentVariables['TEMP'] = [IO.Path]::GetDirectoryName($scratch)
     $startup.EnvironmentVariables['TMP'] = [IO.Path]::GetDirectoryName($scratch)
-    $process = [Diagnostics.Process]::Start($startup)
     $child = [pscustomobject]@{
-        Process = $process
+        Process = [Diagnostics.Process]::Start($startup)
+        Job = $null
+        MinimumProcesses = 2 + [int]$FromCmd.IsPresent
         Output = $null
-        Error = $process.StandardError.ReadToEndAsync()
+        Error = $null
         First = $null
     }
-    $children.Add($child)
+    $foregroundClients.Add($child)
+    $process = $child.Process
+    $child.Job = [ForegroundClientJob]::new($process.Handle)
+    $child.Error = $process.StandardError.ReadToEndAsync()
+    $process.StandardInput.WriteLine('start')
     $process.StandardInput.Close()
     if ($ObserveRequest) {
         $child.First = $process.StandardOutput.ReadLineAsync()
@@ -543,6 +548,9 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
 function Assert-ForegroundPilotExit($Child, [int]$Expected, [string]$Scenario, [string[]]$ExpectedText = @()) {
     Assert-CoordinatorFixture ($Child.Process.WaitForExit(30000) -and $Child.Output.Wait(2000) -and
         $Child.Error.Wait(2000)) "Foreground child or streams stalled for $Scenario."
+    Assert-CoordinatorFixture ($Child.Job.Drain($false) -ge $Child.MinimumProcesses) (
+        "Foreground $Scenario did not run the expected process tree."
+    )
     $stdout = $Child.Output.Result
     $stderr = $Child.Error.Result
     $actual = $Child.Process.ExitCode
@@ -561,6 +569,36 @@ function Assert-ForegroundPilotExit($Child, [int]$Expected, [string]$Scenario, [
     }
     Assert-CoordinatorFixture ($requests.Count -eq 1) "Foreground $Scenario needs one request ID."
     [guid]::ParseExact($requests[0].Substring(8), 'D')
+}
+
+function Close-ForegroundClients {
+    $failed = $false
+    foreach ($entry in $foregroundClients) {
+        try {
+            if ($null -ne $entry.Job) {
+                $null = $entry.Job.Drain($true)
+            }
+            elseif (-not $entry.Process.HasExited) {
+                # Assignment failed before the release signal, so no shell could start.
+                $entry.Process.Kill()
+            }
+            Assert-CoordinatorFixture ($entry.Process.WaitForExit(5000)) 'Foreground host did not exit.'
+            foreach ($reader in @($entry.First, $entry.Output, $entry.Error)) {
+                if ($null -ne $reader -and -not $reader.Wait(2000)) {
+                    throw 'Foreground streams did not close.'
+                }
+            }
+        }
+        catch { $failed = $true }
+        finally {
+            if ($null -ne $entry.Job) { $entry.Job.Dispose() }
+            $entry.Process.Dispose()
+        }
+    }
+    if ($failed) {
+        throw 'A foreground client tree or stream did not settle.'
+    }
+    $foregroundClients.Clear()
 }
 
 function Test-ForegroundPilot {
@@ -583,6 +621,9 @@ function Test-ForegroundPilot {
     $roster = New-OperatorRoster $left @{ Id = [guid]::NewGuid() }
     $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
     $config = Join-Path $assets 'ADAnalyzer.pilot'
+    $pilotFailure = $null
+    $script:pilotDrained = $false
+    $phase = 'register'
     try {
         $plan = $broker.RegisterCatalog($left.Id, $a.Sid.Value, $definition, $left.Pages.Callback, $left.Proofs.Callback, $bindings)
         $roster.IntentA = $broker.GetApprovedIntent($left.Id)
@@ -591,10 +632,12 @@ function Test-ForegroundPilot {
         [IO.File]::WriteAllBytes($config, [Text.Encoding]::UTF8.GetBytes($stale))
         $broker.StartListening()
 
+        $phase = 'stale registration'
         $changed = Start-ForegroundPilotClient $a $pathA '-Profile synthetic'
         Assert-ForegroundPilotExit $changed 1 'obsolete registration'
         Assert-CoordinatorFixture ($changed.Error.Result.Contains('current profile')) 'A stale binding was not rejected by the broker.'
         [IO.File]::WriteAllBytes($config, $binding)
+        $phase = 'owner and profile refusals'
         $other = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -WaitSeconds 0'
         $wrong = Start-ForegroundPilotClient $a $pathA '-Profile other -WaitSeconds 0'
         Assert-ForegroundPilotExit $other 1 'wrong owner'
@@ -604,11 +647,14 @@ function Test-ForegroundPilot {
             'Invalid foreground selection admitted work.'
         )
 
+        $phase = 'held page'
         $held = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Detail -FailOn Review'
         Assert-CoordinatorFixture ($left.Pages.Entered.Wait(30000)) 'Foreground worker missed the held page.'
         $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
+        $phase = 'immediate busy'
         $busy = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 0'
         Assert-ForegroundPilotExit $busy 4 'immediate busy'
+        $phase = 'bounded wait'
         $timeout = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 1'
         Assert-ForegroundPilotExit $timeout 4 'bounded busy'
         Assert-CoordinatorFixture ($timeout.Output.Result.Contains('Waiting') -and
@@ -620,6 +666,7 @@ function Test-ForegroundPilot {
             'The foreground wait displaced or repeated held work.'
         )
         # The next client must wait on the original attachment until this slot settles.
+        $phase = 'cmd admission'
         $command = Start-ForegroundPilotClient $a $pathA '-Profile synthetic' -FromCmd -ObserveRequest
         Assert-CoordinatorFixture ($command.First.Wait(30000) -and $command.First.Result -ceq 'Waiting') (
             'The waiting command did not report the busy slot.'
@@ -627,6 +674,7 @@ function Test-ForegroundPilot {
         $command.Output = $command.Process.StandardOutput.ReadToEndAsync()
         $left.Pages.Release.Set()
         $expected = @('Coverage=Complete Evaluation=Complete', 'Findings=1', 'Severity=Review Count=1', 'Family=User Subject=u1')
+        $phase = 'detail and severity'
         $threshold = Assert-ForegroundPilotExit $held 3 'severity and detail' ($expected + @('Check=account.expiry.flag', 'Evidence=e1'))
         $result = $broker.GetCatalogResult($threshold)
         Assert-CoordinatorFixture ([object]::ReferenceEquals($result.Plan, $plan) -and
@@ -635,6 +683,7 @@ function Test-ForegroundPilot {
             'Foreground detail was not the issued result.'
         )
 
+        $phase = 'cmd completion'
         Assert-CoordinatorFixture ($left.Proofs.Entered.Wait(10000)) 'The waiting command did not acquire the released slot.'
         $left.Proofs.Release.Set()
         $normal = Assert-ForegroundPilotExit $command 0 'cmd default with finding' $expected
@@ -642,10 +691,11 @@ function Test-ForegroundPilot {
             'cmd did not start and settle distinct foreground work.'
         )
 
-        # Only the direct child is terminated. Keep its managed page held until the broker observes loss.
+        # End this one terminal tree. Keep its managed page held until the broker observes loss.
         $left.Pages.Entered.Reset()
         $left.Pages.Release.Reset()
         $left.Pages.HoldAt = 3
+        $phase = 'terminal loss'
         $abandoned = Start-ForegroundPilotClient $a $pathA '-Profile synthetic' -ObserveRequest
         Assert-CoordinatorFixture ($abandoned.First.Wait(30000) -and $abandoned.First.Result -clike 'Request=*') (
             'The client did not emit its recoverable ID before waiting.'
@@ -654,7 +704,9 @@ function Test-ForegroundPilot {
         $abandoned.Output = $abandoned.Process.StandardOutput.ReadToEndAsync()
         Assert-CoordinatorFixture ($left.Pages.Entered.Wait(10000) -and -not $abandoned.Process.HasExited -and
             $broker.GetCatalogProgress($lost).Phase -ceq 'Collecting') 'Missing live foreground request.'
-        $abandoned.Process.Kill()
+        Assert-CoordinatorFixture ($abandoned.Job.Drain($true) -ge $abandoned.MinimumProcesses) (
+            'The terminal loss control did not contain the active shell.'
+        )
         Assert-CoordinatorFixture ($abandoned.Process.WaitForExit(5000) -and $abandoned.Output.Wait(2000) -and
             $abandoned.Error.Wait(2000)) 'The fixture-owned foreground process did not stop.'
         $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -679,6 +731,7 @@ function Test-ForegroundPilot {
 
         # Deliberately omit a peer without changing the finding. Limited takes precedence over severity.
         $left.Proofs.Inputs['User'].Grant.SubjectIds = [string[]]@('u1', 'u2')
+        $phase = 'omission'
         $omission = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -FailOn Review'
         $limited = Assert-ForegroundPilotExit $omission 2 'omitted peer' @(
             'Coverage=Limited Evaluation=Complete', 'Findings=1', 'Family=User Subject=u1'
@@ -696,14 +749,38 @@ function Test-ForegroundPilot {
         )
         Assert-SyntheticTrace ''
     }
+    catch {
+        $pilotFailure = $_
+        [Console]::Error.WriteLine(('Foreground phase {0}, line {1}, {2}.' -f $phase,
+                $_.InvocationInfo.ScriptLineNumber, $_.Exception.GetType().Name))
+        throw
+    }
     finally {
+        $problems = [Collections.Generic.List[string]]::new()
+        try { Close-ForegroundClients }
+        catch { $problems.Add('client tree') }
         $left.Pages.Release.Set()
         $left.Proofs.Release.Set()
-        $broker.Dispose()
-        $left.Proofs.Entered.Dispose()
-        $left.Proofs.Release.Dispose()
-        $left.Pages.Entered.Dispose()
-        $left.Pages.Release.Dispose()
+        try {
+            if ($null -ne $pilotFailure) {
+                $drain = [Diagnostics.Stopwatch]::StartNew()
+                while ([IO.File]::Exists($issuedActive) -and $drain.ElapsedMilliseconds -lt 10000) {
+                    Start-Sleep -Milliseconds 20
+                }
+            }
+            $broker.Dispose()
+            $script:pilotDrained = $true
+            $left.Proofs.Entered.Dispose()
+            $left.Proofs.Release.Dispose()
+            $left.Pages.Entered.Dispose()
+            $left.Pages.Release.Dispose()
+        }
+        catch { $problems.Add('broker settlement') }
+        if ($problems.Count -ne 0) {
+            $message = 'Foreground cleanup failed for ' + ($problems -join ', ') + '.'
+            if ($null -eq $pilotFailure) { throw $message }
+            [Console]::Error.WriteLine($message)
+        }
     }
     $receipts = Get-IssuedFixturePair $threshold $normal $lost $limited
     foreach ($file in $receipts.Files) { [IO.File]::Delete($file.FullName) }
@@ -1653,11 +1730,17 @@ function Remove-CoordinatorFixtureStorage([guid[]]$ReceiptIds, [switch]$Observed
     Assert-OrdinaryDirectory $storagePath
     $storageFiles = @(Get-ChildItem -LiteralPath $storagePath -Force)
     $ownedNames = @('coordinator.ready', 'coordinator.schedule-v2', 'scan.lease')
-    foreach ($receiptId in $ReceiptIds) {
-        $ownedNames += 'complete-' + $receiptId.ToString('N') + '.receipt'
+    if ($foregroundStorage) {
+        # Keep unexpected receipts and any unsettled reservation for diagnosis.
+        $ownedNames = @('coordinator.ready', 'coordinator.batches', 'scan.lease')
     }
-    if ($ObservedOrphan) {
-        $ownedNames += 'coordinator.active'
+    else {
+        foreach ($receiptId in $ReceiptIds) {
+            $ownedNames += 'complete-' + $receiptId.ToString('N') + '.receipt'
+        }
+        if ($ObservedOrphan) {
+            $ownedNames += 'coordinator.active'
+        }
     }
     Assert-CoordinatorFixture (@($storageFiles | Where-Object {
                 $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
@@ -2608,8 +2691,19 @@ function Invoke-CoordinatorUserReply {
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    $foregroundStorage = $true
+    $source = Join-Path $PSScriptRoot 'ForegroundClientFixture.cs'
+    $foregroundHost = Join-Path $assets 'ForegroundClientFixture.exe'
+    Add-Type -LiteralPath $source -ErrorAction Stop
+    $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    & $compiler /nologo /target:exe "/out:$foregroundHost" $source
+    Assert-CoordinatorFixture ($LASTEXITCODE -eq 0 -and [IO.File]::Exists($foregroundHost)) (
+        'Could not build the disposable Windows foreground client host.'
+    )
     Test-ForegroundPilot
     $storageOwned = $false
+    $foregroundStorage = $false
+    'PASS packaged foreground contained real shell descendants and drained all client jobs and streams'
     'PASS packaged foreground PowerShell and cmd clients preserved default, severity, detail and Limited exits'
     'PASS packaged foreground refused wrong owner, profile and busy waits without delayed admission'
     'PASS packaged foreground terminal loss cancelled one held read and retained capacity until settlement'
@@ -3682,7 +3776,8 @@ catch {
 finally {
     [ScanCoordinatorFixtureState]::ReleaseFirstProvider()
     $cleanup = [Collections.Generic.List[string]]::new()
-    $clientsExited = $true
+    $clientsExited = $foregroundClients.Count -eq 0
+    if (-not $clientsExited) { $cleanup.Add('unsettled foreground clients') }
     foreach ($entry in $children) {
         try {
             if (-not $entry.Process.HasExited) {
@@ -3729,7 +3824,7 @@ finally {
         catch { $cleanup.Add('owned account cleanup') }
         finally { $account.Password.Dispose() }
     }
-    if ($storageOwned -and $clientsExited -and ($settlementObserved -or $null -eq $coordinator) -and
+    if ($storageOwned -and $clientsExited -and $pilotDrained -and ($settlementObserved -or $null -eq $coordinator) -and
         (-not $crashAttempted -or $orphanObserved)) {
         try {
             $receiptIds = if ($scheduledCrashStorage) {
@@ -3770,9 +3865,10 @@ finally {
     if ($cleanup.Count -ne 0) {
         $failure = [InvalidOperationException]::new('Coordinator fixture cleanup was incomplete for ' + ($cleanup -join ', ') + '.')
         if ($null -ne $primaryFailure) {
-            throw [AggregateException]::new('Coordinator scenario and cleanup failed.', [Exception[]]@($primaryFailure, $failure))
+            # Windows PowerShell displays only the aggregate message. Keep the original ErrorRecord.
+            [Console]::Error.WriteLine($failure.Message)
         }
-        throw $failure
+        else { throw $failure }
     }
 }
 

@@ -242,6 +242,7 @@ if ($windows) {
     $cases += 'Command'
 }
 $encoding = [Text.UTF8Encoding]::new($false)
+$packageFailure = $null
 try {
     $hashFixture = Join-Path $PSScriptRoot 'PackageHashInventoryFixture.ps1'
     & $hashFixture -Inventory ${function:Get-VerifiedPackageInventory} -OwnedRoot $temporaryRoot
@@ -907,6 +908,7 @@ try {
                         'PASS packaged Windows catalog retained only the exact approved receipt after restart'
                         'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
                         'PASS packaged Windows coordinator kept raw storage and checkpoint Resume private across operator mode and revision changes'
+                        'PASS packaged foreground contained real shell descendants and drained all client jobs and streams'
                         'PASS packaged foreground PowerShell and cmd clients preserved default, severity, detail and Limited exits'
                         'PASS packaged foreground refused wrong owner, profile and busy waits without delayed admission'
                         'PASS packaged foreground terminal loss cancelled one held read and retained capacity until settlement'
@@ -1041,6 +1043,14 @@ try {
         Write-Host 'The native manifest smoke case requires Windows.'
     }
 }
+catch {
+    $packageFailure = $_
+    throw
+}
 finally {
-    Remove-Item -LiteralPath $temporaryRoot -Recurse -Force
+    try { Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction Stop }
+    catch {
+        if ($null -eq $packageFailure) { throw }
+        [Console]::Error.WriteLine('Package cleanup also failed: ' + $_.Exception.GetType().Name)
+    }
 }
