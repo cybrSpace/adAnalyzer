@@ -5,7 +5,7 @@ param(
         'DomainAttestationRejected', 'ReceiptUnavailable', 'DomainStart', 'DomainSettling', 'DomainSettlingPeer',
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
-        'CatalogHeld', 'CatalogSuccess', 'CatalogRetained',
+        'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -130,6 +130,7 @@ try {
                 Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -ne [guid]::Empty -and $state.Id -ne $unconfirmed -and
                     $initial.Phase -cin 'Preparing','Settling','Unresolved','Failed') 'Missing admitted catalog request.'
                 $failed = Wait-ClientSettlement $state.Id
+                Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $state.Id)) 'A failed dispatch exposed an answer.'
                 Assert-ClientFixture ($failed.Phase -ceq 'Failed' -and $failed.DirectoryReadAttempts -eq 0 -and
                     -not $failed.CancellationRequested -and -not $failed.ResultAvailable) 'Wrong late catalog refusal.'
                 [IO.File]::WriteAllText($phaseFile + '.failed', $state.Id.ToString('D'))
@@ -145,6 +146,7 @@ try {
             [IO.File]::WriteAllText($phaseFile + '.started', '')
             Wait-ClientSignal held
             $detail = $client.StatusWithCleanup($id)
+            Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $id)) 'An unfinished page supplied a summary.'
             Assert-ClientFixture ($detail.Phase -ceq 'Collecting' -and $detail.ReadOutstanding -and
                 $detail.DirectoryReadAttempts -eq 0 -and -not $detail.Settled -and -not $detail.ResultAvailable) (
                 'Catalog callbacks were hidden or charged as raw directory reads.'
@@ -169,16 +171,80 @@ try {
                 Assert-ClientFixture ($state.Calls -eq 1) 'A busy request issued an ID.'
             }
             [IO.File]::WriteAllText($phaseFile + '.checked', '')
+            if ($Role -ceq 'CatalogSuccess') {
+                Wait-ClientSignal pending
+                $wait = [Diagnostics.Stopwatch]::StartNew()
+                do {
+                    $early = $client.ReadSummary($Route, $id)
+                    if ($null -ne $early) { break }
+                    Assert-ClientFixture ($wait.ElapsedMilliseconds -lt 3500) 'No answer while storage was held.'
+                    [Threading.Thread]::Sleep(10)
+                } while ($true)
+                $pending = $client.StatusWithCleanup($id)
+                Assert-ClientFixture ($pending.Phase -ceq 'Unresolved' -and -not $pending.Settled -and
+                    $pending.ResultAvailable -and $early.RequestId -eq $id -and $early.Findings -eq 1) (
+                    'The issued answer was lost or mistaken for durable settlement.'
+                )
+                [IO.File]::WriteAllText($phaseFile + '.captured', '')
+            }
+
             Wait-ClientSignal settle
             $terminal = Wait-ClientSettlement $id
             $success = $Role -ceq 'CatalogSuccess'
+            if (-not $success) {
+                Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $id)) 'Pre-result cancellation exposed an answer.'
+            }
             $expectedPhase = if ($success) { 'Completed' } else { 'Cancelled' }
             Assert-ClientFixture ($terminal.Phase -ceq $expectedPhase -and $terminal.DirectoryReadAttempts -eq 0 -and
                 $terminal.ResultAvailable -eq $success -and $terminal.CancellationRequested -ne $success) (
                 'The managed receipt disagreed with the real terminal state.'
             )
         }
+        'CatalogSummary' {
+            $state = @{ Id = [guid]::Empty; Calls = 0 }
+            $remember = [Action[guid]]({
+                param([guid]$Id)
+                $state.Id = $Id
+                $state.Calls++
+            }.GetNewClosure())
+            # Existing approved route, changed synthetic page. Only this explicit new Start may read again.
+            $initial = $client.StartNew($Route, $remember)
+            Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -ne [guid]::Empty -and $state.Id -ne $Request -and
+                $initial.Phase -cin 'Preparing','Collecting','Evaluating','Settling','Unresolved','Completed') 'Missing second admission.'
+            $terminal = Wait-ClientSettlement $state.Id
+            Assert-ClientFixture ($terminal.Phase -ceq 'Completed' -and $terminal.ResultAvailable) 'Missing second result.'
+            [IO.File]::WriteAllText($phaseFile + '.laterId', $state.Id.ToString('D'))
+            [IO.File]::WriteAllText($phaseFile + '.replaced', '')
+            foreach ($stage in 'Summary','Disclose') {
+                Wait-ClientSignal $stage
+                Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $Request)) 'Revoked approval disclosed a count.'
+                [IO.File]::WriteAllText($phaseFile + '.denied' + $stage, '')
+            }
+            Wait-ClientSignal restored
+            $prior = $client.ReadSummary($Route, $Request)
+            $current = $client.ReadSummary($Route, $state.Id)
+            Assert-ClientFixture ($null -ne $prior -and $null -ne $current -and $prior.RequestId -eq $Request -and
+                $current.RequestId -eq $state.Id -and $prior.Findings -eq 1 -and $current.Findings -eq 0 -and
+                $prior.PopulationCoverage -ceq 'Complete' -and $current.PopulationCoverage -ceq 'Limited' -and
+                $null -eq $client.ReadSummary($Route, $ForeignRequest) -and
+                $null -eq $client.ReadSummary([guid]::NewGuid(), $Request)) 'A different operation supplied a summary.'
+            foreach ($answer in $prior, $current) {
+                Assert-ClientFixture ($answer.RouteId -eq $Route -and $answer.EvaluationStatus -ceq 'Complete' -and
+                    $answer.Decisions -eq 1 -and $answer.Unknown -eq 0 -and $answer.Diagnostics -eq 0 -and
+                    $answer.BlockedChecks -eq 0 -and
+                    $answer.DimensionGaps -eq 0 -and $answer.ActiveExceptions -eq 0) 'Incorrect issued counts or coverage.'
+            }
+            [IO.File]::WriteAllText($phaseFile + '.read', '')
+        }
+        'CatalogSummaryPeer' {
+            Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $Request)) 'Another operator obtained a summary.'
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            Wait-ClientSignal go
+            Assert-EmptyReply ($client.Status($Request)) Denied
+        }
+
         'CatalogRetained' {
+            Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $Request)) 'Restart revived a volatile summary.'
             $status = $client.StatusWithCleanup($Request)
             Assert-ClientFixture ($status.Phase -ceq 'Completed' -and $status.DirectoryReadAttempts -eq 0 -and
                 $status.Settled -and -not $status.ResultAvailable) 'A retained receipt invented a live result.'

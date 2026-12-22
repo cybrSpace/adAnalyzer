@@ -153,8 +153,9 @@ function New-CoordinatorDirectory([string]$Path, [Security.Principal.SecurityIde
     [ScanCoordinatorFixtureState]::CreateOwnedDirectory($Path, $acl.GetSecurityDescriptorBinaryForm())
 }
 
-function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId, [guid]$FailedId = [guid]::Empty) {
-    # The disposable fixed root may contain only this mode and the exact two completed receipts.
+function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId, [guid]$FailedId = [guid]::Empty,
+    [guid]$LaterId = [guid]::Empty) {
+    # The disposable fixed root may contain only this mode and the exact completed receipts.
     Assert-OrdinaryDirectory $storagePath
     $issuedFiles = @(Get-ChildItem -LiteralPath $storagePath -Force)
     $firstFile = @($issuedFiles | Where-Object { $_.Name.EndsWith('-' + $FirstId.ToString('N') + '.receipt', [StringComparison]::Ordinal) })
@@ -165,6 +166,9 @@ function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId, [guid]$FailedId 
         ('complete-' + $batch.ToString('N') + '-' + $SecondId.ToString('N') + '.receipt'))
     if ($FailedId -ne [guid]::Empty) {
         $expectedFiles += 'complete-' + $batch.ToString('N') + '-' + $FailedId.ToString('N') + '.receipt'
+    }
+    if ($LaterId -ne [guid]::Empty) {
+        $expectedFiles += 'complete-' + $batch.ToString('N') + '-' + $LaterId.ToString('N') + '.receipt'
     }
     Assert-CoordinatorFixture ($batch -ne [guid]::Empty -and $issuedFiles.Count -eq $expectedFiles.Count -and
         @($issuedFiles | Where-Object {
@@ -239,6 +243,37 @@ function Assert-RosterReads([string]$Expected) {
     Assert-CoordinatorFixture (($actual -join '|') -ceq $Expected) (
         'Unexpected roster consultations for ' + $roster.Mode + ' (' + ($actual -join '|') + ').'
     )
+}
+
+function Test-CatalogSummaryFrame($Definition, $Row, $Issued) {
+    $profile = $Definition.Clone()
+    $inactive = $profile.Rules[0].Clone()
+    $inactive.enabled = $false
+    $profile.Rules = @($inactive)
+    $owner = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($profile).Assessment
+    $inventory = $owner.Scan($owner.Plan(), @($Row))
+    $flags = [Reflection.BindingFlags]'Static,NonPublic'
+    $type = [ADAnalyzer.Assessment.CatalogSummary]
+    $route = [guid]::NewGuid()
+    $id = [guid]::NewGuid()
+    foreach ($evaluation in $inventory, $Issued) {
+        $summary = $type.GetMethod('Capture', $flags).Invoke($null, @($route, $id, $evaluation))
+        $frame = $type.GetMethod('Encode', $flags).Invoke($null, @($summary))
+        $decode = $type.GetMethod('Decode', $flags)
+        $answer = $decode.Invoke($null, @($frame, $route, $id))
+        if ($evaluation -eq $inventory) {
+            Assert-CoordinatorFixture ($answer.EvaluationStatus -ceq 'InventoryOnly' -and
+                $answer.Decisions -eq 0 -and $inventory.Evidence.Observed -eq 1) 'Valid inventory lost its observation.'
+            continue
+        }
+        Assert-CoordinatorFixture ($answer.EvaluationStatus -ceq 'Complete' -and $answer.Decisions -eq 1 -and
+            $answer.Findings -eq 1) 'Expected a complete finding before changing only its status.'
+        $frame[34] = 2
+        $refused = $false
+        try { $null = $decode.Invoke($null, @($frame, $route, $id)) }
+        catch { $refused = $_.Exception.GetBaseException() -is [IO.InvalidDataException] }
+        Assert-CoordinatorFixture $refused 'An inventory-only summary cannot contain an issued decision.'
+    }
 }
 
 function Test-RestrictedCatalog {
@@ -324,7 +359,33 @@ function Test-RestrictedCatalog {
             Assert-CoordinatorFixture ([Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
                 'Reservation changed before the callback returned.'
             )
-            if ($cancel) { $job.Pages.FinishNotification.Set() } else { $job.Pages.Release.Set() }
+            if ($cancel) { $job.Pages.FinishNotification.Set() }
+            else {
+                $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+                $journal = $broker.GetType().GetField('journal', $flags).GetValue($broker)
+                $directory = $journal.GetType().GetField('directory', $flags).GetValue($journal)
+                $storage = $directory.GetType().GetField('gate', $flags).GetValue($directory)
+                $held = @{
+                    Ready = [Threading.ManualResetEventSlim]::new()
+                    Resume = [Threading.ManualResetEventSlim]::new()
+                    Delay = $null
+                }
+                try {
+                    $held.Delay = [ScanCoordinatorFixtureState]::HoldJournal($storage, $held.Ready, $held.Resume)
+                    Assert-CoordinatorFixture ($held.Ready.Wait(6000)) 'The terminal write barrier did not arm.'
+                    $job.Pages.Release.Set()
+                    Assert-CoordinatorFixture ([ScanCoordinatorFixtureState]::WaitForSettlementOwner($broker, $id)) (
+                        'The catalog did not reach settlement.'
+                    )
+                    Send-ControlSignal $child pending
+                    Wait-ControlSignal $child captured 4500
+                    Assert-CoordinatorFixture (-not $held.Delay.IsCompleted -and
+                        [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+                        'Summary access released the active charge.'
+                    )
+                }
+                finally { Close-HistoryBarrier $held }
+            }
             Send-ControlSignal $child settle
             Assert-CoordinatorClientExit $child
             $settled = $broker.GetCatalogProgress($id)
@@ -338,10 +399,52 @@ function Test-RestrictedCatalog {
         }
         $result = $broker.GetCatalogResult($rightId)
         Assert-CoordinatorFixture ($leftId -ne $rightId -and [object]::ReferenceEquals($plan, $result.Plan) -and
-            $result.Status -ceq 'Complete' -and $result.Decisions.Count -eq 1 -and $result.Decisions[0].Outcome -ceq 'Finding' -and
+            $result.Status -ceq 'Complete' -and $result.PopulationCoverage -ceq 'Complete' -and
+            $result.Decisions.Count -eq 1 -and $result.Decisions[0].SubjectId -ceq 'u1' -and
+            $result.Decisions[0].Outcome -ceq 'Finding' -and
             $null -eq $broker.GetCatalogResult($leftId) -and $null -eq $broker.GetScanResult($rightId)) (
             'Result identity or frozen registered rule changed.'
         )
+        Test-CatalogSummaryFrame $definition $right.Pages.Inputs['User/'].Rows[0] $result
+        $peer = Start-CoordinatorClient $a CatalogSummaryPeer $pathA $pathB $right.Id $rightId $leftId
+        Wait-ControlSignal $peer ready
+        $right.Proofs.Inputs['User'].Grant.SubjectIds = [string[]]@('u1', 'u2')
+        $right.Pages.Inputs['User/'].Rows[0].Facts.passwordNeverExpires = $false
+        $later = Start-CoordinatorClient $b CatalogSummary $pathB $pathA $right.Id $rightId $leftId
+        Wait-ControlSignal $later replaced
+        $laterId = [guid]::ParseExact([IO.File]::ReadAllText($later.PhaseFile + '.laterId'), 'D')
+        $laterResult = $broker.GetCatalogResult($laterId)
+        $coverage = $laterResult.Evidence.Population['User']
+        Assert-CoordinatorFixture ($null -eq $broker.GetCatalogResult($rightId) -and $laterId -ne $rightId -and
+            $laterResult.Status -ceq 'Complete' -and $laterResult.PopulationCoverage -ceq 'Limited' -and
+            $coverage.Reason -ceq 'PopulationRosterMismatch' -and $coverage.Expected -eq 2 -and
+            $coverage.Observed -eq 1 -and $coverage.Matched -eq 1 -and
+            $laterResult.Decisions.Count -eq 1 -and $laterResult.Decisions[0].SubjectId -ceq 'u1' -and
+            $laterResult.Decisions[0].Outcome -ceq 'ScopedNonfinding' -and
+            $result.Decisions[0].Outcome -ceq 'Finding') 'The next operation did not replace the last-result slot.'
+        [string]$traceItem = ''
+        while ($roster.Calls.TryDequeue([ref]$traceItem)) { }
+        foreach ($stage in 'Summary','Disclose') {
+            $roster.Mode = 'RemoveAt' + $stage
+            Send-ControlSignal $later $stage
+            Wait-ControlSignal $later ('denied' + $stage)
+            Assert-RosterReads $(if ($stage -ceq 'Summary') { 'B.Summary' } else { 'B.Summary|B.Disclose' })
+        }
+        $roster.Mode = 'Allow'
+        $barrier = Open-HistoryBarrier $broker $peer
+        try {
+            Send-ControlSignal $later restored
+            Wait-ControlSignal $later read 4500
+            Assert-HistoryHeld $barrier $peer
+        }
+        finally { Close-HistoryBarrier $barrier }
+        Assert-CoordinatorClientExit $later
+        Assert-CoordinatorClientExit $peer
+        Assert-RosterReads 'B.Summary|B.Disclose|B.Summary|B.Disclose|B.Summary'
+        Assert-CoordinatorFixture (($right.Order.ToArray() -join '|') -ceq 'proof/User|page/User/|proof/User|page/User/') (
+            'Summary retrieval repeated an approved page or changed its route.'
+        )
+
     }
     finally {
         $left.Pages.Release.Set()
@@ -365,17 +468,17 @@ function Test-RestrictedCatalog {
             )
             $reopened.StartListening()
             Assert-CoordinatorClientExit (Start-CoordinatorClient $b $mode $pathB $pathA $right.Id $rightId $leftId)
-            Assert-CoordinatorFixture ($null -eq $reopened.GetCatalogResult($rightId) -and $right.Order.Count -eq 2) (
+            Assert-CoordinatorFixture ($null -eq $reopened.GetCatalogResult($rightId) -and $right.Order.Count -eq 4) (
                 'Receipt access invented a result or repeated collection.'
             )
         }
         finally { $reopened.Dispose() }
     }
     Assert-SyntheticTrace ''
-    Assert-CoordinatorFixture (($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|A.Dispatch|B.Dispatch') (
+    Assert-CoordinatorFixture (($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|A.Dispatch|B.Dispatch|B.Dispatch') (
         'A catalog dispatch was repeated, skipped or performed while reopening a receipt.'
     )
-    $pair = Get-IssuedFixturePair $leftId $rightId $failedId
+    $pair = Get-IssuedFixturePair $leftId $rightId $failedId $laterId
     foreach ($file in $pair.Files) { [IO.File]::Delete($file.FullName) }
     [IO.Directory]::Delete($storagePath)
 }
@@ -2271,6 +2374,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged Windows catalog rejected late authorization withdrawal before roster and page reads with one failed receipt'
     'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
     'PASS packaged Windows catalog retained only the exact approved receipt after restart'
+    'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
 
     # Start the ordinary approval window after the durable history trials.
     $routes = @{}

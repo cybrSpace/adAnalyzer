@@ -904,6 +904,7 @@ try {
                         'PASS packaged Windows catalog rejected late authorization withdrawal before roster and page reads with one failed receipt'
                         'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
                         'PASS packaged Windows catalog retained only the exact approved receipt after restart'
+                        'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
                         'PASS packaged Windows coordinator kept raw storage and checkpoint Resume private across operator mode and revision changes'
                         'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'

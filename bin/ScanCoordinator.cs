@@ -244,12 +244,118 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // Aggregate only. A terminal receipt, an issued result and a saved report have distinct lifetimes.
+    public sealed class CatalogSummary
+    {
+        internal const int FrameLength = 64;
+        internal const byte Version = 3;
+        public Guid RouteId { get; private set; }
+        public Guid RequestId { get; private set; }
+        public string EvaluationStatus { get; private set; }
+        public string PopulationCoverage { get; private set; }
+        public int Decisions { get; private set; }
+        public int Findings { get; private set; }
+        public int Unknown { get; private set; }
+        public int Diagnostics { get; private set; }
+        public int ActiveExceptions { get; private set; }
+        public int BlockedChecks { get; private set; }
+        public int DimensionGaps { get; private set; }
+
+        private CatalogSummary() { }
+
+        internal static CatalogSummary Capture(Guid route, Guid request, CatalogResult issued)
+        {
+            var answer = new CatalogSummary {
+                RouteId = route, RequestId = request, EvaluationStatus = issued.Status,
+                PopulationCoverage = issued.PopulationCoverage, Decisions = issued.Decisions.Count,
+                ActiveExceptions = issued.ActiveExceptions.Count, BlockedChecks = issued.BlockedChecks.Count,
+                DimensionGaps = issued.DimensionGaps.Count
+            };
+            // Only the final issued positions qualify. Conflicts may have replaced earlier findings.
+            foreach (var decision in issued.Decisions)
+            {
+                if (decision.Outcome == "Finding") answer.Findings++;
+                else if (decision.Outcome == "Unknown") answer.Unknown++;
+                else if (decision.Outcome == "Diagnostic") answer.Diagnostics++;
+            }
+            return answer;
+        }
+
+        internal static byte[] Encode(CatalogSummary answer)
+        {
+            var frame = new byte[FrameLength];
+            frame[0] = Version;
+            if (answer == null)
+                return frame;
+            frame[1] = 1;
+            Buffer.BlockCopy(answer.RouteId.ToByteArray(), 0, frame, 2, 16);
+            Buffer.BlockCopy(answer.RequestId.ToByteArray(), 0, frame, 18, 16);
+            frame[34] = (byte)(answer.EvaluationStatus == "Complete" ? 1 : answer.EvaluationStatus == "InventoryOnly" ? 2 : 0);
+            frame[35] = (byte)(answer.PopulationCoverage == "Complete" ? 1 : 0);
+            var counts = new[] { answer.Decisions, answer.Findings, answer.Unknown, answer.Diagnostics,
+                answer.ActiveExceptions, answer.BlockedChecks, answer.DimensionGaps };
+            Buffer.BlockCopy(counts, 0, frame, 36, counts.Length * sizeof(int));
+            return frame;
+        }
+
+        internal static CatalogSummary Decode(byte[] frame, Guid route, Guid request)
+        {
+            const string bad = "The coordinator catalog summary is invalid.";
+            if (frame == null || frame.Length != FrameLength || frame[0] != Version)
+                throw new InvalidDataException(bad);
+            if (frame[1] == 0 && frame.Skip(2).All(value => value == 0))
+                return null;
+            var counts = new int[7];
+            Buffer.BlockCopy(frame, 36, counts, 0, counts.Length * sizeof(int));
+            if (frame[1] != 1 || route == Guid.Empty || request == Guid.Empty ||
+                ScanCoordinator.ParseGuid(frame, 2) != route || ScanCoordinator.ParseGuid(frame, 18) != request ||
+                frame[34] > 2 || frame[35] > 1 || counts.Any(count => count < 0) ||
+                (frame[34] == 2 && counts[0] != 0) ||
+                (frame[34] != 0 && (counts[2] != 0 || counts[3] != 0 || counts[5] != 0 || counts[6] != 0)) ||
+                (long)counts[1] + counts[2] + counts[3] > counts[0] || counts[4] > counts[1])
+                throw new InvalidDataException(bad);
+            return new CatalogSummary {
+                RouteId = route, RequestId = request,
+                EvaluationStatus = frame[34] == 1 ? "Complete" : frame[34] == 2 ? "InventoryOnly" : "Limited",
+                PopulationCoverage = frame[35] == 1 ? "Complete" : "Limited",
+                Decisions = counts[0], Findings = counts[1], Unknown = counts[2], Diagnostics = counts[3],
+                ActiveExceptions = counts[4], BlockedChecks = counts[5], DimensionGaps = counts[6]
+            };
+        }
+    }
+
+    // In-process only. Advance under the control lock after authenticated journal turnover.
+    internal sealed class CatalogSummaries
+    {
+        private Dictionary<Guid, CatalogSummary> previous;
+        private Dictionary<Guid, CatalogSummary> current = new Dictionary<Guid, CatalogSummary>();
+
+        internal void Advance()
+        {
+            previous = current;
+            current = new Dictionary<Guid, CatalogSummary>();
+        }
+
+        internal void Add(CatalogSummary answer)
+        {
+            current.Add(answer.RequestId, answer);
+        }
+
+        internal CatalogSummary Find(Guid request)
+        {
+            CatalogSummary answer;
+            if (!current.TryGetValue(request, out answer) && previous != null)
+                previous.TryGetValue(request, out answer);
+            return answer;
+        }
+    }
+
     // Caller-supplied IPC contains selectors only. Plans, credentials and worker entry points
     // stay in the separately operated Windows coordinator process.
     public sealed class ScanCoordinator : IDisposable
     {
         internal const int RequestLength = 34;
-        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm }
+        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary }
         internal const int OfferLength = 18;
         private int issuing;
         private Task turnover;
@@ -274,9 +380,11 @@ namespace ADAnalyzer.Assessment
         private ScanResult lastScan;
         private CatalogResult lastCatalog;
         private ScanProgress lastCatalogProgress;
+        private readonly CatalogSummaries summaries = new CatalogSummaries();
+        private CatalogSummary pendingSummary;
         private CheckpointScanProgress lastCheckpoint;
         private volatile bool faulted;
-        private bool closing;
+        private volatile bool closing;
         private Task shutdown;
 
         // The journal can clear Outstanding before its writer returns to the coordinator.
@@ -746,6 +854,32 @@ namespace ADAnalyzer.Assessment
             listeners.Clear();
         }
 
+        private CatalogSummary LookupSummary(Guid request)
+        {
+            lock (controls)
+            {
+                if (closing || Retiring)
+                    return null;
+                if (pendingSummary != null && pendingSummary.RequestId == request)
+                    return pendingSummary;
+                return faulted ? null : summaries.Find(request);
+            }
+        }
+
+        private CatalogSummary ReadSummary(Guid routeId, Guid request, string caller)
+        {
+            // The issuing broker owns immutable registrations until all listeners drain.
+            Route route;
+            if (operatorReader == null || request == Guid.Empty || !routes.TryGetValue(routeId, out route) ||
+                !Approved(route, caller, "Summary"))
+                return null;
+            var issued = LookupSummary(request);
+            if (issued == null || issued.RouteId != route.Id || !Approved(route, caller, "Disclose"))
+                return null;
+            // Authority can be delayed across retirement. Never fall through to a different answer.
+            return Object.ReferenceEquals(issued, LookupSummary(request)) ? issued : null;
+        }
+
         private async Task ServeAsync(NamedPipeServerStream listener)
         {
             while (!stopping.IsCancellationRequested)
@@ -760,6 +894,11 @@ namespace ADAnalyzer.Assessment
                     if (frame[0] == 2 && frame[1] == (byte)Command.Issue)
                     {
                         await IssueAsync(listener, frame, caller).ConfigureAwait(false);
+                    }
+                    else if (frame[0] == CatalogSummary.Version && frame[1] == (byte)Command.Summary)
+                    {
+                        var summary = ReadSummary(ParseGuid(frame, 2), ParseGuid(frame, 18), caller);
+                        await CoordinatorPipe.WriteFrame(listener, CatalogSummary.Encode(summary), stopping.Token).ConfigureAwait(false);
                     }
                     else
                     {
@@ -878,7 +1017,13 @@ namespace ADAnalyzer.Assessment
                 {
                     // Only this task owns the journal while it authenticates and retires a batch.
                     // No ID is offered. The operator must make a new request after capacity returns.
-                    turnover = Task.Run(new Action(() => { journal.PrepareIssue(); }));
+                    lock (controls)
+                        turnover = Task.Run(new Action(() =>
+                        {
+                            journal.PrepareIssue();
+                            lock (controls)
+                                summaries.Advance();
+                        }));
                     return CoordinatorPhase.Busy;
                 }
                 generation = journal.PrepareIssue();
@@ -1255,6 +1400,14 @@ namespace ADAnalyzer.Assessment
             {
                 var scan = work.Checkpoint == null ? work.Operation.GetAvailableResult() : null;
                 var catalog = work.Operation.GetAvailableCatalogResult();
+                var summary = catalog != null && snapshot.Phase == "Completed"
+                    ? CatalogSummary.Capture(settling.Request.Route, settling.Request.Id, catalog) : null;
+                // Publishing counts cannot imply that the terminal journal write has settled.
+                if (summary != null)
+                {
+                    lock (controls)
+                        pendingSummary = summary;
+                }
                 var progress = work.Checkpoint == null ? null : work.Checkpoint.LastCommittedProgress;
                 work.Dispose();
                 journal.Complete(CoordinatorProgress.Observe(snapshot, true));
@@ -1262,6 +1415,11 @@ namespace ADAnalyzer.Assessment
                 lock (gate)
                 lock (controls)
                 {
+                    if (summary != null)
+                    {
+                        summaries.Add(summary);
+                        pendingSummary = null;
+                    }
                     lastResultId = settling.Request.Id;
                     lastScan = scan;
                     lastCatalog = catalog;
@@ -1756,6 +1914,25 @@ namespace ADAnalyzer.Assessment
         public CoordinatorProgress Status(Guid request)
         {
             return Send(ScanCoordinator.Command.Status, Guid.Empty, request);
+        }
+
+        // A null response supplies no answer. It does not establish that a scan never started.
+        public CatalogSummary ReadSummary(Guid route, Guid request)
+        {
+            if (route == Guid.Empty || request == Guid.Empty)
+                throw new ArgumentException("Select an approved route and a nonempty coordinator request.");
+            using (var pipe = CoordinatorPipe.Connect(owner))
+            {
+                var frame = new byte[ScanCoordinator.RequestLength];
+                frame[0] = CatalogSummary.Version;
+                frame[1] = (byte)ScanCoordinator.Command.Summary;
+                Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
+                Buffer.BlockCopy(request.ToByteArray(), 0, frame, 18, 16);
+                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
+                var answer = CoordinatorPipe.ReadFrame(pipe, CatalogSummary.FrameLength,
+                    CancellationToken.None).GetAwaiter().GetResult();
+                return CatalogSummary.Decode(answer, route, request);
+            }
         }
 
         public CoordinatorProgress StatusWithCleanup(Guid request)
