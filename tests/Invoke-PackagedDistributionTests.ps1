@@ -662,6 +662,7 @@ try {
                 "PASS catalog same-label scopes and crossed pages via $case"
                 "PASS catalog population boundaries 127-129 and 255-257 via $case"
                 "PASS catalog collection and result reserves via $case"
+                "PASS CatalogWorkerOverlap $case 264 mixed decisions, 110 endpoint positions, expiry, reserve fallback and first refusal"
                 "PASS catalog authority, page and continuation limits via $case"
                 "PASS catalog discarded page peak via $case"
                 "PASS catalog paged oracle via $case 909 decisions, 909 page reads"

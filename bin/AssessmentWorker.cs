@@ -190,7 +190,7 @@ namespace ADAnalyzer.Assessment
             finally { EndRead(); }
         }
 
-        internal WorkerCompletion ExecuteCatalog(CatalogProfile profile)
+        internal WorkerCompletion ExecuteCatalog(CatalogProfile profile, bool overlap)
         {
             var outcome = new WorkerCompletion();
             var previous = currentCatalog.Value;
@@ -198,7 +198,7 @@ namespace ADAnalyzer.Assessment
             try
             {
                 ScanWorker.RequireStartupPolicy();
-                var evaluation = profile.Execute(this, catalogCancellation.Token);
+                var evaluation = profile.Execute(this, catalogCancellation.Token, overlap);
                 lock (gate)
                 {
                     RequireActive();
@@ -588,14 +588,14 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("Set ADPS_LoadDefaultDrive to 0 before using the packaged scan worker.");
         }
 
-        internal static ScanOperation StartCatalog(CatalogProfile profile)
+        internal static ScanOperation StartCatalog(CatalogProfile profile, bool overlap)
         {
             RequireStartupPolicy();
             var reservation = ReserveForegroundRead();
             try
             {
                 var operation = new ScanOperation(profile);
-                Queue(operation, () => operation.ExecuteCatalog(profile), reservation.Dispose, null);
+                Queue(operation, () => operation.ExecuteCatalog(profile, overlap), reservation.Dispose, null);
                 return operation;
             }
             catch

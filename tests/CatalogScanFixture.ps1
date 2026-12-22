@@ -558,6 +558,8 @@ foreach ($rule in $templates) {
     $PSModuleAutoLoadingPreference = 'None'
     Set-StrictMode -Version 3.0
 
+    $overlapCases = [Collections.Generic.List[string]]::new()
+
     function Assert-CatalogRefusal([scriptblock]$Action, [string]$Case, [type]$Type = [ArgumentException]) {
         try { $null = & $Action }
         catch {
@@ -1047,6 +1049,29 @@ foreach ($rule in $templates) {
         $managed = Invoke-CatalogWorkerCase $work @($pageFamilies | ForEach-Object { "$_/" })
         Assert-CatalogWorkerParity $managed.Evaluation $evaluation $blocked
         $captured = $managed.Evaluation.Evidence
+        if ($mode -ceq 'all') {
+            # One mixed window. Charge the exact additional allowance, then force serial fallback.
+            foreach ($short in 0, 1) {
+                $candidate = $pageDefinition.Clone()
+                $candidate.MaximumRetainedBytes = [int]($captured.EstimatedResultBytes + 2MB - $short)
+                $pairJob = New-CatalogWorkerCase $candidate $enrollment $authorized $familyInputs
+                $overlapCases.Add("mixed-$short")
+                $pairReport = Invoke-CatalogWorkerCase $pairJob @($pageFamilies | ForEach-Object { "$_/" }) -Overlap
+                $paired = $pairReport.Evaluation
+                Assert-CatalogWorkerParity $paired $managed.Evaluation $blocked
+                if ($paired.Evidence.RetainedByteLimit -ne $candidate.MaximumRetainedBytes -or
+                    $paired.Evidence.EstimatedResultBytes -ne $captured.EstimatedResultBytes -or
+                    $paired.Evidence.EstimatedCollectionPeakBytes -ne $captured.EstimatedCollectionPeakBytes -or
+                    $paired.EvaluationScratchBytes -ne (2MB * (1 - $short)) -or $paired.WithinFamilyOverlaps -or
+                    $paired.CrossFamilyOverlaps -gt 1 -or $paired.PopulationCoverage -cne 'Complete' -or
+                    $pairReport.FindingsByObject.Count -ne 2 -or -not $runs.Add($paired.Evidence.CollectionId)) {
+                    throw "Mixed evaluation changed at the reserve boundary $short."
+                }
+                foreach ($key in $managed.Totals.Keys) {
+                    if ($pairReport.Totals[$key] -ne $managed.Totals[$key]) { throw "Different mixed $key count." }
+                }
+            }
+        }
         if ($managed.Evaluation.PopulationCoverage -cne $coverage -or $captured.Dependencies -ne $markers -or
             $captured.Excluded -ne (2 * $markers) -or $managed.FindingsByObject.Count -ne $report.FindingsByObject.Count -or
             $managed.Totals['Finding'] -ne (1 + [int]$hasGroup) -or $familyCalls.Count -ne 104 -or
@@ -1151,7 +1176,9 @@ foreach ($rule in $templates) {
         $profile.DomainPolicy.InventoryVersion = 1
         $fields = 'configuredCiphers|configuredProtocols|observedCiphers|observedProtocols|selectedVariant'
         $limitedFields = 'configuredCiphers|observedCiphers|observedProtocols|selectedVariant'
-        foreach ($mode in 'base','extraContext','selector','configured','missing','expired','between') {
+        foreach ($arm in 'base','base/overlap','extraContext','selector','configured','missing','expired','between','between/overlap') {
+            $mode = $arm.Split('/')[0]
+            $overlap = $arm -cne $mode
             $expanded = $mode -cin 'selector','configured','missing'
             $expired = $mode -cin 'expired','between'
             $inventory = @{
@@ -1204,8 +1231,18 @@ foreach ($rule in $templates) {
                     $replies['ServiceEndpoint/'].Inventory = $pin
                 }
             }
-            $report = Invoke-CatalogWorkerCase $job @('ServiceEndpoint/','ServiceEndpoint/more')
+            $report = Invoke-CatalogWorkerCase $job @('ServiceEndpoint/','ServiceEndpoint/more') -Overlap:$overlap
             $result = $report.Evaluation
+            if ($overlap) {
+                $gaps = @{}
+                if ($expired) {
+                    foreach ($id in $inventory.Checks.Keys) { $gaps.Add($id, 'InventoryExpired') }
+                }
+                $overlapCases.Add("endpoint-$mode")
+                Assert-CatalogWorkerParity $result $serial $gaps
+                if ($result.EvaluationScratchBytes -ne 2MB -or $result.CrossFamilyOverlaps -or
+                    $result.WithinFamilyOverlaps -gt 1) { throw "Wrong endpoint evaluation window in $mode." }
+            } else { $serial = $result }
             $hits = if ($expired) { 2 } elseif ($mode -ceq 'configured') { 5 }
                 elseif ($mode -ceq 'missing') { 3 } else { 4 }
             $clears = if ($expired) { 8 } elseif ($mode -ceq 'selector') { 11 } else { 10 }
@@ -2217,6 +2254,19 @@ foreach ($rule in $templates) {
                 PopulationBindings = @{ User = $mixedBinding.User }
                 PageSource = $readBudget
             }
+            if ($shape.Mode -ceq 'terminal') {
+                $inputPages = @{ 'User/' = @{ Reply = 'CompleteFrom'; Source = 'source'; Rows = [hashtable[]]@($firstUser) } }
+                $job = New-CatalogWorkerCase $selection $options.PopulationBindings @{ User = @('first') } $inputPages
+                $overlapCases.Add("first-$short")
+                $limited = (Invoke-CatalogWorkerCase $job @('User/') -Overlap).Evaluation
+                $reason = if ($short) { 'AllocationBudgetExhausted' } else { 'Complete' }
+                if ($limited.EvaluationScratchBytes -or $limited.Decisions.Count -ne (1 - $short) -or
+                    $limited.Evidence.RetainedByteLimit -ne (6630 - $short) -or
+                    $limited.Evidence.Population['User'].Reason -cne $reason -or
+                    ($short -and $limited.PopulationCoverage -cne 'Limited') -or
+                    (-not $short -and ($limited.Decisions[0].Outcome -cne 'Finding' -or
+                        $limited.Decisions[0].EvidenceId -cne 'first-input'))) { throw "Wrong worker first refusal $short." }
+            }
             $boundedScan = (New-ADAnalyzer @options).Assessment
             $boundedIntent = $boundedScan.Plan()
             foreach ($route in 'Scan', 'Collect') {
@@ -2269,6 +2319,10 @@ foreach ($rule in $templates) {
     }
     if ($checked -ne 20) { throw 'A phase budget case did not run.' }
     Write-Host "PASS catalog collection and result reserves via $Loader"
+    if (($overlapCases -join ',') -cne 'mixed-0,mixed-1,endpoint-base,endpoint-between,first-0,first-1') {
+        throw "Missing or repeated evaluation case: $overlapCases"
+    }
+    Write-Host "PASS CatalogWorkerOverlap $Loader 264 mixed decisions, 110 endpoint positions, expiry, reserve fallback and first refusal"
 
     # Freeze the limit at construction. Expire a late receipt after the
     # callback has built it, before the collector can admit it.

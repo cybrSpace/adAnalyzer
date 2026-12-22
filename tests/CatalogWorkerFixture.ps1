@@ -171,12 +171,21 @@ function New-CatalogWorkerCase($Definition, $Enrollment, $Rosters, $Inputs, $Inv
         Policy = $Definition.Contains('PolicyAuthority'); Graph = $Definition.Contains('MembershipAuthority') }
 }
 
-function Invoke-CatalogWorkerCase($Case, [string[]]$Pages) {
+function Invoke-CatalogWorkerCase($Case, [string[]]$Pages, [switch]$Overlap) {
     $owner = $Case.Owner
-    $op = $owner.Start($Case.Plan)
+    if ($Overlap) { $op = $owner.Start($Case.Plan, $true) }
+    else { $op = $owner.Start($Case.Plan) }
     try {
         $result = $owner.GetResult($op)
         $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+        # Scheduling can serialize eligible work. A reservation is deterministic, an observed overlap is not.
+        $eligible = $Overlap -and $result.Decisions.Count -gt 1 -and
+            $result.Evidence.EstimatedResultBytes + 2MB -le $result.Evidence.RetainedByteLimit
+        $reserve = if ($eligible) { 2MB } else { 0 }
+        if ($result.EvaluationScratchBytes -ne $reserve -or
+            $result.OverlappingBatches -ne ($result.WithinFamilyOverlaps + $result.CrossFamilyOverlaps) -or
+            $result.ReversedOverlaps -gt $result.OverlappingBatches -or
+            (-not $eligible -and $result.OverlappingBatches)) { throw 'Wrong evaluation reserve or activity.' }
         $status = $owner.Status($op)
         $families = $Case.Plan.Families
         $trace = @(foreach ($name in $families) { "proof/$name" }) + @(foreach ($page in $Pages) { "page/$page" })

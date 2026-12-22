@@ -8,6 +8,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace ADAnalyzer.Assessment
 {
@@ -2935,7 +2936,111 @@ namespace ADAnalyzer.Assessment
 
         public ReadOnlyDictionary<string, string> BlockedChecks { get; private set; }
 
-        internal CatalogResult(CatalogEvidence evidence, CancellationToken cancellation)
+        public long EvaluationScratchBytes { get; private set; }
+        public int WithinFamilyOverlaps { get; private set; }
+        public int CrossFamilyOverlaps { get; private set; }
+        public int OverlappingBatches { get { return WithinFamilyOverlaps + CrossFamilyOverlaps; } }
+        public int ReversedOverlaps { get; private set; }
+
+        // One reusable window of references, never a second result graph. The two halves read sealed
+        // rows. Positions, membership, exceptions, order and publication stay with the serial owner.
+        private sealed class DecisionWindow
+        {
+            // Include both fact buffers, temporary predicate sets, task overhead and 128 KiB of slots.
+            internal const long Reserve = 2L * 1024 * 1024;
+            private readonly CatalogDecision[] items = new CatalogDecision[16384];
+            private readonly Dictionary<string, object> first = new Dictionary<string, object>(StringComparer.Ordinal);
+            private readonly Dictionary<string, object> second = new Dictionary<string, object>(StringComparer.Ordinal);
+            private readonly ParallelOptions options;
+            private readonly CatalogResult result;
+            private readonly DateTimeOffset at;
+            private int active, consumed;
+
+            internal DecisionWindow(CatalogResult result, DateTimeOffset at, CancellationToken cancellation)
+            {
+                this.result = result;
+                this.at = at;
+                options = new ParallelOptions { MaxDegreeOfParallelism = 2, TaskScheduler = TaskScheduler.Default,
+                    CancellationToken = cancellation };
+            }
+
+            internal bool TryFill(int start, int end)
+            {
+                if (end - start < 2)
+                    return false;
+                var rows = result.Evidence.Rows;
+                int split = start + (end - start) / 2;
+                bool across = rows[start].Family != rows[end - 1].Family;
+                if (across)
+                {
+                    split = start + 1;
+                    while (rows[split].Family == rows[start].Family)
+                        split++;
+                }
+                int count = 0, offset = 0;
+                for (int i = start; i < end; i++)
+                {
+                    if (i == split)
+                        offset = count;
+                    count += result.Plan.Rules[rows[i].Family].Count;
+                    if (count > items.Length)
+                        return false;
+                }
+                if (offset == 0 || offset == count)
+                    return false;
+                consumed = 0;
+                Parallel.Invoke(options, () => Fill(start, split, 0, first, across),
+                    () => Fill(split, end, offset, second, across));
+                return true;
+            }
+
+            private void Fill(int start, int end, int slot, Dictionary<string, object> scratch, bool across)
+            {
+                bool right = slot != 0;
+                if (Interlocked.Increment(ref active) == 2)
+                {
+                    if (across)
+                        result.CrossFamilyOverlaps++;
+                    else
+                        result.WithinFamilyOverlaps++;
+                }
+                try
+                {
+                    for (int i = start; i < end; i++)
+                    {
+                        var row = result.Evidence.Rows[i];
+                        foreach (var rule in result.Plan.Rules[row.Family])
+                        {
+                            options.CancellationToken.ThrowIfCancellationRequested();
+                            items[slot++] = result.Decide(rule, row, scratch, at);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (Interlocked.Decrement(ref active) == 1 && right)
+                        result.ReversedOverlaps++;
+                }
+            }
+
+            internal CatalogDecision Take()
+            {
+                var item = items[consumed];
+                items[consumed++] = null;
+                return item;
+            }
+        }
+
+        private CatalogDecision Decide(CatalogRule rule, CatalogRow row, Dictionary<string, object> facts,
+            DateTimeOffset at)
+        {
+            string block = null;
+            if (BlockedChecks.Count != 0)
+                BlockedChecks.TryGetValue(rule.CheckId, out block);
+            return rule.Decide(row, facts, false, at, block);
+        }
+
+        internal CatalogResult(CatalogEvidence evidence, CancellationToken cancellation, bool overlap)
         {
             Plan = evidence.Plan;
             Evidence = evidence;
@@ -3006,12 +3111,20 @@ namespace ADAnalyzer.Assessment
                 }
             }
             var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+            DecisionWindow window = null;
+            if (overlap && capacity > 1 &&
+                evidence.EstimatedResultBytes <= evidence.RetainedByteLimit - DecisionWindow.Reserve)
+            {
+                EvaluationScratchBytes = DecisionWindow.Reserve;
+                window = new DecisionWindow(this, at, cancellation);
+            }
             // Evaluate sealed evidence only. Late policy or identity conflicts can
             // change an earlier page. No fact buffer escapes its batch.
             for (int start = 0; start < evidence.Observed; start += Plan.PageSize)
             {
-                var facts = new Dictionary<string, object>(StringComparer.Ordinal);
                 int end = Math.Min(start + Plan.PageSize, evidence.Observed);
+                bool staged = window != null && window.TryFill(start, end);
+                var facts = staged ? null : new Dictionary<string, object>(StringComparer.Ordinal);
                 for (int i = start; i < end; i++)
                 {
                     var row = evidence.Rows[i];
@@ -3024,10 +3137,7 @@ namespace ADAnalyzer.Assessment
                     foreach (var rule in Plan.Rules[row.Family])
                     {
                         cancellation.ThrowIfCancellationRequested();
-                        string block = null;
-                        if (blocked.Count != 0)
-                            blocked.TryGetValue(rule.CheckId, out block);
-                        var decision = rule.Decide(row, facts, false, at, block);
+                        var decision = staged ? window.Take() : Decide(rule, row, facts, at);
                         CatalogPositionCoverage proof = null;
                         if (proofs.Count != 0 && rule.HasContext)
                             proofs.TryGetValue(rule.CheckId, out proof);
@@ -3294,9 +3404,14 @@ namespace ADAnalyzer.Assessment
 
         public ScanOperation Start(CatalogPlan issued)
         {
+            return Start(issued, false);
+        }
+
+        public ScanOperation Start(CatalogPlan issued, bool overlap)
+        {
             if (!managedWorker || !Object.ReferenceEquals(plan, issued))
                 throw CatalogInput.Invalid();
-            return ScanWorker.StartCatalog(this);
+            return ScanWorker.StartCatalog(this, overlap);
         }
 
         private ScanOperation Owned(ScanOperation operation)
@@ -3326,14 +3441,14 @@ namespace ADAnalyzer.Assessment
             return Owned(operation).GetCatalogResult();
         }
 
-        internal CatalogResult Execute(ScanOperation operation, CancellationToken token)
+        internal CatalogResult Execute(ScanOperation operation, CancellationToken token, bool overlap)
         {
             Owned(operation).RequireActive();
             var evidence = new CatalogEvidence(plan,
                 request => operation.ReadCatalog(source, request, false), token,
                 request => operation.ReadCatalog(populationSource, request, true), deadlineMilliseconds);
             operation.BeforeEvaluation();
-            return Evaluate(plan, evidence, token);
+            return Evaluate(plan, evidence, token, overlap);
         }
 
         public CatalogEvidence Collect(CatalogPlan issued)
@@ -3386,10 +3501,16 @@ namespace ADAnalyzer.Assessment
 
         public CatalogResult Evaluate(CatalogPlan issued, CatalogEvidence evidence, CancellationToken cancellation)
         {
+            return Evaluate(issued, evidence, cancellation, false);
+        }
+
+        private CatalogResult Evaluate(CatalogPlan issued, CatalogEvidence evidence, CancellationToken cancellation,
+            bool overlap)
+        {
             if (!Object.ReferenceEquals(plan, issued) || evidence == null || !Object.ReferenceEquals(plan, evidence.Plan))
                 throw CatalogInput.Invalid();
             cancellation.ThrowIfCancellationRequested();
-            return new CatalogResult(evidence, cancellation);
+            return new CatalogResult(evidence, cancellation, overlap);
         }
 
         public CatalogResult Scan(CatalogPlan issued, object[] observations)

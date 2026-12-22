@@ -518,6 +518,8 @@ A trusted application can call `CatalogAnalyzer.CreateManagedWorker` with a prof
 
 Use the returned analyzer’s `Assessment` to create a Plan and call `Start` with that exact Plan. Keep the returned operation for `Status`, `Cancel` and `GetResult` on the same owner. Render the issued result with `Reports.ForCatalogScan`. Check population coverage separately from individual verdicts. Missing policy or membership authority leaves dependent checks Unknown. A membership assertion alone cannot qualify a Group or Default assignment. A page outside the approved source, observation period or collection cohort cannot supply the missing proof.
 
+Use `Start(plan)` for serial evaluation. For a large catalog, the trusted host can request two evaluation tasks with `Start(plan, true)`. Both read the same sealed evidence. Collection and publication stay ordered. The worker uses serial evaluation when the extra 2 MiB reservation does not fit. Inspect `EvaluationScratchBytes` and `OverlappingBatches` on the result to distinguish a reservation from actual concurrency.
+
 The worker uses the same process slot as the packaged scan worker. Cancellation stops further requests. A reader already in progress and its cancellation callbacks must finish before the slot can be reused. Check settlement before starting another scan. This interface supplies neither a directory connection nor a host-wide service.
 
 #### Bind effective account policy to each page
