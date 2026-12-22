@@ -3355,11 +3355,82 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    public sealed class CatalogObjectDetail
+    {
+        public string Family { get; private set; }
+        public string SubjectId { get; private set; }
+        public bool InventoryOnly { get; private set; }
+        public CatalogCoverage FamilyPopulation { get; private set; }
+        public IEnumerable<CatalogDecision> Decisions { get; private set; }
+        public IEnumerable<CatalogException> ActiveExceptions { get; private set; }
+        public IEnumerable<CatalogDimensionGap> DimensionGaps { get; private set; }
+
+        internal CatalogObjectDetail(CatalogResult result, string family, string subjectId, bool inventoryOnly)
+        {
+            Family = family;
+            SubjectId = subjectId;
+            InventoryOnly = inventoryOnly;
+            CatalogCoverage population;
+            result.Evidence.Population.TryGetValue(family, out population);
+            FamilyPopulation = population;
+
+            // Stream the final issued positions, including replacements after late conflicts.
+            Decisions = result.Decisions.Where(d => d.Family == family && d.SubjectId == subjectId);
+            ActiveExceptions = result.ActiveExceptions.Where(e =>
+                e.Finding.Family == family && e.Finding.SubjectId == subjectId);
+            DimensionGaps = result.DimensionGaps.Where(g => g.Family == family && g.SubjectId == subjectId);
+        }
+    }
+
     public sealed class CatalogReport
     {
         public CatalogResult Evaluation { get; private set; }
         public ReadOnlyCollection<CatalogObjectFindings> FindingsByObject { get; private set; }
         public ReadOnlyDictionary<string, int> Totals { get; private set; }
+
+        public CatalogObjectDetail InspectObject(string family, string subjectId)
+        {
+            CatalogInput.Name(family);
+            CatalogInput.Name(subjectId, 256);
+            List<CatalogRule> rules;
+            if (!Evaluation.Plan.Rules.TryGetValue(family, out rules))
+                return null;
+
+            if (rules.Count == 0)
+            {
+                // No decision can establish an inventory encounter. Never infer one from a roster.
+                bool observed = false;
+                foreach (var row in Evaluation.Evidence.Rows)
+                {
+                    if (row.Family != family || row.Subject != subjectId)
+                        continue;
+                    if (!row.Qualified || row.Conflict)
+                        return null;
+                    observed = true;
+                }
+                if (!observed)
+                    return null;
+            }
+            else if (!Evaluation.Decisions.Any(d => d.Family == family && d.SubjectId == subjectId))
+                return null;
+
+            return new CatalogObjectDetail(Evaluation, family, subjectId, rules.Count == 0);
+        }
+
+        public ReadOnlyDictionary<string, int> CountFindingsBySeverity()
+        {
+            var counts = new CatalogMap<int>();
+            foreach (var group in FindingsByObject)
+            {
+                foreach (var finding in group.Findings)
+                {
+                    int count;
+                    counts.TryGetValue(finding.Severity, out count);
+                    counts[finding.Severity] = count + 1;
+                }
+            }
+            return counts.Freeze();
+        }
 
         internal CatalogReport(CatalogResult result)
         {

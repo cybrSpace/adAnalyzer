@@ -424,7 +424,14 @@ $result = $assessment.Scan($plan, @($observation))
 $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
 $report.Totals
 $report.Evaluation.PopulationCoverage
+$report.CountFindingsBySeverity()
+$detail = $report.InspectObject('User', 'example-user')
+$detail.Decisions | Format-Table CheckId, Outcome, Reason, EvidenceId -Wrap
 ```
+
+Use the exact family and subject ID from the authorized catalog. The detail includes all issued decisions for that pair, even when none is a finding. Check `ActiveExceptions` alongside the underlying findings and `DimensionGaps` for missing positions. Severity totals include findings with active exceptions. The labels come from the profile.
+
+`InventoryOnly` means that the family had no active checks and the report retained a qualified observation. A null detail supplies no answer. Neither establishes compliance. `FamilyPopulation` describes the entire family when that evidence is available. For bulk review, read `Evaluation.Decisions` once. Each single-object lookup searches the issued report in memory without another scan.
 
 Expect a password-expiry finding and incomplete policy evidence. The example supplies neither resultant policy nor a computer observation. `PopulationCoverage` stays `Limited` because supplied rows alone cannot prove discovery. A scoped nonfinding applies only to the specific rule, subject and observed dimensions. Reporting uses the issued result. To inspect the phases separately, call `$assessment.Collect($plan, $rows)` followed by `$assessment.Evaluate($plan, $evidence)` on the same owner.
 

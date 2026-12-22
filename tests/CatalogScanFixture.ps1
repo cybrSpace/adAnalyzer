@@ -17,6 +17,33 @@ else {
 }
 
 . (Join-Path $PSScriptRoot 'CatalogWorkerFixture.ps1')
+
+# Compare the exact issued instances in original order, including all positions of one check.
+function Assert-IssuedDetail($Report, $Family, $Subject, [int]$Count, [int]$Exceptions = 0, [int]$Gaps = 0) {
+    $view = $Report.InspectObject($Family, $Subject)
+    $result = $Report.Evaluation
+    $population = if ($result.Evidence.Population.ContainsKey($Family)) { $result.Evidence.Population[$Family] }
+    if ($null -eq $view -or $view.Family -cne $Family -or $view.SubjectId -cne $Subject -or
+        $view.InventoryOnly -ne ($Count -eq 0) -or
+        -not [object]::ReferenceEquals($view.FamilyPopulation, $population)) {
+        throw "Wrong detail identity or family coverage for $Family/$Subject."
+    }
+    $sizes = @{ Decisions = $Count; ActiveExceptions = $Exceptions; DimensionGaps = $Gaps }
+    foreach ($name in $sizes.Keys) {
+        $actual = @($view.$name)
+        $index = 0
+        foreach ($item in $result.$name) {
+            $key = if ($name -ceq 'ActiveExceptions') { $item.Finding } else { $item }
+            if ($key.Family -cne $Family -or $key.SubjectId -cne $Subject) { continue }
+            if ($index -ge $actual.Count -or -not [object]::ReferenceEquals($actual[$index], $item)) {
+                throw "Replaced or reordered $name for $Family/$Subject."
+            }
+            $index++
+        }
+        if ($index -ne $actual.Count -or $index -ne $sizes[$name]) { throw "Wrong $name for $Family/$Subject." }
+    }
+}
+
 $templates = @(
     foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $PackageRoot 'profiles') -Filter 'Catalog-*.psd1' | Sort-Object Name)) {
         $part = Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $file.FullName
@@ -1048,6 +1075,23 @@ foreach ($rule in $templates) {
         if ($mode -ceq 'noForestProof') { $work.Proofs.Inputs.Forest.Reply = 'Missing' }
         $managed = Invoke-CatalogWorkerCase $work @($pageFamilies | ForEach-Object { "$_/" })
         Assert-CatalogWorkerParity $managed.Evaluation $evaluation $blocked
+        foreach ($issuedReport in $report, $managed) {
+            if ($mode -ceq 'omitInventory') {
+                if ($null -ne $issuedReport.InspectObject('HostService', 'sample-HostService')) {
+                    throw 'The roster alone confirmed an omitted inventory subject.'
+                }
+            } else {
+                Assert-IssuedDetail $issuedReport HostService sample-HostService 0
+            }
+            if ($hasGroup) { Assert-IssuedDetail $issuedReport Group sample-Group 6 }
+            elseif ($null -ne $issuedReport.InspectObject('Group', 'sample-Group')) {
+                throw 'A denied, absent or marker-only Group gained detail.'
+            }
+            $counts = $issuedReport.CountFindingsBySeverity()
+            if ($counts.Count -ne (1 + [int]$hasGroup) -or $counts['Review'] -ne 1 -or
+                ($hasGroup -and $counts['Warning'] -ne 1)) { throw "Wrong family severity totals in $mode." }
+        }
+        if ($work.Order.Count -ne 104) { throw 'Object inspection repeated a managed read.' }
         $captured = $managed.Evaluation.Evidence
         if ($mode -ceq 'all') {
             # One mixed window. Charge the exact additional allowance, then force serial fallback.
@@ -1256,6 +1300,8 @@ foreach ($rule in $templates) {
                 $report.Totals.Unknown -ne (110 - $hits - $clears) -or -not $runs.Add($result.Evidence.CollectionId)) {
                 throw "Unexpected endpoint report $mode ($($result.Status), $($report.Totals.Finding), $($report.Totals.ScopedNonfinding))."
             }
+            Assert-IssuedDetail $report ServiceEndpoint ServiceEndpoint-0 110 -Gaps ([int]($mode -ceq 'extraContext'))
+            if ($job.Order.Count -ne 3) { throw 'Endpoint detail acquired new evidence.' }
             if ($expired) {
                 # Inspect the sealed columns before restoring only the fixture's approval date.
                 $sealed = $result.Evidence.GetType().GetField('Rows', $flags).GetValue($result.Evidence)
@@ -1397,6 +1443,42 @@ foreach ($rule in $templates) {
     $swapUser.EvidenceId = 'substitute-input'
     $clearUser = $firstUser.Clone()
     $clearUser.Facts = @{ enabled = $true; passwordNeverExpires = $false }
+    & {
+        # A severity label is independent of the issued outcome. Include a case-only distinction.
+        $profile = $single.Clone()
+        $labels = 'Review','review','Unknown'
+        $profile.Rules = @(foreach ($i in 0..2) {
+            $rule = $single.Rules[0].Clone()
+            $rule.configuredCheckId = "expiry-$i"
+            $rule.severity = $labels[$i]
+            $rule
+        })
+        $inputs = @{ 'User/' = @{ Reply = 'CompleteFrom'; Source = 'source'
+            Rows = [hashtable[]]@($clearUser, $laterUser, $lastUser) } }
+        $binding = @{User = @{SourceId = 'source'; AuthorityId = 'issuer'}}
+        $work = New-CatalogWorkerCase $profile $binding @{User = @('first','later','last')} $inputs
+        $managed = Invoke-CatalogWorkerCase $work @('User/')
+        foreach ($subject in 'first','later','last') { Assert-IssuedDetail $managed User $subject 3 }
+        if (($managed.Evaluation.Decisions.Outcome -join ',') -cne (
+            'ScopedNonfinding,ScopedNonfinding,ScopedNonfinding,Finding,Finding,Finding,Unknown,Unknown,Unknown'
+        ) -or $null -ne $managed.Evaluation.Decisions[6].EvidenceId) { throw 'Wrong issued detail inputs.' }
+        $counts = $managed.CountFindingsBySeverity()
+        if ($counts.Count -ne 3 -or $counts['Review'] -ne 1 -or
+            $counts['review'] -ne 1 -or $counts['Unknown'] -ne 1 -or $counts.ContainsKey('REVIEW') -or
+            -not [Collections.IDictionary].GetProperty('IsReadOnly').GetValue($counts)) {
+            throw 'Changed case-sensitive finding severity counts or counted Unknown decisions.'
+        }
+        foreach ($map in @($counts, $counts.PSBase.Keys, $counts.PSBase.Values)) {
+            $sync = [Collections.ICollection].GetProperty('SyncRoot').GetValue($map)
+            if ($sync -is [Collections.IDictionary] -and -not $sync.PSBase.IsReadOnly) { throw 'Mutable severity totals.' }
+        }
+        Assert-CatalogRefusal { $managed.InspectObject('', 'first') } 'empty detail family'
+        Assert-CatalogRefusal { $managed.InspectObject('User', ' first') } 'malformed subject'
+        if ($null -ne $managed.InspectObject('user','first') -or $null -ne $managed.InspectObject('User','First') -or
+            $null -ne $managed.InspectObject('Computer','first') -or $work.Order.Count -ne 2) {
+            throw 'Object lookup changed scope, folded an identity or made an additional request.'
+        }
+    }
     $exercise = @{ Mode = 'both'; Attempts = 0 }
     $population = {
         param($request)
@@ -1545,6 +1627,10 @@ foreach ($rule in $templates) {
         }
         $coverage = if ($reason -ceq 'Complete') { 'Complete' } else { 'Limited' }
         $expectedEnd = if ($mode -ceq 'deny') { 'Denied' } else { 'Terminal' }
+        Assert-IssuedDetail $proofReport User first 1
+        if ($mode -cin 'omit','substitute' -and $null -ne $proofReport.InspectObject('User','later')) {
+            throw 'An absent subject acquired an answer.'
+        }
         if (($proofTrace -join '|') -cne 'issue|User/|User/next' -or $evidence.PagesAttempted -ne 2 -or
             $evidence.CollectionId -ne $proofCase.Collection -or -not $collections.Add($evidence.CollectionId) -or
             $evidence.FamilyStatus['User'] -cne $expectedEnd -or $evaluation.PopulationCoverage -cne $coverage -or
@@ -2524,6 +2610,13 @@ foreach ($rule in $templates) {
         $inventoryResult.Evidence.FamilyStatus['User'] -cne 'Terminal') {
         throw 'A disabled definition introduced a projection, enrolled an extra family or changed inventory.'
     }
+    $disputed = $firstUser.Clone()
+    $disputed.EvidenceId = 'different-input'
+    foreach ($rows in @($lastUser), @($firstUser, $disputed)) {
+        $received = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($inventory.Scan($inventory.Plan(), $rows))
+        if ($null -ne $received.InspectObject('User', $rows[0].SubjectId)) { throw 'Unqualified inventory was confirmed.' }
+    }
+    if ($pageTrace.Count -ne 1) { throw 'Inventory lookup made a new request.' }
     $cancelPages = [Threading.CancellationTokenSource]::new()
     try {
         $trace.Clear()
@@ -2861,8 +2954,12 @@ foreach ($rule in $templates) {
         ($result.Decisions.Outcome -join ',') -cne 'Finding,ScopedNonfinding,Finding,ScopedNonfinding') {
         throw 'Audit dimensions were collapsed or reordered.'
     }
-    function Assert-AuditGap($Scan, [int]$Count, [int]$Missing) {
+    function Assert-AuditGap($Scan, [int]$Count, [int]$Missing, [int]$PeerCount = 0) {
         $issued = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($Scan)
+        Assert-IssuedDetail $issued DomainController subject ($Count - $PeerCount) -Gaps 1
+        if ($PeerCount) {
+            Assert-IssuedDetail $issued DomainController peer $PeerCount
+        }
         $gap = $issued.Evaluation.DimensionGaps
         if ($issued.Evaluation.Status -cne 'Limited' -or $issued.Evaluation.PopulationCoverage -cne 'Limited' -or
             $issued.Evaluation.Decisions.Count -ne $Count -or $gap.Count -ne 1 -or
@@ -2928,7 +3025,7 @@ foreach ($rule in $templates) {
     $pages.Last += $observations[3]
     $replayed = $paged.Evaluate($intent, $capture)
     foreach ($scan in @($scanned, $replayed)) {
-        Assert-AuditGap $scan 14 1
+        Assert-AuditGap $scan 14 1 -PeerCount 8
         $summary = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($scan)
         if ($scan.Evidence.DuplicateObservations -ne 1 -or $scan.Evidence.Observed -ne 7 -or
             $scan.Evidence.FamilyStatus['DomainController'] -cne 'Terminal' -or $scan.Evidence.PagesAttempted -ne 2 -or
@@ -2942,7 +3039,7 @@ foreach ($rule in $templates) {
     $selection.MaximumRetainedBytes = [int]$capture.EstimatedBytes
     $pages.Last = @($observations[1], $observations[2]) + $peer
     $exact = (New-ADAnalyzer -CatalogProfile $selection -PageSource $reader).Assessment
-    Assert-AuditGap ($exact.Scan($exact.Plan())) 14 1
+    Assert-AuditGap ($exact.Scan($exact.Plan())) 14 1 -PeerCount 8
     $selection.MaximumRetainedBytes--
     $tight = (New-ADAnalyzer -CatalogProfile $selection -PageSource $reader).Assessment
     $prefix = $tight.Scan($tight.Plan())
@@ -7779,6 +7876,9 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
         $result = $assessment.Scan($plan, $observations)
         $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
         $items = $report.Evaluation.ActiveExceptions
+        Assert-IssuedDetail $report User subject 1 -Exceptions ([int]($case -ceq 'exact'))
+        Assert-IssuedDetail $report User peer 1
+        if ($report.CountFindingsBySeverity()['Review'] -ne 2) { throw 'Exception removed an underlying finding.' }
         if ($report.Totals['Finding'] -ne 2 -or $items.Count -ne [int]($case -ceq 'exact')) {
             throw "An exception changed a finding or exceeded its scope in $case."
         }
@@ -7835,6 +7935,9 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
         throw 'Packaged defaults changed catalog membership, order or admission.'
     }
     $report = $api.ScanReport()
+    foreach ($family in 'User','Computer') {
+        Assert-IssuedDetail $report $family common ($plan.ActiveChecksFor($family).Count)
+    }
     $objects = $report.FindingsByObject
     if (($trace -join ',') -cne ($plan.Families -join ',') -or $report.Evaluation.Status -cne 'Limited' -or
         $report.Evaluation.Decisions.Count -ne 63 -or $report.Totals['Finding'] -ne 4 -or
@@ -8013,3 +8116,35 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
     Write-Host "PASS group SID replay via $Loader"
     Write-Host "PASS group findings and membership evidence via $Loader"
 }
+
+# Exercise the supplied-observation example with no directory or policy evidence.
+& {
+    $profile = @{
+        ProfileId = 'example-v1'
+        ScopeId = 'example.invalid'
+        ReaderViewId = 'reviewed'
+        Families = @('User', 'Computer')
+        Rules = (Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1')).Rules
+    }
+    $observation = @{
+        Family = 'User'
+        SubjectId = 'example-user'
+        EvidenceId = 'example-observation'
+        ScopeId = 'example.invalid'
+        ReaderViewId = 'reviewed'
+        Qualified = $true
+        Facts = @{ enabled = $true; passwordNeverExpires = $true }
+    }
+    $assessment = (New-ADAnalyzer -CatalogProfile $profile).Assessment
+    $result = $assessment.Scan($assessment.Plan(), @($observation))
+    $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+    $detail = $report.InspectObject('User', 'example-user')
+    $rendered = $detail.Decisions | Format-Table CheckId, Outcome, Reason, EvidenceId -Wrap | Out-String -Width 180
+    if ($report.Evaluation.PopulationCoverage -cne 'Limited' -or $report.CountFindingsBySeverity()['Review'] -ne 1 -or
+        $rendered -cnotmatch 'account[.]expiry[.]flag\s+Finding\s+ConditionMet\s+example-observation' -or
+        [regex]::Matches($rendered, 'resultant[.][a-z.]+\s+Unknown\s+').Count -ne 9) {
+        throw 'The packaged example omitted the finding, its evidence or an unanswered rule.'
+    }
+}
+
+Write-Host "PASS CatalogWorkerDetail $Loader exact objects, gaps, annotations and severity without new reads"
