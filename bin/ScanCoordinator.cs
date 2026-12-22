@@ -352,7 +352,7 @@ namespace ADAnalyzer.Assessment
 
     // Caller-supplied IPC contains selectors only. Plans, credentials and worker entry points
     // stay in the separately operated Windows coordinator process.
-    public sealed class ScanCoordinator : IDisposable
+    public sealed partial class ScanCoordinator : IDisposable
     {
         internal const int RequestLength = 34;
         internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary }
@@ -661,8 +661,9 @@ namespace ADAnalyzer.Assessment
                     try
                     {
                         var operators = routes.Values.Select(route => route.OperatorSid).Distinct(StringComparer.Ordinal).ToArray();
-                        for (int i = 0; i < CoordinatorPipe.Instances; i++)
-                            listeners.Add(CoordinatorPipe.CreateServer(identity.User, operators, i == 0));
+                        int count = CoordinatorPipe.Instances + (pilotRoute == null ? 0 : 2);
+                        for (int i = 0; i < count; i++)
+                            listeners.Add(CoordinatorPipe.CreateServer(identity.User, operators, i == 0, count));
 
                         server = Task.WhenAll(listeners.Select(listener => Task.Run(() => ServeAsync(listener))));
                     }
@@ -891,7 +892,11 @@ namespace ADAnalyzer.Assessment
                     accepted = true;
                     byte[] frame = await CoordinatorPipe.ReadFrame(listener, RequestLength, stopping.Token).ConfigureAwait(false);
                     string caller = CoordinatorPipe.GetClientSid(listener).Value;
-                    if (frame[0] == 2 && frame[1] == (byte)Command.Issue)
+                    if (pilotRoute != null && frame[0] == ForegroundPilot.Version && frame[1] == (byte)Command.Issue)
+                    {
+                        await ServeForeground(listener, frame, caller).ConfigureAwait(false);
+                    }
+                    else if (frame[0] == 2 && frame[1] == (byte)Command.Issue)
                     {
                         await IssueAsync(listener, frame, caller).ConfigureAwait(false);
                     }
@@ -996,13 +1001,14 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private CoordinatorPhase PrepareOffer(Guid id, string caller, out Route route, out Guid generation, out Guid request)
+        private CoordinatorPhase PrepareOffer(Guid id, string caller, out Route route, out Guid generation,
+            out Guid request, bool attached = false)
         {
             route = null;
             generation = Guid.Empty;
             request = Guid.Empty;
             if (!Monitor.TryEnter(gate))
-                return CoordinatorPhase.Unavailable;
+                return attached ? CoordinatorPhase.Busy : CoordinatorPhase.Unavailable;
             try
             {
                 if (closing || faulted)
@@ -1047,7 +1053,7 @@ namespace ADAnalyzer.Assessment
         }
 
         private CoordinatorProgress ConfirmOffer(Route route, Guid request, string caller, Guid generation,
-            CancellationToken deadline)
+            CancellationToken deadline, ForegroundSession session = null)
         {
             if (!Monitor.TryEnter(gate))
                 return new CoordinatorProgress(CoordinatorPhase.Unavailable);
@@ -1060,7 +1066,7 @@ namespace ADAnalyzer.Assessment
                     return new CoordinatorProgress(CoordinatorPhase.Denied);
                 if (Reservation != null)
                     return new CoordinatorProgress(CoordinatorPhase.Busy);
-                return BeginRoute(route, new CoordinatorRequest(request, route.Id, caller, route.Intent), null, generation, deadline);
+                return BeginRoute(route, new CoordinatorRequest(request, route.Id, caller, route.Intent), null, generation, deadline, session);
             }
             finally
             {
@@ -1263,7 +1269,7 @@ namespace ADAnalyzer.Assessment
 
         private CoordinatorProgress BeginRoute(Route route, CoordinatorRequest request,
             Func<DateTimeOffset?> observeSlotAcquisition = null, Guid? generation = null,
-            CancellationToken deadline = default(CancellationToken))
+            CancellationToken deadline = default(CancellationToken), ForegroundSession session = null)
         {
             CheckpointDirectory heldStore;
             try
@@ -1288,14 +1294,14 @@ namespace ADAnalyzer.Assessment
                 if (operatorReader != null)
                     beforeExecution = () =>
                     {
-                        if (!Approved(route, request.OperatorSid, "Dispatch"))
+                        if (!Approved(route, request.OperatorSid, "Dispatch") || (session != null && session.Detached))
                             throw new UnauthorizedAccessException("The operator approval is no longer current.");
                     };
                 // Reserve after local admission checks and before the worker can dispatch.
                 var admitted = route.Begin(heldStore, () => RecordSlotAdmission(observeSlotAcquisition, admittedUtc =>
                 {
                     // Once reservation starts, the saved ID owns any uncertain reply.
-                    if (deadline.IsCancellationRequested)
+                    if (deadline.IsCancellationRequested || (session != null && (session.Expired || session.Detached)))
                         throw new InvalidOperationException("The coordinator offer expired before admission.");
                     reservationAttempted = true;
                     if (generation.HasValue)
@@ -1304,6 +1310,8 @@ namespace ADAnalyzer.Assessment
                         journal.Reserve(request, admittedUtc);
                 }), beforeExecution);
                 heldStore = null;
+                if (session != null)
+                    session.Attach(admitted.Operation);
                 lock (controls)
                     activeWork = admitted;
                 activeWork.Operation.Completion.ContinueWith(WorkerEnded, CancellationToken.None,
@@ -1603,6 +1611,7 @@ namespace ADAnalyzer.Assessment
             private readonly string storeId;
             private readonly PSCredential credential;
             internal bool IsCheckpoint { get { return checkpoint != null; } }
+            internal CatalogPlan PilotPlan { get { return catalog == null ? null : catalog.Plan(); } }
 
             private Route(Guid id, string operatorSid)
             {

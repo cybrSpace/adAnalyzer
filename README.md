@@ -47,6 +47,7 @@ Extract the package to a trusted local directory and start a fresh PowerShell pr
 | Task | Entry point | What it does |
 | --- | --- | --- |
 | Plan or collect a typed account assessment | Windows manifest, `New-ADAnalyzer -ProfilePath`, then `.Assessment` | Plan shows the selected check and bounded request. Scan explicitly acquires and evaluates. |
+| [Run the owner-only foreground pilot](#run-the-owner-only-foreground-pilot) | Windows, `bin/Invoke-ADAnalyzerForeground.ps1` | Runs the registered synthetic profile and displays the issued results. |
 | Plan a scan on the packaged worker | Windows manifest, `New-ADAnalyzer -UseScanWorker -WorkerProfile` | Issues an inert Plan for the worker. Start or Scan explicitly admits the approved read. |
 | View an exact approved artifact on Windows | `bin/Start-ADAnalyzer.ps1 -Operation recorded-report` | Displays the stored decision and evidence limits or returns one report object with `-PassThru`. |
 | Open, report, or explicitly reevaluate a cold artifact | Class loader, `bin/ADAnalyzer.ps1` | Uses a caller-approved local stream. Runs on supported PowerShell on Windows and the portable offline route on macOS. |
@@ -767,6 +768,36 @@ $progress = $coordinator.AdvanceScheduledScan($occurrence)
 Queue records the occurrence without starting provider work. Advance checks the same approved route and the time when it acquires the shared slot. It records that UTC admission before the worker starts. The four-hour limit applies to waiting for the slot. A scan that acquired it in time can continue through durable admission and settlement after the deadline. Advance or a later eligible ordinary Start records `Skipped` if the waiter expires before acquisition. An unresolved admitted occurrence stays charged through broker restart. Status reads the stored disposition without starting a scan or expiring a pending occurrence. The broker must keep a trusted UTC clock across restart. This API requires an explicit broker invocation and does not register a Windows task or service. Use one qualified broker generation for the protected journal.
 
 The trusted broker can call `$coordinator.CancelScheduledScan($occurrence)` for an exact occurrence it is running. The cancellation request leaves the slot charged through worker cleanup and durable settlement. A pending occurrence keeps its original deadline, and a settled occurrence returns its recorded disposition.
+
+### Run the owner-only foreground pilot
+
+Use a fresh Windows shell with the unpacked client and a running synthetic broker. The disposable host registers one approved catalog for one Windows account. The command cannot provision the host. It accepts no server, credentials, inventory, report destination or live directory options.
+
+From the client root in PowerShell or cmd.exe, use the executable for the installed engine. In the hosted fixture the profile is `synthetic`.
+
+```text
+pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Profile synthetic
+powershell.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Profile synthetic -Detail -FailOn Review
+```
+
+The first command prints coverage, evaluation status, severity counts and up to ten affected objects in issue order. The second includes all issued checks, evidence references, reasons, gaps and active exception annotations. A missing reference appears as `~missing`. Escaped characters use `~` followed by four hexadecimal digits. Treat terminal output as private.
+
+The broker allows one active scan and one attached waiter. The default slot wait is 1,800 seconds. Set `-WaitSeconds 0` for an immediate decision. A profile or approval change requires a fresh selection. The command prints the offered request ID before confirming the start. Keep that ID. For a lost reply, use the original owner's `StatusWithCleanup` with that ID. Never assume the work failed to start.
+
+Ctrl+C requests cancellation. Losing the foreground client also requests cancellation. Work retains its slot through cleanup and durable settlement. A cancelled run before evaluation has no verified decisions to display. An already issued result cannot be withdrawn. The pilot does not save reports, run in the background, grant group access or resume private checkpoints.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Complete, including findings by default |
+| 1 | Refusal, error, unresolved settlement or an unranked finding with a requested threshold |
+| 2 | Limited population or evaluation, including inventory-only results |
+| 3 | Complete and at least one finding met `-FailOn` |
+| 4 | Busy or slot wait expired |
+| 5 | Cancelled |
+
+The pilot ranks `Review`, `Low`, `Medium`, `High` and `Critical` in ascending order. Annotated findings remain visible and count toward the threshold. Limited coverage takes priority. For the fixture's one complete Review finding the examples return 0 and 3 respectively.
+
+**Fixture host setup.** Use a fresh restricted journal under a separate Windows account. Call `RegisterCatalog` with the authorized synthetic page and inventory readers. Before listening, call `EnableForegroundPilot(routeId)` once. Provision its exact bytes as `ADAnalyzer.pilot` beside the client's `bin` directory in a host-controlled location the operator can read but cannot edit. Refresh the binding after broker restart. Only the registered route owner can use it and current independent approval is required. This opt-in adds two listener instances. See `Test-ForegroundPilot` in `tests/PackagedScanCoordinatorFixture.ps1` for the disposable setup. The package does not install a service or qualify current Windows group membership.
 
 ### Check two settings for one approved account
 

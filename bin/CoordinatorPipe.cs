@@ -33,7 +33,7 @@ namespace ADAnalyzer.Assessment
         internal const int Instances = 4;
 
         internal static NamedPipeServerStream CreateServer(SecurityIdentifier owner, IEnumerable<string> operatorSids,
-            bool first)
+            bool first, int instances = Instances)
         {
             RequireWindows();
             if (owner == null)
@@ -76,7 +76,7 @@ namespace ADAnalyzer.Assessment
                     Descriptor = pinned.AddrOfPinnedObject()
                 };
                 var handle = CreateNamedPipeW(@"\\.\pipe\" + Name, Duplex | Overlapped |
-                    (first ? FirstInstance : 0u), RejectRemote, Instances, FrameLimit, FrameLimit, TimeoutMilliseconds, ref attributes);
+                    (first ? FirstInstance : 0u), RejectRemote, (uint)instances, FrameLimit, FrameLimit, TimeoutMilliseconds, ref attributes);
                 if (handle.IsInvalid)
                 {
                     int error = Marshal.GetLastWin32Error();
@@ -182,6 +182,12 @@ namespace ADAnalyzer.Assessment
                 }
             }
             return bytes;
+        }
+
+        // Only the explicitly attached foreground exchange treats EOF as withdrawal.
+        internal static Task<int> WatchForeground(PipeStream pipe, CancellationToken stopping)
+        {
+            return Read(pipe, pipe.SafePipeHandle, new byte[1], 0, stopping);
         }
 
         internal static async Task WaitForPeerClose(PipeStream pipe, CancellationToken stopping)

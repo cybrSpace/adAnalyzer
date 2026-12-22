@@ -277,7 +277,6 @@ function Test-CatalogSummaryFrame($Definition, $Row, $Issued) {
 }
 
 function Test-RestrictedCatalog {
-    . (Join-Path $PSScriptRoot 'CatalogWorkerFixture.ps1')
     $rule = (Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1')).Rules[0]
     Assert-CoordinatorFixture ($rule.id -ceq 'account.expiry.flag') 'The catalog fixture needs the original check.'
     $definition = @{ ProfileId = 'synthetic'; ScopeId = 'approved'; ReaderViewId = 'reader'; Families = @('User'); Rules = @($rule) }
@@ -481,6 +480,235 @@ function Test-RestrictedCatalog {
     $pair = Get-IssuedFixturePair $leftId $rightId $failedId $laterId
     foreach ($file in $pair.Files) { [IO.File]::Delete($file.FullName) }
     [IO.Directory]::Delete($storagePath)
+}
+
+function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
+    [switch]$FromCmd, [switch]$ObserveRequest) {
+    # Run the real shell in every lane, including Windows PowerShell. No embedded runspace client.
+    $entry = Join-Path $assets 'bin/Invoke-ADAnalyzerForeground.ps1'
+    $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" {1}' -f $entry, $Options
+    $executable = $engine
+    if ($FromCmd) {
+        Assert-CoordinatorFixture (($engine + $entry) -notmatch '[%"\r\n]') 'Unsupported shell fixture path.'
+        $executable = Join-Path $env:WINDIR 'System32\cmd.exe'
+        $arguments = '/d /s /v:off /c ""{0}" {1}"' -f $engine, $arguments
+    }
+    $startup = [Diagnostics.ProcessStartInfo]::new($executable, $arguments)
+    $startup.UserName = $Account.Name
+    $startup.Domain = [Environment]::MachineName
+    $startup.Password = $Account.Password
+    $startup.LoadUserProfile = $true
+    $startup.UseShellExecute = $false
+    $startup.CreateNoWindow = $true
+    $startup.WorkingDirectory = $Root
+    $startup.RedirectStandardInput = $true
+    $startup.RedirectStandardOutput = $true
+    $startup.RedirectStandardError = $true
+    $startup.EnvironmentVariables.Clear()
+    foreach ($name in 'WINDIR', 'SYSTEMROOT', 'SYSTEMDRIVE', 'COMSPEC') {
+        $startup.EnvironmentVariables[$name] = [Environment]::GetEnvironmentVariable($name)
+    }
+    $startup.EnvironmentVariables['PATH'] = $PSHOME + ';' + (Join-Path $env:WINDIR 'System32')
+    $startup.EnvironmentVariables['PSModulePath'] = Join-Path $PSHOME 'Modules'
+    $startup.EnvironmentVariables['ADPS_LoadDefaultDrive'] = '0'
+    $startup.EnvironmentVariables['POWERSHELL_TELEMETRY_OPTOUT'] = '1'
+    $startup.EnvironmentVariables['POWERSHELL_UPDATECHECK'] = 'Off'
+    $scratch = $Root
+    if ($compilerDirectories.ContainsKey($Account.Sid.Value)) {
+        $scratch = $compilerDirectories[$Account.Sid.Value]
+    }
+    $scratch = Join-Path $scratch ('foreground-' + [guid]::NewGuid().ToString('N'))
+    # Let the disposable account create its own cache files in the inherited private directory.
+    $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = $scratch
+    $startup.EnvironmentVariables['TEMP'] = [IO.Path]::GetDirectoryName($scratch)
+    $startup.EnvironmentVariables['TMP'] = [IO.Path]::GetDirectoryName($scratch)
+    $process = [Diagnostics.Process]::Start($startup)
+    $child = [pscustomobject]@{
+        Process = $process
+        Output = $null
+        Error = $process.StandardError.ReadToEndAsync()
+        First = $null
+    }
+    $children.Add($child)
+    $process.StandardInput.Close()
+    if ($ObserveRequest) {
+        $child.First = $process.StandardOutput.ReadLineAsync()
+    }
+    else {
+        $child.Output = $process.StandardOutput.ReadToEndAsync()
+    }
+    $child
+}
+
+function Assert-ForegroundPilotExit($Child, [int]$Expected, [string]$Scenario, [string[]]$ExpectedText = @()) {
+    Assert-CoordinatorFixture ($Child.Process.WaitForExit(30000) -and $Child.Output.Wait(2000) -and
+        $Child.Error.Wait(2000)) "Foreground child or streams stalled for $Scenario."
+    $stdout = $Child.Output.Result
+    $stderr = $Child.Error.Result
+    $actual = $Child.Process.ExitCode
+    Assert-CoordinatorFixture ($actual -eq $Expected -and ($Expected -eq 1 -or $stderr.Length -eq 0)) (
+        "Foreground $Scenario expected exit $Expected, got $actual with $($stderr.Length) stderr characters."
+    )
+    $requests = @($stdout -split '\r?\n' | Where-Object { $_ -clike 'Request=*' })
+    if ($Expected -in 1, 4) {
+        Assert-CoordinatorFixture ($requests.Count -eq 0 -and ($stdout + $stderr) -notmatch 'Subject=u1|Evidence=e1|Findings=') (
+            "Foreground $Scenario issued an ID or disclosed results."
+        )
+        return
+    }
+    foreach ($item in $ExpectedText) {
+        Assert-CoordinatorFixture ($stdout.Contains($item)) "Foreground $Scenario missed $item."
+    }
+    Assert-CoordinatorFixture ($requests.Count -eq 1) "Foreground $Scenario needs one request ID."
+    [guid]::ParseExact($requests[0].Substring(8), 'D')
+}
+
+function Test-ForegroundPilot {
+    $rule = (Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1')).Rules[0]
+    Assert-CoordinatorFixture ($rule.id -ceq 'account.expiry.flag' -and $rule.severity -ceq 'Review') 'Unexpected pilot rule.'
+    $definition = @{ ProfileId = 'synthetic'; ScopeId = 'approved'; ReaderViewId = 'reader'; Families = @('User'); Rules = @($rule) }
+    $bindings = @{ User = @{ SourceId = 'authority-target'; AuthorityId = 'independent' } }
+    $data = @{ 'User/' = @{ Reply = 'CompleteFrom'; Source = 'authority-target'; Rows = [hashtable[]]@(
+        @{ Family = 'User'; SubjectId = 'u1'; EvidenceId = 'e1'; Qualified = $true; ScopeId = 'approved'; ReaderViewId = 'reader'
+            Facts = @{ enabled = $true; passwordNeverExpires = $true } }
+    ) } }
+    $left = New-CatalogWorkerCase $definition $bindings @{ User = [string[]]@('u1') } $data
+    $left.Id = [guid]::NewGuid()
+    $left.Pages.HoldAt = 1
+    $left.Pages.Entered = [Threading.ManualResetEventSlim]::new()
+    $left.Pages.Release = [Threading.ManualResetEventSlim]::new()
+    $left.Proofs.HoldAt = 2
+    $left.Proofs.Entered = [Threading.ManualResetEventSlim]::new()
+    $left.Proofs.Release = [Threading.ManualResetEventSlim]::new()
+    $roster = New-OperatorRoster $left @{ Id = [guid]::NewGuid() }
+    $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+    $config = Join-Path $assets 'ADAnalyzer.pilot'
+    try {
+        $plan = $broker.RegisterCatalog($left.Id, $a.Sid.Value, $definition, $left.Pages.Callback, $left.Proofs.Callback, $bindings)
+        $roster.IntentA = $broker.GetApprovedIntent($left.Id)
+        $binding = $broker.EnableForegroundPilot($left.Id)
+        $stale = [Text.Encoding]::UTF8.GetString($binding).Replace($roster.Revision.ToString('D'), [guid]::NewGuid().ToString('D'))
+        [IO.File]::WriteAllBytes($config, [Text.Encoding]::UTF8.GetBytes($stale))
+        $broker.StartListening()
+
+        $changed = Start-ForegroundPilotClient $a $pathA '-Profile synthetic'
+        Assert-ForegroundPilotExit $changed 1 'obsolete registration'
+        Assert-CoordinatorFixture ($changed.Error.Result.Contains('current profile')) 'A stale binding was not rejected by the broker.'
+        [IO.File]::WriteAllBytes($config, $binding)
+        $other = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -WaitSeconds 0'
+        $wrong = Start-ForegroundPilotClient $a $pathA '-Profile other -WaitSeconds 0'
+        Assert-ForegroundPilotExit $other 1 'wrong owner'
+        Assert-ForegroundPilotExit $wrong 1 'wrong profile'
+        Assert-CoordinatorFixture ($roster.Dispatches.Count -eq 0 -and $left.Order.Count -eq 0 -and
+            -not [IO.File]::Exists($issuedActive) -and [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 0) (
+            'Invalid foreground selection admitted work.'
+        )
+
+        $held = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Detail -FailOn Review'
+        Assert-CoordinatorFixture ($left.Pages.Entered.Wait(30000)) 'Foreground worker missed the held page.'
+        $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
+        $busy = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 0'
+        Assert-ForegroundPilotExit $busy 4 'immediate busy'
+        $timeout = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 1'
+        Assert-ForegroundPilotExit $timeout 4 'bounded busy'
+        Assert-CoordinatorFixture ($timeout.Output.Result.Contains('Waiting') -and
+            $timeout.Output.Result.Contains('Busy') -and -not $busy.Output.Result.Contains('Waiting')) (
+            'The bounded wait did not exercise expiry separately from immediate Busy.'
+        )
+        Assert-CoordinatorFixture (-not $held.Process.HasExited -and $roster.Dispatches.Count -eq 1 -and
+            $left.Order.Count -eq 2 -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+            'The foreground wait displaced or repeated held work.'
+        )
+        # The next client must wait on the original attachment until this slot settles.
+        $command = Start-ForegroundPilotClient $a $pathA '-Profile synthetic' -FromCmd -ObserveRequest
+        Assert-CoordinatorFixture ($command.First.Wait(30000) -and $command.First.Result -ceq 'Waiting') (
+            'The waiting command did not report the busy slot.'
+        )
+        $command.Output = $command.Process.StandardOutput.ReadToEndAsync()
+        $left.Pages.Release.Set()
+        $expected = @('Coverage=Complete Evaluation=Complete', 'Findings=1', 'Severity=Review Count=1', 'Family=User Subject=u1')
+        $threshold = Assert-ForegroundPilotExit $held 3 'severity and detail' ($expected + @('Check=account.expiry.flag', 'Evidence=e1'))
+        $result = $broker.GetCatalogResult($threshold)
+        Assert-CoordinatorFixture ([object]::ReferenceEquals($result.Plan, $plan) -and
+            $result.Decisions.Count -eq 1 -and $result.Decisions[0].Outcome -ceq 'Finding' -and
+            $result.Decisions[0].EvidenceId -ceq 'e1' -and $broker.GetCatalogProgress($threshold).Settled) (
+            'Foreground detail was not the issued result.'
+        )
+
+        Assert-CoordinatorFixture ($left.Proofs.Entered.Wait(10000)) 'The waiting command did not acquire the released slot.'
+        $left.Proofs.Release.Set()
+        $normal = Assert-ForegroundPilotExit $command 0 'cmd default with finding' $expected
+        Assert-CoordinatorFixture ($normal -ne $threshold -and $broker.GetCatalogProgress($normal).Settled) (
+            'cmd did not start and settle distinct foreground work.'
+        )
+
+        # Only the direct child is terminated. Keep its managed page held until the broker observes loss.
+        $left.Pages.Entered.Reset()
+        $left.Pages.Release.Reset()
+        $left.Pages.HoldAt = 3
+        $abandoned = Start-ForegroundPilotClient $a $pathA '-Profile synthetic' -ObserveRequest
+        Assert-CoordinatorFixture ($abandoned.First.Wait(30000) -and $abandoned.First.Result -clike 'Request=*') (
+            'The client did not emit its recoverable ID before waiting.'
+        )
+        $lost = [guid]::ParseExact($abandoned.First.Result.Substring(8), 'D')
+        $abandoned.Output = $abandoned.Process.StandardOutput.ReadToEndAsync()
+        Assert-CoordinatorFixture ($left.Pages.Entered.Wait(10000) -and -not $abandoned.Process.HasExited -and
+            $broker.GetCatalogProgress($lost).Phase -ceq 'Collecting') 'Missing live foreground request.'
+        $abandoned.Process.Kill()
+        Assert-CoordinatorFixture ($abandoned.Process.WaitForExit(5000) -and $abandoned.Output.Wait(2000) -and
+            $abandoned.Error.Wait(2000)) 'The fixture-owned foreground process did not stop.'
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $broker.GetCatalogProgress($lost).CancellationRequested -or
+            -not $left.Pages.Calls.ToArray()[2].CancellationToken.IsCancellationRequested) {
+            Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 10000) 'Terminal loss did not request cancellation.'
+            Start-Sleep -Milliseconds 20
+        }
+        Assert-CoordinatorFixture (-not $broker.GetCatalogProgress($lost).Settled -and
+            [IO.File]::Exists($issuedActive)) (
+            'Terminal loss released a held page or failed to cancel it.'
+        )
+        $left.Pages.Release.Set()
+        $watch.Restart()
+        while ([IO.File]::Exists($issuedActive) -or -not $broker.GetCatalogProgress($lost).Settled) {
+            Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 10000) 'Cancellation did not settle the held operation.'
+            Start-Sleep -Milliseconds 20
+        }
+        $cancelled = $broker.GetCatalogProgress($lost)
+        Assert-CoordinatorFixture ($cancelled.Phase -ceq 'Cancelled' -and $cancelled.CleanupState -ceq 'Complete' -and
+            $null -eq $broker.GetCatalogResult($lost)) 'Terminal loss invented an issued result.'
+
+        # Deliberately omit a peer without changing the finding. Limited takes precedence over severity.
+        $left.Proofs.Inputs['User'].Grant.SubjectIds = [string[]]@('u1', 'u2')
+        $omission = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -FailOn Review'
+        $limited = Assert-ForegroundPilotExit $omission 2 'omitted peer' @(
+            'Coverage=Limited Evaluation=Complete', 'Findings=1', 'Family=User Subject=u1'
+        )
+        $result = $broker.GetCatalogResult($limited)
+        Assert-CoordinatorFixture ($result.Evidence.Population['User'].Reason -ceq 'PopulationRosterMismatch' -and
+            $result.Decisions.Count -eq 1 -and $result.Decisions[0].SubjectId -ceq 'u1' -and
+            -not $omission.Output.Result.Contains('Subject=u2') -and -not [IO.File]::Exists($issuedActive)) (
+            'The CLI lost the coverage gap or invented an object.'
+        )
+        Assert-CoordinatorFixture (($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|A.Dispatch|A.Dispatch|A.Dispatch' -and
+            ($left.Order.ToArray() -join '|') -ceq (('proof/User|page/User/|' * 4).TrimEnd('|')) -and
+            -not $left.Pages.TimedOut -and -not $left.Pages.WrongThread -and -not $left.Proofs.WrongThread) (
+            'Foreground work timed out, bypassed the worker or issued unexpected reads.'
+        )
+        Assert-SyntheticTrace ''
+    }
+    finally {
+        $left.Pages.Release.Set()
+        $left.Proofs.Release.Set()
+        $broker.Dispose()
+        $left.Proofs.Entered.Dispose()
+        $left.Proofs.Release.Dispose()
+        $left.Pages.Entered.Dispose()
+        $left.Pages.Release.Dispose()
+    }
+    $receipts = Get-IssuedFixturePair $threshold $normal $lost $limited
+    foreach ($file in $receipts.Files) { [IO.File]::Delete($file.FullName) }
+    [IO.Directory]::Delete($storagePath)
+    [IO.File]::Delete($config)
 }
 
 function Test-RestrictedOperators {
@@ -2369,12 +2597,22 @@ function Invoke-CoordinatorUserReply {
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    . (Join-Path $PSScriptRoot 'CatalogWorkerFixture.ps1')
     Test-RestrictedCatalog
     $storageOwned = $false
     'PASS packaged Windows catalog rejected late authorization withdrawal before roster and page reads with one failed receipt'
     'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
     'PASS packaged Windows catalog retained only the exact approved receipt after restart'
     'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
+
+    New-CoordinatorDirectory $storagePath @() $null
+    $storageOwned = $true
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    Test-ForegroundPilot
+    $storageOwned = $false
+    'PASS packaged foreground PowerShell and cmd clients preserved default, severity, detail and Limited exits'
+    'PASS packaged foreground refused wrong owner, profile and busy waits without delayed admission'
+    'PASS packaged foreground terminal loss cancelled one held read and retained capacity until settlement'
 
     # Start the ordinary approval window after the durable history trials.
     $routes = @{}
