@@ -773,6 +773,19 @@ Queue records the occurrence without starting provider work. Advance checks the 
 
 The trusted broker can call `$coordinator.CancelScheduledScan($occurrence)` for an exact occurrence it is running. The cancellation request leaves the slot charged through worker cleanup and durable settlement. A pending occurrence keeps its original deadline, and a settled occurrence returns its recorded disposition.
 
+### Run a shared foreground scan on the synthetic host
+
+Use a fresh Windows shell in the unpacked client directory. The fixture host registers one shared catalog, calls `EnableSharedForeground` with that route ID before listening and provisions the returned binding as `ADAnalyzer.foreground` beside the package. The host controls the profile, scope, reader and approval revision. Do not create a binding from an untrusted profile.
+
+```text
+powershell.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Verbose -Profile synthetic
+pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Verbose -Profile synthetic -Detail -FailOn Review
+```
+
+Keep the `RecoveryId` from the offer. Only `ScanId` confirms the start. On an unresolved reply the command checks the same ID once. Use `StatusWithCleanup` on that ID before considering another scan. If a waiting profile is no longer approved, check the revision and scope before starting a new command.
+
+The wait, display, severity and exit options match the owner pilot. Closing an authorized terminal requests cancellation. Losing approval ends that operator's access. A currently approved peer can still monitor and cancel the exact scan. This foreground command does not save reports. The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery have separate requirements.
+
 ### Run the owner-only foreground pilot
 
 Use a fresh Windows shell with the unpacked client and a running synthetic broker. The disposable host registers one approved catalog for one Windows account. The command cannot provision the host. It accepts no server, credentials, inventory, report destination or live directory options.

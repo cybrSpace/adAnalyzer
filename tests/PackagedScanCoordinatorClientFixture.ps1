@@ -6,7 +6,7 @@ param(
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer',
-        'SharedStarter', 'SharedPeer',
+        'SharedStarter', 'SharedPeer', 'ForegroundPeer',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -106,7 +106,7 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer') {
+    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
@@ -173,6 +173,19 @@ try {
                 Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $other)) 'Withdrawn peer accessed a result.'
                 [IO.File]::WriteAllText($phaseFile + '.denied' + $stage, '')
             }
+        }
+        'ForegroundPeer' {
+            $view = $client.StatusWithCleanup($Request)
+            Assert-ClientFixture ($view.Phase -ceq 'Collecting' -and $view.ReadOutstanding -and
+                -not $view.CancellationRequested -and -not $view.Settled) 'Revocation cancelled or lost the shared scan.'
+            $cancelled = $client.Cancel($Request)
+            Assert-ClientFixture ($cancelled.Phase -ceq 'Cancelling' -and $cancelled.CancellationRequested -and
+                -not $cancelled.Settled -and -not $cancelled.ResultAvailable) 'The authorized peer lost cancellation.'
+            [IO.File]::WriteAllText($phaseFile + '.cancelled', '')
+            Wait-ClientSignal settle
+            $terminal = Wait-ClientSettlement $Request
+            Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and -not $terminal.ResultAvailable -and
+                $null -eq $client.ReadSummary($Route, $Request)) 'Peer saw a result for cancelled foreground work.'
         }
         'SharedPeer' {
             [IO.File]::WriteAllText($phaseFile + '.ready', '')

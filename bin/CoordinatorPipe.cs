@@ -185,9 +185,9 @@ namespace ADAnalyzer.Assessment
         }
 
         // Only the explicitly attached foreground exchange treats EOF as withdrawal.
-        internal static Task<int> WatchForeground(PipeStream pipe, CancellationToken stopping)
+        internal static Task<int> WatchForeground(PipeStream pipe, byte[] signal, CancellationToken stopping)
         {
-            return Read(pipe, pipe.SafePipeHandle, new byte[1], 0, stopping);
+            return Read(pipe, pipe.SafePipeHandle, signal, 0, stopping);
         }
 
         internal static async Task WaitForPeerClose(PipeStream pipe, CancellationToken stopping)

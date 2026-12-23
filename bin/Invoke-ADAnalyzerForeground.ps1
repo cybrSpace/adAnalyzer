@@ -4,23 +4,32 @@ param(
     [Alias('Profile')][string]$ProfileId,
     [string]$WaitSeconds = '1800',
     [switch]$Detail,
-    [string]$FailOn
+    [string]$FailOn,
+    [switch]$Shared
 )
 
 $ErrorActionPreference = 'Stop'
 $loaded = $false
 try {
-    $registration = [IO.Path]::Combine([IO.Path]::GetDirectoryName($PSScriptRoot), 'ADAnalyzer.pilot')
+    $binding = if ($Shared) { 'ADAnalyzer.foreground' } else { 'ADAnalyzer.pilot' }
+    $registration = [IO.Path]::Combine([IO.Path]::GetDirectoryName($PSScriptRoot), $binding)
     if (-not $ProfileId -or -not [IO.File]::Exists($registration)) {
-        throw 'Missing pilot registration.'
+        throw 'Missing foreground registration.'
     }
     . (Join-Path $PSScriptRoot 'AssessmentHost.ps1')
     Initialize-ADAnalyzerAssessmentTypes
     $loaded = $true
     Write-Verbose 'Foreground client loaded'
-    $code = [ADAnalyzer.Assessment.ForegroundPilot]::Run(
-        $registration, $ProfileId, $WaitSeconds, $Detail.IsPresent, $FailOn
-    )
+    if ($Shared) {
+        $code = [ADAnalyzer.Assessment.ForegroundPilot]::RunShared(
+            $registration, $ProfileId, $WaitSeconds, $Detail.IsPresent, $FailOn
+        )
+    }
+    else {
+        $code = [ADAnalyzer.Assessment.ForegroundPilot]::Run(
+            $registration, $ProfileId, $WaitSeconds, $Detail.IsPresent, $FailOn
+        )
+    }
 }
 catch {
     # Report only the phase and error category, never the registration or exception text.
@@ -33,7 +42,12 @@ catch {
             Write-Verbose 'Foreground invalid data'
         }
     }
-    [Console]::Error.WriteLine('Foreground pilot unavailable. Verify the registered synthetic profile, owner and options.')
+    if ($Shared) {
+        [Console]::Error.WriteLine('Shared scan unavailable. Check the approved profile, access and options.')
+    }
+    else {
+        [Console]::Error.WriteLine('Foreground pilot unavailable. Verify the registered synthetic profile, owner and options.')
+    }
     exit 1
 }
 exit $code

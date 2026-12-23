@@ -20,6 +20,40 @@ public static class ScanCoordinatorFixtureState
     public static string ExpectedModulePath { get; set; }
     public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 
+    // Place the disconnect inside the grant callback, before the worker decides to send.
+    public static void VerifyForegroundWithdrawal(Type coordinator)
+    {
+        const BindingFlags fields = BindingFlags.NonPublic | BindingFlags.Instance;
+        var type = coordinator.GetNestedType("ForegroundSession", BindingFlags.NonPublic);
+        var session = Activator.CreateInstance(type, true);
+        var withdrawal = new TaskCompletionSource<int>();
+        var cancellation = new TaskCompletionSource<bool>();
+        type.GetField("Withdrawal", fields).SetValue(session, withdrawal.Task);
+        ((TaskCompletionSource<Task>)type.GetField("Watcher", fields).GetValue(session)).SetResult(cancellation.Task);
+        using (var entered = new ManualResetEventSlim())
+        {
+            Func<bool> grant = () =>
+            {
+                withdrawal.SetResult(0);
+                entered.Set();
+                return true;
+            };
+            var check = Task.Run(() => (bool)type.GetMethod("CanDispatch", fields).Invoke(session, new object[] { grant }));
+            try
+            {
+                if (!entered.Wait(5000) || check.Wait(100))
+                    throw new InvalidOperationException("Dispatch did not join the pending withdrawal.");
+            }
+            finally
+            {
+                cancellation.SetResult(true);
+            }
+            if (!check.Wait(5000) || check.Result)
+                throw new InvalidOperationException("A withdrawn foreground session could dispatch.");
+        }
+    }
+
+
     public static void Observe(string label, Guid runspace)
     {
         if (runspace == Guid.Empty || runspace == Foreground)
@@ -159,6 +193,7 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
     public string SidA, SidB, IntentA, IntentB, ReaderSid;
     public ManualResetEventSlim Held, Release;
     public CountdownEvent Drained;
+    public int ChangedOffers;
     public volatile bool TimedOut;
     public volatile string Mode = "Allow";
     public readonly ConcurrentQueue<string> Dispatches = new ConcurrentQueue<string>();
@@ -210,7 +245,8 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
         var members = new[] { SidA, SidB };
         if (mode == "RemoveA")
             members = new[] { SidB };
-        if (mode == "Removed" || mode == "RemoveAt" + purpose)
+        if (mode == "Removed" || mode == "RemoveAt" + purpose ||
+            (mode == "Unconfirmed" && (purpose == "Dispatch" || purpose == "Disclose")))
             members = new string[0];
         if (mode == "Indirect")
             members = new[] { SidB, "S-1-5-32-545" }; // The first disposable client belongs to Users.
@@ -222,10 +258,14 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
         if (mode == "Future")
             observed = observed.AddDays(1);
 
+        // Simulate a new approval revision only for the waiting client's next offer.
+        bool changed = mode == "ChangedWaitingProfile" && !primary && purpose == "Offer";
+        if (changed)
+            Interlocked.Increment(ref ChangedOffers);
         var grant = (TGrant)typeof(TRequest).GetMethod("Bind").Invoke(request, new object[] {
             mode == "OtherGroup" ? "S-1-5-32-545" : "S-1-5-32-544",
             mode == "OtherRoute" ? RouteB : route,
-            mode == "OtherRevision" ? RouteB : Revision,
+            mode == "OtherRevision" || changed ? RouteB : Revision,
             mode == "OtherIntent" ? IntentB : intent,
             members, mode != "Partial", observed
         });

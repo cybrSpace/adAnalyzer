@@ -1407,7 +1407,10 @@ namespace ADAnalyzer.Assessment
                 if (operatorReader != null)
                     beforeExecution = () =>
                     {
-                        if (!Approved(route, request.OperatorSid, "Dispatch") || (session != null && session.Detached))
+                        bool allowed = session != null && session.Shared
+                            ? session.CanDispatch(() => Approved(route, request.OperatorSid, "Dispatch"))
+                            : Approved(route, request.OperatorSid, "Dispatch") && (session == null || !session.Detached);
+                        if (!allowed)
                             throw new UnauthorizedAccessException("The operator approval is no longer current.");
                     };
                 // Reserve after local admission checks and before the worker can dispatch.
@@ -1435,6 +1438,8 @@ namespace ADAnalyzer.Assessment
             {
                 if (!IsJournalFailure(error) && !(error is InvalidOperationException) && !(error is ArgumentException))
                     throw;
+                if (!reservationAttempted && session != null && session.Shared && session.Expired)
+                    return new CoordinatorProgress(CoordinatorPhase.Busy);
                 if (!reservationAttempted)
                     return new CoordinatorProgress(CoordinatorPhase.Unavailable);
                 faulted = true;

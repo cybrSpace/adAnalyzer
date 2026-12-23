@@ -24,20 +24,33 @@ namespace ADAnalyzer.Assessment
         // Rotating the registration also invalidates a restored copy of an old profile.
         public byte[] EnableForegroundPilot(Guid routeId)
         {
+            return EnableForeground(routeId, false);
+        }
+
+        public byte[] EnableSharedForeground(Guid routeId)
+        {
+            return EnableForeground(routeId, true);
+        }
+
+        private byte[] EnableForeground(Guid routeId, bool shared)
+        {
             lock (gate)
             {
                 Route route;
                 if (closing || server != null || pilotRoute != null || operatorReader == null ||
-                    !routes.TryGetValue(routeId, out route) || route.Shared || route.PilotPlan == null)
+                    !routes.TryGetValue(routeId, out route) || route.PilotPlan == null || route.Shared != shared)
                     throw new InvalidOperationException("Select one restricted catalog before listening.");
 
                 byte[] binding;
                 using (var identity = WindowsIdentity.GetCurrent())
                 {
                     var plan = route.PilotPlan;
-                    binding = Encoding.UTF8.GetBytes(String.Join("\n", "ADAnalyzer.SyntheticForeground.1",
+                    string registration = String.Join("\n", shared ? ForegroundPilot.SharedKind : ForegroundPilot.PilotKind,
                         identity.User.Value, routeId.ToString("D"), operatorRevision.ToString("D"),
-                        Guid.NewGuid().ToString("D"), plan.ProfileId, plan.ScopeId, Convert.ToBase64String(route.Intent)));
+                        Guid.NewGuid().ToString("D"), plan.ProfileId, plan.ScopeId, Convert.ToBase64String(route.Intent));
+                    if (shared)
+                        registration += "\n" + route.ReaderSid;
+                    binding = Encoding.UTF8.GetBytes(registration);
                 }
                 using (var hash = SHA256.Create())
                     pilotBinding = hash.ComputeHash(binding);
@@ -50,12 +63,37 @@ namespace ADAnalyzer.Assessment
         {
             internal readonly Stopwatch Clock = Stopwatch.StartNew();
             internal int WaitSeconds;
+            internal Guid RequestId;
+            internal bool Shared;
+            internal volatile bool Revoked;
+            internal bool WithdrawalClaimed;
+            internal readonly byte[] Signal = new byte[1];
+            internal readonly TaskCompletionSource<Task> Watcher = new TaskCompletionSource<Task>();
+
+            // Confirmation and permission checks can both overlap a disconnect.
+            // Join the cancellation decision before the worker can enter cleanup.
+            internal bool CanDispatch(Func<bool> approve)
+            {
+                var watcher = Watcher.Task.GetAwaiter().GetResult();
+                if (!Detached)
+                {
+                    bool allowed = approve();
+                    if (!Detached)
+                        return allowed;
+                }
+                watcher.GetAwaiter().GetResult();
+                return false;
+            }
+
             internal Task<int> Withdrawal;
             internal ScanOperation Operation { get; private set; }
 
             internal void Attach(ScanOperation operation)
             {
                 Operation = operation;
+                // Shared cancellation requires a current grant outside the admission lock.
+                if (Shared)
+                    return;
                 // A blocked status reply or approval callback must not delay a disconnect.
                 Withdrawal.ContinueWith(_ => operation.RequestCancellation(), CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
@@ -73,10 +111,12 @@ namespace ADAnalyzer.Assessment
             var route = pilotRoute;
             var options = await CoordinatorPipe.ReadFrame(pipe, ForegroundPilot.OptionsLength, token).ConfigureAwait(false);
             session.WaitSeconds = BitConverter.ToInt32(options, 32);
-            bool detail = options[36] == 1;
+            bool detail = (options[36] & 1) != 0;
+            session.Shared = (options[36] & ForegroundPilot.SharedOption) != 0;
             string threshold = PilotReport.Threshold(options[37]);
-            if (route == null || route.Id != ParseGuid(frame, 2) || caller != route.OperatorSid ||
-                session.WaitSeconds < 0 || options[36] > 1 || (options[37] != 0 && threshold == null))
+            if (route == null || route.Id != ParseGuid(frame, 2) || route.Shared != session.Shared ||
+                !route.Admits(caller) || (route.Shared && CoordinatorPipe.GetClientSid(pipe).Value != caller) ||
+                session.WaitSeconds < 0 || options[36] > 3 || (options[37] != 0 && threshold == null))
             {
                 await ForegroundPilot.Send(pipe, 1, "Foreground request refused.", token).ConfigureAwait(false);
                 return;
@@ -110,16 +150,40 @@ namespace ADAnalyzer.Assessment
                         {
                             Interlocked.Exchange(ref foregroundWaiter, 0);
                         }
+                        if (route.Shared)
+                        {
+                            if (!MayObserve(session, route, caller, "Disclose"))
+                            {
+                                await ForegroundPilot.Send(pipe, ForegroundPilot.Unresolved, "Start unconfirmed.", token)
+                                    .ConfigureAwait(false);
+                                return;
+                            }
+                            await ForegroundPilot.Send(pipe, ForegroundPilot.Started, session.RequestId.ToString("D"), token)
+                                .ConfigureAwait(false);
+                        }
                         await ObserveForeground(pipe, session, route, caller, detail, threshold).ConfigureAwait(false);
+                    }
+                    catch (IOException)
+                    {
+                        if (route.Shared && session.Operation != null)
+                            WithdrawShared(session, route, caller);
+                        throw;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (!token.IsCancellationRequested && route.Shared && session.Operation != null)
+                            WithdrawShared(session, route, caller);
+                        throw;
                     }
                     finally
                     {
                         // Only this session's operation may be cancelled. WorkerEnded still owns settlement.
-                        if (session.Operation != null)
+                        if (!route.Shared && session.Operation != null)
                             session.Operation.RequestCancellation();
                         watch.Cancel();
                         if (session.Withdrawal != null)
-                            DrainWithdrawal(session.Withdrawal);
+                            DrainWithdrawal(session.Watcher.Task.Status == TaskStatus.RanToCompletion ?
+                                session.Watcher.Task.Result : session.Withdrawal);
                     }
                 }
             }
@@ -129,7 +193,53 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static void DrainWithdrawal(Task<int> read)
+        private bool MayObserve(ForegroundSession session, Route route, string caller, string purpose)
+        {
+            if (!session.Revoked && Approved(route, caller, purpose) && !session.Revoked)
+                return true;
+            // Refusing further output ends this attachment, not another operator's control of the scan.
+            session.Revoked = true;
+            return false;
+        }
+
+        private async Task WatchSharedWithdrawal(NamedPipeServerStream pipe, ForegroundSession session,
+            Route route, string caller)
+        {
+            try
+            {
+                int count = await session.Withdrawal.ConfigureAwait(false);
+                if (count != 0 && (session.Signal[0] != 0 || CoordinatorPipe.GetClientSid(pipe).Value != caller))
+                {
+                    session.Revoked = true;
+                    return;
+                }
+            }
+            catch (IOException)
+            {
+                // A broken pipe may report a read error instead of EOF.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                session.Revoked = true;
+                return;
+            }
+            WithdrawShared(session, route, caller);
+        }
+
+        private void WithdrawShared(ForegroundSession session, Route route, string caller)
+        {
+            // A failed write and the pipe reader can observe the same terminal loss.
+            lock (session)
+            {
+                if (session.WithdrawalClaimed || session.Operation.Completion.IsCompleted)
+                    return;
+                session.WithdrawalClaimed = true;
+                if (MayObserve(session, route, caller, "Cancel"))
+                    session.Operation.RequestCancellation();
+            }
+        }
+
+        private static void DrainWithdrawal(Task read)
         {
             // Do not disconnect and reuse this pipe while its old read is still pending.
             try { read.GetAwaiter().GetResult(); }
@@ -141,10 +251,14 @@ namespace ADAnalyzer.Assessment
         private async Task<bool> AdmitForeground(NamedPipeServerStream pipe, ForegroundSession session,
             Route selected, string caller, CancellationToken token)
         {
+            bool refused = false;
             while (!session.Expired)
             {
                 if (!Approved(selected, caller, "Offer"))
+                {
+                    refused = true;
                     break;
+                }
                 if (Interlocked.CompareExchange(ref issuing, 1, 0) == 0)
                 {
                     try
@@ -155,7 +269,10 @@ namespace ADAnalyzer.Assessment
                         if (phase == CoordinatorPhase.Unknown && id != Guid.Empty && route == selected)
                         {
                             if (!Approved(route, caller, "DiscloseOffer"))
+                            {
+                                refused = true;
                                 break;
+                            }
                             if (session.Expired)
                                 break;
                             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
@@ -168,12 +285,22 @@ namespace ADAnalyzer.Assessment
                                     break;
 
                                 // EOF or a cancellation byte ends this attachment even during slow admission.
-                                session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, token);
+                                session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
                                 if (!Approved(route, caller, "Confirm") || !Approved(route, caller, "Admit"))
+                                {
+                                    refused = true;
                                     break;
+                                }
                                 if (session.Expired || session.Detached)
                                     break;
-                                var status = ConfirmOffer(route, id, caller, generation, deadline.Token, session);
+                                session.RequestId = id;
+                                CoordinatorProgress status;
+                                try { status = ConfirmOffer(route, id, caller, generation, deadline.Token, session); }
+                                finally
+                                {
+                                    if (route.Shared && session.Operation != null)
+                                        session.Watcher.SetResult(WatchSharedWithdrawal(pipe, session, route, caller));
+                                }
                                 if (session.Operation != null)
                                     return true;
                                 if (status.State == CoordinatorPhase.Busy)
@@ -181,7 +308,14 @@ namespace ADAnalyzer.Assessment
                                     await ForegroundPilot.Send(pipe, 4, "Busy", token).ConfigureAwait(false);
                                     return false;
                                 }
-                                await ForegroundPilot.Send(pipe, 1, "Admission uncertain. Check the original request ID.", token)
+                                if (route.Shared && status.State != CoordinatorPhase.Unresolved)
+                                {
+                                    await ForegroundPilot.Send(pipe, 1, "Admission refused. Check the selected profile.", token)
+                                        .ConfigureAwait(false);
+                                    return false;
+                                }
+                                await ForegroundPilot.Send(pipe, route.Shared ? ForegroundPilot.Unresolved : (byte)1,
+                                    "Admission uncertain. Check the original request ID.", token)
                                     .ConfigureAwait(false);
                                 return false;
                             }
@@ -204,7 +338,7 @@ namespace ADAnalyzer.Assessment
                 if (response[0] != 1 || CoordinatorPipe.GetClientSid(pipe).Value != caller)
                     return false;
             }
-            bool expired = session.Expired;
+            bool expired = session.Expired && !(session.Shared && refused);
             await ForegroundPilot.Send(pipe, expired ? 4 : 1,
                 expired ? "Busy" : "Profile or approval unavailable. Check the selection and run again.", token)
                 .ConfigureAwait(false);
@@ -223,7 +357,7 @@ namespace ADAnalyzer.Assessment
                     released = activeWork == null || activeWork.Operation != operation;
                 if (released || faulted)
                     break;
-                if (!Approved(route, caller, "Status") || !Approved(route, caller, "Disclose"))
+                if (!MayObserve(session, route, caller, "Status") || !MayObserve(session, route, caller, "Disclose"))
                 {
                     await ForegroundPilot.Send(pipe, 1, "Approval unavailable. Check the original request ID.", token)
                         .ConfigureAwait(false);
@@ -235,7 +369,7 @@ namespace ADAnalyzer.Assessment
                 await Task.Delay(150, token).ConfigureAwait(false);
             }
 
-            if (!Approved(route, caller, "Disclose"))
+            if (!MayObserve(session, route, caller, "Disclose"))
             {
                 await ForegroundPilot.Send(pipe, 1, "Result access refused.", token).ConfigureAwait(false);
                 return;
@@ -248,7 +382,7 @@ namespace ADAnalyzer.Assessment
             {
                 foreach (var line in PilotReport.Lines(issued, detail))
                 {
-                    if (!Approved(route, caller, "Disclose"))
+                    if (!MayObserve(session, route, caller, "Disclose"))
                     {
                         await ForegroundPilot.Send(pipe, 1, "Report interrupted. Access is no longer approved.", token)
                             .ConfigureAwait(false);
@@ -257,6 +391,9 @@ namespace ADAnalyzer.Assessment
                     await ForegroundPilot.Send(pipe, ForegroundPilot.Line, line, token).ConfigureAwait(false);
                 }
             }
+            if (route.Shared && (!state.Settled || faulted || state.Phase != "Completed" || issued == null) &&
+                !MayObserve(session, route, caller, "Disclose"))
+                throw new UnauthorizedAccessException("Result access is no longer approved.");
             if (!state.Settled || faulted)
                 await ForegroundPilot.Send(pipe, 1, "Settlement unresolved. Check the original request ID.", token).ConfigureAwait(false);
             else if (state.Phase == "Cancelled")
@@ -266,7 +403,7 @@ namespace ADAnalyzer.Assessment
             else
             {
                 int exit = PilotReport.ExitCode(issued, threshold);
-                if (!Approved(route, caller, "Disclose"))
+                if (!MayObserve(session, route, caller, "Disclose"))
                     throw new UnauthorizedAccessException("Report access is no longer approved.");
                 await ForegroundPilot.Send(pipe, exit, exit == 1 ? "Cannot rank an issued severity." : "Settled", token)
                     .ConfigureAwait(false);
@@ -276,9 +413,12 @@ namespace ADAnalyzer.Assessment
 
     public static class ForegroundPilot
     {
+        internal const string PilotKind = "ADAnalyzer.SyntheticForeground.1";
+        internal const string SharedKind = "ADAnalyzer.SharedForeground.1";
         internal const byte Version = 4;
         internal const int OptionsLength = 38;
-        internal const byte Wait = 6, Offer = 7, Progress = 8, Line = 9;
+        internal const byte SharedOption = 2;
+        internal const byte Wait = 6, Offer = 7, Progress = 8, Line = 9, Started = 10, Unresolved = 11;
 
         internal static Task Send(PipeStream pipe, int kind, string text, CancellationToken stopping)
         {
@@ -293,6 +433,17 @@ namespace ADAnalyzer.Assessment
         }
 
         public static int Run(string registration, string profile, string seconds, bool detail, string failOn)
+        {
+            return RunClient(registration, profile, seconds, detail, failOn, false);
+        }
+
+        public static int RunShared(string registration, string profile, string seconds, bool detail, string failOn)
+        {
+            return RunClient(registration, profile, seconds, detail, failOn, true);
+        }
+
+        private static int RunClient(string registration, string profile, string seconds, bool detail, string failOn,
+            bool shared)
         {
             if (failOn == String.Empty)
                 failOn = null;
@@ -314,8 +465,11 @@ namespace ADAnalyzer.Assessment
                 }
             }
             var fields = new UTF8Encoding(false, true).GetString(binding).Split('\n');
-            if (fields.Length != 8 || fields[0] != "ADAnalyzer.SyntheticForeground.1" || fields[5] != profile)
-                throw new InvalidDataException("The synthetic profile is not registered.");
+            if (fields.Length != (shared ? 9 : 8) || fields[0] != (shared ? SharedKind : PilotKind) || fields[5] != profile)
+                throw new InvalidDataException(shared ? "The shared profile is not registered." :
+                    "The synthetic profile is not registered.");
+            if (shared && new SecurityIdentifier(fields[8]).Value != fields[8])
+                throw new InvalidDataException("Invalid shared reader binding.");
 
             var frame = new byte[ScanCoordinator.RequestLength + OptionsLength];
             frame[0] = Version;
@@ -326,6 +480,8 @@ namespace ADAnalyzer.Assessment
                 hash.ComputeHash(binding).CopyTo(frame, ScanCoordinator.RequestLength);
             BitConverter.GetBytes(limit).CopyTo(frame, ScanCoordinator.RequestLength + 32);
             frame[frame.Length - 2] = detail ? (byte)1 : (byte)0;
+            if (shared)
+                frame[frame.Length - 2] |= SharedOption;
             frame[frame.Length - 1] = PilotReport.ThresholdCode(failOn);
 
             var owner = new SecurityIdentifier(fields[1]);
@@ -348,6 +504,7 @@ namespace ADAnalyzer.Assessment
                     throw;
             }
             Guid offered = Guid.Empty;
+            bool confirmed = false;
             try
             {
                 using (var client = CoordinatorPipe.Connect(owner))
@@ -359,13 +516,18 @@ namespace ADAnalyzer.Assessment
                     {
                         byte[] header = Read(client, 3);
                         int size = header[1] + 256 * header[2];
-                        if (size < 1 || size > 4093 || header[0] > Line)
+                        if (size < 1 || size > 4093 || header[0] > (shared ? Unresolved : Line))
                             throw new InvalidDataException("Malformed foreground frame.");
                         string line = Encoding.ASCII.GetString(Read(client, size));
                         if (line.Any(c => c < ' ' || c > '~'))
                             throw new InvalidDataException("Unexpected foreground text.");
+                        if (shared && header[0] == Unresolved)
+                            throw new IOException("Start not confirmed.");
                         if (header[0] <= 5)
                         {
+                            if (shared && ((!confirmed && header[0] != 1 && header[0] != 4) ||
+                                (confirmed && header[0] == 4)))
+                                throw new InvalidDataException("Unexpected foreground completion.");
                             if (header[0] == 1)
                                 Console.Error.WriteLine(line);
                             else
@@ -392,14 +554,28 @@ namespace ADAnalyzer.Assessment
                             if (cancelled.IsSet)
                                 return Withdraw();
                             // Retain the ID before sending the only confirmation on this connection.
-                            Console.WriteLine("Request=" + line);
+                            Console.WriteLine((shared ? "RecoveryId=" : "Request=") + line);
                             Console.Out.Flush();
                             if (cancelled.IsSet)
                                 return Withdraw();
                             offered = id;
                             Write(client, id.ToByteArray());
                         }
-                        else if (offered != Guid.Empty && (header[0] == Progress || header[0] == Line))
+                        else if (shared && header[0] == Started && !confirmed && offered != Guid.Empty)
+                        {
+                            if (line != offered.ToString("D"))
+                                throw new InvalidDataException("The start did not match the original offer.");
+                            confirmed = true;
+                            Console.WriteLine("ScanId=" + line);
+                            Console.Out.Flush();
+                            if (cancelled.IsSet)
+                            {
+                                Write(client, new byte[] { 0 });
+                                withdrawing = true;
+                            }
+                        }
+                        else if (offered != Guid.Empty && (!shared || confirmed) &&
+                            (header[0] == Progress || header[0] == Line))
                         {
                             if (header[0] == Progress && cancelled.IsSet && !withdrawing)
                             {
@@ -423,7 +599,8 @@ namespace ADAnalyzer.Assessment
                 string phase = "Unavailable";
                 try { phase = new ScanCoordinatorClient(fields[1]).StatusWithCleanup(offered).Phase; }
                 catch (Exception) { }
-                Console.Error.WriteLine("Foreground interrupted. Original request status: " + phase + ". Do not resubmit.");
+                Console.Error.WriteLine((shared && !confirmed ? "Start unresolved. Original recovery status: " :
+                    "Foreground interrupted. Original request status: ") + phase + ". Do not resubmit.");
                 return 1;
             }
             finally
