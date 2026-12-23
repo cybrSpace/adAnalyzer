@@ -114,6 +114,15 @@ namespace ADAnalyzer.Assessment
             return copy;
         }
 
+        internal static object[] CopyInputs(object[] inputs)
+        {
+            int left = 524288;
+            var result = new object[inputs.Length];
+            for (int i = 0; i < inputs.Length; i++)
+                result[i] = Copy(inputs[i], 0, ref left);
+            return result;
+        }
+
         // Reject computed properties and cyclic graphs without enumerating arbitrary objects.
         private static object Copy(object input, int depth, ref int left)
         {

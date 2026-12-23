@@ -82,6 +82,8 @@ namespace ADAnalyzer.Assessment
         internal static PreparedAccountEvidence PrepareCheckpointReceipt(Profile profile, CheckpointWorkReceipt receipt,
             string artifactId, string artifactVersion)
         {
+            if (!profile.AccountRule.IsDisabledState || receipt.RuleVersion != CheckpointProgressStore.RecordedRuleVersion)
+                throw new ArgumentException("Checkpoint preparation supports only disabled-state receipts.");
             if (!receipt.ObservedAt.HasValue || receipt.CaptureId == Guid.Empty || receipt.EvaluationId == Guid.Empty ||
                 receipt.Result.Eligible != true || receipt.Result.ObjectGuid != receipt.SubjectGuid)
                 throw new ArgumentException("The checkpoint does not contain a recordable observation for the selected account.");

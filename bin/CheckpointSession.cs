@@ -212,7 +212,7 @@ namespace ADAnalyzer.Assessment
             ReleaseClaim(directory, claim);
         }
 
-        private static void ReleaseClaim(CheckpointDirectory directory, byte[] claim)
+        internal static void ReleaseClaim(CheckpointDirectory directory, byte[] claim)
         {
             if (!directory.DiscardAuthenticatedChild(ActiveFile, input =>
                 VerifyClaim(claim, CheckpointStore.ReadProtected(input, claim.Length))))
@@ -231,7 +231,7 @@ namespace ADAnalyzer.Assessment
             disposed = true;
         }
 
-        private static void VerifyClaim(byte[] expected, byte[] actual)
+        internal static void VerifyClaim(byte[] expected, byte[] actual)
         {
             if (actual == null)
                 throw new IOException("The active checkpoint claim could not be confirmed.");
@@ -246,10 +246,22 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static byte[] MakeClaim(CheckpointDirectory directory, CheckpointReceipt admission, byte[] intent)
+        internal static byte[] MakeClaim(CheckpointDirectory directory, CheckpointReceipt admission, byte[] intent)
         {
             return CheckpointActiveClaim.Encode(directory.OwnerSid, directory.StoreId,
                 admission.RequestId, admission.RunId, intent);
+        }
+
+        internal static void WriteSubjects(BinaryWriter writer, CheckpointScanPlan plan)
+        {
+            // Reauthorization can renew the approval window, never the frozen requests or acquisition generation.
+            if (plan.IsExpiry)
+                plan.WriteEvidenceBinding(writer);
+            for (int index = 0; index < 2; index++)
+            {
+                writer.Write(CheckpointStore.Fingerprint(plan.Subject(index)));
+                writer.Write(plan.Approval(index).MaximumDuration.Ticks);
+            }
         }
 
         internal static byte[] Fingerprint(CheckpointScanPlan plan)
@@ -258,12 +270,8 @@ namespace ADAnalyzer.Assessment
             {
                 using (var writer = new BinaryWriter(stream, Bytes, true))
                 {
-                    writer.Write("ADAnalyzer.CheckpointedScan.v1");
-                    for (int index = 0; index < 2; index++)
-                    {
-                        writer.Write(CheckpointStore.Fingerprint(plan.Subject(index)));
-                        writer.Write(plan.Approval(index).MaximumDuration.Ticks);
-                    }
+                    writer.Write(plan.IsExpiry ? "ADAnalyzer.CheckpointedScan.v2" : "ADAnalyzer.CheckpointedScan.v1");
+                    WriteSubjects(writer, plan);
                 }
                 using (var hash = SHA256.Create())
                     return hash.ComputeHash(stream.GetBuffer(), 0, (int)stream.Length);
@@ -325,6 +333,360 @@ namespace ADAnalyzer.Assessment
                 runId = run;
                 intent = fingerprint;
                 return true;
+            }
+        }
+    }
+
+    // Controlled terminal Users-to-Computers handoff. Both steps hold the existing private store lease.
+    internal sealed class DomainCheckpointStep
+    {
+        private readonly CheckpointProfile storage;
+        private readonly Guid request;
+        internal readonly bool Resume;
+        internal DomainCheckpointSession Session { get; private set; }
+
+        internal DomainCheckpointStep(CheckpointProfile storage, Guid request, bool resume)
+        {
+            this.storage = storage;
+            this.request = request;
+            Resume = resume;
+        }
+
+        // Only the engine-owned worker opens the store, after it rebinds the approved Plan.
+        internal void Open(Plan plan, ScanOperation execution)
+        {
+            Session = DomainCheckpointSession.Open(storage, plan, request, Resume, execution);
+        }
+
+        internal void Close(bool readOutstanding)
+        {
+            if (Session == null)
+                return;
+            if (readOutstanding)
+                throw new InvalidOperationException("A checkpoint read has not settled.");
+            Session.Settle();
+            Session.Dispose();
+        }
+    }
+
+    internal sealed class DomainCheckpointSession : IDisposable
+    {
+        private const int Format = 0x31435044; // DPC1
+        private const int HeaderBytes = 80;
+        private const int MaximumRecord = 4096;
+        internal const int MaximumPayload = MaximumRecord - HeaderBytes;
+        private readonly object gate = new object();
+        private readonly CheckpointDirectory directory;
+        private readonly SafeFileHandle lease;
+        private readonly Guid requestId;
+        private readonly bool resume;
+        private readonly byte[][] digests = new byte[6][];
+        private readonly FileStream[] pins = new FileStream[6];
+        private FileStream active;
+        private byte[] claim;
+        private byte[] users;
+        private DateTimeOffset committed;
+        private int position;
+        private bool read;
+        private bool stopped;
+
+        internal Guid RunId { get; private set; }
+        internal Guid CollectionId { get; private set; }
+
+        private DomainCheckpointSession(CheckpointDirectory directory, SafeFileHandle lease, Guid requestId, bool resume)
+        {
+            this.directory = directory;
+            this.lease = lease;
+            this.requestId = requestId;
+            this.resume = resume;
+        }
+
+        internal static DomainCheckpointSession Open(CheckpointProfile store, Plan plan, Guid requestId, bool resume, ScanOperation execution)
+        {
+            var settings = plan == null ? null : plan.Domain;
+            if (store == null || requestId == Guid.Empty || settings == null || settings.Population == null ||
+                settings.OneLevel || settings.ReadsMembership || settings.ExplicitFamilies == null ||
+                settings.ExplicitFamilies.Count != 2 || settings.ExplicitFamilies[0] != "Users" ||
+                settings.ExplicitFamilies[1] != "Computers" ||
+                !plan.MatchesDomainIntent(new Plan(plan.Profile, plan.Owner)))
+                throw new ArgumentException("Select an exact approved User and Computer checkpoint.");
+            byte[] intent = ScanCoordinator.FingerprintDomainPlan(plan);
+            CheckpointDirectory directory = null;
+            SafeFileHandle lease = null;
+            DomainCheckpointSession session = null;
+            try
+            {
+                directory = store.Open();
+                lease = directory.TryAcquireScanLease(create: !resume);
+                if (lease == null)
+                    throw new InvalidOperationException("The approved store is already handling an active scan.");
+                session = new DomainCheckpointSession(directory, lease, requestId, resume);
+                session.Admit(intent, execution);
+                return session;
+            }
+            catch
+            {
+                if (session != null)
+                    session.Dispose();
+                else
+                {
+                    if (lease != null)
+                        lease.Dispose();
+                    if (directory != null)
+                        directory.Dispose();
+                }
+                throw;
+            }
+            finally
+            {
+                Array.Clear(intent, 0, intent.Length);
+            }
+        }
+
+        private string Name(int revision)
+        {
+            return CheckpointRetentionTicket.JournalName(requestId, revision);
+        }
+
+        private void Sweep(ScanOperation execution)
+        {
+            CheckpointRetention.Sweep(directory, requestId, () => DateTimeOffset.UtcNow, () => execution.CancellationRequested);
+            execution.RequireActive();
+        }
+
+        private void Admit(byte[] intent, ScanOperation execution)
+        {
+            active = CheckpointStore.OpenExisting(directory, CheckpointSession.ActiveFile);
+            pins[0] = CheckpointStore.OpenExisting(directory, Name(0));
+            if (!resume)
+            {
+                if (pins[0] != null || CheckpointRetention.HasResidualJournal(directory, requestId))
+                    throw new InvalidOperationException("The request already owns a checkpoint.");
+                if (active != null)
+                    throw new InvalidOperationException("The approved store owns another unfinished scan.");
+                Sweep(execution);
+                CheckpointStore.Admit(directory, Name(0), requestId, intent, bindMachine: true);
+                pins[0] = CheckpointStore.OpenExisting(directory, Name(0));
+            }
+            if (pins[0] == null)
+                throw new InvalidOperationException("The exact checkpoint run could not be found.");
+            var receipt = CheckpointStore.ReadRetentionAdmission(directory, Name(0), requestId, intent, out digests[0]);
+            RunId = receipt.RunId;
+            committed = receipt.CreatedAt;
+            claim = CheckpointSession.MakeClaim(directory, receipt, intent);
+            if (!resume)
+            {
+                CheckpointStore.EnsureProtected(directory, CheckpointSession.ActiveFile, claim, 1024);
+                active = CheckpointStore.OpenExisting(directory, CheckpointSession.ActiveFile);
+            }
+            if (active == null)
+                throw new InvalidOperationException("The selected checkpoint has no active claim.");
+            CheckpointSession.VerifyClaim(claim, CheckpointStore.ReadProtected(active, 1024));
+            if (!resume)
+            {
+                CollectionId = Guid.NewGuid();
+                Advance(1, null);
+                return;
+            }
+
+            for (int index = 1; index < pins.Length; index++)
+            {
+                pins[index] = CheckpointStore.OpenExisting(directory, Name(index));
+                if (pins[index] != null)
+                {
+                    if (index != position + 1)
+                        throw new InvalidDataException("Checkpoint history has a missing transition.");
+                    Load(index, null);
+                }
+            }
+            using (var ticket = CheckpointStore.OpenExisting(directory, CheckpointRetentionTicket.Name(requestId)))
+            {
+                if (ticket != null && position < 5)
+                    throw new InvalidOperationException("The retained checkpoint is missing terminal records.");
+            }
+            // Recover lost settlement acknowledgments without reopening a provider or returning expired evidence.
+            if (position >= 4 || (users != null && users.Length == 1 && users[0] == 0))
+            {
+                // A sealed empty marker records a settled rejection, never a replayable User batch.
+                CompleteRetirement();
+                throw new InvalidOperationException("The checkpoint run is already finished.");
+            }
+            if (position != 2)
+                throw new InvalidOperationException("The checkpoint has unresolved work and cannot be resumed.");
+            Sweep(execution);
+        }
+
+        internal byte[] ReadCommitted()
+        {
+            lock (gate)
+            {
+                Require(2);
+                var copy = (byte[])users.Clone();
+                read = true;
+                return copy;
+            }
+        }
+
+        internal void CommitUsers(byte[] payload)
+        {
+            lock (gate)
+            {
+                if (resume || payload == null || payload.Length == 0 || payload.Length > MaximumPayload)
+                    throw new ArgumentException("Select a bounded terminal User batch.", "payload");
+                Advance(2, payload);
+            }
+        }
+
+        internal void BeginComputers()
+        {
+            lock (gate)
+            {
+                if (!resume || !read)
+                    throw new InvalidOperationException("Read and reauthorize the exact User batch before continuing.");
+                Advance(3, null);
+            }
+        }
+
+        // Local custody is independent of the current directory read approval.
+        internal void RequirePage()
+        {
+            lock (gate)
+                Require(resume ? 3 : 1);
+        }
+
+        // Called only by the owner after synchronous reads and worker cleanup have settled.
+        internal void Settle()
+        {
+            lock (gate)
+            {
+                Require(position);
+                if (position == 2)
+                    return; // The committed Users batch still needs an explicit, reauthorized Resume.
+                if (position == 1)
+                    Advance(2, new byte[] { 0 });
+                CompleteRetirement();
+            }
+        }
+
+        private void CompleteRetirement()
+        {
+            if (position == 2)
+                Advance(3, null);
+            if (position == 3)
+                Advance(4, null);
+            if (position == 4)
+                Advance(5, null);
+            Require(5);
+            CheckpointRetention.EnsureTicket(directory, new CheckpointRetentionTicket(requestId, RunId, committed, digests));
+            active.Dispose();
+            active = null;
+            CheckpointSession.ReleaseClaim(directory, claim);
+        }
+
+        private void Require(int expected)
+        {
+            if (stopped || lease.IsClosed || active == null || active.SafeFileHandle.IsClosed || position != expected)
+                throw new InvalidOperationException("The checkpoint no longer owns this transition.");
+            // Read sharing pins each identity. Recheck its location and private ACL on the held handle.
+            directory.GetProtectedChildIdentity(active, CheckpointSession.ActiveFile);
+            for (int i = 0; i <= position; i++)
+                directory.GetProtectedChildIdentity(pins[i], Name(i));
+            if (DateTimeOffset.UtcNow < committed)
+                throw new InvalidOperationException("The checkpoint clock moved backward.");
+        }
+
+        private void Advance(int next, byte[] payload)
+        {
+            Require(next - 1);
+            int length = HeaderBytes + (payload == null ? 0 : payload.Length);
+            var bytes = new byte[length];
+            try
+            {
+                using (var writer = new BinaryWriter(new MemoryStream(bytes)))
+                {
+                    writer.Write(Format);
+                    writer.Write(next);
+                    writer.Write(RunId.ToByteArray());
+                    writer.Write(CollectionId.ToByteArray());
+                    writer.Write(digests[position]);
+                    // Repair of a lost finish acknowledgement cannot extend the original retention deadline.
+                    writer.Write(next == 5 ? committed.UtcTicks : DateTimeOffset.UtcNow.UtcTicks);
+                    if (payload != null)
+                        writer.Write(payload);
+                }
+                using (var existing = CheckpointStore.OpenExisting(directory, Name(next)))
+                {
+                    if (existing != null)
+                        throw new InvalidOperationException("This checkpoint transition already exists.");
+                }
+                CheckpointStore.EnsureProtected(directory, Name(next), bytes, MaximumRecord);
+                pins[next] = CheckpointStore.OpenExisting(directory, Name(next));
+                Load(next, bytes);
+            }
+            catch
+            {
+                stopped = true;
+                throw;
+            }
+            finally
+            {
+                Array.Clear(bytes, 0, bytes.Length);
+            }
+        }
+
+        private void Load(int next, byte[] expected)
+        {
+            // A pinned read handle prevents replacement from authentication through settlement.
+            if (pins[next] == null)
+                throw new IOException("The checkpoint publication could not be confirmed.");
+            byte[] bytes = CheckpointStore.ReadRetentionRecord(directory, Name(next), MaximumRecord, out digests[next]);
+            try
+            {
+                if (bytes.Length < HeaderBytes || (next == 2) != (bytes.Length > HeaderBytes) ||
+                    (expected != null && !StructuralComparisons.StructuralEqualityComparer.Equals(bytes, expected)))
+                    throw new InvalidDataException("Unexpected checkpoint record.");
+                using (var reader = new BinaryReader(new MemoryStream(bytes, false)))
+                {
+                    if (reader.ReadInt32() != Format || reader.ReadInt32() != next ||
+                        new Guid(reader.ReadBytes(16)) != RunId)
+                        throw new InvalidDataException("Unexpected checkpoint transition.");
+                    var collection = new Guid(reader.ReadBytes(16));
+                    if (collection == Guid.Empty || (CollectionId != Guid.Empty && CollectionId != collection) ||
+                        !StructuralComparisons.StructuralEqualityComparer.Equals(digests[next - 1], reader.ReadBytes(32)))
+                        throw new InvalidDataException("The checkpoint generation or preceding record changed.");
+                    long ticks = reader.ReadInt64();
+                    if (ticks < committed.UtcTicks || ticks > DateTimeOffset.UtcNow.UtcTicks ||
+                        (next == 5 && ticks != committed.UtcTicks))
+                        throw new InvalidDataException("Invalid checkpoint transition time.");
+                    committed = new DateTimeOffset(ticks, TimeSpan.Zero);
+                    CollectionId = collection;
+                    if (next == 2)
+                        users = reader.ReadBytes(bytes.Length - HeaderBytes);
+                    position = next;
+                }
+            }
+            finally
+            {
+                Array.Clear(bytes, 0, bytes.Length);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (gate)
+            {
+                stopped = true;
+                if (users != null)
+                    Array.Clear(users, 0, users.Length);
+                if (claim != null)
+                    Array.Clear(claim, 0, claim.Length);
+                if (active != null)
+                    active.Dispose();
+                foreach (var handle in pins)
+                    if (handle != null)
+                        handle.Dispose();
+                directory.Dispose();
+                lease.Dispose();
             }
         }
     }

@@ -30,12 +30,62 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentException("Directory read duration must be positive and at most 30 seconds.", "definition");
         }
 
+        internal Guid CheckpointSubject { get; private set; }
+        internal Guid Cohort { get; private set; }
+
+        // The ordinary expiry profile still selects a population. Only a fixed checkpoint
+        // may narrow its read to one independently approved subject.
+        public static DirectoryReadApproval ForCheckpoint(object definition, Guid subject, Guid cohort)
+        {
+            var approval = new DirectoryReadApproval(definition);
+            if (subject == Guid.Empty || cohort == Guid.Empty || approval.profile.Domain != null ||
+                !approval.profile.AccountRule.IsPasswordNeverExpires)
+                throw new ArgumentException("Select a fixed Password never expires subject and acquisition cohort.");
+            approval.CheckpointSubject = subject;
+            approval.Cohort = cohort;
+            return approval;
+        }
+
+        internal bool MatchesCheckpoint(Plan plan)
+        {
+            return Cohort != Guid.Empty && plan.AuthorizedRead && plan.SubjectGuid == CheckpointSubject &&
+                profile.Matches(plan.Profile) && new DirectoryRequest(profile, false, null).Matches(plan.IdentityRequest) &&
+                new DirectoryRequest(profile, true, CheckpointSubject, 1).Matches(plan.UserRequest);
+        }
+
         internal void Validate(Profile requested)
         {
             if ((!requested.AccountRule.IsDisabledState && !requested.AccountRule.TargetsComputer) || !profile.Matches(requested) ||
                 profile.SubjectGuid != requested.SubjectGuid)
                 throw new ArgumentException("The approval must select this exact named disabled-state profile.",
                     "approval");
+        }
+    }
+
+    // A trusted reader supplies this separate, one-use grant before observing a row.
+    // A successful read, even of the exact account, cannot establish its own visibility.
+    public sealed class CheckpointVisibility
+    {
+        private readonly DirectoryReadApproval scope;
+        private int consumed;
+        internal bool Terminal { get; private set; }
+
+        public CheckpointVisibility(object definition, Guid subject, Guid cohort, bool terminal)
+        {
+            scope = DirectoryReadApproval.ForCheckpoint(definition, subject, cohort);
+            Terminal = terminal;
+        }
+
+        internal bool Claim(Plan plan, Guid cohort)
+        {
+            return Interlocked.Exchange(ref consumed, 1) == 0 && scope.Cohort == cohort &&
+                scope.MatchesCheckpoint(plan);
+        }
+
+        internal bool Covers(DateTimeOffset start, DateTimeOffset end)
+        {
+            return start <= end && scope.Window.Contains(start) && scope.Window.Contains(end) &&
+                end - start < scope.MaximumDuration;
         }
     }
 
@@ -49,6 +99,14 @@ namespace ADAnalyzer.Assessment
             : this(approval, dispatch)
         {
             approval.Validate(profile);
+        }
+
+        internal AuthorizedDirectoryReader(Plan checkpoint, DirectoryReadApproval approval,
+            Action<DirectoryRequest, object, DirectoryReadResponse> dispatch)
+            : this(approval, dispatch)
+        {
+            if (!approval.MatchesCheckpoint(checkpoint))
+                throw new ArgumentException("Select the exact approved checkpoint subject and request.", "approval");
         }
 
         internal AuthorizedDirectoryReader(Profile disabled, Profile nextLogon, AccountReadPairApproval approval,
@@ -88,20 +146,31 @@ namespace ADAnalyzer.Assessment
             ScanOperation execution = null)
         {
             var budget = new DirectoryReadBudget(approval, cancellation, execution);
+            bool fixedExpiry = approval.Cohort != Guid.Empty;
+            var collectionId = fixedExpiry ? Guid.NewGuid() : Guid.Empty;
             var identity = new DirectoryReadResponse(budget, plan, true);
             Dispatch(plan.IdentityRequest, credential, identity, execution);
             if (!identity.SourceMatches)
-                return new DirectoryEvidence(plan, null, false, null, null, null,
-                    identity.Refusal ?? "DirectoryIdentityUnavailable");
+            {
+                var reason = identity.Refusal ?? "DirectoryIdentityUnavailable";
+                return new DirectoryEvidence(plan, null, false, null, null, fixedExpiry
+                    ? new CollectionExecution(execution.Id, collectionId, null, null, reason) : null, reason);
+            }
 
-            var account = new DirectoryReadResponse(budget, plan, false);
-            Dispatch(plan.UserRequest, credential, account, execution);
+            // A reused Plan must not make a prior request valid on this dispatch.
+            var request = fixedExpiry ? plan.UserRequest.ForDispatch() : plan.UserRequest;
+            var account = new DirectoryReadResponse(budget, plan, false, request, approval.Cohort);
+            Dispatch(request, credential, account, execution);
+            bool verified = account.VisibilityVerified;
             var page = account.Refusal == null
                 ? new UserPage(account.Row == null ? null : new[] { account.Row }, true,
-                    false, false, account.SettledAt)
+                    verified && account.Terminal, verified, account.SettledAt)
                 : null;
+            var collection = fixedExpiry ? new CollectionExecution(execution.Id, collectionId,
+                account.StartedAt, account.StartedAt.HasValue ? (DateTimeOffset?)account.SettledAt : null,
+                account.Refusal) : null;
             return new DirectoryEvidence(plan, new DirectoryIdentity(plan.Profile.Server, plan.Profile.NamingContext, true),
-                true, page, null, null, account.Refusal);
+                true, page, null, collection, account.Refusal);
         }
 
         private void Dispatch(DirectoryRequest request, object credential, DirectoryReadResponse response,
@@ -113,7 +182,15 @@ namespace ADAnalyzer.Assessment
                 {
                     if (execution != null)
                         execution.BeforeDirectoryRead();
-                    dispatch(request, credential, response);
+                    try
+                    {
+                        dispatch(request, credential, response);
+                    }
+                    finally
+                    {
+                        if (execution != null)
+                            execution.EndRead();
+                    }
                 }
             }
             finally
@@ -178,24 +255,54 @@ namespace ADAnalyzer.Assessment
         private bool settled;
         private Guid? accountGuid;
         private string accountDn;
+        private readonly DirectoryRequest request;
+        private readonly Guid cohort;
+        private CheckpointVisibility visibility;
+        private bool grantPresented;
+        internal DateTimeOffset? StartedAt { get; private set; }
+        internal bool VisibilityVerified
+        {
+            get
+            {
+                return settled && Refusal == null && Row != null && visibility != null && StartedAt.HasValue &&
+                    visibility.Covers(StartedAt.Value, SettledAt);
+            }
+        }
+        internal bool Terminal { get { return visibility != null && visibility.Terminal; } }
 
         internal bool SourceMatches { get; private set; }
         internal UserRecord Row { get; private set; }
         internal DateTimeOffset SettledAt { get; private set; }
         internal string Refusal { get; private set; }
 
-        internal DirectoryReadResponse(DirectoryReadBudget budget, Plan plan, bool identity)
+        internal DirectoryReadResponse(DirectoryReadBudget budget, Plan plan, bool identity,
+            DirectoryRequest request = null, Guid cohort = default(Guid))
         {
             this.budget = budget;
             this.plan = plan;
             this.identity = identity;
+            this.request = request;
+            this.cohort = cohort;
+        }
+
+        public void BindCheckpointVisibility(DirectoryRequest actual, CheckpointVisibility grant)
+        {
+            if (settled || cohort == Guid.Empty)
+                return;
+            bool qualified = grant != null && grant.Claim(plan, cohort);
+            visibility = !grantPresented && !received && qualified && ReferenceEquals(request, actual) &&
+                plan.UserRequest.Matches(actual) ? grant : null;
+            grantPresented = true;
         }
 
         public bool CanDispatch()
         {
             if (settled || Refusal != null)
                 return false;
-            Refusal = budget.ReadRefusal(DateTimeOffset.UtcNow);
+            var now = DateTimeOffset.UtcNow;
+            Refusal = budget.ReadRefusal(now);
+            if (Refusal == null && cohort != Guid.Empty && !StartedAt.HasValue)
+                StartedAt = now;
             return Refusal == null;
         }
 
@@ -387,6 +494,9 @@ namespace ADAnalyzer.Assessment
             {
                 SourceMatches = false;
                 Row = null;
+                // A refused read keeps its attempt and reason, never an inverted observation interval.
+                if (StartedAt > SettledAt)
+                    StartedAt = null;
             }
             settled = true;
         }

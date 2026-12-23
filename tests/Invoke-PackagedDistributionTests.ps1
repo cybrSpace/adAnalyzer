@@ -242,6 +242,7 @@ if ($windows) {
     $cases += 'Command'
 }
 $encoding = [Text.UTF8Encoding]::new($false)
+$packageFailure = $null
 try {
     $hashFixture = Join-Path $PSScriptRoot 'PackageHashInventoryFixture.ps1'
     & $hashFixture -Inventory ${function:Get-VerifiedPackageInventory} -OwnedRoot $temporaryRoot
@@ -633,6 +634,13 @@ try {
                 "PASS CatalogPolicyDisputes $case 2 page orders, 36 decisions, replay, candidate rank and tier default"
                 "PASS CatalogAuthority $case 20 rules, 66 oracle cases, 2 default controls"
                 "PASS CatalogGroupIdentity $case 2 page orders, 54 decisions, alias and path isolation"
+                "PASS CatalogWorkerJoint $case 74 decisions, independent roster and disputed aliases"
+                "PASS CatalogWorkerFamilies $case 7 arms, 52 independent rosters and 52 pages per arm"
+                "PASS CatalogWorkerDetail $case exact objects, gaps, annotations and severity without new reads"
+                "PASS CatalogWorkerRoster $case 52 families, omission, substitution, denial and matched peer"
+                "PASS CatalogWorkerEndpoints $case 11 checks, 96 unapproved variants, changed grant, selectors, facts and expiry"
+                "PASS CatalogWorkerControls $case admission, denial, held proof and continuation, cancellation and recovery"
+                "PASS CatalogWorkerAuthority $case 7 authority combinations and 4 disputed-page controls"
                 "PASS CatalogMembership $case 56 users and one computer, 281 decisions, dependency isolation"
                 "PASS CatalogMembershipPolicy $case 10 users, 20 decisions, primary edge limit and policy closure"
                 "PASS CatalogCombined $case direct and default, 8 then 9 then 13 conclusive, Scan and split"
@@ -656,6 +664,7 @@ try {
                 "PASS catalog same-label scopes and crossed pages via $case"
                 "PASS catalog population boundaries 127-129 and 255-257 via $case"
                 "PASS catalog collection and result reserves via $case"
+                "PASS CatalogWorkerOverlap $case 264 mixed decisions, 110 endpoint positions, expiry, reserve fallback and first refusal"
                 "PASS catalog authority, page and continuation limits via $case"
                 "PASS catalog discarded page peak via $case"
                 "PASS catalog paged oracle via $case 909 decisions, 909 page reads"
@@ -693,6 +702,12 @@ try {
                 "PASS packaged Domain catalog definitions via $case"
                 "PASS packaged Domain catalog family coverage via $case"
                 "PASS packaged Domain direct cohort and family window admission via $case"
+                "PASS packaged Domain typed sufficiency via $case direct (23 scenarios, 630 scalar positions, 69 proofs)"
+                "PASS packaged Domain supplemental sufficiency via $case direct (13 controls and invalid account control)"
+                "PASS packaged Domain assessed Groups via $case direct (6 matched arms, 18 positions, duplicate trap, replay and denial)"
+                "PASS packaged Domain Group-only via $case direct (6 checks, SID conflicts, independent policy and incomplete facts)"
+                "PASS packaged Domain Group owner, SID and parent reconciliation, approval isolation and page expiry via $case direct"
+                "PASS packaged Domain Group approval expired between collection and evaluation via $case direct"
                 "PASS packaged Domain phase reservations before evaluation via $case"
                 "PASS packaged Domain mixed direct collection and owner isolation via $case"
                 "PASS packaged Domain captured page resisted input and synchronization root changes via $case"
@@ -725,8 +740,24 @@ try {
                 $domainMarkers += 'PASS packaged Domain worker cohort and family window admission'
                 $domainMarkers += 'PASS packaged Domain worker exact allocation and one-byte refusal'
                 $domainMarkers += 'PASS packaged Domain worker mixed population and decisions'
+                $domainMarkers += 'PASS packaged Domain typed sufficiency via Command worker (23 scenarios, 630 scalar positions, 69 proofs)'
+                $domainMarkers += 'PASS packaged Domain supplemental sufficiency via Command worker (13 controls and invalid account control)'
+                $domainMarkers += 'PASS packaged Domain assessed Groups via Command worker (6 matched arms, 18 positions, duplicate trap, replay and denial)'
+                $domainMarkers += 'PASS packaged Domain Group-only via Command worker (6 checks, SID conflicts, independent policy and incomplete facts)'
+                $domainMarkers += 'PASS packaged Domain Group owner, SID and parent reconciliation, approval isolation and page expiry via Command worker'
                 $domainMarkers += 'PASS packaged Domain worker retained captured row decisions after mutation'
                 $domainMarkers += 'PASS packaged Domain worker detached mixed object report and README'
+                if ($windows) {
+                    $domainMarkers += 'PASS packaged Domain worker fresh Resume preserved Users and read only pending Computers'
+                    $domainMarkers += 'PASS packaged Domain worker checkpoint retained Users after Computer denial'
+                    $domainMarkers += 'PASS packaged Domain worker checkpoint refused crossed approval intent reader and replay'
+                    $domainMarkers += 'PASS packaged Domain worker checkpoint released settled rejection and preserved original approval bounds'
+                    $domainMarkers += 'PASS packaged Domain worker resumed two Computer pages with uninterrupted decisions'
+                    $domainMarkers += 'PASS packaged Domain worker preserved admitted Users and Computers after later denial'
+                    $domainMarkers += 'PASS packaged Domain worker refused a continuation after approval expired'
+                    $domainMarkers += 'PASS packaged Domain worker pinned interrupted Users and refused replay'
+                    $domainMarkers += 'PASS packaged Domain worker pinned interrupted Computers and refused replay'
+                }
                 $domainMarkers += 'PASS packaged Domain worker incremental object streams'
                 $domainMarkers += 'PASS packaged Domain worker distinguished name boundaries and retained peer evidence'
                 $domainMarkers += 'PASS packaged Domain worker catalog allocation before dispatch'
@@ -823,6 +854,10 @@ try {
                         'PASS packaged checkpoint same-host admission readback after process loss'
                     )
                     'PackagedCheckpointResumeFixture.ps1' = @(
+                        'PASS packaged checkpoint sparse retention across Start and Resume'
+                        'PASS packaged fixed expiry recovered committed set and evaluated it before one approved clear read'
+                        'PASS packaged fixed expiry resumed only pending work after lost reply and refused precommit and stale replay'
+                        'PASS packaged fixed expiry refused foreign visibility and retained first findings after missing or denied evidence'
                         'PASS packaged checkpoint acknowledged exact subject work'
                         'PASS packaged checkpoint independent first subject readback'
                         'PASS packaged checkpoint same-host Resume dispatched pending subject only'
@@ -864,10 +899,33 @@ try {
                 }
                 if ($env:GITHUB_ACTIONS -ceq 'true') {
                     $workerWitnesses['PackagedScanCoordinatorFixture.ps1'] = @(
+                        'PASS packaged Windows coordinator rejected detached offers and recovered an issued request after reply loss'
+                        'PASS packaged Windows coordinator bound two authenticated pipe clients to direct synthetic operator approvals'
+                        'PASS packaged Windows coordinator refused withdrawn offers, stale authority, and unapproved receipt disclosure'
+                        'PASS packaged Windows coordinator rechecked operator approval after admission and denied worker dispatch before any reads'
+                        'PASS packaged Windows catalog rejected late authorization withdrawal before roster and page reads with one failed receipt'
+                        'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
+                        'PASS packaged Windows catalog retained only the exact approved receipt after restart'
+                        'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
+                        'PASS packaged Windows coordinator kept raw storage and checkpoint Resume private across operator mode and revision changes'
+                        'PASS packaged foreground contained real shell descendants and drained all client jobs and streams'
+                        'PASS packaged foreground PowerShell and cmd clients preserved default, severity, detail and Limited exits'
+                        'PASS packaged foreground refused wrong owner, profile and busy waits without delayed admission'
+                        'PASS packaged foreground terminal loss cancelled one held read and retained capacity until settlement'
+                        'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
                         'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
                         'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
                         'PASS packaged Windows coordinator preserved an issued result and its slot during a delayed terminal write'
+                        'PASS packaged Windows coordinator reported live worker cleanup separately from terminal persistence to its owner'
+                        'PASS packaged Windows coordinator bounded shutdown waits at broker admission and at directory drain'
+                        'PASS packaged Windows journal recovered one terminal receipt after authenticated retirement was blocked'
+                        'PASS packaged Windows journal refused admission at the injected 16384 receipt counter boundary'
+                        'PASS packaged Windows journal refused admission before and after reopen with 16384 protected terminal receipts'
+                        'PASS packaged Windows coordinator kept active controls responsive during a blocked historical read'
+                        'PASS packaged Windows coordinator kept active controls responsive during an incomplete client frame'
+                        'PASS packaged Windows coordinator served concurrent owner controls through held history and a split frame'
+                        'PASS packaged Windows coordinator concealed a scheduled occurrence during a blocked historical read'
                         'PASS packaged Windows coordinator preserved a bounded scheduled occurrence through journal reopen and settled it once'
                         'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
                         'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'
@@ -927,6 +985,10 @@ try {
                 $cleanupOutput = @(& $engine @cleanupArguments)
                 $cleanupExit = $LASTEXITCODE
                 $cleanupOutput | Write-Host
+                $cleanupStateMarker = 'PASS packaged cleanup-pending worker status round-tripped through the detailed coordinator codec'
+                if (@($cleanupOutput | Where-Object { $_ -ceq $cleanupStateMarker }).Count -ne 1) {
+                    throw 'The worker cleanup-pending codec fixture did not execute exactly once.'
+                }
                 $marker = 'PASS packaged worker cleanup fault retires the credential and retains capacity'
                 if ($cleanupExit -ne 0 -or @($cleanupOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
                     throw 'The unpacked scan worker cleanup fault fixture did not execute successfully.'
@@ -981,6 +1043,14 @@ try {
         Write-Host 'The native manifest smoke case requires Windows.'
     }
 }
+catch {
+    $packageFailure = $_
+    throw
+}
 finally {
-    Remove-Item -LiteralPath $temporaryRoot -Recurse -Force
+    try { Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction Stop }
+    catch {
+        if ($null -eq $packageFailure) { throw }
+        [Console]::Error.WriteLine('Package cleanup also failed: ' + $_.Exception.GetType().Name)
+    }
 }

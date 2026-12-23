@@ -47,6 +47,7 @@ Extract the package to a trusted local directory and start a fresh PowerShell pr
 | Task | Entry point | What it does |
 | --- | --- | --- |
 | Plan or collect a typed account assessment | Windows manifest, `New-ADAnalyzer -ProfilePath`, then `.Assessment` | Plan shows the selected check and bounded request. Scan explicitly acquires and evaluates. |
+| [Run the owner-only foreground pilot](#run-the-owner-only-foreground-pilot) | Windows, `bin/Invoke-ADAnalyzerForeground.ps1` | Runs the registered synthetic profile and displays the issued results. |
 | Plan a scan on the packaged worker | Windows manifest, `New-ADAnalyzer -UseScanWorker -WorkerProfile` | Issues an inert Plan for the worker. Start or Scan explicitly admits the approved read. |
 | View an exact approved artifact on Windows | `bin/Start-ADAnalyzer.ps1 -Operation recorded-report` | Displays the stored decision and evidence limits or returns one report object with `-PassThru`. |
 | Open, report, or explicitly reevaluate a cold artifact | Class loader, `bin/ADAnalyzer.ps1` | Uses a caller-approved local stream. Runs on supported PowerShell on Windows and the portable offline route on macOS. |
@@ -322,7 +323,13 @@ A qualified typed page provider admits each reply through the active request, wh
 
 The package includes an internal LDAP paging adapter. The synthetic fixture compiles it with a raw provider and uses the packaged scan worker. There is no production connection setting. A successful page alone leaves reader visibility unverified.
 
-**Independent account inventory.** For a subtree Domain profile with explicit Users or Computers families and only account catalog checks, set `PopulationAuthorityId` to the independent inventory authority configured for that source. The host must supply a trusted inventory reader. Without one, coverage stays Limited. Each family needs its own request-bound snapshot for the same source, scope, reader view and collection period. The scanner compares stable identities after paging. Equal counts alone cannot establish coverage. Inspect `GetPopulation()` on each family and `GetCoverage()` on each check separately from individual findings. An Unknown decision still needs investigation even when every expected object was observed.
+**Assess Groups directly.** A subtree Domain profile can select Groups alone or alongside Users and Computers. Include the Group catalog checks in the profile and set the independent population authority. The six checks cover missing owners, approved owners, empty groups, nesting, built-in operator membership and foreign members of privileged groups. A Group used only to resolve membership does not automatically become an assessed object.
+
+Supply approved owner IDs and privileged SIDs separately through the worker’s `-ApprovedInventory` parameter or the direct `Profile.FromDomainProfile` factory. Pin `InventorySourceId` and `InventoryVersion` in the profile. Missing or expired approvals limit the dependent answers. Missing member data cannot establish that a group is empty. The typed provider must confirm the completeness of each count. This packaged route has synthetic provider coverage. Native Group acquisition requires separate qualification.
+
+Inspect the Group’s checks in the per-object report, including Groups without findings. Inventory-only results remain separate. A conflict in an owner link or SID leaves the affected answers uncertain while independent checks can still report findings.
+
+**Independent population inventory.** For a subtree Domain profile with explicit Users, Computers or Groups and only supported catalog checks, set `PopulationAuthorityId` to the independent inventory authority configured for that source. The host must supply a trusted inventory reader. Without one, coverage stays Limited. Each family needs its own request-bound snapshot for the same source, scope, reader view and collection period. The scanner compares stable identities after paging. Equal counts alone cannot establish coverage. Inspect `GetPopulation()` on each family and `GetCoverage()` on each check separately from individual findings. An Unknown decision still needs investigation even when every expected object was observed.
 
 **Memory during a mixed scan.** The scanner reserves space for the next whole page before it reads it. Inventory references and temporary indexes are only needed during collection. The scanner budgets for the larger of that work and later evaluation. It retains enough space for admitted evidence and identity disputes throughout. A refused page leaves earlier observations available and the scan Limited. The allocation limit controls estimated working storage. It does not constrain actual process memory or the size of an array created by a report consumer.
 
@@ -418,13 +425,20 @@ $result = $assessment.Scan($plan, @($observation))
 $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
 $report.Totals
 $report.Evaluation.PopulationCoverage
+$report.CountFindingsBySeverity()
+$detail = $report.InspectObject('User', 'example-user')
+$detail.Decisions | Format-Table CheckId, Outcome, Reason, EvidenceId -Wrap
 ```
+
+Use the exact family and subject ID from the authorized catalog. The detail includes all issued decisions for that pair, even when none is a finding. Check `ActiveExceptions` alongside the underlying findings and `DimensionGaps` for missing positions. Severity totals include findings with active exceptions. The labels come from the profile.
+
+`InventoryOnly` means that the family had no active checks and the report retained a qualified observation. A null detail supplies no answer. Neither establishes compliance. `FamilyPopulation` describes the entire family when that evidence is available. For bulk review, read `Evaluation.Decisions` once. Each single-object lookup searches the issued report in memory without another scan.
 
 Expect a password-expiry finding and incomplete policy evidence. The example supplies neither resultant policy nor a computer observation. `PopulationCoverage` stays `Limited` because supplied rows alone cannot prove discovery. A scoped nonfinding applies only to the specific rule, subject and observed dimensions. Reporting uses the issued result. To inspect the phases separately, call `$assessment.Collect($plan, $rows)` followed by `$assessment.Evaluate($plan, $evidence)` on the same owner.
 
 The files under `profiles/Catalog-*.psd1` contain 86 legacy templates, 171 playbook templates and 11 worked policy templates. They overlap and include diagnostics and review observations. For a custom selection, use unique configured check IDs and supply the approved parameters and bindings before planning. The examples are not policy recommendations. A selected rule with unresolved bindings stops planning. The three held templates stay disabled. The separate backup role requires explicit selection. The evidence importer must establish source, subject, field visibility, observation interval and applicable policy before marking an observation qualified. Supply stable setting or assignment positions in `Dimensions` for rules that declare `each`. Missing evidence stays unknown. Never include credentials or secret values.
 
-This input route accepts normalized observations in memory. It performs no directory or file discovery, publication, remediation or automatic recheck. The separate bounded Domain route accepts only the reviewed account-control templates for Users and Computers. It also supports more than three catalog checks, including distinct expiry settings on the same user observations. Use a unique configured ID for each declaration. With more than three declarations, the collector reserves space per active check in the requested family before each page. An estimated 512 MiB allocation ceiling applies by default and a smaller explicit limit takes precedence. Check family coverage for `AllocationBudgetExhausted` and retain earlier admitted results. It refuses unsupported selections before acquisition. Other catalog rules require a qualified source of the corresponding facts. A successful example does not qualify a native provider or establish effective policy.
+This input route accepts normalized observations in memory. It performs no directory or file discovery, publication, remediation or automatic recheck. The separate bounded Domain route supports reviewed account checks for Users and Computers and direct assessment of Groups with the supported Group checks. It also supports more than three catalog checks, including distinct expiry settings on the same user observations. Use a unique configured ID for each declaration. With more than three declarations, the collector reserves space per active check in the requested family before each page. An estimated 512 MiB allocation ceiling applies by default and a smaller explicit limit takes precedence. Check family coverage for `AllocationBudgetExhausted` and retain earlier admitted results. It refuses unsupported selections before acquisition. Other catalog rules require a qualified source of the corresponding facts. A successful example does not qualify a native provider or establish effective policy.
 
 Inspect `Evaluation.DimensionGaps` alongside observed decisions. For example, two selected audit subcategories with Success and Failure require four positions per observed controller. Three distinct approved positions leave one missing and set `Evaluation.Status` to `Limited`. The report keeps the three observed decisions and their original totals. A returned position with unreadable facts still gets its own `Unknown` decision.
 
@@ -505,6 +519,16 @@ For the full profile at the start of this guide, use `$report.Evaluation.Plan.Ac
 Inspect `$scan.Evidence.Population` for each family's coverage reason and counts. `AdmittedRows` counts direct observations, including repeated positions. `RepeatedRows` includes contradictory repeats. `Observed` counts distinct identities with at least one qualified encounter. A later dispute is visible in `IdentityConflicts` and limits coverage. The disputed position stays unknown. An identity seen only in unqualified rows cannot satisfy the reference. A missing field on a qualified identity can leave a check unknown even when coverage is complete.
 
 Compare `Expected`, `Matched`, `Missing` and `Unexpected` to distinguish omitted identities from replacements. These counts are unavailable without a trusted reference. A missing denominator means the reference could not be qualified. Check the reader, source, snapshot and scope before relying on a result. Existing page callbacks without independent evidence and supplied arrays remain Limited. The host must establish independence and visibility. Two callbacks alone cannot prove either. This controlled interface does not establish native directory coverage.
+
+#### Run the paged catalog in a managed worker
+
+A trusted application can call `CatalogAnalyzer.CreateManagedWorker` with a profile, a managed page reader, an independent managed population reader and a binding for every selected family. Each reader must be a separate instance of a public sealed class with a public synchronous method matching its delegate. Use the existing paged interface for PowerShell script blocks. The application is responsible for approving the readers and their evidence sources.
+
+Use the returned analyzer’s `Assessment` to create a Plan and call `Start` with that exact Plan. Keep the returned operation for `Status`, `Cancel` and `GetResult` on the same owner. Render the issued result with `Reports.ForCatalogScan`. Check population coverage separately from individual verdicts. Missing policy or membership authority leaves dependent checks Unknown. A membership assertion alone cannot qualify a Group or Default assignment. A page outside the approved source, observation period or collection cohort cannot supply the missing proof.
+
+Use `Start(plan)` for serial evaluation. For a large catalog, the trusted host can request two evaluation tasks with `Start(plan, true)`. Both read the same sealed evidence. Collection and publication stay ordered. The worker uses serial evaluation when the extra 2 MiB reservation does not fit. Inspect `EvaluationScratchBytes` and `OverlappingBatches` on the result to distinguish a reservation from actual concurrency.
+
+The worker uses the same process slot as the packaged scan worker. Cancellation stops further requests. A reader already in progress and its cancellation callbacks must finish before the slot can be reused. Check settlement before starting another scan. This interface supplies neither a directory connection nor a host-wide service.
 
 #### Bind effective account policy to each page
 
@@ -696,11 +720,35 @@ $progress = $client.Status($approvedRequestId)
 $progress = $client.Cancel($approvedRequestId)
 ```
 
-Only one coordinated scan or checkpoint step can run at a time across Windows operators and stores. A competing start receives Busy before opening a store or invoking a provider. Cancel and client exit preserve that charge until the worker confirms settlement and the coordinator records it durably. Repeating the same request reads its reserved or terminal state. A broker restart keeps unresolved work charged and makes no new dispatch for it. The protected journal keeps a bounded history of 16,384 terminal receipts and refuses new work when that history is full. Preserve an unresolved journal for investigation. Broker-owned output can be read through `GetScanResult` or `GetCheckpointProgress` for the latest settled operation. Dispose the coordinator only after its locally owned work settles.
+Only one coordinated scan or checkpoint step can run at a time across Windows operators and stores. A competing start receives Busy before opening a store or invoking a provider. Cancel and client exit preserve that charge until the worker confirms settlement and the coordinator records it durably. Repeating the same request reads its reserved or terminal state. A broker restart keeps unresolved work charged and makes no new dispatch for it. Ordinary and scheduling-enabled journals retain up to 16,384 terminal receipts and refuse new work when full. Preserve an unresolved journal for investigation. Broker-owned output can be read through `GetScanResult` or `GetCheckpointProgress` for the latest settled operation. Dispose the coordinator only after its locally owned work settles.
+
+For a **new manual-only journal**, the broker can call `InitializeIssuedStorage()` in place of `InitializeStorage()`. This choice requires fresh storage. It cannot convert an existing journal or accept scheduled work. Preserve existing stores, including unresolved reservations, under their original owner.
+
+With that journal, call `StartNew(routeId, recordId)` on the client. The callback must retain the offered request ID before returning. Throw from the callback if recording fails. Only confirmation on that same authenticated connection can start the scan. If the reply is lost, use `Status` with the retained ID. Never resubmit a scan on the strength of `Unknown`. An ID can have been retired. The original `Start` method can look up a retained request in this mode but cannot create one.
+
+The journal keeps the current batch and the preceding completed batch of 8,192 receipts. A new request at a full boundary returns `Busy` without an ID while the broker makes room. The broker keeps its lease and accepts no scan during cleanup. Receipt queries may return `Unavailable`. After cleanup, explicitly submit new work. If cleanup fails, preserve the journal, resolve the storage problem and reopen with the same identity. Recovery finishes the recorded transition without repeating a scan. This process does not remove saved reports.
+
+**Restricted manual scans.** A trusted host can use `ScanCoordinator.InitializeRestrictedStorage()` for a fresh journal and `ScanCoordinator.CreateRestricted` for the approved profile revision. Register each route for its original operator. The host must supply a responsive managed reader that independently checks the approved scope and revision and returns the current, complete direct membership of local Administrators. The package does not provide that service. A late response is refused and can occupy a listener until it returns.
+
+Use `StartNew` and retain the offered ID as above. The broker rechecks permission before worker reads begin, on controls and before disclosing a reply. A denied reply can follow a successful start. After access is restored, use `Status` with the original ID. Never submit a replacement to recover a missing reply. Keep the restricted journal with its matching broker. It cannot convert prior journals, share another operator's records, resume private checkpoints or run scheduled work.
+
+For an approved catalog route, the restricted broker can call `RegisterCatalog` before listening. Supply the operator SID, definition, page and population readers and approved bindings. Registration freezes the inputs without reading the population. A new approval revision is required when the profile or scope changes, even if someone later restores the same settings.
+
+Use matching client and broker packages. A catalog page or population read can be outstanding while the raw directory attempt count is zero. The trusted broker can inspect the exact request with `GetCatalogProgress` and `GetCatalogResult` while it is active or the most recently settled operation. A failed cancellation notification is visible in the broker's progress. A retained receipt after restart does not restore a result.
+
+The registered owner can use `ReadSummary(routeId, requestId)` on a matching client to recover counts after a later scan replaces the full result. Check both `EvaluationStatus` and `PopulationCoverage`. All observed checks may have answers even when expected objects were missing. A summary can appear before the broker records completion. Use `StatusWithCleanup` to check settlement.
+
+The broker keeps these counts in memory within the same two request batches. They can be unavailable during turnover, after retirement or restart, or when approval is missing. A missing summary does not mean there were no findings. Recheck the original ID and never restart a scan automatically. Saved reports have their own retention policy.
+
+To inspect live worker cleanup, the request owner can call `$client.StatusWithCleanup($approvedRequestId)`. Its `CleanupState` can be `NotStarted`, `Running`, `Pending` or `Complete`. Its `ReadOutstanding` flag stays true from an admitted worker read until its callback returns or throws, including while cancellation is pending. A blank value means there is no live observation. The flag describes the local callback only. It cannot confirm that a remote system has stopped. A worker with pending cleanup can still have a result. Even after cleanup completes, wait for `Settled` to confirm durable completion. A client on an older broker may receive `Denied` for this request. Never start another scan to recover a missing status.
+
+Coordinator disposal waits up to six seconds for the coordination lock and shutdown work together. After a timeout, preserve the coordinator and its storage. Resolve the delay, then retry disposal on the same instance. A timeout does not confirm release of the slot or the storage lease.
 
 If the journal fails during an active scan, the owner can still check progress or request cancellation while the coordinator holds the original worker. `Unresolved` means the host cannot confirm durable settlement. Check `CancellationRequested` to see whether the worker received the request. A true `ResultAvailable` means the broker has a local result, even if the journal could not record completion. Neither flag frees the slot. After a broker restart, an unresolved reservation without a worker has no current attempt count. Preserve the journal and investigate before starting another scan.
 
-While the coordinator records a finished scan, the owner can still call Status, Cancel or Start with the same request. The result stays available to the broker. Cancellation cannot withdraw an issued result. Wait for a settled status before disposal. Another start receives `Busy`. Other receipt lookups may temporarily return `Unavailable` or, for scheduled requests, `Unresolved`. Check the original request again after settlement. A slow earlier receipt lookup or a stalled pipe client can still delay control requests.
+While the coordinator records a finished scan, the owner can still call Status, Cancel or Start with the same request. The result stays available to the broker. Cancellation cannot withdraw an issued result. Wait for a settled status before disposal. Another start receives `Busy`. Other receipt lookups may temporarily return `Unavailable` or, for scheduled requests, `Unresolved`. Check the original request again after settlement.
+
+A slow lookup of an older receipt or one client holding an incomplete request leaves other connections available for the active owner. Use `Status` or `Cancel` with the original request ID. The broker can read an issued result without waiting for that lookup. If the journal is busy, unrelated lookups can return `Unavailable` and competing starts can return `Busy` or `Unavailable`. Four simultaneous connections can occupy the listener until an operation completes or times out. A connection timeout leaves the outcome uncertain. Check the original ID before attempting any new work.
 
 The supported managed configuration directs operators through the coordinator and keeps provider credentials with the broker. Existing direct, standalone and legacy routes have their own supported behavior. Native AD and physical SYSVOL settlement, service installation and production credentials require separate qualification.
 
@@ -720,6 +768,36 @@ $progress = $coordinator.AdvanceScheduledScan($occurrence)
 Queue records the occurrence without starting provider work. Advance checks the same approved route and the time when it acquires the shared slot. It records that UTC admission before the worker starts. The four-hour limit applies to waiting for the slot. A scan that acquired it in time can continue through durable admission and settlement after the deadline. Advance or a later eligible ordinary Start records `Skipped` if the waiter expires before acquisition. An unresolved admitted occurrence stays charged through broker restart. Status reads the stored disposition without starting a scan or expiring a pending occurrence. The broker must keep a trusted UTC clock across restart. This API requires an explicit broker invocation and does not register a Windows task or service. Use one qualified broker generation for the protected journal.
 
 The trusted broker can call `$coordinator.CancelScheduledScan($occurrence)` for an exact occurrence it is running. The cancellation request leaves the slot charged through worker cleanup and durable settlement. A pending occurrence keeps its original deadline, and a settled occurrence returns its recorded disposition.
+
+### Run the owner-only foreground pilot
+
+Use a fresh Windows shell with the unpacked client and a running synthetic broker. The disposable host registers one approved catalog for one Windows account. The command cannot provision the host. It accepts no server, credentials, inventory, report destination or live directory options.
+
+From the client root in PowerShell or cmd.exe, use the executable for the installed engine. In the hosted fixture the profile is `synthetic`.
+
+```text
+pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Profile synthetic
+powershell.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Profile synthetic -Detail -FailOn Review
+```
+
+The first command prints coverage, evaluation status, severity counts and up to ten affected objects in issue order. The second includes all issued checks, evidence references, reasons, gaps and active exception annotations. A missing reference appears as `~missing`. Escaped characters use `~` followed by four hexadecimal digits. Treat terminal output as private.
+
+The broker allows one active scan and one attached waiter. The default slot wait is 1,800 seconds. Set `-WaitSeconds 0` for an immediate decision. A profile or approval change requires a fresh selection. The command prints the offered request ID before confirming the start. Keep that ID. For a lost reply, use the original owner's `StatusWithCleanup` with that ID. Never assume the work failed to start.
+
+Ctrl+C requests cancellation. Losing the foreground client also requests cancellation. Work retains its slot through cleanup and durable settlement. A cancelled run before evaluation has no verified decisions to display. An already issued result cannot be withdrawn. The pilot does not save reports, run in the background, grant group access or resume private checkpoints.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Complete, including findings by default |
+| 1 | Refusal, error, unresolved settlement or an unranked finding with a requested threshold |
+| 2 | Limited population or evaluation, including inventory-only results |
+| 3 | Complete and at least one finding met `-FailOn` |
+| 4 | Busy or slot wait expired |
+| 5 | Cancelled |
+
+The pilot ranks `Review`, `Low`, `Medium`, `High` and `Critical` in ascending order. Annotated findings remain visible and count toward the threshold. Limited coverage takes priority. For the fixture's one complete Review finding the examples return 0 and 3 respectively.
+
+**Fixture host setup.** Use a fresh restricted journal under a separate Windows account. Call `RegisterCatalog` with the authorized synthetic page and inventory readers. Before listening, call `EnableForegroundPilot(routeId)` once. Provision its exact bytes as `ADAnalyzer.pilot` beside the client's `bin` directory in a host-controlled location the operator can read but cannot edit. Refresh the binding after broker restart. Only the registered route owner can use it and current independent approval is required. This opt-in adds two listener instances. See `Test-ForegroundPilot` in `tests/PackagedScanCoordinatorFixture.ps1` for the disposable setup. The package does not install a service or qualify current Windows group membership.
 
 ### Check two settings for one approved account
 
@@ -794,6 +872,31 @@ $prepared = $worker.PrepareCheckpointEvidence(
 ```
 
 Preparation checks the protected completion while holding the store and returns the original recorded decision as in-memory report bytes. It performs no directory acquisition or publication. A selected row without verified reader visibility remains Unknown and Limited. The route requires a recordable account observation and refuses an unfinished run or a store with an outstanding claim. Obtain separate Save approval for the exact returned digest and destination before publishing. A later recorded report requires its independently approved artifact selection.
+
+### Recover two approved password expiry checks
+
+For the Windows checkpoint worker, use the same `ACCOUNT.PASSWORD_NEVER_EXPIRES` profile for both accounts. Supply two independently approved subject GUIDs and one approved observation cohort. Keep the subject order, profile, source, reader and cohort unchanged on restart. Each approval definition contains the profile, its read window and the maximum read duration.
+
+```powershell
+$worker = (New-ADAnalyzer -UseScanWorker -WorkerProfile $expiryProfile).Assessment
+$first = [ADAnalyzer.Assessment.DirectoryReadApproval]::ForCheckpoint(
+    $firstDefinition, $firstSubject, $cohort)
+$second = [ADAnalyzer.Assessment.DirectoryReadApproval]::ForCheckpoint(
+    $secondDefinition, $secondSubject, $cohort)
+$plan = $worker.PlanCheckpoint($first, $expiryProfile, $second)
+```
+
+Use the same StartCheckpoint, ReadCheckpoint and explicit Resume steps above. A fresh read approval for unfinished work does not change the earlier observation. The ordinary expiry Plan still selects a population. This checkpoint binds exactly two subjects and uses a separate record format. Keep a compatible reader available for unfinished work.
+
+Read the recorded result from `$recorded.Completed[0].Result` after the first step. Calling `$recorded.Completed[0].Evaluate()` explicitly evaluates the committed expiry facts again without a directory read. Missing facts prevent reevaluation. A successful directory call alone cannot prove visibility. The native reader leaves those results Limited and Unknown without independent visibility evidence. A checkpoint receipt is not a saved report.
+
+### Resume a bounded Users and Computers assessment on Windows
+
+Use the packaged Command worker with an approved private checkpoint directory, the initiating Windows identity and an independently approved inventory for each family. This controlled route commits one terminal Users page. After an explicit restart, the Computers roster can arrive across several pages. A denied later page leaves earlier verified results visible with Limited coverage. It accepts automatic subtree paging with account-control checks only. Each roster must fit the page and the protected record. Membership, password timestamps, whole-run time limits and attempt caps are outside this route.
+
+Call `StartDomainCheckpoint(plan, requestId, storage, credential)` on the worker and inspect the settled result. A committed Users batch leaves Computers pending and coverage Limited. To continue in a new process, recreate the worker with the same profile, issue its Plan and call `ResumeDomainCheckpoint(plan, requestId, storage, credential)` with the original request ID and store. Both steps verify the source and both inventories. Resume requires matching rosters, reader and cohort, and overlapping approvals covering the observations. It reads only pending Computers and evaluates both families together. Each continuation requires current approval and a valid claim on the original store. An interrupted page read stays unresolved. The worker will not replay its cursor or start another request on that store. Per-attempt read totals include renewed approvals. The resumed collection also counts the retained Users page.
+
+Use the final coverage and reasons before relying on any finding. A denied Computers page leaves the earlier evidence available in the Limited result. An unresolved handoff prevents automatic replay. A finished checkpoint cannot be started again under the same retained request ID. This is a private recovery workflow. It does not save a report.
 
 ### Plan the separately approved directory reader
 

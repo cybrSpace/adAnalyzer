@@ -17,7 +17,7 @@ namespace ADAnalyzer.Assessment
         internal const string Name = "ADAnalyzer.ScanCoordinator.v1";
 
         private const int FrameLimit = 4096;
-        private const int TimeoutMilliseconds = 5000;
+        internal const int TimeoutMilliseconds = 5000;
         private const uint Duplex = 0x00000003;
         private const uint FirstInstance = 0x00080000;
         private const uint Overlapped = 0x40000000;
@@ -29,7 +29,11 @@ namespace ADAnalyzer.Assessment
         private const PipeAccessRights ClientRights = PipeAccessRights.ReadData | PipeAccessRights.WriteData |
             PipeAccessRights.ReadAttributes | PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize;
 
-        internal static NamedPipeServerStream CreateServer(SecurityIdentifier owner, IEnumerable<string> operatorSids)
+        // One history reader, one slow peer and concurrent Status and Cancel connections.
+        internal const int Instances = 4;
+
+        internal static NamedPipeServerStream CreateServer(SecurityIdentifier owner, IEnumerable<string> operatorSids,
+            bool first, int instances = Instances)
         {
             RequireWindows();
             if (owner == null)
@@ -71,8 +75,8 @@ namespace ADAnalyzer.Assessment
                     Length = Marshal.SizeOf(typeof(SecurityAttributes)),
                     Descriptor = pinned.AddrOfPinnedObject()
                 };
-                var handle = CreateNamedPipeW(@"\\.\pipe\" + Name, Duplex | FirstInstance | Overlapped, RejectRemote,
-                    1, FrameLimit, FrameLimit, TimeoutMilliseconds, ref attributes);
+                var handle = CreateNamedPipeW(@"\\.\pipe\" + Name, Duplex | Overlapped |
+                    (first ? FirstInstance : 0u), RejectRemote, (uint)instances, FrameLimit, FrameLimit, TimeoutMilliseconds, ref attributes);
                 if (handle.IsInvalid)
                 {
                     int error = Marshal.GetLastWin32Error();
@@ -178,6 +182,12 @@ namespace ADAnalyzer.Assessment
                 }
             }
             return bytes;
+        }
+
+        // Only the explicitly attached foreground exchange treats EOF as withdrawal.
+        internal static Task<int> WatchForeground(PipeStream pipe, CancellationToken stopping)
+        {
+            return Read(pipe, pipe.SafePipeHandle, new byte[1], 0, stopping);
         }
 
         internal static async Task WaitForPeerClose(PipeStream pipe, CancellationToken stopping)

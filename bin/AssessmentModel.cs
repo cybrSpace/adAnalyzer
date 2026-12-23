@@ -69,7 +69,7 @@ namespace ADAnalyzer.Assessment
         {
         }
 
-        private Profile(IDictionary definition, bool workerAdmitted)
+        private Profile(IDictionary definition, bool workerAdmitted, object approvedInventory = null)
         {
             if (definition == null)
                 throw new ArgumentNullException("definition");
@@ -98,12 +98,14 @@ namespace ADAnalyzer.Assessment
             ScopeId = TakeText(fields, "ScopeId");
             SearchBase = TakeText(fields, "SearchBase");
 
+            if (approvedInventory != null && !domainRequested)
+                throw new ArgumentException("Approved inventory requires a Domain profile.");
             if (domainRequested)
             {
                 if (!DomainSettings.IsRequested(definition))
                     throw new ArgumentException("The Domain profile requires a bounded native map.", "definition");
                 fields.Remove("Scope");
-                Domain = new DomainSettings(fields, this);
+                Domain = new DomainSettings(fields, this, approvedInventory);
                 if (fields.Count != 0)
                     throw new ArgumentException("The Domain profile contains unsupported fields.");
                 if (Uri.CheckHostName(Server) != UriHostNameType.Dns || Server.IndexOf('.') < 0)
@@ -155,6 +157,16 @@ namespace ADAnalyzer.Assessment
             if (!DirectoryName.IsOuInContext(SearchBase, NamingContext))
                 throw new ArgumentException("SearchBase must be a bounded OU in the named directory context.");
             this.workerAdmitted = workerAdmitted;
+        }
+
+        public static Profile FromDomainProfile(object definition, object approvedInventory)
+        {
+            return new Profile(DomainSettings.Capture(definition), false, approvedInventory);
+        }
+
+        public static Profile FromWorkerProfile(object definition, object approvedInventory)
+        {
+            return new Profile(DomainSettings.Capture(definition), true, approvedInventory);
         }
 
         public static Profile FromWorkerProfile(object definition)
@@ -403,10 +415,7 @@ namespace ADAnalyzer.Assessment
                 SearchBase = profile.SearchBase;
                 SearchScope = "Subtree";
                 PopulationFilter = "(&(objectClass=group)(objectCategory=group))";
-                var properties = new List<string> { "objectGUID", "objectClass", "objectCategory", "distinguishedName" };
-                if (profile.Domain.ReadsMembership)
-                    properties.AddRange(new[] { "objectSid", "memberOf" });
-                Properties = Plan.Freeze(properties);
+                Properties = profile.Domain.GroupProperties(false);
                 PageSize = pageSize;
             }
             else if (users)
@@ -516,6 +525,14 @@ namespace ADAnalyzer.Assessment
             return GroupPage.Capture(this, rows, terminal, readerViewVerified, observedAt, nextToken);
         }
 
+        public GroupPage CaptureGroupPage(GroupRecord[] rows, bool terminal, bool readerViewVerified,
+            DateTimeOffset observedAt, string nextToken, string sourceId, string cohortId)
+        {
+            var page = CaptureGroupPage(rows, terminal, readerViewVerified, observedAt, nextToken);
+            page.Evidence.BindSource(sourceId, cohortId);
+            return page;
+        }
+
         public GroupPage RefuseGroupPage(bool denied)
         {
             RequireGroupPageRequest();
@@ -565,11 +582,13 @@ namespace ADAnalyzer.Assessment
             return request;
         }
 
-        internal DirectoryRequest ForContinuation(string token)
+        internal DirectoryRequest ForContinuation(string token, DomainSettings expiredGroups = null)
         {
             var request = ForDispatch();
             request.continuationToken = token;
-            if (Properties.Contains("memberOf"))
+            if (expiredGroups != null)
+                request.Properties = expiredGroups.GroupProperties(true);
+            if (request.Properties.Contains("memberOf"))
                 request.membershipDispatch = new object();
             return request;
         }
@@ -1102,6 +1121,19 @@ namespace ADAnalyzer.Assessment
                     return false;
             }
             return true;
+        }
+
+        internal static string GroupContainer(string dn)
+        {
+            var parts = Split(dn);
+            if (parts == null || parts.Count < 2) return null;
+            // orgUnit.L0 is the immediate parent. Never infer it from an ancestor.
+            string parent = parts[1];
+            if (parent.IndexOf('\\') >= 0 ||
+                (!parent.StartsWith("CN=", StringComparison.OrdinalIgnoreCase) &&
+                 !parent.StartsWith("OU=", StringComparison.OrdinalIgnoreCase))) return null;
+            var label = parent.Substring(3);
+            return label.Length == 0 || label[0] == '#' || label != label.Trim() ? null : label;
         }
 
         internal static bool IsImmediateChild(string dn, string scope)

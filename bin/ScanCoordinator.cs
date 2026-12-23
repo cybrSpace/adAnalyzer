@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
@@ -14,6 +15,57 @@ using System.Threading.Tasks;
 
 namespace ADAnalyzer.Assessment
 {
+    public sealed class OperatorGrant
+    {
+        internal readonly OperatorRequest Request;
+
+        internal OperatorGrant(OperatorRequest request)
+        {
+            Request = request;
+        }
+    }
+
+    public sealed class OperatorRequest
+    {
+        public string CallerSid { get; private set; }
+        public Guid RouteId { get; private set; }
+        public Guid Revision { get; private set; }
+        public string Intent { get; private set; }
+        public string Purpose { get; private set; }
+        public DateTimeOffset StartedAt { get; private set; }
+
+        internal OperatorRequest(string caller, Guid route, Guid revision, string intent, string purpose)
+        {
+            CallerSid = caller;
+            RouteId = route;
+            Revision = revision;
+            Intent = intent;
+            Purpose = purpose;
+            StartedAt = DateTimeOffset.UtcNow;
+        }
+
+        // The trusted host supplies a fresh complete direct roster and independent profile approval.
+        // A token group, a matching display name or a grant for an earlier request is insufficient.
+        public OperatorGrant Bind(string groupSid, Guid approvedRoute, Guid approvedRevision, string approvedIntent,
+            string[] directMembers, bool complete, DateTimeOffset observedAt)
+        {
+            if (!complete || directMembers == null || groupSid != "S-1-5-32-544" ||
+                approvedRoute != RouteId || approvedRevision != Revision || approvedIntent != Intent ||
+                observedAt < StartedAt || observedAt > DateTimeOffset.UtcNow)
+                return null;
+
+            bool listed = false;
+            foreach (var member in directMembers)
+            {
+                if (string.IsNullOrEmpty(member) || new SecurityIdentifier(member).Value != member)
+                    return null;
+                if (member == CallerSid)
+                    listed = true;
+            }
+            return listed ? new OperatorGrant(this) : null;
+        }
+    }
+
     public sealed class ScheduledScanApproval
     {
         internal static readonly TimeSpan WaitLimit = TimeSpan.FromHours(4);
@@ -82,6 +134,15 @@ namespace ADAnalyzer.Assessment
         public int? DirectoryReadAttempts { get; private set; }
         public bool CancellationRequested { get; private set; }
         public bool ResultAvailable { get; private set; }
+        // Only detailed observations of the live operation carry an independent cleanup state.
+        private enum Cleanup : byte { Unknown, NotStarted, Running, Pending, Complete }
+        private const int ReadOutstandingBit = 32;
+        // A managed page or roster read is not a directory call.
+        private const int CatalogReadBit = 64;
+        private bool catalogRead;
+        private Cleanup cleanup;
+        public bool? ReadOutstanding { get; private set; }
+        public string CleanupState { get { return cleanup == Cleanup.Unknown ? null : cleanup.ToString(); } }
         public bool Settled
         {
             get
@@ -100,63 +161,231 @@ namespace ADAnalyzer.Assessment
             ResultAvailable = resultAvailable;
         }
 
-        internal static CoordinatorProgress Observe(ScanProgress progress, bool terminal)
+        internal static CoordinatorProgress Observe(ScanProgress progress, bool terminal, bool faulted = false)
         {
             CoordinatorPhase phase;
-            if (!Enum.TryParse(progress.Phase, out phase) || (progress.Settled && !terminal))
+            if (faulted || !Enum.TryParse(progress.Phase, out phase) || (progress.Settled && !terminal))
                 phase = CoordinatorPhase.Unresolved;
-            return new CoordinatorProgress(phase, progress.DirectoryReadAttempts,
+            var view = new CoordinatorProgress(phase, progress.DirectoryReadAttempts,
                 progress.CancellationRequested, progress.ResultAvailable);
+            if (!terminal && Enum.TryParse(progress.CleanupState, out view.cleanup))
+            {
+                view.ReadOutstanding = progress.ReadOutstanding;
+                view.catalogRead = (phase == CoordinatorPhase.Collecting || progress.ReadOutstanding) &&
+                    (progress.CatalogPopulationAttempts > 0 || progress.CatalogPageAttempts > 0);
+            }
+            return view;
         }
 
-        internal byte[] ToFrame()
+        internal byte[] ToFrame(bool includeCleanup = false)
         {
             var frame = new byte[FrameLength];
             frame[0] = 1;
             frame[1] = (byte)State;
             frame[2] = (byte)((CancellationRequested ? 1 : 0) | (ResultAvailable ? 2 : 0));
+            // Old clients and persisted receipts use the original seven bytes without the extension.
+            if (includeCleanup)
+            {
+                frame[2] |= (byte)((int)cleanup << 2);
+                if (ReadOutstanding == true)
+                    frame[2] |= ReadOutstandingBit;
+                if (catalogRead)
+                    frame[2] |= CatalogReadBit;
+            }
             Buffer.BlockCopy(BitConverter.GetBytes(DirectoryReadAttempts ?? -1), 0, frame, 3, 4);
             return frame;
         }
 
-        internal static CoordinatorProgress FromFrame(byte[] frame)
+        internal static CoordinatorProgress FromFrame(byte[] frame, bool includeCleanup = false)
         {
-            if (frame.Length != FrameLength || frame[0] != 1 || frame[1] > (byte)CoordinatorPhase.Failed || frame[2] > 3)
+            if (frame.Length != FrameLength || frame[0] != 1 || frame[1] > (byte)CoordinatorPhase.Failed)
                 throw new InvalidDataException("The coordinator progress frame is invalid.");
             var phase = (CoordinatorPhase)frame[1];
             int attempts = BitConverter.ToInt32(frame, 3);
             if (attempts < 0 && (attempts != -1 || phase != CoordinatorPhase.Unresolved))
                 throw new InvalidDataException("The coordinator progress attempt count is invalid.");
-            return new CoordinatorProgress(phase, attempts < 0 ? (int?)null : attempts,
-                (frame[2] & 1) != 0, (frame[2] & 2) != 0);
+            bool outstanding = (frame[2] & ReadOutstandingBit) != 0;
+            bool catalog = (frame[2] & CatalogReadBit) != 0;
+            var state = (Cleanup)((frame[2] & ~(ReadOutstandingBit | CatalogReadBit)) >> 2);
+            if (catalog && (!includeCleanup || attempts != 0 || state != Cleanup.NotStarted ||
+                (!outstanding && phase != CoordinatorPhase.Collecting) || (frame[2] & 2) != 0))
+                throw new InvalidDataException("The catalog read state is invalid.");
+            if (outstanding && (state != Cleanup.NotStarted || (!catalog && attempts < 1) || (frame[2] & 2) != 0 ||
+                (phase != CoordinatorPhase.Collecting && phase != CoordinatorPhase.Cancelling &&
+                 phase != CoordinatorPhase.Unresolved)))
+                throw new InvalidDataException("The coordinator read state is invalid.");
+            bool cancelled = (frame[2] & 1) != 0;
+            bool available = (frame[2] & 2) != 0;
+            if (state != Cleanup.Unknown)
+            {
+                if (!includeCleanup || attempts < 0 || state > Cleanup.Complete || (cancelled && available))
+                    throw new InvalidDataException("The coordinator progress frame is invalid.");
+
+                // A journal fault can hide any live phase, without changing the worker snapshot.
+                if (phase != CoordinatorPhase.Unresolved)
+                {
+                    bool cancelling = phase == CoordinatorPhase.Cancelling;
+                    bool cleaning = phase == CoordinatorPhase.Settling;
+                    if (phase < CoordinatorPhase.Preparing || phase > CoordinatorPhase.Cancelling ||
+                        (phase == CoordinatorPhase.Preparing && attempts != 0) ||
+                        (phase == CoordinatorPhase.Collecting && attempts == 0 && !catalog) ||
+                        cancelling != cancelled || state > Cleanup.Running ||
+                        (cleaning && state != Cleanup.Running) ||
+                        (!cleaning && !cancelling && state != Cleanup.NotStarted))
+                        throw new InvalidDataException("The coordinator cleanup state is invalid.");
+                }
+            }
+            return new CoordinatorProgress(phase, attempts < 0 ? (int?)null : attempts, cancelled, available)
+            {
+                cleanup = state,
+                catalogRead = catalog,
+                ReadOutstanding = state == Cleanup.Unknown ? (bool?)null : outstanding
+            };
+        }
+    }
+
+    // Aggregate only. A terminal receipt, an issued result and a saved report have distinct lifetimes.
+    public sealed class CatalogSummary
+    {
+        internal const int FrameLength = 64;
+        internal const byte Version = 3;
+        public Guid RouteId { get; private set; }
+        public Guid RequestId { get; private set; }
+        public string EvaluationStatus { get; private set; }
+        public string PopulationCoverage { get; private set; }
+        public int Decisions { get; private set; }
+        public int Findings { get; private set; }
+        public int Unknown { get; private set; }
+        public int Diagnostics { get; private set; }
+        public int ActiveExceptions { get; private set; }
+        public int BlockedChecks { get; private set; }
+        public int DimensionGaps { get; private set; }
+
+        private CatalogSummary() { }
+
+        internal static CatalogSummary Capture(Guid route, Guid request, CatalogResult issued)
+        {
+            var answer = new CatalogSummary {
+                RouteId = route, RequestId = request, EvaluationStatus = issued.Status,
+                PopulationCoverage = issued.PopulationCoverage, Decisions = issued.Decisions.Count,
+                ActiveExceptions = issued.ActiveExceptions.Count, BlockedChecks = issued.BlockedChecks.Count,
+                DimensionGaps = issued.DimensionGaps.Count
+            };
+            // Only the final issued positions qualify. Conflicts may have replaced earlier findings.
+            foreach (var decision in issued.Decisions)
+            {
+                if (decision.Outcome == "Finding") answer.Findings++;
+                else if (decision.Outcome == "Unknown") answer.Unknown++;
+                else if (decision.Outcome == "Diagnostic") answer.Diagnostics++;
+            }
+            return answer;
+        }
+
+        internal static byte[] Encode(CatalogSummary answer)
+        {
+            var frame = new byte[FrameLength];
+            frame[0] = Version;
+            if (answer == null)
+                return frame;
+            frame[1] = 1;
+            Buffer.BlockCopy(answer.RouteId.ToByteArray(), 0, frame, 2, 16);
+            Buffer.BlockCopy(answer.RequestId.ToByteArray(), 0, frame, 18, 16);
+            frame[34] = (byte)(answer.EvaluationStatus == "Complete" ? 1 : answer.EvaluationStatus == "InventoryOnly" ? 2 : 0);
+            frame[35] = (byte)(answer.PopulationCoverage == "Complete" ? 1 : 0);
+            var counts = new[] { answer.Decisions, answer.Findings, answer.Unknown, answer.Diagnostics,
+                answer.ActiveExceptions, answer.BlockedChecks, answer.DimensionGaps };
+            Buffer.BlockCopy(counts, 0, frame, 36, counts.Length * sizeof(int));
+            return frame;
+        }
+
+        internal static CatalogSummary Decode(byte[] frame, Guid route, Guid request)
+        {
+            const string bad = "The coordinator catalog summary is invalid.";
+            if (frame == null || frame.Length != FrameLength || frame[0] != Version)
+                throw new InvalidDataException(bad);
+            if (frame[1] == 0 && frame.Skip(2).All(value => value == 0))
+                return null;
+            var counts = new int[7];
+            Buffer.BlockCopy(frame, 36, counts, 0, counts.Length * sizeof(int));
+            if (frame[1] != 1 || route == Guid.Empty || request == Guid.Empty ||
+                ScanCoordinator.ParseGuid(frame, 2) != route || ScanCoordinator.ParseGuid(frame, 18) != request ||
+                frame[34] > 2 || frame[35] > 1 || counts.Any(count => count < 0) ||
+                (frame[34] == 2 && counts[0] != 0) ||
+                (frame[34] != 0 && (counts[2] != 0 || counts[3] != 0 || counts[5] != 0 || counts[6] != 0)) ||
+                (long)counts[1] + counts[2] + counts[3] > counts[0] || counts[4] > counts[1])
+                throw new InvalidDataException(bad);
+            return new CatalogSummary {
+                RouteId = route, RequestId = request,
+                EvaluationStatus = frame[34] == 1 ? "Complete" : frame[34] == 2 ? "InventoryOnly" : "Limited",
+                PopulationCoverage = frame[35] == 1 ? "Complete" : "Limited",
+                Decisions = counts[0], Findings = counts[1], Unknown = counts[2], Diagnostics = counts[3],
+                ActiveExceptions = counts[4], BlockedChecks = counts[5], DimensionGaps = counts[6]
+            };
+        }
+    }
+
+    // In-process only. Advance under the control lock after authenticated journal turnover.
+    internal sealed class CatalogSummaries
+    {
+        private Dictionary<Guid, CatalogSummary> previous;
+        private Dictionary<Guid, CatalogSummary> current = new Dictionary<Guid, CatalogSummary>();
+
+        internal void Advance()
+        {
+            previous = current;
+            current = new Dictionary<Guid, CatalogSummary>();
+        }
+
+        internal void Add(CatalogSummary answer)
+        {
+            current.Add(answer.RequestId, answer);
+        }
+
+        internal CatalogSummary Find(Guid request)
+        {
+            CatalogSummary answer;
+            if (!current.TryGetValue(request, out answer) && previous != null)
+                previous.TryGetValue(request, out answer);
+            return answer;
         }
     }
 
     // Caller-supplied IPC contains selectors only. Plans, credentials and worker entry points
     // stay in the separately operated Windows coordinator process.
-    public sealed class ScanCoordinator : IDisposable
+    public sealed partial class ScanCoordinator : IDisposable
     {
         internal const int RequestLength = 34;
-        internal enum Command : byte { Start = 1, Status, Cancel }
+        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary }
+        internal const int OfferLength = 18;
+        private int issuing;
+        private Task turnover;
+        private bool Retiring { get { return turnover != null && turnover.Status != TaskStatus.RanToCompletion; } }
         private enum ScheduleAction { Queue, Advance, Observe, Cancel }
 
         private const int MaximumRoutes = 64;
+        // Journal transitions take gate. Publish or retire the active view under both locks,
+        // always in that order. No storage access or admission while holding controls.
         private readonly object gate = new object();
+        private readonly object controls = new object();
         private readonly Dictionary<Guid, Route> routes = new Dictionary<Guid, Route>();
         private readonly CancellationTokenSource stopping = new CancellationTokenSource();
         private readonly Func<DateTimeOffset> scheduleClock;
         private DateTimeOffset? lastScheduleClock;
         private CoordinatorJournal journal;
-        private NamedPipeServerStream pipe;
+        private readonly List<NamedPipeServerStream> listeners = new List<NamedPipeServerStream>();
         private Task server;
         private Work activeWork;
         private CoordinatorRecord settling;
         private Guid lastResultId;
         private ScanResult lastScan;
+        private CatalogResult lastCatalog;
+        private ScanProgress lastCatalogProgress;
+        private readonly CatalogSummaries summaries = new CatalogSummaries();
+        private CatalogSummary pendingSummary;
         private CheckpointScanProgress lastCheckpoint;
-        private bool faulted;
-        private bool closing;
-        private bool disposed;
+        private volatile bool faulted;
+        private volatile bool closing;
+        private Task shutdown;
 
         // The journal can clear Outstanding before its writer returns to the coordinator.
         private CoordinatorRecord Reservation { get { return settling ?? journal.Outstanding; } }
@@ -170,6 +399,73 @@ namespace ADAnalyzer.Assessment
             if (scheduleClock == null)
                 throw new ArgumentNullException("scheduleClock");
             this.scheduleClock = scheduleClock;
+        }
+
+        private static readonly AsyncLocal<bool> resolvingOperator = new AsyncLocal<bool>();
+        private readonly Guid operatorRevision;
+        private readonly Func<OperatorRequest, OperatorGrant> operatorReader;
+
+        private ScanCoordinator(Guid revision, Func<OperatorRequest, OperatorGrant> reader) : this()
+        {
+            operatorRevision = revision;
+            operatorReader = reader;
+        }
+
+        public static ScanCoordinator CreateRestricted(Guid revision, Func<OperatorRequest, OperatorGrant> read)
+        {
+            if (revision == Guid.Empty || read == null || read.Target == null || read.GetInvocationList().Length != 1)
+                throw new ArgumentException("Select an independent profile revision and a trusted operator reader.");
+            var target = read.Target.GetType();
+            var method = read.Method;
+            var parameters = method.GetParameters();
+            if (!target.IsClass || !target.IsVisible || !target.IsSealed || target.Assembly.IsDynamic ||
+                method.DeclaringType != target || !method.IsPublic || method.IsStatic ||
+                method.ReturnType != typeof(OperatorGrant) || parameters.Length != 1 ||
+                parameters[0].ParameterType != typeof(OperatorRequest))
+                throw new ArgumentException("Use a synchronous managed operator reader.", "read");
+            return new ScanCoordinator(revision, read);
+        }
+
+        public string GetApprovedIntent(Guid routeId)
+        {
+            lock (gate)
+            {
+                Route route;
+                if (operatorReader == null || server != null || closing || !routes.TryGetValue(routeId, out route))
+                    throw new InvalidOperationException("Select a registered restricted route before listening.");
+                return Convert.ToBase64String(route.Intent);
+            }
+        }
+
+        // Only the server calls this reader. Never run it while holding the journal or active-control lock.
+        private bool Approved(Route route, string caller, string purpose)
+        {
+            if (route.OperatorSid != caller)
+                return false;
+            if (operatorReader == null)
+                return true;
+            if (resolvingOperator.Value)
+                return false;
+            var elapsed = Stopwatch.StartNew();
+            var request = new OperatorRequest(caller, route.Id, operatorRevision,
+                Convert.ToBase64String(route.Intent), purpose);
+            try
+            {
+                resolvingOperator.Value = true;
+                var grant = operatorReader(request);
+                return grant != null && Object.ReferenceEquals(grant.Request, request) &&
+                    elapsed.ElapsedMilliseconds < CoordinatorPipe.TimeoutMilliseconds &&
+                    DateTimeOffset.UtcNow >= request.StartedAt;
+            }
+            catch (Exception)
+            {
+                // A failed authority supplies no permission. Never relay its exception to a client.
+                return false;
+            }
+            finally
+            {
+                resolvingOperator.Value = false;
+            }
         }
 
         public static string StoragePath
@@ -189,6 +485,16 @@ namespace ADAnalyzer.Assessment
         public static void InitializeStorage()
         {
             CoordinatorJournal.Initialize(new CheckpointProfile(StoragePath));
+        }
+
+        public static void InitializeIssuedStorage()
+        {
+            CoordinatorJournal.InitializeIssued(new CheckpointProfile(StoragePath));
+        }
+
+        public static void InitializeRestrictedStorage()
+        {
+            CoordinatorJournal.InitializeIssued(new CheckpointProfile(StoragePath), true);
         }
 
         public static void EnableScheduledStorage()
@@ -212,12 +518,109 @@ namespace ADAnalyzer.Assessment
             Register(new Route(route, operatorSid, assessment, plan, null, Guid.Empty, null, false, credential));
         }
 
+        // Freeze and fingerprint the same passive graph the broker will actually run.
+        // Never consult either page adapter to admit a route or resolve a prior receipt.
+        public CatalogPlan RegisterCatalog(Guid route, string operatorSid, object definition,
+            Func<CatalogPageRequest, CatalogPage> pages, Func<CatalogPopulationRequest, CatalogPopulation> populations,
+            object bindings)
+        {
+            if (operatorReader == null)
+                throw new InvalidOperationException("Catalog scans require a restricted coordinator.");
+
+            var wrapper = definition as PSObject;
+            var supplied = (wrapper == null ? definition : wrapper.ImmediateBaseObject) as DomainProfile.Inputs;
+            var inputs = DomainProfile.CopyInputs(new object[] {
+                supplied == null ? definition : supplied.Definition, bindings,
+                supplied == null ? null : supplied.Inventory
+            });
+            var intent = CatalogIntent(inputs, supplied != null);
+            var profile = supplied == null ? inputs[0] : DomainProfile.WithInventory(inputs[0], inputs[2]);
+            var catalog = CatalogAnalyzer.CreateManagedWorker(profile, pages, populations, inputs[1]).Assessment;
+            Register(new Route(route, operatorSid, catalog, intent));
+            return catalog.Plan();
+        }
+
+        private static byte[] CatalogIntent(object[] inputs, bool inventory)
+        {
+            using (var hash = SHA256.Create())
+            using (var stream = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write))
+            using (var writer = new BinaryWriter(stream, new UTF8Encoding(false, true)))
+            {
+                writer.Write("ADAnalyzer.CatalogRegistration.v1");
+                writer.Write(inventory);
+                WriteCatalogInput(writer, inputs);
+                stream.FlushFinalBlock();
+                return hash.Hash;
+            }
+        }
+
+        // Map insertion order is incidental. Family, rule and parameter array order is not.
+        private static void WriteCatalogInput(BinaryWriter writer, object value)
+        {
+            var map = value as System.Collections.Hashtable;
+            var array = value as object[];
+            if (map != null)
+            {
+                writer.Write((byte)1);
+                writer.Write(map.Count);
+                foreach (string key in map.Keys.Cast<string>().OrderBy(name => name, StringComparer.Ordinal))
+                {
+                    writer.Write(key);
+                    WriteCatalogInput(writer, map[key]);
+                }
+            }
+            else if (array != null)
+            {
+                writer.Write((byte)2);
+                writer.Write(array.Length);
+                foreach (var item in array)
+                    WriteCatalogInput(writer, item);
+            }
+            else if (value == null)
+                writer.Write((byte)0);
+            else if (value is string)
+            {
+                writer.Write((byte)3);
+                writer.Write((string)value);
+            }
+            else if (value is bool)
+            {
+                writer.Write((byte)4);
+                writer.Write((bool)value);
+            }
+            else if (value is Int32)
+            {
+                writer.Write((byte)5);
+                writer.Write((int)value);
+            }
+            else if (value is Int64)
+            {
+                writer.Write((byte)6);
+                writer.Write((long)value);
+            }
+            else if (value is decimal)
+            {
+                writer.Write((byte)7);
+                writer.Write((decimal)value);
+            }
+            else if (value is DateTimeOffset)
+            {
+                writer.Write((byte)8);
+                writer.Write(((DateTimeOffset)value).Ticks);
+                writer.Write(((DateTimeOffset)value).Offset.Ticks);
+            }
+            else
+                throw CatalogInput.Invalid();
+        }
+
         public void RegisterCheckpoint(Guid route, string operatorSid, Operations assessment,
             CheckpointScanPlan plan, Guid checkpointRequestId, CheckpointProfile storage,
             bool resume, PSCredential credential)
         {
             if (assessment == null)
                 throw new ArgumentNullException("assessment");
+            if (operatorReader != null)
+                throw new InvalidOperationException("Private checkpoints require an owner-only coordinator.");
             assessment.ValidateCheckpoint(plan, checkpointRequestId, storage);
             assessment.RequireWorkerCredential(plan.Subject(0), credential, "RegisterCheckpoint");
             Register(new Route(route, operatorSid, assessment, null, plan, checkpointRequestId, storage, resume, credential));
@@ -231,6 +634,8 @@ namespace ADAnalyzer.Assessment
                 {
                     if (closing || server != null || routes.Count >= MaximumRoutes || routes.ContainsKey(route.Id))
                         throw new InvalidOperationException("Configure a distinct approved route before starting the coordinator.");
+                    if (operatorReader != null)
+                        route.BindRevision(operatorRevision);
                     routes.Add(route.Id, route);
                 }
                 catch
@@ -252,17 +657,19 @@ namespace ADAnalyzer.Assessment
                 {
                     if (identity.User == null || routes.Values.Any(route => route.OperatorSid == identity.User.Value))
                         throw new UnauthorizedAccessException("The coordinator must be run by a separate Windows account.");
-                    journal = new CoordinatorJournal(storage);
+                    journal = new CoordinatorJournal(storage, operatorReader != null);
                     try
                     {
-                        pipe = CoordinatorPipe.CreateServer(identity.User,
-                            routes.Values.Select(route => route.OperatorSid).Distinct(StringComparer.Ordinal));
-                        server = ServeAsync(pipe);
+                        var operators = routes.Values.Select(route => route.OperatorSid).Distinct(StringComparer.Ordinal).ToArray();
+                        int count = CoordinatorPipe.Instances + (pilotRoute == null ? 0 : 2);
+                        for (int i = 0; i < count; i++)
+                            listeners.Add(CoordinatorPipe.CreateServer(identity.User, operators, i == 0, count));
+
+                        server = Task.WhenAll(listeners.Select(listener => Task.Run(() => ServeAsync(listener))));
                     }
                     catch
                     {
-                        if (pipe != null)
-                            pipe.Dispose();
+                        CloseListeners();
                         journal.Dispose();
                         journal = null;
                         throw;
@@ -292,10 +699,39 @@ namespace ADAnalyzer.Assessment
             return SelectScheduledScan(approval, ScheduleAction.Cancel);
         }
 
+        private CoordinatorRequest ScheduleRequest(ScheduledScanApproval approval, out Route route)
+        {
+            if (!routes.TryGetValue(approval.RouteId, out route) || route.IsCheckpoint)
+                throw new ArgumentException("Select a registered ordinary read-only scan route.", "approval");
+            return new CoordinatorRequest(approval.OccurrenceId, route.Id, route.OperatorSid, route.Intent,
+                approval.DueUtc);
+        }
+
+        private ScheduledScanStatus ObserveOccurrence(ScheduledScanApproval approval, ScheduleAction action,
+            CoordinatorRecord active, CoordinatorRequest request)
+        {
+            return active.Request.Matches(request) ? ScheduleProgress(approval,
+                ObserveActive(action == ScheduleAction.Cancel), active.AdmittedUtc) :
+                new ScheduledScanStatus(approval, "Conflict");
+        }
+
         private ScheduledScanStatus SelectScheduledScan(ScheduledScanApproval approval, ScheduleAction action)
         {
             if (approval == null)
                 throw new ArgumentNullException("approval");
+
+            if (action == ScheduleAction.Observe || action == ScheduleAction.Cancel)
+            {
+                lock (controls)
+                {
+                    if (activeWork != null && journal.SchedulingEnabled &&
+                        Reservation.Request.Id == approval.OccurrenceId)
+                    {
+                        Route registered;
+                        return ObserveOccurrence(approval, action, Reservation, ScheduleRequest(approval, out registered));
+                    }
+                }
+            }
 
             lock (gate)
             {
@@ -305,18 +741,13 @@ namespace ADAnalyzer.Assessment
                     throw new InvalidOperationException("Enable scheduling on the approved coordinator storage first.");
 
                 Route route;
-                if (!routes.TryGetValue(approval.RouteId, out route) || route.IsCheckpoint)
-                    throw new ArgumentException("Select a registered ordinary read-only scan route.", "approval");
-                var request = new CoordinatorRequest(approval.OccurrenceId, route.Id, route.OperatorSid, route.Intent,
-                    approval.DueUtc);
+                var request = ScheduleRequest(approval, out route);
                 bool updatesJournal = action == ScheduleAction.Queue || action == ScheduleAction.Advance;
                 try
                 {
                     var active = Reservation;
                     if (active != null && active.Request.Id == request.Id)
-                        return active.Request.Matches(request) ? ScheduleProgress(approval,
-                            ObserveActive(action == ScheduleAction.Cancel), active.AdmittedUtc) :
-                            new ScheduledScanStatus(approval, "Conflict");
+                        return ObserveOccurrence(approval, action, active, request);
 
                     CoordinatorRecord terminal;
                     if (!TryFindCompleted(request.Id, out terminal))
@@ -417,6 +848,39 @@ namespace ADAnalyzer.Assessment
             return new ScheduledScanStatus(approval, progress.Phase, progress, admittedUtc);
         }
 
+        private void CloseListeners()
+        {
+            foreach (var listener in listeners)
+                listener.Dispose();
+            listeners.Clear();
+        }
+
+        private CatalogSummary LookupSummary(Guid request)
+        {
+            lock (controls)
+            {
+                if (closing || Retiring)
+                    return null;
+                if (pendingSummary != null && pendingSummary.RequestId == request)
+                    return pendingSummary;
+                return faulted ? null : summaries.Find(request);
+            }
+        }
+
+        private CatalogSummary ReadSummary(Guid routeId, Guid request, string caller)
+        {
+            // The issuing broker owns immutable registrations until all listeners drain.
+            Route route;
+            if (operatorReader == null || request == Guid.Empty || !routes.TryGetValue(routeId, out route) ||
+                !Approved(route, caller, "Summary"))
+                return null;
+            var issued = LookupSummary(request);
+            if (issued == null || issued.RouteId != route.Id || !Approved(route, caller, "Disclose"))
+                return null;
+            // Authority can be delayed across retirement. Never fall through to a different answer.
+            return Object.ReferenceEquals(issued, LookupSummary(request)) ? issued : null;
+        }
+
         private async Task ServeAsync(NamedPipeServerStream listener)
         {
             while (!stopping.IsCancellationRequested)
@@ -428,8 +892,25 @@ namespace ADAnalyzer.Assessment
                     accepted = true;
                     byte[] frame = await CoordinatorPipe.ReadFrame(listener, RequestLength, stopping.Token).ConfigureAwait(false);
                     string caller = CoordinatorPipe.GetClientSid(listener).Value;
-                    var response = Dispatch(frame, caller);
-                    await CoordinatorPipe.WriteFrame(listener, response.ToFrame(), stopping.Token).ConfigureAwait(false);
+                    if (pilotRoute != null && frame[0] == ForegroundPilot.Version && frame[1] == (byte)Command.Issue)
+                    {
+                        await ServeForeground(listener, frame, caller).ConfigureAwait(false);
+                    }
+                    else if (frame[0] == 2 && frame[1] == (byte)Command.Issue)
+                    {
+                        await IssueAsync(listener, frame, caller).ConfigureAwait(false);
+                    }
+                    else if (frame[0] == CatalogSummary.Version && frame[1] == (byte)Command.Summary)
+                    {
+                        var summary = ReadSummary(ParseGuid(frame, 2), ParseGuid(frame, 18), caller);
+                        await CoordinatorPipe.WriteFrame(listener, CatalogSummary.Encode(summary), stopping.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        var response = Dispatch(frame, caller);
+                        var reply = response.ToFrame(frame[1] == (byte)Command.StatusWithCleanup);
+                        await CoordinatorPipe.WriteFrame(listener, reply, stopping.Token).ConfigureAwait(false);
+                    }
 
                     // Disconnect discards unread data. The client closes after consuming the response.
                     await CoordinatorPipe.WaitForPeerClose(listener, stopping.Token).ConfigureAwait(false);
@@ -467,33 +948,242 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        // Only this connection can confirm its offer. Neither lookup nor replay of an ID
+        // can admit work, even after the batch containing that ID has been retired.
+        private async Task IssueAsync(NamedPipeServerStream listener, byte[] frame, string caller)
+        {
+            // Routes are fixed from listener startup through the last connection's drain.
+            Route selected = null;
+            bool authorized = ParseGuid(frame, 18) == Guid.Empty &&
+                routes.TryGetValue(ParseGuid(frame, 2), out selected) && Approved(selected, caller, "Offer");
+            bool acquired = authorized && Interlocked.CompareExchange(ref issuing, 1, 0) == 0;
+            try
+            {
+                using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token))
+                {
+                    deadline.CancelAfter(CoordinatorPipe.TimeoutMilliseconds);
+                    var reply = new byte[OfferLength];
+                    reply[0] = 2;
+                    Route route = null;
+                    Guid generation = Guid.Empty;
+                    Guid request = Guid.Empty;
+                    var phase = authorized ? CoordinatorPhase.Busy : CoordinatorPhase.Denied;
+                    if (acquired)
+                        phase = PrepareOffer(ParseGuid(frame, 2), caller, out route, out generation, out request);
+                    if (authorized && !Approved(selected, caller, "DiscloseOffer"))
+                    {
+                        phase = CoordinatorPhase.Denied;
+                        request = Guid.Empty;
+                    }
+                    reply[1] = (byte)phase;
+                    Buffer.BlockCopy(request.ToByteArray(), 0, reply, 2, 16);
+                    await CoordinatorPipe.WriteFrame(listener, reply, deadline.Token).ConfigureAwait(false);
+                    if (request == Guid.Empty)
+                        return;
+
+                    var answer = await CoordinatorPipe.ReadFrame(listener, RequestLength, deadline.Token).ConfigureAwait(false);
+                    bool matches = answer[0] == 2 && answer[1] == (byte)Command.Confirm &&
+                        ParseGuid(answer, 2) == route.Id && ParseGuid(answer, 18) == request &&
+                        CoordinatorPipe.GetClientSid(listener).Value == caller &&
+                        Approved(route, caller, "Confirm") && Approved(route, caller, "Admit");
+                    deadline.Token.ThrowIfCancellationRequested();
+                    var status = matches ? ConfirmOffer(route, request, caller, generation, deadline.Token) :
+                        new CoordinatorProgress(CoordinatorPhase.Denied);
+                    if (matches && !Approved(route, caller, "Disclose"))
+                        status = new CoordinatorProgress(CoordinatorPhase.Denied);
+                    await CoordinatorPipe.WriteFrame(listener, status.ToFrame(), stopping.Token).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                if (acquired)
+                    Interlocked.Exchange(ref issuing, 0);
+            }
+        }
+
+        private CoordinatorPhase PrepareOffer(Guid id, string caller, out Route route, out Guid generation,
+            out Guid request, bool attached = false)
+        {
+            route = null;
+            generation = Guid.Empty;
+            request = Guid.Empty;
+            if (!Monitor.TryEnter(gate))
+                return attached ? CoordinatorPhase.Busy : CoordinatorPhase.Unavailable;
+            try
+            {
+                if (closing || faulted)
+                    return CoordinatorPhase.Unavailable;
+                if (!journal.IssuedRequests || !routes.TryGetValue(id, out route) || route.OperatorSid != caller)
+                    return CoordinatorPhase.Denied;
+                if (Reservation != null)
+                    return CoordinatorPhase.Busy;
+                if (Retiring)
+                    return turnover.IsFaulted || turnover.IsCanceled ? CoordinatorPhase.Unavailable : CoordinatorPhase.Busy;
+                if (!journal.HasReceiptCapacity)
+                {
+                    // Only this task owns the journal while it authenticates and retires a batch.
+                    // No ID is offered. The operator must make a new request after capacity returns.
+                    lock (controls)
+                        turnover = Task.Run(new Action(() =>
+                        {
+                            journal.PrepareIssue();
+                            lock (controls)
+                                summaries.Advance();
+                        }));
+                    return CoordinatorPhase.Busy;
+                }
+                generation = journal.PrepareIssue();
+                var fresh = Guid.NewGuid();
+                if (generation == Guid.Empty || fresh == Guid.Empty || journal.FindCompleted(fresh) != null)
+                    return CoordinatorPhase.Unavailable;
+                request = fresh;
+                return CoordinatorPhase.Unknown;
+            }
+            catch (Exception error)
+            {
+                if (!IsJournalFailure(error) && !(error is InvalidOperationException))
+                    throw;
+                faulted = true;
+                return CoordinatorPhase.Unavailable;
+            }
+            finally
+            {
+                Monitor.Exit(gate);
+            }
+        }
+
+        private CoordinatorProgress ConfirmOffer(Route route, Guid request, string caller, Guid generation,
+            CancellationToken deadline, ForegroundSession session = null)
+        {
+            if (!Monitor.TryEnter(gate))
+                return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+            try
+            {
+                Route current;
+                if (closing || faulted || Retiring || !journal.IssuedRequests)
+                    return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+                if (!routes.TryGetValue(route.Id, out current) || current != route || route.OperatorSid != caller)
+                    return new CoordinatorProgress(CoordinatorPhase.Denied);
+                if (Reservation != null)
+                    return new CoordinatorProgress(CoordinatorPhase.Busy);
+                return BeginRoute(route, new CoordinatorRequest(request, route.Id, caller, route.Intent), null, generation, deadline, session);
+            }
+            finally
+            {
+                Monitor.Exit(gate);
+            }
+        }
+
         private CoordinatorProgress Dispatch(byte[] frame, string caller)
         {
             var command = (Command)frame[1];
             var route = ParseGuid(frame, 2);
             var request = ParseGuid(frame, 18);
-            if (frame[0] != 1 || request == Guid.Empty || command < Command.Start || command > Command.Cancel ||
+            if (frame[0] != 1 || request == Guid.Empty || command < Command.Start || command > Command.StatusWithCleanup ||
                 ((command == Command.Start) != (route != Guid.Empty)))
                 return new CoordinatorProgress(CoordinatorPhase.Denied);
 
-            lock (gate)
-            {
-                if (closing)
-                    return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+            if (operatorReader != null)
+                return command == Command.Start ? new CoordinatorProgress(CoordinatorPhase.Denied) :
+                    RestrictedControl(request, caller, command == Command.Cancel);
 
+            // Never queue another dispatch behind an unbounded receipt read. Only the
+            // current, authenticated operation can answer from memory during contention.
+            if (!Monitor.TryEnter(gate))
+            {
+                lock (controls)
+                {
+                    if (activeWork == null)
+                        return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+                    return command == Command.Start ? Start(route, request, caller, false) :
+                        Observe(request, caller, command == Command.Cancel, false);
+                }
+            }
+
+            try
+            {
+                if (closing || Retiring)
+                    return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+                return command == Command.Start ? Start(route, request, caller, true) :
+                    Observe(request, caller, command == Command.Cancel, true);
+            }
+            catch (Exception error)
+            {
+                if (!IsJournalFailure(error))
+                    throw;
+                faulted = true;
+                return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+            }
+            finally
+            {
+                Monitor.Exit(gate);
+            }
+        }
+
+        private CoordinatorProgress RestrictedControl(Guid id, string caller, bool cancel)
+        {
+            var unavailable = new CoordinatorProgress(CoordinatorPhase.Unavailable);
+            var denied = new CoordinatorProgress(CoordinatorPhase.Denied);
+            CoordinatorRecord record;
+            CoordinatorProgress response = null;
+            lock (controls)
+            {
+                record = activeWork != null ? Reservation : null;
+            }
+            if (record == null || record.Request.Id != id)
+            {
+                if (!Monitor.TryEnter(gate))
+                    return unavailable;
                 try
                 {
-                    return command == Command.Start ? Start(route, request, caller) :
-                        Observe(request, caller, command == Command.Cancel);
+                    if (closing || Retiring)
+                        return unavailable;
+                    record = Reservation;
+                    if (record != null && record.Request.Id == id)
+                    {
+                        if (activeWork == null)
+                            response = new CoordinatorProgress(CoordinatorPhase.Unresolved, null);
+                    }
+                    else
+                    {
+                        if (!TryFindCompleted(id, out record))
+                            return unavailable;
+                        if (record == null)
+                            return denied;
+                        response = CompletedProgress(record);
+                    }
                 }
                 catch (Exception error)
                 {
                     if (!IsJournalFailure(error))
                         throw;
                     faulted = true;
-                    return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+                    return unavailable;
+                }
+                finally
+                {
+                    Monitor.Exit(gate);
                 }
             }
+
+            Route route;
+            var request = record.Request;
+            if (!routes.TryGetValue(request.Route, out route) || route.IsCheckpoint ||
+                !request.Matches(new CoordinatorRequest(id, route.Id, caller, route.Intent)) ||
+                !Approved(route, caller, cancel ? "Cancel" : "Status"))
+                return denied;
+
+            if (response == null)
+            {
+                // A delayed permission check must never act on the next occupant of the slot.
+                lock (controls)
+                {
+                    if (activeWork == null || Reservation != record)
+                        return unavailable;
+                    response = ObserveActive(cancel);
+                }
+            }
+            return Approved(route, caller, "Disclose") ? response : denied;
         }
 
         // A sharing violation on another receipt leaves its disposition unknown. Refuse
@@ -526,7 +1216,7 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private CoordinatorProgress Start(Guid routeId, Guid requestId, string caller)
+        private CoordinatorProgress Start(Guid routeId, Guid requestId, string caller, bool allowJournal)
         {
             Route route;
             if (!routes.TryGetValue(routeId, out route) || route.OperatorSid != caller)
@@ -540,7 +1230,7 @@ namespace ADAnalyzer.Assessment
                 return current.Request.Matches(request) ? ObserveActive() : new CoordinatorProgress(CoordinatorPhase.Conflict);
             }
 
-            if (settling != null)
+            if (!allowJournal || settling != null)
                 return new CoordinatorProgress(CoordinatorPhase.Busy);
 
             CoordinatorRecord completed;
@@ -557,6 +1247,8 @@ namespace ADAnalyzer.Assessment
                 return new CoordinatorProgress(CoordinatorPhase.Busy);
             if (faulted)
                 return new CoordinatorProgress(CoordinatorPhase.Unavailable);
+            if (journal.IssuedRequests)
+                return new CoordinatorProgress(CoordinatorPhase.Unknown);
             if (journal.ScheduledPending != null)
             {
                 var pending = journal.ScheduledPending;
@@ -576,7 +1268,8 @@ namespace ADAnalyzer.Assessment
         }
 
         private CoordinatorProgress BeginRoute(Route route, CoordinatorRequest request,
-            Func<DateTimeOffset?> observeSlotAcquisition = null)
+            Func<DateTimeOffset?> observeSlotAcquisition = null, Guid? generation = null,
+            CancellationToken deadline = default(CancellationToken), ForegroundSession session = null)
         {
             CheckpointDirectory heldStore;
             try
@@ -595,13 +1288,32 @@ namespace ADAnalyzer.Assessment
             bool reservationAttempted = false;
             try
             {
+                // Reservation and engine startup may have stalled after the confirmation.
+                // Recheck the same authenticated route in the worker, outside both coordinator locks.
+                Action beforeExecution = null;
+                if (operatorReader != null)
+                    beforeExecution = () =>
+                    {
+                        if (!Approved(route, request.OperatorSid, "Dispatch") || (session != null && session.Detached))
+                            throw new UnauthorizedAccessException("The operator approval is no longer current.");
+                    };
                 // Reserve after local admission checks and before the worker can dispatch.
-                activeWork = route.Begin(heldStore, () => RecordSlotAdmission(observeSlotAcquisition, admittedUtc =>
+                var admitted = route.Begin(heldStore, () => RecordSlotAdmission(observeSlotAcquisition, admittedUtc =>
                 {
+                    // Once reservation starts, the saved ID owns any uncertain reply.
+                    if (deadline.IsCancellationRequested || (session != null && (session.Expired || session.Detached)))
+                        throw new InvalidOperationException("The coordinator offer expired before admission.");
                     reservationAttempted = true;
-                    journal.Reserve(request, admittedUtc);
-                }));
+                    if (generation.HasValue)
+                        journal.ReserveIssued(request, generation.Value);
+                    else
+                        journal.Reserve(request, admittedUtc);
+                }), beforeExecution);
                 heldStore = null;
+                if (session != null)
+                    session.Attach(admitted.Operation);
+                lock (controls)
+                    activeWork = admitted;
                 activeWork.Operation.Completion.ContinueWith(WorkerEnded, CancellationToken.None,
                     TaskContinuationOptions.None, TaskScheduler.Default);
                 return ObserveActive();
@@ -631,18 +1343,22 @@ namespace ADAnalyzer.Assessment
             reserve(admittedUtc);
         }
 
-        private CoordinatorProgress Observe(Guid requestId, string caller, bool cancel)
+        private CoordinatorProgress Observe(Guid requestId, string caller, bool cancel, bool allowJournal)
         {
             var current = Reservation;
             if (current != null && current.Request.Id == requestId && current.Request.OperatorSid == caller)
             {
                 if (current.Request.DueUtc.HasValue)
-                    return new CoordinatorProgress(settling == null ? CoordinatorPhase.Unknown : CoordinatorPhase.Unavailable);
+                {
+                    // The ordinary pipe must not distinguish a scheduled ID from any unrelated lookup.
+                    return new CoordinatorProgress(allowJournal && settling == null ?
+                        CoordinatorPhase.Unknown : CoordinatorPhase.Unavailable);
+                }
                 return ObserveActive(cancel);
             }
 
             CoordinatorRecord receipt;
-            if (!TryFindCompleted(requestId, out receipt))
+            if (!allowJournal || !TryFindCompleted(requestId, out receipt))
                 return new CoordinatorProgress(CoordinatorPhase.Unavailable);
             return receipt == null || receipt.Request.OperatorSid != caller || receipt.Request.DueUtc.HasValue ?
                 new CoordinatorProgress(CoordinatorPhase.Unknown) : CompletedProgress(receipt);
@@ -656,18 +1372,14 @@ namespace ADAnalyzer.Assessment
                 activeWork.Operation.RequestCancellation();
 
             // The matched worker still owns cancellation and its result while journal settlement is uncertain.
-            var progress = activeWork.Operation.Snapshot();
-            if (faulted)
-                return new CoordinatorProgress(CoordinatorPhase.Unresolved, progress.DirectoryReadAttempts,
-                    progress.CancellationRequested, progress.ResultAvailable);
-            return CoordinatorProgress.Observe(progress, false);
+            return CoordinatorProgress.Observe(activeWork.Operation.Snapshot(), false, faulted);
         }
 
         private CoordinatorProgress CompletedProgress(CoordinatorRecord record)
         {
             var progress = record.Progress;
             return new CoordinatorProgress(progress.State, progress.DirectoryReadAttempts, progress.CancellationRequested,
-                lastResultId == record.Request.Id && (lastScan != null || lastCheckpoint != null));
+                lastResultId == record.Request.Id && (lastScan != null || lastCatalog != null || lastCheckpoint != null));
         }
 
         private void WorkerEnded(Task completion)
@@ -681,24 +1393,45 @@ namespace ADAnalyzer.Assessment
                     return;
 
                 snapshot = work.Operation.Snapshot();
-                if (!snapshot.Settled || snapshot.CleanupState != "Complete")
+                // NotificationFailed is a completed callback with a fault, never a detached reader.
+                bool notified = work.Operation.Owner is CatalogProfile && snapshot.CancellationRequested &&
+                    snapshot.Phase == "Cancelled" && snapshot.CleanupState == "NotificationFailed";
+                if (!snapshot.Settled || snapshot.ReadOutstanding || (snapshot.CleanupState != "Complete" && !notified))
                     return;
 
                 // Only this continuation owns the journal until it publishes settlement.
-                settling = journal.Outstanding;
+                lock (controls)
+                    settling = journal.Outstanding;
             }
 
             try
             {
                 var scan = work.Checkpoint == null ? work.Operation.GetAvailableResult() : null;
+                var catalog = work.Operation.GetAvailableCatalogResult();
+                var summary = catalog != null && snapshot.Phase == "Completed"
+                    ? CatalogSummary.Capture(settling.Request.Route, settling.Request.Id, catalog) : null;
+                // Publishing counts cannot imply that the terminal journal write has settled.
+                if (summary != null)
+                {
+                    lock (controls)
+                        pendingSummary = summary;
+                }
                 var progress = work.Checkpoint == null ? null : work.Checkpoint.LastCommittedProgress;
                 work.Dispose();
                 journal.Complete(CoordinatorProgress.Observe(snapshot, true));
 
                 lock (gate)
+                lock (controls)
                 {
+                    if (summary != null)
+                    {
+                        summaries.Add(summary);
+                        pendingSummary = null;
+                    }
                     lastResultId = settling.Request.Id;
                     lastScan = scan;
+                    lastCatalog = catalog;
+                    lastCatalogProgress = work.Operation.Owner is CatalogProfile ? snapshot : null;
                     lastCheckpoint = progress;
                     activeWork = null;
                     settling = null;
@@ -707,6 +1440,7 @@ namespace ADAnalyzer.Assessment
             catch (Exception error)
             {
                 lock (gate)
+                lock (controls)
                 {
                     // An uncertain write keeps the worker charged and its issued result available.
                     faulted = true;
@@ -725,7 +1459,7 @@ namespace ADAnalyzer.Assessment
 
         public ScanResult GetScanResult(Guid requestId)
         {
-            lock (gate)
+            lock (controls)
             {
                 if (activeWork != null && activeWork.Checkpoint == null && Reservation.Request.Id == requestId)
                     return activeWork.Operation.GetAvailableResult();
@@ -733,9 +1467,30 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        // Only the trusted broker owns these objects. No pipe frame grants access to them.
+        public CatalogResult GetCatalogResult(Guid requestId)
+        {
+            lock (controls)
+            {
+                if (activeWork != null && Reservation.Request.Id == requestId)
+                    return activeWork.Operation.GetAvailableCatalogResult();
+                return lastResultId == requestId ? lastCatalog : null;
+            }
+        }
+
+        public ScanProgress GetCatalogProgress(Guid requestId)
+        {
+            lock (controls)
+            {
+                if (activeWork != null && Reservation.Request.Id == requestId)
+                    return activeWork.Operation.Owner is CatalogProfile ? activeWork.Operation.Snapshot() : null;
+                return lastResultId == requestId ? lastCatalogProgress : null;
+            }
+        }
+
         public CheckpointScanProgress GetCheckpointProgress(Guid requestId)
         {
-            lock (gate)
+            lock (controls)
             {
                 if (activeWork != null && activeWork.Checkpoint != null && Reservation.Request.Id == requestId)
                     return activeWork.Checkpoint.LastCommittedProgress;
@@ -745,41 +1500,70 @@ namespace ADAnalyzer.Assessment
 
         public void Dispose()
         {
-            Task listener;
-            lock (gate)
+            var elapsed = Stopwatch.StartNew();
+            var budget = TimeSpan.FromSeconds(6);
+            const string timeout = "The coordinator listener did not stop within its shutdown budget.";
+            Task drain;
+            if (!Monitor.TryEnter(gate, budget))
+                throw new InvalidOperationException(timeout);
+            try
             {
-                if (disposed)
-                    return;
                 if (activeWork != null)
                     throw new InvalidOperationException("The coordinator still owns unsettled work.");
-                closing = true;
-                stopping.Cancel();
-                if (pipe != null)
-                    pipe.Dispose();
-                listener = server;
+                if (shutdown == null)
+                {
+                    closing = true;
+                    shutdown = Task.Run(new Func<Task>(DrainAsync));
+                }
+                drain = shutdown;
+            }
+            finally
+            {
+                Monitor.Exit(gate);
             }
 
-            if (listener != null && !((IAsyncResult)listener).AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(6)))
-                throw new InvalidOperationException("The coordinator listener did not stop within its shutdown budget.");
-            AggregateException fault = listener == null ? null : listener.Exception;
-            lock (gate)
+            // Timing out stops this wait only. Repeated disposals join the single owner of shutdown.
+            var remaining = budget - elapsed.Elapsed;
+            try
             {
-                if (disposed)
-                    return;
-                if (journal != null)
-                    journal.Dispose();
-                foreach (var route in routes.Values)
-                    route.Dispose();
-                if (listener != null)
-                    listener.Dispose();
-                stopping.Dispose();
-                disposed = true;
+                if (!drain.Wait(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero))
+                    throw new InvalidOperationException(timeout);
             }
-            if (fault != null)
-                throw new IOException("The coordinator listener ended unexpectedly.", fault);
+            catch (AggregateException)
+            {
+                drain.GetAwaiter().GetResult();
+            }
         }
 
-        private static Guid ParseGuid(byte[] frame, int offset)
+        private async Task DrainAsync()
+        {
+            stopping.Cancel();
+            CloseListeners();
+            var listener = server;
+            if (listener != null)
+            {
+                // Observe a listener fault after the journal and route resources have drained.
+                await Task.WhenAny(listener).ConfigureAwait(false);
+            }
+
+            if (turnover != null)
+                await Task.WhenAny(turnover).ConfigureAwait(false);
+            var fault = listener == null ? null : listener.Exception;
+            var retirementFault = turnover == null ? null : turnover.Exception;
+            if (journal != null)
+                journal.Dispose();
+            foreach (var route in routes.Values)
+                route.Dispose();
+            if (listener != null)
+                listener.Dispose();
+            stopping.Dispose();
+            if (fault != null)
+                throw new IOException("The coordinator listener ended unexpectedly.", fault);
+            if (retirementFault != null)
+                throw new IOException("The coordinator could not retire its completed request batch.", retirementFault);
+        }
+
+        internal static Guid ParseGuid(byte[] frame, int offset)
         {
             var bytes = new byte[16];
             Buffer.BlockCopy(frame, offset, bytes, 0, bytes.Length);
@@ -807,12 +1591,18 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        internal static byte[] FingerprintDomainPlan(Plan plan)
+        {
+            return Route.FingerprintDomainPlan(plan);
+        }
+
         private sealed class Route : IDisposable
         {
             internal readonly Guid Id;
             internal readonly string OperatorSid;
-            internal readonly byte[] Intent;
+            internal byte[] Intent { get; private set; }
             private readonly Operations assessment;
+            private readonly CatalogProfile catalog;
             private readonly Plan plan;
             private readonly CheckpointScanPlan checkpoint;
             private readonly Guid checkpointRequestId;
@@ -821,10 +1611,9 @@ namespace ADAnalyzer.Assessment
             private readonly string storeId;
             private readonly PSCredential credential;
             internal bool IsCheckpoint { get { return checkpoint != null; } }
+            internal CatalogPlan PilotPlan { get { return catalog == null ? null : catalog.Plan(); } }
 
-            internal Route(Guid id, string operatorSid, Operations assessment, Plan plan,
-                CheckpointScanPlan checkpoint, Guid checkpointRequestId, CheckpointProfile storage,
-                bool resume, PSCredential credential)
+            private Route(Guid id, string operatorSid)
             {
                 if (id == Guid.Empty)
                     throw new ArgumentException("Select a nonempty approved coordinator route.", "id");
@@ -833,6 +1622,18 @@ namespace ADAnalyzer.Assessment
                     throw new ArgumentException("Select an explicit Windows operator account SID.", "operatorSid");
                 Id = id;
                 OperatorSid = sid.Value;
+            }
+
+            internal Route(Guid id, string operatorSid, CatalogProfile catalog, byte[] intent) : this(id, operatorSid)
+            {
+                this.catalog = catalog;
+                Intent = intent;
+            }
+
+            internal Route(Guid id, string operatorSid, Operations assessment, Plan plan,
+                CheckpointScanPlan checkpoint, Guid checkpointRequestId, CheckpointProfile storage,
+                bool resume, PSCredential credential) : this(id, operatorSid)
+            {
                 this.assessment = assessment;
                 this.plan = plan;
                 this.checkpoint = checkpoint;
@@ -869,6 +1670,14 @@ namespace ADAnalyzer.Assessment
                 throw new UnauthorizedAccessException("The coordinator checkpoint store identity changed.");
             }
 
+            internal void BindRevision(Guid revision)
+            {
+                // Persist the authority revision in the existing receipt digest. Restored content
+                // or a legacy owner-only receipt cannot silently become a current authorization.
+                using (var hash = SHA256.Create())
+                    Intent = hash.ComputeHash(revision.ToByteArray().Concat(Intent).ToArray());
+            }
+
             private byte[] Fingerprint()
             {
                 if (plan != null && plan.Domain != null)
@@ -902,7 +1711,7 @@ namespace ADAnalyzer.Assessment
                 }
             }
 
-            private static byte[] FingerprintDomainPlan(Plan domainPlan)
+            internal static byte[] FingerprintDomainPlan(Plan domainPlan)
             {
                 var profile = domainPlan.Profile;
                 var domain = domainPlan.Domain;
@@ -1044,10 +1853,12 @@ namespace ADAnalyzer.Assessment
                     writer.Write(value.Value.ToByteArray());
             }
 
-            internal Work Begin(CheckpointDirectory heldStore, Action beforeDispatch)
+            internal Work Begin(CheckpointDirectory heldStore, Action beforeDispatch, Action beforeExecution)
             {
+                if (catalog != null)
+                    return new Work(ScanWorker.StartCatalog(catalog, false, beforeDispatch, beforeExecution));
                 if (checkpoint == null)
-                    return new Work(assessment.StartScan(plan, credential, "Start", beforeDispatch));
+                    return new Work(assessment.StartScan(plan, credential, "Start", beforeDispatch, beforeExecution));
                 var operation = assessment.RunCheckpointStep(checkpoint, checkpointRequestId, storage, credential,
                     resume, beforeDispatch);
                 return new Work(operation.Operation, operation, heldStore);
@@ -1055,7 +1866,8 @@ namespace ADAnalyzer.Assessment
 
             public void Dispose()
             {
-                credential.Password.Dispose();
+                if (credential != null)
+                    credential.Password.Dispose();
             }
         }
     }
@@ -1074,9 +1886,67 @@ namespace ADAnalyzer.Assessment
             return Send(ScanCoordinator.Command.Start, route, request);
         }
 
+        // Retain the ID before confirming. If the final reply is lost, query Status with
+        // that exact ID. Disconnection or timeout never causes an automatic second send.
+        public CoordinatorProgress StartNew(Guid route, Action<Guid> recordId)
+        {
+            if (route == Guid.Empty || recordId == null)
+                throw new ArgumentException("Select an approved route and retain the request ID before dispatch.");
+            using (var pipe = CoordinatorPipe.Connect(owner))
+            {
+                var frame = new byte[ScanCoordinator.RequestLength];
+                frame[0] = 2;
+                frame[1] = (byte)ScanCoordinator.Command.Issue;
+                Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
+                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
+                var offer = CoordinatorPipe.ReadFrame(pipe, ScanCoordinator.OfferLength,
+                    CancellationToken.None).GetAwaiter().GetResult();
+                var phase = (CoordinatorPhase)offer[1];
+                var id = ScanCoordinator.ParseGuid(offer, 2);
+                if (offer[0] != 2 || (id == Guid.Empty ?
+                    phase != CoordinatorPhase.Busy && phase != CoordinatorPhase.Unavailable && phase != CoordinatorPhase.Denied :
+                    phase != CoordinatorPhase.Unknown))
+                    throw new InvalidDataException("The coordinator offer is invalid.");
+                if (id == Guid.Empty)
+                    return new CoordinatorProgress(phase);
+
+                recordId(id);
+                frame[1] = (byte)ScanCoordinator.Command.Confirm;
+                Buffer.BlockCopy(id.ToByteArray(), 0, frame, 18, 16);
+                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
+                var result = CoordinatorPipe.ReadFrame(pipe, CoordinatorProgress.FrameLength,
+                    CancellationToken.None).GetAwaiter().GetResult();
+                return CoordinatorProgress.FromFrame(result);
+            }
+        }
+
         public CoordinatorProgress Status(Guid request)
         {
             return Send(ScanCoordinator.Command.Status, Guid.Empty, request);
+        }
+
+        // A null response supplies no answer. It does not establish that a scan never started.
+        public CatalogSummary ReadSummary(Guid route, Guid request)
+        {
+            if (route == Guid.Empty || request == Guid.Empty)
+                throw new ArgumentException("Select an approved route and a nonempty coordinator request.");
+            using (var pipe = CoordinatorPipe.Connect(owner))
+            {
+                var frame = new byte[ScanCoordinator.RequestLength];
+                frame[0] = CatalogSummary.Version;
+                frame[1] = (byte)ScanCoordinator.Command.Summary;
+                Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
+                Buffer.BlockCopy(request.ToByteArray(), 0, frame, 18, 16);
+                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
+                var answer = CoordinatorPipe.ReadFrame(pipe, CatalogSummary.FrameLength,
+                    CancellationToken.None).GetAwaiter().GetResult();
+                return CatalogSummary.Decode(answer, route, request);
+            }
+        }
+
+        public CoordinatorProgress StatusWithCleanup(Guid request)
+        {
+            return Send(ScanCoordinator.Command.StatusWithCleanup, Guid.Empty, request);
         }
 
         public CoordinatorProgress Cancel(Guid request)
@@ -1098,7 +1968,7 @@ namespace ADAnalyzer.Assessment
                 CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
                 var result = CoordinatorPipe.ReadFrame(pipe, CoordinatorProgress.FrameLength,
                     CancellationToken.None).GetAwaiter().GetResult();
-                return CoordinatorProgress.FromFrame(result);
+                return CoordinatorProgress.FromFrame(result, command == ScanCoordinator.Command.StatusWithCleanup);
             }
         }
     }

@@ -307,8 +307,19 @@ namespace ADAnalyzer.Assessment
             var collectionId = recheckRunId.HasValue ? Guid.NewGuid() : Guid.Empty;
             if (budget == null)
                 budget = execution == null ? DomainBudget.Start(plan.Domain) : execution.Budget;
-            var identity = DomainBudget.TryDispatch(execution, budget, 0)
-                ? readIdentity(plan.IdentityRequest, credential) : null;
+            DirectoryIdentity identity = null;
+            if (DomainBudget.TryDispatch(execution, budget, 0))
+            {
+                try
+                {
+                    identity = readIdentity(plan.IdentityRequest, credential);
+                }
+                finally
+                {
+                    if (execution != null)
+                        execution.EndRead();
+                }
+            }
             if (budget != null && !budget.CheckDeadline())
                 identity = null;
             bool sourceMatches = identity != null && identity.Available &&
@@ -342,7 +353,15 @@ namespace ADAnalyzer.Assessment
                     userReadStartedAt = readTimeBeforeDispatch;
                     if (execution != null)
                         execution.BeforeDirectoryRead();
-                    page = readUsers(request, credential);
+                    try
+                    {
+                        page = readUsers(request, credential);
+                    }
+                    finally
+                    {
+                        if (execution != null)
+                            execution.EndRead();
+                    }
                     if (recordUserInterval)
                         userReadCompletedAt = readTime();
                     if (page != null && page.PopulationDispatch != null &&
@@ -613,6 +632,15 @@ namespace ADAnalyzer.Assessment
             PSCredential credential, Action<DirectoryRequest, object, DirectoryReadResponse> dispatch,
             ScanOperation execution)
         {
+            if (approval.Cohort != Guid.Empty)
+            {
+                if (credential == null || !StringComparer.OrdinalIgnoreCase.Equals(
+                    selected.Profile.ReaderIdentity, credential.UserName))
+                    throw new ArgumentException("The checkpoint requires the approved reader.", "credential");
+                var reader = new AuthorizedDirectoryReader(selected, approval, dispatch);
+                var captured = reader.Collect(selected, credential, CancellationToken.None, execution);
+                return EvaluateCaptured(selected, captured, new AccountSettingEvaluator());
+            }
             var assessment = new Operations(selected.Profile,
                 input =>
                 {
@@ -753,6 +781,29 @@ namespace ADAnalyzer.Assessment
             return StartScan(plan, credential, "Start");
         }
 
+        public ScanOperation StartDomainCheckpoint(Plan plan, Guid requestId, CheckpointProfile storage,
+            PSCredential credential)
+        {
+            return RunDomainCheckpoint(plan, requestId, storage, credential, false);
+        }
+
+        public ScanOperation ResumeDomainCheckpoint(Plan plan, Guid requestId, CheckpointProfile storage,
+            PSCredential credential)
+        {
+            return RunDomainCheckpoint(plan, requestId, storage, credential, true);
+        }
+
+        private ScanOperation RunDomainCheckpoint(Plan plan, Guid requestId, CheckpointProfile storage,
+            PSCredential credential, bool resume)
+        {
+            var selected = RequireWorkerCredential(plan, credential, resume ? "ResumeDomainCheckpoint" : "StartDomainCheckpoint");
+            CommittedUsers.RequirePlan(plan);
+            if (storage == null || requestId == Guid.Empty)
+                throw new ArgumentException("Select an approved checkpoint store and request ID.");
+            var step = new DomainCheckpointStep(storage, requestId, resume);
+            return worker.Start(plan, selected, owner, domainStep: step);
+        }
+
         public ScanProgress Status(ScanOperation operation)
         {
             return RequireOperation(operation).Snapshot();
@@ -786,10 +837,11 @@ namespace ADAnalyzer.Assessment
             return operation;
         }
 
-        internal ScanOperation StartScan(Plan plan, object credential, string operation, Action beforeDispatch = null)
+        internal ScanOperation StartScan(Plan plan, object credential, string operation, Action beforeDispatch = null,
+            Action beforeExecution = null)
         {
             var selected = RequireWorkerCredential(plan, credential, operation);
-            return worker.Start(plan, selected, owner, beforeDispatch: beforeDispatch);
+            return worker.Start(plan, selected, owner, beforeDispatch: beforeDispatch, beforeExecution: beforeExecution);
         }
 
         internal PSCredential RequireWorkerCredential(Plan plan, object credential, string operation)
@@ -815,6 +867,11 @@ namespace ADAnalyzer.Assessment
                 (domainIntent != null && !domainIntent.MatchesDomainIntent(plan)))
                 throw new ArgumentException("The worker could not rebind the exact Domain plan.", "expected");
             ValidateCredential(credential);
+            if (execution.DomainStep != null)
+            {
+                execution.RequireActive();
+                execution.DomainStep.Open(plan, execution);
+            }
             DirectoryEvidence evidence;
             if (plan.Domain != null && plan.Domain.OneLevel)
             {
@@ -1024,7 +1081,7 @@ namespace ADAnalyzer.Assessment
             if (evidence.Domain != null)
                 return DomainEvaluation.Evaluate(plan, evidence.Domain, evaluator);
             if (evidence.ReadRefusal != null)
-                return Limited(plan, evidence.ReadRefusal, null, null);
+                return Limited(plan, evidence.ReadRefusal, null, evidence.Collection);
             if (!evidence.SourceMatches)
             {
                 var reason = evidence.Identity == null || !evidence.Identity.Available

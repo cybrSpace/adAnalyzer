@@ -530,7 +530,34 @@ function Invoke-FixtureWorkerUser {
         Assert-WorkerFixture ([object]::ReferenceEquals($available, $currentAssessment.GetAvailableResult($currentOperation))) (
             'The result changed after the failed cleanup and subsequent operation calls.'
         )
+        # Verify the actual failed worker snapshot independently of the pipe transport.
+        $static = [Reflection.BindingFlags]'NonPublic,Static'
+        $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+        $progress = [ADAnalyzer.Assessment.CoordinatorProgress]
+        # Desktop can resolve these package types only after the worker assembly loads.
+        $observeType = [System.Linq.Expressions.Expression]::GetDelegateType(
+            [type[]]@([ADAnalyzer.Assessment.ScanProgress], [bool], [bool], $progress)
+        )
+        $encodeType = [System.Linq.Expressions.Expression]::GetDelegateType([type[]]@($progress, [bool], [byte[]]))
+        $decodeType = [System.Linq.Expressions.Expression]::GetDelegateType([type[]]@([byte[]], [bool], $progress))
+        $observe = $progress.GetMethod('Observe', $static).CreateDelegate($observeType)
+        $encode = $progress.GetMethod('ToFrame', $instance).CreateDelegate($encodeType)
+        $decode = $progress.GetMethod('FromFrame', $static).CreateDelegate($decodeType)
+        $observation = $observe.Invoke($pending, $false, $false)
+        $frame = $encode.Invoke($observation, $true)
+        $legacy = $encode.Invoke($observation, $false)
+        $view = $decode.Invoke($frame, $true)
+        $rejected = $false
+        try { $null = $decode.Invoke($frame, $false) }
+        catch { $rejected = $_.Exception.GetBaseException() -is [IO.InvalidDataException] }
+        Assert-WorkerFixture ($view.ReadOutstanding -eq $false -and
+            $view.CleanupState -ceq 'Pending' -and $view.Phase -ceq 'Unresolved' -and
+            $view.ResultAvailable -and -not $view.Settled -and $view.DirectoryReadAttempts -eq 2 -and
+            -not $view.CancellationRequested -and ($legacy -join ',') -ceq '1,10,2,2,0,0,0' -and $rejected) (
+            'Detailed cleanup uncertainty was lost or the legacy codec admitted unrequested flags.'
+        )
         Assert-WorkerTrace 'Preparation|Identity|User|Cleanup|CleanupFailure'
+        'PASS packaged cleanup-pending worker status round-tripped through the detailed coordinator codec'
         $currentOperation = $null
         'PASS packaged worker cleanup fault retires the credential and retains capacity'
         return

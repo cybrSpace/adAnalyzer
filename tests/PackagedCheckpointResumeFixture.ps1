@@ -4,9 +4,11 @@ param(
     [Parameter(Mandatory)][string]$FixtureRoot,
     [ValidateSet('Parent', 'Normal', 'Committed', 'InspectCommitted', 'Restarted', 'Unacknowledged',
         'ResumeUnacknowledged', 'PreCommitFailure', 'InFlight', 'InspectHeld', 'InspectAbandoned', 'RetirementRestarted',
-        'PublishResumed', 'ReportResumed')]
+        'PublishResumed', 'ReportResumed', 'Sparse', 'FixedControl')]
     [string]$Role = 'Parent',
-    [guid]$RequestId
+    [guid]$RequestId,
+    [ValidateSet('Off', 'Qualified', 'Unverified', 'WrongBinding', 'WrongWindow', 'WrongRequest', 'Missing', 'Denied')]
+    [string]$ExpiryCase = 'Off'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,13 +22,20 @@ $firstFilter = '(&(objectClass=user)(objectCategory=person)(objectGUID=\67\45\23
 $secondFilter = '(&(objectClass=user)(objectCategory=person)(objectGUID=\98\BA\DC\FE\54\76\21\43\90\90\00\11\22\33\44\55))'
 $sourceServer = 'dc.checkpoint.fixture.invalid'
 $readerIdentity = 'reader@checkpoint.fixture.invalid'
-$privateRoot = if ($Role -ceq 'PreCommitFailure') {
+$sparseMarker = 'PASS packaged checkpoint sparse retention across Start and Resume'
+$privateRoot = if ($Role -ceq 'Sparse') {
+    Join-Path $FixtureRoot 'sparse fixture store'
+}
+elseif ($Role -ceq 'PreCommitFailure') {
     Join-Path $FixtureRoot 'publication failure store'
 }
 else {
     Join-Path $FixtureRoot 'checkpoint store'
 }
-$copiedPackage = Join-Path $FixtureRoot 'fixture package'
+$fixed = $ExpiryCase -cne 'Off'
+$expiryCohort = [guid]'3813f3a3-ec72-4a3a-834e-27c512ac8851'
+$packageParent = if ($fixed) { Split-Path -Parent $FixtureRoot } else { $FixtureRoot }
+$copiedPackage = Join-Path $packageParent 'fixture package'
 $modulePath = Join-Path $copiedPackage 'ADEnvironment.psd1'
 $committedMarker = Join-Path $FixtureRoot 'committed.ready'
 $inFlightMarker = Join-Path $FixtureRoot 'inflight.ready'
@@ -253,7 +262,7 @@ function Assert-ResumedAccessExpiry($Selected, [guid]$Id, $Finished, [byte[]]$Pr
     )
 }
 
-function New-ResumeSelection {
+function New-ResumeSelection([string]$Drift = '') {
     $first = @{
         ProfileId = 'checkpoint-progress-fixture'
         CheckId = 'checkpoint-progress-account-disabled'
@@ -268,8 +277,18 @@ function New-ResumeSelection {
         SearchBase = 'OU=Reviewed,DC=checkpoint,DC=fixture,DC=invalid'
         SubjectGuid = $firstGuid
     }
+    if ($fixed) {
+        $first.Remove('SubjectGuid')
+        $first.CheckId = 'checkpoint-expiry'
+        if ($Drift -ceq 'Settings') { $first.AllowPasswordNeverExpires = $true }
+        $first.RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+        if ($Drift -cin 'SourceId', 'ScopeId', 'ReaderViewId', 'CheckId', 'ProfileId') {
+            $first[$Drift] = 'changed-fixture-value'
+        }
+        if ($Drift -ceq 'ReaderIdentity') { $first.ReaderIdentity = 'other@checkpoint.fixture.invalid' }
+    }
     $second = $first.Clone()
-    $second.SubjectGuid = $secondGuid
+    if (-not $fixed) { $second.SubjectGuid = $secondGuid }
     $operations = (New-ADAnalyzer -UseScanWorker -WorkerProfile $first).Assessment
     $window = [IO.File]::ReadAllLines((Join-Path $FixtureRoot 'approval.window'))
     $approval = @{
@@ -278,14 +297,48 @@ function New-ResumeSelection {
         ValidThrough = [DateTimeOffset]::ParseExact($window[1], 'o', [Globalization.CultureInfo]::InvariantCulture)
         MaximumDuration = [TimeSpan]::FromSeconds(30)
     }
-    $firstApproval = [ADAnalyzer.Assessment.DirectoryReadApproval]::new($approval)
-    $approval.Profile = $second
-    $secondApproval = [ADAnalyzer.Assessment.DirectoryReadApproval]::new($approval)
+    if ($fixed) {
+        $cohort = if ($Drift -ceq 'Cohort') { [guid]::NewGuid() } else { $expiryCohort }
+        $subjects = @($firstGuid, $secondGuid)
+        if ($Drift -ceq 'Order') { [array]::Reverse($subjects) }
+        if ($Role -cin 'Restarted', 'ResumeUnacknowledged') {
+            $approval.ValidFrom = [DateTimeOffset]::UtcNow
+            $approval.ValidThrough = $approval.ValidFrom.AddMinutes(5)
+        }
+        $firstApproval = [ADAnalyzer.Assessment.DirectoryReadApproval]::ForCheckpoint($approval, $subjects[0], $cohort)
+        $approval.Profile = $second
+        if ($Drift -ceq 'Expired') {
+            $approval.ValidFrom = [DateTimeOffset]::UtcNow.AddHours(-2)
+            $approval.ValidThrough = $approval.ValidFrom.AddHours(1)
+        }
+        $secondApproval = [ADAnalyzer.Assessment.DirectoryReadApproval]::ForCheckpoint($approval, $subjects[1], $cohort)
+        if ($Role -ceq 'InspectCommitted' -and -not $Drift) {
+            $ordinary = $operations.Plan()
+            Assert-ResumeFixture ($ordinary.UserRequest.PopulationFilter -ceq '(&(objectClass=user)(objectCategory=person))' -and
+                $ordinary.UserRequest.PageSize -eq 4) 'The fixed checkpoint changed the ordinary expiry population.'
+            Assert-ResumeRefusal {
+                $operations.PlanCheckpoint($firstApproval, $second, $firstApproval)
+            } 'two distinct expiry subjects'
+            Assert-ResumeRefusal {
+                New-ADAnalyzer -DirectoryProfile $first -DirectoryReadApproval $approval
+            } 'exact named disabled-state profile'
+        }
+    }
+    else {
+        $firstApproval = [ADAnalyzer.Assessment.DirectoryReadApproval]::new($approval)
+        $approval.Profile = $second
+        $secondApproval = [ADAnalyzer.Assessment.DirectoryReadApproval]::new($approval)
+    }
     $plan = $operations.PlanCheckpoint($firstApproval, $second, $secondApproval)
 
+    $expectedFilters = @($firstFilter, $secondFilter)
+    if ($Drift -ceq 'Order') { [array]::Reverse($expectedFilters) }
+    Assert-ResumeFixture (([Collections.ICollection]$plan.Requests).SyncRoot -isnot [Collections.IList]) (
+        'The public checkpoint requests expose their backing storage.'
+    )
     Assert-ResumeFixture ($plan.Requests.Count -eq 2 -and
-        $plan.Requests[0].PopulationFilter -ceq $firstFilter -and
-        $plan.Requests[1].PopulationFilter -ceq $secondFilter -and
+        $plan.Requests[0].PopulationFilter -ceq $expectedFilters[0] -and
+        $plan.Requests[1].PopulationFilter -ceq $expectedFilters[1] -and
         $plan.Requests[0].PageSize -eq 1 -and $plan.Requests[1].PageSize -eq 1) (
         'The inert checkpoint Plan did not freeze the two exact bounded requests in order.'
     )
@@ -298,6 +351,9 @@ function New-ResumeSelection {
 }
 
 function Assert-ResumeProgress($Progress, [int]$Count, [bool]$Unresolved) {
+    Assert-ResumeFixture (([Collections.ICollection]$Progress.Completed).SyncRoot -isnot [Collections.IList]) (
+        'The issued progress exposes the journal receipt array.'
+    )
     Assert-ResumeFixture ($null -ne $Progress -and
         $Progress.RequestId -eq $RequestId -and $Progress.RunId -is [guid] -and
         $Progress.RunId -ne [guid]::Empty -and $Progress.CreatedAt -gt [DateTimeOffset]::MinValue -and
@@ -314,7 +370,190 @@ function Get-ResumeEligibility($Result) {
     return $property.GetValue($Result, $null)
 }
 
+function Assert-FixedReceipt($Receipt, [int]$Index, [guid]$Subject) {
+    $result = $Receipt.Result
+    Assert-ResumeFixture ($Receipt.Index -eq $Index -and $Receipt.SubjectGuid -eq $Subject -and
+        $Receipt.CheckId -ceq 'checkpoint-expiry' -and $Receipt.RuleId -ceq 'ACCOUNT.PASSWORD_NEVER_EXPIRES' -and
+        $Receipt.RuleVersion -ceq '1' -and $Receipt.Cohort -eq $expiryCohort -and
+        $Receipt.AttemptId -is [guid] -and $Receipt.AttemptId -ne [guid]::Empty -and
+        $Receipt.CollectionId -is [guid] -and $Receipt.CollectionId -ne [guid]::Empty -and
+        $Receipt.EvaluationId -is [guid] -and $Receipt.EvaluationId -ne [guid]::Empty) (
+        'The receipt changed the selected expiry rule, cohort or operation identities.'
+    )
+    if ($ExpiryCase -ceq 'Denied' -and $Index -eq 1) {
+        Assert-ResumeFixture ($Receipt.Coverage -ceq 'Limited' -and -not $Receipt.ReaderViewVerified -and
+            -not $Receipt.TerminalPage -and $null -eq $Receipt.ObservedAt -and $Receipt.CaptureId -eq [guid]::Empty -and
+            $Receipt.UserReadStartedAt -is [DateTimeOffset] -and
+            $Receipt.UserReadCompletedAt -ge $Receipt.UserReadStartedAt -and
+            $result.Outcome -ceq 'Unknown' -and $result.Reason -ceq 'DirectoryReadDenied' -and
+            $null -eq $result.ObjectGuid -and $null -eq $result.Enabled -and
+            $null -eq (Get-ResumeEligibility $result) -and $null -eq $result.PasswordNeverExpires) (
+            'The denied second read claimed observed facts or lost its failure reason.'
+        )
+        return
+    }
+    Assert-ResumeFixture ($Receipt.ObservedAt -is [DateTimeOffset] -and
+        $Receipt.UserReadStartedAt -gt [DateTimeOffset]::MinValue -and
+        $Receipt.UserReadCompletedAt -ge $Receipt.UserReadStartedAt -and
+        $Receipt.UserReadCompletedAt -eq $Receipt.ObservedAt -and
+        $Receipt.CaptureId -is [guid] -and $Receipt.CaptureId -ne [guid]::Empty -and
+        $result.ObjectGuid -eq $Subject -and (Get-ResumeEligibility $result) -eq $true) (
+        'The recorded expiry observation lost its exact subject, interval, eligibility or identity.'
+    )
+    if ($ExpiryCase -ceq 'Missing' -and $Index -eq 1) {
+        Assert-ResumeFixture ($Receipt.Coverage -ceq 'Limited' -and $Receipt.ReaderViewVerified -and
+            $Receipt.TerminalPage -and $result.Outcome -ceq 'Unknown' -and
+            $result.Reason -ceq 'UserAccountControlMissing' -and $null -eq $result.Enabled -and
+            $null -eq $result.PasswordNeverExpires) 'A missing flag became decisive.'
+        return
+    }
+    $flag = $Index -eq 0
+    Assert-ResumeFixture ($result.Enabled -is [bool] -and $result.Enabled -and
+        $result.PasswordNeverExpires -is [bool] -and $result.PasswordNeverExpires -eq $flag) (
+        'The enabled account or normalized expiry flag changed during checkpoint recovery.'
+    )
+    if ($ExpiryCase -cin 'Unverified', 'WrongBinding', 'WrongWindow', 'WrongRequest') {
+        Assert-ResumeFixture ($Receipt.Coverage -ceq 'Limited' -and -not $Receipt.ReaderViewVerified -and
+            -not $Receipt.TerminalPage -and $result.Outcome -ceq 'Unknown' -and
+            $result.Reason -ceq 'ReaderViewUnverified') 'The raw reply self-certified an absent or unrelated grant.'
+        return
+    }
+    $outcome = if ($flag) { 'Finding' } else { 'ScopedNonfinding' }
+    $reason = if ($flag) { 'PasswordNeverExpiresSet' } else { 'PasswordNeverExpiresClear' }
+    Assert-ResumeFixture ($Receipt.ReaderViewVerified -and $Receipt.TerminalPage -and
+        $Receipt.Coverage -ceq 'Complete' -and $result.Outcome -ceq $outcome -and
+        $result.Reason -ceq $reason) 'The independently qualified expiry decision was lost.'
+}
+
+function Assert-FixedEvaluation($Receipt) {
+    $answer = $Receipt.Evaluate()
+    Assert-ResumeFixture ($null -ne $answer -and -not [object]::ReferenceEquals($Receipt.Result, $answer) -and
+        $answer.GetType() -eq [ADAnalyzer.Assessment.AccountResult] -and
+        $answer.ObjectGuid -eq $Receipt.SubjectGuid -and $answer.Enabled -eq $Receipt.Result.Enabled -and
+        $answer.PasswordNeverExpires -is [bool] -and
+        $answer.PasswordNeverExpires -eq $Receipt.Result.PasswordNeverExpires -and
+        $answer.Outcome -ceq $Receipt.Result.Outcome -and $answer.Reason -ceq $Receipt.Result.Reason) (
+        'The independent evaluation did not recover the committed expiry decision.'
+    )
+}
+
+function Assert-FixedSelection($Selection) {
+    $before = @(Get-ResumeStoreWitness) -join '|'
+    $wrong = [pscredential]::new('other@checkpoint.fixture.invalid', [Security.SecureString]::new())
+    try {
+        Assert-ResumeRefusal {
+            $Selection.Operations.Resume($Selection.Plan, $RequestId, $Selection.Store, $wrong)
+        } 'exact approved reader credential'
+    }
+    finally { $wrong.Password.Dispose() }
+    foreach ($drift in 'SourceId', 'ScopeId', 'ReaderViewId', 'ReaderIdentity', 'ProfileId', 'CheckId',
+        'Settings', 'Cohort', 'Order', 'Expired') {
+        $other = New-ResumeSelection $drift
+        try {
+            Assert-ResumeRefusal {
+                $other.Operations.ReadCheckpoint($Selection.Plan, $RequestId, $Selection.Store)
+            } 'plan issued by this assessment'
+            if ($drift -ceq 'Expired') {
+                $pending = $other.Operations.Resume($other.Plan, $RequestId, $other.Store, $other.Credential)
+                try {
+                    Assert-ResumeRefusal { $other.Operations.GetCheckpointResult($pending) } 'current read approval'
+                    Assert-ResumeFixture ($other.Operations.CheckpointStatus($pending).DirectoryReadAttempts -eq 0) (
+                        'An expired grant reached acquisition.'
+                    )
+                }
+                finally { $pending.Dispose() }
+            }
+            else {
+                Assert-ResumeRefusal {
+                    $other.Operations.ReadCheckpoint($other.Plan, $RequestId, $other.Store)
+                } 'different assessment intent' $drift
+            }
+        }
+        finally { $other.Credential.Password.Dispose() }
+    }
+    Assert-ResumeFixture ((@(Get-ResumeStoreWitness) -join '|') -ceq $before) 'A refused binding changed protected work.'
+    Assert-ResumeTrace $Role ''
+}
+
+function Assert-FixedJournal($Selection, $Progress) {
+    # Exercise the decoder with copies of actual committed frames. Leave protected bytes in place.
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $static = [Reflection.BindingFlags]'NonPublic,Static'
+    $store = $Selection.Store
+    $before = @(Get-ResumeStoreWitness) -join '|'
+    $directory = $store.GetType().GetMethod('Open', $instance).Invoke($store.PSObject.BaseObject, $null)
+    $lease = $null
+    try {
+        $lease = $directory.GetType().GetMethod('TryAcquireScanLease', $instance).Invoke(
+            $directory.PSObject.BaseObject, [object[]]@($false))
+        Assert-ResumeFixture ($null -ne $lease) 'No exclusive checkpoint owner for the codec controls.'
+        $assembly = $store.GetType().Assembly
+        $reader = $assembly.GetType('ADAnalyzer.Assessment.CheckpointStore', $true).GetMethod(
+            'ReadProtected', $static, $null, [type[]]@($directory.GetType(), [string], [int], [bool]), $null)
+        $type = $assembly.GetType('ADAnalyzer.Assessment.CheckpointProgressStore', $true)
+        $journal = $type.GetConstructor($instance, $null,
+            [type[]]@($directory.GetType(), $Selection.Plan.GetType(), [guid], [guid]), $null).Invoke(
+            [object[]]@($directory.PSObject.BaseObject, $Selection.Plan.PSObject.BaseObject, $RequestId, $Progress.RunId))
+        $decode = $type.GetMethod('Decode', $instance)
+        $prior = @{}
+        foreach ($revision in 2, 3, 4) {
+            $name = $RequestId.ToString('N') + '.' + $revision + '.progress'
+            $bytes = $reader.Invoke($null, [object[]]@($directory.PSObject.BaseObject, $name, 4096, $true))
+            $prior[$revision] = $decode.Invoke($journal, [object[]]@($bytes, $revision))
+            Assert-ResumeFixture ([BitConverter]::ToInt32($bytes, 0) -eq 2) 'Unexpected fixed progress version.'
+            if ($revision -eq 2) {
+                # The v2 suffix is a nullable flag, the version string, two GUIDs and two UTC timestamps.
+                $offset = $bytes.Length - (1 + 2 + 32 + 16)
+                Assert-ResumeFixture ($bytes[$offset] -eq 2 -and $bytes[$offset + 1] -eq 1 -and
+                    $bytes[$offset + 2] -eq 49 -and [guid]::new([byte[]]($bytes[($offset + 3)..($offset + 18)])) -eq $expiryCohort) (
+                    'Unexpected first-receipt encoding.'
+                )
+                # The first subject ID precedes its observed row ID in the committed receipt.
+                $oldId = [BitConverter]::ToString($firstGuid.ToByteArray())
+                $wire = [BitConverter]::ToString($bytes)
+                $at = $wire.IndexOf($oldId, [StringComparison]::Ordinal)
+                Assert-ResumeFixture ($at -ge 0 -and $at % 3 -eq 0 -and
+                    $at -lt $wire.LastIndexOf($oldId, [StringComparison]::Ordinal)) 'Missing fixed subject or recorded row identity.'
+                $changed = $bytes.Clone()
+                $secondGuid.ToByteArray().CopyTo($changed, [int]($at / 3))
+                Assert-ResumeRefusal { $decode.Invoke($journal, [object[]]@($changed, $revision)) } 'could not be qualified'
+                $changed = $bytes.Clone()
+                $changed[$offset] = 1
+                Assert-ResumeRefusal { $decode.Invoke($journal, [object[]]@($changed, $revision)) } 'invalid password expiry evidence'
+                foreach ($position in 0, 4, $offset, ($offset + 2), ($offset + 3)) {
+                    $changed = $bytes.Clone()
+                    $changed[$position] = $changed[$position] -bxor 1
+                    $reason = if ($position -lt $offset) { 'different bound intent' } else { 'invalid password expiry evidence' }
+                    Assert-ResumeRefusal { $decode.Invoke($journal, [object[]]@($changed, $revision)) } $reason
+                }
+            }
+            else {
+                $key = if ($revision -eq 3) { 'AttemptId' } else { 'CaptureId' }
+                $needle = [BitConverter]::ToString($Progress.Completed[1].$key.ToByteArray())
+                $wire = [BitConverter]::ToString($bytes)
+                $at = $wire.IndexOf($needle, [StringComparison]::Ordinal)
+                Assert-ResumeFixture ($at -ge 0 -and $at % 3 -eq 0 -and
+                    $at -eq $wire.LastIndexOf($needle, [StringComparison]::Ordinal)) 'Ambiguous identity in the fixture frame.'
+                $Progress.Completed[0].$key.ToByteArray().CopyTo($bytes, [int]($at / 3))
+                Assert-ResumeRefusal { $decode.Invoke($journal, [object[]]@($bytes, $revision)) } 'reuses a checkpoint identity'
+            }
+        }
+        Assert-ResumeRefusal {
+            $type.GetMethod('Commit', $instance).Invoke($journal, [object[]]@($prior[2], $prior[3]))
+        } 'advanced since this attempt was admitted'
+    }
+    finally {
+        if ($null -ne $lease) { $lease.Dispose() }
+        ([IDisposable]$directory).Dispose()
+    }
+    Assert-ResumeFixture ((@(Get-ResumeStoreWitness) -join '|') -ceq $before) 'A stale commit changed the recovered store.'
+}
+
 function Assert-ResumeReceipt($Receipt, [int]$Index, [guid]$Subject, [bool]$Enabled) {
+    if ($fixed) {
+        Assert-FixedReceipt $Receipt $Index $Subject
+        return
+    }
     Assert-ResumeFixture ($Receipt.Index -eq $Index -and
         $Receipt.AttemptId -is [guid] -and $Receipt.AttemptId -ne [guid]::Empty -and
         $Receipt.SubjectGuid -eq $Subject -and $Receipt.ObservedAt -gt [DateTimeOffset]::MinValue -and
@@ -351,6 +590,16 @@ function Get-ResumeReceiptWitness($Progress) {
         Get-ResumeEligibility $result.Result
         $result.Result.Outcome
         $result.Result.Reason
+        if ($fixed) {
+            $result.RuleId
+            $result.CheckId
+            $result.RuleVersion
+            $result.Cohort.ToString('D')
+            $result.CollectionId.ToString('D')
+            $result.UserReadStartedAt.ToString('o')
+            $result.UserReadCompletedAt.ToString('o')
+            $result.Result.PasswordNeverExpires
+        }
     ) -join '|'
 }
 
@@ -371,7 +620,35 @@ $firstTrace = $identityTrace + '|lookup:user|call:first|returned:first'
 $secondTrace = $identityTrace + '|lookup:user|call:second|returned:second'
 $heldTrace = $identityTrace + '|lookup:user|call:first'
 
-function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [switch]$Cancelled) {
+function New-SparseRetentionTickets($Store, [DateTimeOffset]$Now) {
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $static = [Reflection.BindingFlags]'NonPublic,Static'
+    $directory = $Store.GetType().GetMethod('Open', $instance).Invoke($Store.PSObject.BaseObject, $null)
+    try {
+        $assembly = $Store.GetType().Assembly
+        $ticket = $assembly.GetType('ADAnalyzer.Assessment.CheckpointRetentionTicket', $true)
+        $constructor = $ticket.GetConstructors($instance)[0]
+        $publish = $assembly.GetType('ADAnalyzer.Assessment.CheckpointRetention', $true).GetMethod('EnsureTicket', $static)
+        # Synthetic ticket-only residue after journal deletion. No placeholder journals can qualify for deletion.
+        $digests = [byte[][]]::new(6)
+        foreach ($index in 0..5) { $digests[$index] = [byte[]]::new(32) }
+        foreach ($number in 1..1024) {
+            if ($number -in 129,130) { continue }
+            $id = [guid]::ParseExact($number.ToString('x32'), 'N')
+            $finished = $Now
+            if ($number -in 3,75) { $finished = $Now.AddDays(-31) }
+            $argsList = [object[]]@($id, [guid]::NewGuid(), $finished, $digests)
+            $item = $constructor.Invoke($argsList)
+            $null = $publish.Invoke($null, [object[]]@($directory.PSObject.BaseObject, $item.PSObject.BaseObject))
+        }
+    }
+    finally {
+        ([IDisposable]$directory).Dispose()
+    }
+}
+
+function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [switch]$Cancelled,
+    [int]$StopAfterNames = 0, [switch]$MeasureLease) {
     $instance = [Reflection.BindingFlags]'NonPublic,Instance'
     $static = [Reflection.BindingFlags]'NonPublic,Static'
     $directory = $Store.GetType().GetMethod('Open', $instance).Invoke($Store.PSObject.BaseObject, $null)
@@ -381,11 +658,14 @@ function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [sw
         )
         Assert-ResumeFixture ($null -ne $lease) 'The native retention probe could not acquire the protected scan lease.'
         try {
+            $held = [Diagnostics.Stopwatch]::StartNew()
             $state = @{
                 First = $true
                 Start = $ObservedUtc
                 Elapsed = [Diagnostics.Stopwatch]::new()
                 Cancel = $Cancelled.IsPresent
+                Calls = 0
+                StopAt = $StopAfterNames
             }
             $time = [Func[DateTimeOffset]]({
                 if ($state.First) {
@@ -396,6 +676,12 @@ function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [sw
                 $state.Start + $state.Elapsed.Elapsed
             }.GetNewClosure())
             $cancel = [Func[bool]]({ $state.Cancel }.GetNewClosure())
+            if ($StopAfterNames -gt 0) {
+                $cancel = [Func[bool]]({
+                    $state.Calls++
+                    $state.Calls -gt $state.StopAt
+                }.GetNewClosure())
+            }
             $assembly = $Store.GetType().Assembly
             $retention = $assembly.GetType('ADAnalyzer.Assessment.CheckpointRetention', $true)
             $null = $retention.GetMethod('Sweep', $static).Invoke(
@@ -404,6 +690,9 @@ function Invoke-FixtureCheckpointSweep($Store, [DateTimeOffset]$ObservedUtc, [sw
         }
         finally {
             $lease.Dispose()
+        }
+        if ($StopAfterNames -gt 0 -or $MeasureLease) {
+            [pscustomobject]@{ Calls = $state.Calls; LeaseMs = $held.ElapsedMilliseconds }
         }
     }
     finally {
@@ -542,6 +831,8 @@ if ($Role -ne 'Parent') {
     }
     $env:ADANALYZER_RESUME_FIXTURE_PROVIDER_RELEASE = $preCommitReleaseMarker
     $env:ADANALYZER_RESUME_FIXTURE_ROLE = $Role
+    $env:ADANALYZER_RESUME_EXPIRY = $ExpiryCase
+    $env:ADANALYZER_RESUME_SUBJECT = if ($Role -cin 'Restarted', 'ResumeUnacknowledged') { 'second' } else { 'first' }
     $env:ADANALYZER_RESUME_FIXTURE_FOREGROUND = [string][Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
 
     $module = Import-Module -Name $modulePath -PassThru -DisableNameChecking
@@ -559,6 +850,125 @@ if ($Role -ne 'Parent') {
     Assert-ResumeTrace $Role ''
 
     switch ($Role) {
+        'Sparse' {
+            Assert-ResumeFixture ($RequestId -eq [guid]::ParseExact((129).ToString('x32'), 'N') -and
+                [IO.Directory]::GetFileSystemEntries($privateRoot).Length -eq 0) 'Use the exact fresh sparse fixture store.'
+            $olderId = $RequestId
+            $olderStart = $operations.StartCheckpoint($plan, $olderId, $store, $credential)
+            $started = Get-SettledResumeStep $selection $olderStart
+            Assert-ResumeProgress $started 1 $false
+            $olderFinish = $operations.Resume($plan, $olderId, $store, $credential)
+            $finished = Get-SettledResumeStep $selection $olderFinish
+            Assert-ResumeProgress $finished 2 $false
+            $prefix = $olderId.ToString('N')
+            $ticket = Join-Path $privateRoot ($prefix + '.retention')
+            $digest = (Get-FileHash -LiteralPath $ticket -Algorithm SHA256).Hash
+            $shadow = (130).ToString('x32') + '.retention'
+            # Use the same private child ACL as production so only the mismatched ticket ID disqualifies this copy.
+            New-ResumePublicationFixtureRecord $store $shadow ([IO.File]::ReadAllBytes($ticket))
+            $prior = $firstTrace + '|' + $secondTrace
+            Assert-ResumeTrace $Role $prior
+            $now = [DateTimeOffset]::UtcNow
+            if ($now -le $finished.FinishedAt) { $now = ([DateTimeOffset]$finished.FinishedAt).AddTicks(1) }
+            New-SparseRetentionTickets $store $now
+            $startDue = Join-Path $privateRoot ((3).ToString('x32') + '.retention')
+            $resumeDue = Join-Path $privateRoot ((75).ToString('x32') + '.retention')
+            Assert-ResumeFixture ([IO.Directory]::GetFiles($privateRoot, '*.retention').Length -eq 1024 -and
+                [IO.File]::Exists($startDue) -and [IO.File]::Exists($resumeDue)) 'Missing protected sparse tickets.'
+            $RequestId = [guid]::ParseExact((1025).ToString('x32'), 'N')
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $first = $operations.StartCheckpoint($plan, $RequestId, $store, $credential)
+            $one = Get-SettledResumeStep $selection $first
+            $startMs = $timer.ElapsedMilliseconds
+            Assert-ResumeProgress $one 1 $false
+            Assert-ResumeReceipt $one.Completed[0] 0 $firstGuid $false
+            Assert-ResumeTrace $Role ($prior + '|' + $firstTrace)
+            $afterFirst = Invoke-FixtureRetentionCursor $store
+            Assert-ResumeFixture ($afterFirst.Version -eq 1 -and $afterFirst.Anchor.ToString('N') -ceq (64).ToString('x32') -and
+                -not [IO.File]::Exists($startDue) -and [IO.File]::Exists($resumeDue) -and
+                [IO.Directory]::GetFiles($privateRoot, '*.retention').Length -eq 1023) 'Wrong first sweep.'
+            $claim = Join-Path $privateRoot 'active.scan'
+            $claimHash = (Get-FileHash -LiteralPath $claim -Algorithm SHA256).Hash
+            $early = Invoke-FixtureCheckpointSweep $store ([DateTimeOffset]::UtcNow) -StopAfterNames 37
+            $afterCancel = Invoke-FixtureRetentionCursor $store
+            $readback = $operations.ReadCheckpoint($plan, $RequestId, $store)
+            Assert-ResumeFixture ($early.Calls -eq 38 -and [IO.File]::Exists($resumeDue) -and
+                $afterCancel.Version -eq $afterFirst.Version -and $afterCancel.Anchor -eq $afterFirst.Anchor -and
+                (Get-ResumeReceiptWitness $readback) -ceq (Get-ResumeReceiptWitness $one) -and
+                $claimHash -ceq (Get-FileHash -LiteralPath $claim -Algorithm SHA256).Hash) 'Cancelled maintenance changed active custody or cursor.'
+            $timer.Restart()
+            $second = $operations.Resume($plan, $RequestId, $store, $credential)
+            $two = Get-SettledResumeStep $selection $second
+            $resumeMs = $timer.ElapsedMilliseconds
+            Assert-ResumeProgress $two 2 $false
+            Assert-ResumeReceipt $two.Completed[1] 1 $secondGuid $true
+            Assert-ResumeFixture ((Get-ResumeReceiptWitness $two) -ceq (Get-ResumeReceiptWitness $one) -and
+                $two.Completed[1].AttemptId -eq $second.AttemptId -and $second.AttemptId -ne $first.AttemptId -and
+                -not [IO.File]::Exists($claim)) 'Resume changed the original attempt or failed to retire its claim.'
+            $afterSecond = Invoke-FixtureRetentionCursor $store
+            $count = [IO.Directory]::GetFiles($privateRoot, '*.retention').Length
+            Assert-ResumeFixture ($afterSecond.Version -eq 2 -and $afterSecond.Anchor.ToString('N') -ceq (128).ToString('x32') -and
+                -not [IO.File]::Exists($resumeDue) -and $count -eq 1023) 'Wrong second sweep.'
+            $due = ([DateTimeOffset]$finished.FinishedAt).AddDays(30)
+            $before = @(Get-ResumeStoreWitness)
+            Assert-ResumeRefusal { Invoke-ResumedAccessClock $selection $olderId $due } 'retention period has expired'
+            # One cancellation check precedes enumeration, then one per name. Interrupt on the final name.
+            $late = Invoke-FixtureCheckpointSweep $store $due -StopAfterNames $count
+            Assert-ResumeFixture ($late.Calls -eq ($count + 1) -and
+                (@(Get-ResumeStoreWitness) -join '|') -ceq ($before -join '|')) 'Readback or late cancellation changed protected records.'
+            $follow = Invoke-FixtureCheckpointSweep $store $due -MeasureLease
+            $advanced = Invoke-FixtureRetentionCursor $store
+            Assert-ResumeFixture ($advanced.Version -eq 3 -and $advanced.Anchor.ToString('N') -ceq (192).ToString('x32') -and
+                $digest -ceq (Get-FileHash -LiteralPath (Join-Path $privateRoot $shadow) -Algorithm SHA256).Hash -and
+                [IO.Directory]::GetFiles($privateRoot, '*.retention').Length -eq 1022) 'Follow-up lost a due or mismatched ticket.'
+            $keep = @($before | Where-Object { $_ -cnotlike 'retention.cursor.*' -and $_ -cnotlike ($prefix + '.*') })
+            Assert-ResumeFixture ($keep.Length -eq ($before.Length - 9)) 'Expect two cursor slots, one ticket and six actual journal records.'
+            foreach ($attempt in 1,2) {
+                if ($attempt -eq 2) { Invoke-FixtureCheckpointSweep $store $due }
+                $actual = @(Get-ResumeStoreWitness | Where-Object { $_ -cnotlike 'retention.cursor.*' })
+                Assert-ResumeFixture (($actual -join '|') -ceq ($keep -join '|')) 'Retirement must remove only the older run, once.'
+            }
+            Assert-ResumeTrace $Role ($prior + '|' + $firstTrace + '|' + $secondTrace)
+            Write-Output ('SPARSE tickets=1024 startUpperMs={0} resumeUpperMs={1} cancelSweepMs={2} followSweepMs={3}' -f
+                $startMs, $resumeMs, $late.LeaseMs, $follow.LeaseMs)
+            Write-Output $sparseMarker
+            break
+        }
+        'FixedControl' {
+            $first = $operations.StartCheckpoint($plan, $RequestId, $store, $credential)
+            $started = Get-SettledResumeStep $selection $first
+            Assert-ResumeProgress $started 1 $false
+            Assert-FixedReceipt $started.Completed[0] 0 $firstGuid
+            Assert-ResumeFixture ($started.Completed[0].AttemptId -eq $first.AttemptId) 'Wrong initial expiry attempt.'
+            Assert-ResumeTrace $Role $firstTrace
+            $env:ADANALYZER_RESUME_SUBJECT = 'second'
+            $second = $operations.Resume($plan, $RequestId, $store, $credential)
+            $finished = Get-SettledResumeStep $selection $second
+            Assert-ResumeProgress $finished 2 $false
+            $loaded = $operations.ReadCheckpoint($plan, $RequestId, $store)
+            Assert-ResumeProgress $loaded 2 $false
+            Assert-FixedReceipt $loaded.Completed[0] 0 $firstGuid
+            Assert-FixedReceipt $loaded.Completed[1] 1 $secondGuid
+            Assert-ResumeFixture ((Get-ResumeReceiptWitness $started) -ceq (Get-ResumeReceiptWitness $loaded) -and
+                $loaded.Completed[1].AttemptId -eq $second.AttemptId -and $first.AttemptId -ne $second.AttemptId -and
+                $loaded.Completed[0].CollectionId -ne $loaded.Completed[1].CollectionId -and
+                $loaded.Completed[0].EvaluationId -ne $loaded.Completed[1].EvaluationId -and
+                $loaded.Completed[1].EvaluationId -eq $finished.Completed[1].EvaluationId) (
+                'A later coverage gap changed the first receipt or manufactured a new second evaluation.'
+            )
+            Assert-FixedEvaluation $loaded.Completed[0]
+            if ($ExpiryCase -cin 'Missing', 'Denied') {
+                Assert-ResumeRefusal { $loaded.Completed[1].Evaluate() } 'requires committed password expiry facts'
+            }
+            else { Assert-FixedEvaluation $loaded.Completed[1] }
+            $expected = if ($ExpiryCase -ceq 'Denied') {
+                $firstTrace + '|' + $identityTrace + '|lookup:user|call:second|denied:second'
+            }
+            else { $firstTrace + '|' + $secondTrace }
+            Assert-ResumeTrace $Role $expected
+            Write-Output ('PASS fixed expiry control ' + $ExpiryCase)
+            break
+        }
         { $_ -in 'Normal', 'Committed' } {
             if ($Role -ceq 'Normal') {
                 & $module {
@@ -581,6 +991,7 @@ if ($Role -ne 'Parent') {
                 throw 'The parent did not stop its committed worker process.'
             }
 
+            Assert-ResumeRefusal { $started.Completed[0].Evaluate() } 'requires committed password expiry facts'
             $beforeMaintenance = @(Get-ResumeStoreWitness)
             Invoke-FixtureCheckpointSweep $store ([DateTimeOffset]::UtcNow.AddDays(60))
             Assert-ResumeFixture ((@(Get-ResumeStoreWitness) -join '|') -ceq ($beforeMaintenance -join '|')) (
@@ -774,6 +1185,13 @@ if ($Role -ne 'Parent') {
             } while (-not $status.Settled)
             Assert-ResumeFixture ($status.ResultAvailable -and $status.DirectoryReadAttempts -eq 2 -and
                 $status.CleanupState -ceq 'Complete') 'The unacknowledged step did not complete normally.'
+            if ($fixed) {
+                # The parent kills this settled child before it asks for or reads the issued result.
+                Assert-ResumeTrace $Role $firstTrace
+                Write-ResumeWitness $unacknowledgedAttempt ($operation.AttemptId.ToString('D'))
+                Start-Sleep -Seconds 120
+                throw 'The parent did not interrupt the unacknowledged expiry operation.'
+            }
             $earlier = [guid]::ParseExact([IO.File]::ReadAllText($committedMarker).Split('|')[0], 'D')
             Assert-ResumeRefusal {
                 Invoke-ResumedAccessClock $selection $earlier ([DateTimeOffset]::UtcNow.AddDays(31))
@@ -820,6 +1238,11 @@ if ($Role -ne 'Parent') {
                 )
             }
             Assert-ResumeTrace $Role ''
+            if ($fixed) {
+                Assert-FixedEvaluation $readback.Completed[0]
+                Assert-ResumeTrace $Role ''
+                if ($Role -ceq 'InspectCommitted') { Assert-FixedSelection $selection }
+            }
             if ($Role -ceq 'InspectCommitted') {
                 Assert-ResumeRefusal {
                     $operations.PrepareCheckpointEvidence($plan, $RequestId, $store, $readback.RunId, $firstGuid,
@@ -858,6 +1281,26 @@ if ($Role -ne 'Parent') {
             Assert-ResumeRefusal { $operations.GetCheckpointResult($duplicate) } 'already finished'
             $duplicate.Dispose()
             Assert-ResumeTrace $Role $secondTrace
+            if ($fixed) {
+                Assert-ResumeFixture ($after.Completed[1].CollectionId -ne $after.Completed[0].CollectionId) (
+                    'The second expiry read borrowed the first collection identity.'
+                )
+                Assert-FixedEvaluation $after.Completed[1]
+                Assert-ResumeRefusal {
+                    $operations.PrepareCheckpointEvidence($plan, $RequestId, $store, $after.RunId, $firstGuid,
+                        $after.Completed[0].EvaluationId, $resumedArtifactId, $resumedArtifactVersion)
+                } 'supports only disabled-state receipts'
+                if ($Role -ceq 'Restarted') {
+                    Assert-FixedJournal $selection $after
+                    Assert-ResumeRefusal {
+                        Invoke-ResumedAccessClock $selection $RequestId (([DateTimeOffset]$after.FinishedAt).AddDays(30))
+                    } 'retention period has expired'
+                    Write-Output $restartMarker
+                }
+                else { Write-Output $resumeUnacknowledgedMarker }
+                Assert-ResumeTrace $Role $secondTrace
+                break
+            }
             if ($Role -ceq 'ResumeUnacknowledged') {
                 Write-Output $resumeUnacknowledgedMarker
             }
@@ -1095,6 +1538,7 @@ $children = [Collections.Generic.List[Diagnostics.Process]]::new()
 function Start-ResumeFixtureChild([string]$ChildRole, [guid]$Id) {
     $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -PackageRoot "{1}" -FixtureRoot "{2}" -Role {3} -RequestId {4}' -f
         $fixturePath, $PackageRoot, $FixtureRoot, $ChildRole, $Id.ToString('D')
+    if ($ExpiryCase -cne 'Off') { $arguments += ' -ExpiryCase ' + $ExpiryCase }
     $launch = @{
         FilePath = $engine
         ArgumentList = $arguments
@@ -1138,6 +1582,55 @@ function Stop-ResumeFixtureChild([Diagnostics.Process]$Child) {
     Assert-ResumeFixture ($Child.WaitForExit(10000)) 'The deliberately terminated fixture child did not exit.'
 }
 
+function Invoke-FixedRecovery([string]$ExpiryCase) {
+    # Each independent trial owns its approval, expected traces, witnesses and protected store.
+    $FixtureRoot = Join-Path $FixtureRoot ('fixed-' + $ExpiryCase)
+    $privateRoot = Join-Path $FixtureRoot 'checkpoint store'
+    New-ResumeFixtureStore $privateRoot
+    $now = [DateTimeOffset]::UtcNow
+    [IO.File]::WriteAllLines((Join-Path $FixtureRoot 'approval.window'), [string[]]@(
+        $now.AddMinutes(-1).ToString('o')
+        $now.AddMinutes(15).ToString('o')
+    ))
+    $request = [guid]::NewGuid()
+    if ($ExpiryCase -cne 'Qualified') {
+        $control = Start-ResumeFixtureChild FixedControl $request
+        Assert-ResumeFixtureChild $control FixedControl ('PASS fixed expiry control ' + $ExpiryCase)
+        return
+    }
+
+    $ack = Start-ResumeFixtureChild Committed $request
+    Wait-ResumeWitness $ack Committed (Join-Path $FixtureRoot 'committed.ready')
+    Assert-ResumeTrace Committed $firstTrace
+    Stop-ResumeFixtureChild $ack
+    $inspect = Start-ResumeFixtureChild InspectCommitted $request
+    Assert-ResumeFixtureChild $inspect InspectCommitted $readbackMarker
+    $restart = Start-ResumeFixtureChild Restarted $request
+    Assert-ResumeFixtureChild $restart Restarted $restartMarker
+
+    $request = [guid]::NewGuid()
+    $lost = Start-ResumeFixtureChild Unacknowledged $request
+    Wait-ResumeWitness $lost Unacknowledged (Join-Path $FixtureRoot 'unacknowledged.attempt')
+    Assert-ResumeTrace Unacknowledged $firstTrace
+    Stop-ResumeFixtureChild $lost
+    $recover = Start-ResumeFixtureChild ResumeUnacknowledged $request
+    Assert-ResumeFixtureChild $recover ResumeUnacknowledged $resumeUnacknowledgedMarker
+
+    $request = [guid]::NewGuid()
+    $held = Start-ResumeFixtureChild InFlight $request
+    Wait-ResumeWitness $held InFlight (Join-Path $FixtureRoot 'inflight.ready')
+    $peer = Start-ResumeFixtureChild InspectHeld $request
+    Assert-ResumeFixtureChild $peer InspectHeld $heldMarker
+    Assert-ResumeTrace InFlight $heldTrace
+    Stop-ResumeFixtureChild $held
+    $abandoned = Start-ResumeFixtureChild InspectAbandoned $request
+    Assert-ResumeFixtureChild $abandoned InspectAbandoned $abandonedMarker
+
+    New-ResumeFixtureStore (Join-Path $FixtureRoot 'publication failure store')
+    $blocked = Start-ResumeFixtureChild PreCommitFailure ([guid]::NewGuid())
+    Assert-ResumeFixtureChild $blocked PreCommitFailure $preCommitMarker
+}
+
 Assert-ResumeFixture (-not (Test-Path -LiteralPath $FixtureRoot)) 'Use a fresh parent-owned fixture directory.'
 $null = [IO.Directory]::CreateDirectory($FixtureRoot)
 try {
@@ -1176,6 +1669,65 @@ function Get-ADAnalyzerDirectoryCommand {
         }
         'Get-ADUser' {
             Write-ResumeProviderTrace 'lookup:user'
+            if ($env:ADANALYZER_RESUME_EXPIRY -cne 'Off') {
+                # This grant comes from the oracle before the raw reply, independently of the request.
+                $first = $env:ADANALYZER_RESUME_SUBJECT -ceq 'first'
+                $expected = if ($first) { '__FIRST_FILTER__' } else { '__SECOND_FILTER__' }
+                if ($Request.PopulationFilter -cne $expected -or $Request.Operation -cne 'ReadScopedUserPage' -or
+                    $env:ADANALYZER_RESUME_SUBJECT -cnotin 'first', 'second') {
+                    Write-ResumeProviderTrace 'refused:unplanned-read'
+                    throw 'A checkpoint requested an unapproved subject.'
+                }
+                if ($env:ADANALYZER_RESUME_EXPIRY -cne 'Unverified') {
+                    $subjectId = if ($first) { [guid]'01234567-89ab-4def-8080-28292a5cff00' }
+                        else { [guid]'fedcba98-7654-4321-9090-001122334455' }
+                    $cohort = [guid]'3813f3a3-ec72-4a3a-834e-27c512ac8851'
+                    $now = [DateTimeOffset]::UtcNow
+                    $grant = @{
+                        Profile = @{
+                            ProfileId = 'checkpoint-progress-fixture'
+                            CheckId = 'checkpoint-expiry'
+                            RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+                            DirectoryAuthority = 'checkpoint.fixture.invalid'
+                            SourceId = 'checkpoint-progress-source'
+                            NamingContext = 'DC=checkpoint,DC=fixture,DC=invalid'
+                            Server = 'dc.checkpoint.fixture.invalid'
+                            ReaderViewId = 'checkpoint-progress-view'
+                            ReaderIdentity = 'reader@checkpoint.fixture.invalid'
+                            ScopeId = 'checkpoint-progress-scope'
+                            SearchBase = 'OU=Reviewed,DC=checkpoint,DC=fixture,DC=invalid'
+                        }
+                        ValidFrom = $now.AddMinutes(-1)
+                        ValidThrough = $now.AddMinutes(1)
+                        MaximumDuration = [TimeSpan]::FromSeconds(30)
+                    }
+                    if ($env:ADANALYZER_RESUME_EXPIRY -ceq 'WrongBinding') {
+                        if ($first) { $subjectId = [guid]'fedcba98-7654-4321-9090-001122334455' }
+                        else { $cohort = [guid]::NewGuid() }
+                    }
+                    if ($env:ADANALYZER_RESUME_EXPIRY -ceq 'WrongWindow') {
+                        if ($first) { $grant.Profile.ReaderViewId = 'unapproved-view' }
+                        else {
+                            $grant.ValidFrom = $now.AddMinutes(-4)
+                            $grant.ValidThrough = $now.AddMinutes(-2)
+                        }
+                    }
+                    $actual = $Request
+                    if ($env:ADANALYZER_RESUME_EXPIRY -ceq 'WrongRequest') {
+                        if ($first) {
+                            $actual = $Request.GetType().GetMethod('ForDispatch', [Reflection.BindingFlags]'NonPublic,Instance').Invoke(
+                                $Request.PSObject.BaseObject, $null)
+                            if ([object]::ReferenceEquals($actual, $Request) -or $actual.PopulationFilter -cne $expected) {
+                                Write-ResumeProviderTrace 'refused:wrong-control'
+                                throw 'The independent dispatch control did not select a distinct request.'
+                            }
+                        }
+                        else { $grant.Profile.SourceId = 'different-source' }
+                    }
+                    $proof = [ADAnalyzer.Assessment.CheckpointVisibility]::new($grant, $subjectId, $cohort, $true)
+                    $Response.BindCheckpointVisibility($actual, $proof)
+                }
+            }
             Get-Command -Name Invoke-ResumeFixtureUser -CommandType Function
         }
         default {
@@ -1223,7 +1775,7 @@ function Invoke-ResumeFixtureUser {
         '__FIRST_FILTER__' {
             $subject = 'first'
             $guid = [guid]'01234567-89ab-4def-8080-28292a5cff00'
-            $control = 514
+            $control = if ($env:ADANALYZER_RESUME_EXPIRY -cne 'Off') { 66048 } else { 514 }
         }
         '__SECOND_FILTER__' {
             $subject = 'second'
@@ -1237,6 +1789,15 @@ function Invoke-ResumeFixtureUser {
     }
 
     Write-ResumeProviderTrace ('call:' + $subject)
+    if ($subject -ceq 'second') {
+        if ($env:ADANALYZER_RESUME_EXPIRY -ceq 'Missing') { $control = $null }
+        if ($env:ADANALYZER_RESUME_EXPIRY -ceq 'Denied') {
+            Write-ResumeProviderTrace 'denied:second'
+            $PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new(
+                [UnauthorizedAccessException]::new('Synthetic second account refusal.'), 'CheckpointFixtureDenied',
+                [Management.Automation.ErrorCategory]::PermissionDenied, $null))
+        }
+    }
     if ($env:ADANALYZER_RESUME_FIXTURE_ROLE -in 'InFlight', 'PreCommitFailure') {
         $path = $env:ADANALYZER_RESUME_FIXTURE_PROVIDER_HELD
         [IO.File]::WriteAllText(($path + '.stage'), $subject)
@@ -1267,6 +1828,13 @@ function Invoke-ResumeFixtureUser {
     $overlay = $overlay.Replace('__FIRST_FILTER__', $firstFilter).Replace('__SECOND_FILTER__', $secondFilter)
     [IO.File]::AppendAllText((Join-Path $copiedPackage 'bin/AssessmentHost.ps1'), $overlay, [Text.UTF8Encoding]::new($false))
 
+    New-ResumeFixtureStore (Join-Path $FixtureRoot 'sparse fixture store')
+    $sparse = Start-ResumeFixtureChild Sparse ([guid]::ParseExact((129).ToString('x32'), 'N'))
+    Assert-ResumeFixtureChild $sparse Sparse $sparseMarker
+    $metrics = @([IO.File]::ReadAllLines((Join-Path $FixtureRoot 'Sparse.out')) | Where-Object { $_ -cmatch '^SPARSE tickets=1024 ' })
+    Assert-ResumeFixture ($metrics.Count -eq 1) 'Missing or repeated sparse retention telemetry.'
+    Write-Output $metrics[0]
+    Write-Output $sparseMarker
     $normalRequest = [guid]::NewGuid()
     $normal = Start-ResumeFixtureChild Normal $normalRequest
     Assert-ResumeFixtureChild $normal Normal $normalMarker
@@ -1333,6 +1901,12 @@ function Invoke-ResumeFixtureUser {
     $failedPublication = Start-ResumeFixtureChild PreCommitFailure ([guid]::NewGuid())
     Assert-ResumeFixtureChild $failedPublication PreCommitFailure $preCommitMarker
 
+    foreach ($mode in 'Qualified', 'Unverified', 'WrongBinding', 'WrongWindow', 'WrongRequest', 'Missing', 'Denied') {
+        Invoke-FixedRecovery $mode
+    }
+    Write-Output 'PASS packaged fixed expiry recovered committed set and evaluated it before one approved clear read'
+    Write-Output 'PASS packaged fixed expiry resumed only pending work after lost reply and refused precommit and stale replay'
+    Write-Output 'PASS packaged fixed expiry refused foreign visibility and retained first findings after missing or denied evidence'
     Write-Output $normalMarker
     Write-Output $readbackMarker
     Write-Output $restartMarker

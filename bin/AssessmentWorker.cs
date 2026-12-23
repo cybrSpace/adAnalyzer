@@ -13,21 +13,28 @@ namespace ADAnalyzer.Assessment
     {
         public string Phase { get; private set; }
         public int DirectoryReadAttempts { get; private set; }
+        public int CatalogPopulationAttempts { get; private set; }
+        public int CatalogPageAttempts { get; private set; }
         public bool CancellationRequested { get; private set; }
         public bool Settled { get; private set; }
         public bool ResultAvailable { get; private set; }
         public string CleanupState { get; private set; }
         public int Admissions { get { return 1; } }
 
+        internal bool ReadOutstanding { get; private set; }
+
         internal ScanProgress(string phase, int attempts, bool cancelled, bool settled,
-            bool resultAvailable, string cleanupState)
+            bool resultAvailable, string cleanupState, bool readOutstanding, int populationAttempts, int pageAttempts)
         {
             Phase = phase;
             DirectoryReadAttempts = attempts;
+            CatalogPopulationAttempts = populationAttempts;
+            CatalogPageAttempts = pageAttempts;
             CancellationRequested = cancelled;
             Settled = settled;
             ResultAvailable = resultAvailable;
             CleanupState = cleanupState;
+            ReadOutstanding = readOutstanding;
         }
     }
 
@@ -41,13 +48,23 @@ namespace ADAnalyzer.Assessment
         private string cleanupState = "NotStarted";
         private Guid workerRunspace;
         private ScanResult result;
+        private CatalogResult catalogResult;
+        private int populationAttempts;
+        private int pageAttempts;
+        private readonly CancellationTokenSource catalogCancellation;
+        private Task notification;
+        private bool notificationFailed;
+        // Child tasks keep the guard without retaining the operation or any catalog evidence.
+        private static readonly AsyncLocal<Guid> currentCatalog = new AsyncLocal<Guid>();
         private int attempts;
+        private int outstandingReads;
         private bool cancelled;
         private bool settled;
 
         public Guid Id { get; private set; }
         internal object Owner { get; private set; }
         internal DomainBudget Budget { get; private set; }
+        internal DomainCheckpointStep DomainStep { get; private set; }
         internal Task Completion { get { return completion.Task; } }
 
         private readonly PopulationPin populationPin;
@@ -58,19 +75,31 @@ namespace ADAnalyzer.Assessment
                 populationPin.RequireCurrent();
         }
 
-        internal ScanOperation(object owner, Plan plan, PopulationPin populationPin = null)
+        internal ScanOperation(object owner, Plan plan, PopulationPin populationPin = null,
+            DomainCheckpointStep domainStep = null)
         {
             this.populationPin = populationPin;
             Owner = owner;
             callerPlan = plan;
             Budget = DomainBudget.Start(plan.Domain);
+            DomainStep = domainStep;
             Id = Guid.NewGuid();
         }
+
+        internal ScanOperation(CatalogProfile owner, CancellationTokenSource source)
+        {
+            Owner = owner;
+            Id = Guid.NewGuid();
+            catalogCancellation = source;
+        }
+
+        private bool ResultAvailable { get { return result != null || catalogResult != null; } }
 
         internal ScanProgress Snapshot()
         {
             lock (gate)
-                return new ScanProgress(phase, attempts, cancelled, settled, result != null, cleanupState);
+                return new ScanProgress(phase, attempts, cancelled, settled, ResultAvailable, cleanupState,
+                    outstandingReads != 0, populationAttempts, pageAttempts);
         }
 
         internal void BindRunspace(Runspace runspace)
@@ -84,7 +113,7 @@ namespace ADAnalyzer.Assessment
             var caller = Runspace.DefaultRunspace;
             lock (gate)
             {
-                if (caller != null && caller.InstanceId == workerRunspace)
+                if ((!settled && currentCatalog.Value == Id) || (caller != null && caller.InstanceId == workerRunspace))
                     throw new InvalidOperationException("The scan worker cannot wait for or dispose of its own operation.");
             }
         }
@@ -115,16 +144,99 @@ namespace ADAnalyzer.Assessment
                 return result;
         }
 
+        internal CatalogResult GetAvailableCatalogResult()
+        {
+            lock (gate)
+                return catalogResult;
+        }
+
         internal bool RequestCancellation()
         {
             lock (gate)
             {
-                if (settled || cancelled || result != null || cleanupState == "Pending")
+                if (settled || cancelled || ResultAvailable || cleanupState == "Pending" ||
+                    (catalogCancellation != null && cleanupState == "Running"))
                     return false;
+                // Token registrations can block. Notify outside the caller and retain capacity until they return.
+                if (catalogCancellation != null)
+                    notification = Task.Run((Action)NotifyCatalogCancellation);
                 cancelled = true;
                 phase = "Cancelling";
                 return true;
             }
+        }
+
+        private void NotifyCatalogCancellation()
+        {
+            var previous = currentCatalog.Value;
+            currentCatalog.Value = Id;
+            try { catalogCancellation.Cancel(); }
+            catch (AggregateException)
+            {
+                // Cancel has invoked every registration. Surface the fault without retaining a settled slot.
+                notificationFailed = true;
+            }
+            finally { currentCatalog.Value = previous; }
+        }
+
+        internal TReply ReadCatalog<TRequest, TReply>(Func<TRequest, TReply> reader,
+            TRequest request, bool population)
+        {
+            lock (gate)
+            {
+                RequireActive();
+                phase = "Collecting";
+                if (population)
+                    populationAttempts++;
+                else
+                    pageAttempts++;
+                outstandingReads++;
+            }
+            try { return reader(request); }
+            finally { EndRead(); }
+        }
+
+        internal WorkerCompletion ExecuteCatalog(CatalogProfile profile, bool overlap, Action beforeExecution)
+        {
+            var outcome = new WorkerCompletion();
+            var previous = currentCatalog.Value;
+            currentCatalog.Value = Id;
+            try
+            {
+                ScanWorker.RequireStartupPolicy();
+                var evaluation = profile.Execute(this, catalogCancellation.Token, overlap, beforeExecution);
+                lock (gate)
+                {
+                    RequireActive();
+                    catalogResult = evaluation;
+                }
+            }
+            catch (Exception)
+            {
+                // A provider's exception can carry opaque evidence and does not prove user cancellation.
+                outcome.Error = new InvalidOperationException("The packaged catalog worker failed.");
+            }
+            finally
+            {
+                BeginCleanup();
+                try
+                {
+                    if (notification != null)
+                        notification.GetAwaiter().GetResult();
+                }
+                finally
+                {
+                    currentCatalog.Value = previous;
+                    catalogCancellation.Dispose();
+                }
+            }
+            return outcome;
+        }
+
+        internal CatalogResult GetCatalogResult()
+        {
+            WaitForResult(null, null, null);
+            return catalogResult;
         }
 
         internal bool CancellationRequested
@@ -161,8 +273,16 @@ namespace ADAnalyzer.Assessment
                     return false;
                 phase = "Collecting";
                 attempts++;
+                outstandingReads++;
                 return true;
             }
+        }
+
+        // A cancelled handoff still owns its synchronous read until the provider returns or throws.
+        internal void EndRead()
+        {
+            lock (gate)
+                outstandingReads--;
         }
 
         internal void BeforeEvaluation()
@@ -274,7 +394,7 @@ namespace ADAnalyzer.Assessment
                 else
                 {
                     settled = true;
-                    cleanupState = "Complete";
+                    cleanupState = notificationFailed ? "NotificationFailed" : "Complete";
                     if (cancelled)
                     {
                         outcome.Result = null;
@@ -288,6 +408,12 @@ namespace ADAnalyzer.Assessment
         }
 
         internal ScanResult GetResult(Action observeCaller, Action<string, string> emit,
+            Action<InformationRecord> emitInformation)
+        {
+            return WaitForResult(observeCaller, emit, emitInformation).Result;
+        }
+
+        private WorkerCompletion WaitForResult(Action observeCaller, Action<string, string> emit,
             Action<InformationRecord> emitInformation)
         {
             RequireIndependentCaller();
@@ -316,7 +442,7 @@ namespace ADAnalyzer.Assessment
 
             if (outcome.Error != null)
                 throw outcome.Error;
-            return outcome.Result;
+            return outcome;
         }
     }
 
@@ -328,6 +454,7 @@ namespace ADAnalyzer.Assessment
         private readonly Plan domainIntent;
         private readonly ScanOperation operation;
         private readonly CheckpointStep checkpoint;
+        private readonly Action beforeExecution;
         private int executed;
 
         public Profile Profile { get; private set; }
@@ -336,8 +463,9 @@ namespace ADAnalyzer.Assessment
         public bool UsesCheckpoint { get { return checkpoint != null; } }
         internal CheckpointStep CheckpointOwnership { get { return checkpoint; } }
 
-        internal ScanWork(Plan plan, ScanOperation operation, CheckpointStep checkpoint = null)
+        internal ScanWork(Plan plan, ScanOperation operation, CheckpointStep checkpoint = null, Action beforeExecution = null)
         {
+            this.beforeExecution = beforeExecution;
             Profile = plan.Profile;
             subject = plan.SubjectGuid;
             originalSubject = plan.OriginalSubjectGuid;
@@ -360,6 +488,11 @@ namespace ADAnalyzer.Assessment
                 throw new InvalidOperationException("The worker requires one new assessment execution.");
 
             operation.RequireActive();
+            if (beforeExecution != null)
+            {
+                beforeExecution();
+                operation.RequireActive();
+            }
             var result = assessment.ScanInWorker(Profile, subject, originalSubject, credential, operation, domainIntent, openPopulation);
             return operation.PublishResult(result);
         }
@@ -462,14 +595,56 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static void RequireStartupPolicy()
+        internal static void RequireStartupPolicy()
         {
             if (Environment.GetEnvironmentVariable("ADPS_LoadDefaultDrive") != "0")
                 throw new InvalidOperationException("Set ADPS_LoadDefaultDrive to 0 before using the packaged scan worker.");
         }
 
+        internal static ScanOperation StartCatalog(CatalogProfile profile, bool overlap, Action beforeDispatch = null,
+            Action beforeExecution = null)
+        {
+            RequireStartupPolicy();
+            var reservation = ReserveForegroundRead();
+            CancellationTokenSource source = null;
+            try
+            {
+                source = new CancellationTokenSource();
+                var operation = new ScanOperation(profile, source);
+                Queue(operation, () => operation.ExecuteCatalog(profile, overlap, beforeExecution), reservation.Dispose, beforeDispatch);
+                return operation;
+            }
+            catch
+            {
+                if (source != null)
+                    source.Dispose();
+                reservation.Dispose();
+                throw;
+            }
+        }
+
+        private static void Queue(ScanOperation operation, Func<WorkerCompletion> execute, Action release,
+            Action beforeDispatch)
+        {
+            var task = new Task<WorkerCompletion>(execute);
+            task.ContinueWith(ended =>
+            {
+                var outcome = ended.Status == TaskStatus.RanToCompletion ? ended.Result : new WorkerCompletion
+                {
+                    Error = new InvalidOperationException("The scan worker ended without confirming cleanup.",
+                        operation.Owner is CatalogProfile ? null : ended.Exception),
+                    CleanupPending = true
+                };
+                operation.Complete(outcome, release);
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            if (beforeDispatch != null)
+                beforeDispatch();
+            task.Start(TaskScheduler.Default);
+        }
+
         internal ScanOperation Start(Plan plan, PSCredential credential, object owner, CheckpointStep checkpoint = null,
-            Action beforeDispatch = null, PopulationPin populationPin = null)
+            Action beforeDispatch = null, PopulationPin populationPin = null, DomainCheckpointStep domainStep = null,
+            Action beforeExecution = null)
         {
             RequireStartupPolicy();
             SecureString password = null;
@@ -492,21 +667,9 @@ namespace ADAnalyzer.Assessment
                     throw new InvalidOperationException("The packaged scan worker is at capacity.");
 
                 var workerCredential = new PSCredential(credential.UserName, password);
-                var operation = new ScanOperation(owner, plan, populationPin);
-                var work = new ScanWork(plan, operation, checkpoint);
-                var task = new Task<WorkerCompletion>(() => Execute(work, workerCredential, operation));
-                task.ContinueWith(ended =>
-                {
-                    var outcome = ended.Status == TaskStatus.RanToCompletion ? ended.Result : new WorkerCompletion
-                    {
-                        Error = new InvalidOperationException("The scan worker ended without confirming cleanup.", ended.Exception),
-                        CleanupPending = true
-                    };
-                    operation.Complete(outcome, () => Capacity.Release());
-                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-                if (beforeDispatch != null)
-                    beforeDispatch();
-                task.Start(TaskScheduler.Default);
+                var operation = new ScanOperation(owner, plan, populationPin, domainStep);
+                var work = new ScanWork(plan, operation, checkpoint, beforeExecution);
+                Queue(operation, () => Execute(work, workerCredential, operation), () => Capacity.Release(), beforeDispatch);
                 return operation;
             }
             catch
@@ -571,6 +734,8 @@ namespace ADAnalyzer.Assessment
                     try
                     {
                         work.CompleteCheckpoint();
+                        if (operation.DomainStep != null)
+                            operation.DomainStep.Close(operation.Snapshot().ReadOutstanding);
                     }
                     catch (Exception error)
                     {

@@ -9,7 +9,6 @@ namespace ADAnalyzer.Assessment
     // Each stage is immutable. A revision can be credited only after independent readback.
     internal sealed class CheckpointProgressStore
     {
-        private const int Version = 1;
         // Version 1 checkpoint subjects were issued only by the disabled-state v1 rule.
         internal const string RecordedRuleVersion = "disabled-state-v1";
         private const int MaximumPayload = 4096;
@@ -30,6 +29,11 @@ namespace ADAnalyzer.Assessment
             binding = Bind(directory, plan, requestId, runId);
         }
 
+        private static int Format(CheckpointScanPlan plan)
+        {
+            return plan.IsExpiry ? 2 : 1;
+        }
+
         private static byte[] Bind(CheckpointDirectory directory, CheckpointScanPlan plan, Guid requestId, Guid runId)
         {
             using (var bytes = new MemoryStream())
@@ -37,16 +41,12 @@ namespace ADAnalyzer.Assessment
                 using (var writer = new BinaryWriter(bytes, StrictUtf8, true))
                 {
                     writer.Write("ProtectedAssessmentProgress");
-                    writer.Write(Version);
+                    writer.Write(Format(plan));
                     writer.Write(directory.OwnerSid);
                     writer.Write(directory.StoreId);
                     writer.Write(requestId.ToByteArray());
                     writer.Write(runId.ToByteArray());
-                    for (int index = 0; index < 2; index++)
-                    {
-                        writer.Write(CheckpointStore.Fingerprint(plan.Subject(index)));
-                        writer.Write(plan.Approval(index).MaximumDuration.Ticks);
-                    }
+                    CheckpointSession.WriteSubjects(writer, plan);
                 }
                 using (var sha256 = SHA256.Create())
                     return sha256.ComputeHash(bytes.GetBuffer(), 0, (int)bytes.Length);
@@ -174,7 +174,7 @@ namespace ADAnalyzer.Assessment
             {
                 using (var writer = new BinaryWriter(stream, StrictUtf8, true))
                 {
-                    writer.Write(Version);
+                    writer.Write(Format(plan));
                     writer.Write(binding);
                     record.Write(writer);
                 }
@@ -189,7 +189,7 @@ namespace ADAnalyzer.Assessment
             using (var stream = new MemoryStream(bytes, false))
             using (var reader = new BinaryReader(stream, StrictUtf8))
             {
-                if (reader.ReadInt32() != Version ||
+                if (reader.ReadInt32() != Format(plan) ||
                     !StructuralComparisons.StructuralEqualityComparer.Equals(binding, reader.ReadBytes(binding.Length)))
                     throw new InvalidDataException("The checkpoint transition uses a different bound intent.");
                 var result = CheckpointProgressRecord.Read(reader, plan, runId, revision);

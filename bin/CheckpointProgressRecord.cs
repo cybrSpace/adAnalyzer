@@ -29,7 +29,8 @@ namespace ADAnalyzer.Assessment
             AttemptId = attemptId;
             FinishedAt = finishedAt;
             this.completed = completed;
-            Completed = Array.AsReadOnly(completed);
+            // The progress view crosses the worker boundary. Do not expose the journal array through SyncRoot.
+            Completed = Plan.Freeze(completed);
         }
 
         internal CheckpointProgressRecord BeforeDispatch(Guid attemptId)
@@ -108,6 +109,11 @@ namespace ADAnalyzer.Assessment
             var receipts = new CheckpointWorkReceipt[revision / 2];
             for (int index = 0; index < receipts.Length; index++)
                 receipts[index] = CheckpointWorkReceipt.Read(input, plan, index);
+            if (plan.IsExpiry && revision >= 3 && (receipts[0].AttemptId == attemptId ||
+                (revision >= 4 && (receipts[0].CollectionId == receipts[1].CollectionId ||
+                    receipts[0].EvaluationId == receipts[1].EvaluationId ||
+                    (receipts[0].CaptureId != Guid.Empty && receipts[0].CaptureId == receipts[1].CaptureId)))))
+                throw new InvalidDataException("The second work item reuses a checkpoint identity.");
             if ((revision == 2 || revision >= 4) && receipts[receipts.Length - 1].AttemptId != attemptId)
                 throw new InvalidDataException("The checkpoint progress does not match its settled receipt.");
             return new CheckpointProgressRecord(runId, revision, attemptId,
