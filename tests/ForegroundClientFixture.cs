@@ -90,7 +90,11 @@ internal static class ForegroundClientHost
 {
     private static int Main(string[] args)
     {
-        if (args.Length < 2 || new StreamReader(Console.OpenStandardInput()).ReadLine() != "start")
+        if (args.Length < 2)
+            return 90;
+        var control = new StreamReader(Console.OpenStandardInput());
+        bool interrupt = args[1] == "interrupt";
+        if (interrupt ? !ReadSignal(control, "start") : control.ReadLine() != "start")
             return 90;
         string engine = args[0];
         string entry = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bin", "Invoke-ADAnalyzerForeground.ps1");
@@ -109,6 +113,8 @@ internal static class ForegroundClientHost
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+        if (interrupt)
+            return RunWithInterrupt(start, control, Console.OpenStandardOutput(), Console.OpenStandardError());
         using (var shell = Process.Start(start))
         {
             shell.StandardInput.Close();
@@ -118,5 +124,105 @@ internal static class ForegroundClientHost
             Task.WaitAll(output, error);
             return shell.ExitCode;
         }
+    }
+
+    private static bool ReadSignal(StreamReader control, string expected)
+    {
+        var line = Task.Run(() => control.ReadLine());
+        // Two cold shell startups and their protocol barriers can overlap this wait.
+        return line.Wait(180000) && line.Result == expected;
+    }
+
+    private delegate bool ControlHandler(uint kind);
+    private static volatile bool received;
+    private static readonly ControlHandler handler = Observe;
+
+    private static bool Observe(uint kind)
+    {
+        if (kind != 0)
+            return false;
+        received = true;
+        return true;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool FreeConsole();
+
+    [DllImport("kernel32.dll")]
+    private static extern bool AllocConsole();
+
+    [DllImport("kernel32.dll")]
+    private static extern bool SetConsoleCtrlHandler(ControlHandler callback, bool add);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetConsoleProcessList([Out] uint[] members, uint capacity);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GenerateConsoleCtrlEvent(uint kind, uint group);
+
+    // Drain the shell from startup. Only the controller acknowledgement writes to stderr before exit.
+    private static async Task<int> CaptureError(Stream source, byte[] kept)
+    {
+        int total = 0;
+        var block = new byte[1024];
+        int count;
+        while ((count = await source.ReadAsync(block, 0, block.Length)) > 0)
+        {
+            if (total < kept.Length)
+                Buffer.BlockCopy(block, 0, kept, total, Math.Min(count, kept.Length - total));
+            total = Math.Min(total + count, kept.Length + 1);
+        }
+        return total;
+    }
+
+    private static int RunWithInterrupt(ProcessStartInfo start, StreamReader control, Stream output, Stream error)
+    {
+        // Preserve the controller's redirected streams. Never attach to another process's console.
+        if (!FreeConsole() || !AllocConsole())
+            return 91;
+        try
+        {
+            uint self;
+            using (var bootstrap = Process.GetCurrentProcess())
+                self = (uint)bootstrap.Id;
+            var members = new uint[2];
+            if (GetConsoleProcessList(members, 2) != 1 || members[0] != self ||
+                !SetConsoleCtrlHandler(null, false) || !SetConsoleCtrlHandler(handler, true))
+                return 92;
+
+            start.CreateNoWindow = false;
+            using (var shell = Process.Start(start))
+            {
+                shell.StandardInput.Close();
+                var stdout = shell.StandardOutput.BaseStream.CopyToAsync(output);
+                var diagnostic = new byte[4096];
+                var stderr = CaptureError(shell.StandardError.BaseStream, diagnostic);
+                if (!ReadSignal(control, "interrupt") || shell.HasExited || received)
+                    return 93;
+
+                // Ctrl+C reaches the whole console. Only this bootstrap and its direct child may share it.
+                uint child = (uint)shell.Id;
+                if (GetConsoleProcessList(members, 2) != 2 ||
+                    !((members[0] == self && members[1] == child) || (members[1] == self && members[0] == child)))
+                    return 94;
+                if (!GenerateConsoleCtrlEvent(0, 0) || !SpinWait.SpinUntil(() => received, 5000))
+                    return 95;
+
+                byte[] marker = System.Text.Encoding.ASCII.GetBytes("FixtureCtrlC\r\n");
+                error.Write(marker, 0, marker.Length);
+                error.Flush();
+                if (!shell.WaitForExit(60000) || !Task.WaitAll(new Task[] { stdout, stderr }, 5000))
+                    return 96;
+                if (stderr.Result != 0)
+                {
+                    error.Write(diagnostic, 0, Math.Min(stderr.Result, diagnostic.Length));
+                    error.Flush();
+                    if (stderr.Result > diagnostic.Length)
+                        return 97;
+                }
+                return shell.ExitCode;
+            }
+        }
+        finally { FreeConsole(); }
     }
 }

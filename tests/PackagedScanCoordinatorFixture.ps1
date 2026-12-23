@@ -157,8 +157,7 @@ function New-CoordinatorDirectory([string]$Path, [Security.Principal.SecurityIde
     [ScanCoordinatorFixtureState]::CreateOwnedDirectory($Path, $acl.GetSecurityDescriptorBinaryForm())
 }
 
-function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId, [guid]$FailedId = [guid]::Empty,
-    [guid]$LaterId = [guid]::Empty, [guid]$InterruptedId = [guid]::Empty, [guid]$CancelledId = [guid]::Empty) {
+function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId) {
     # The disposable fixed root may contain only this mode and the exact completed receipts.
     Assert-OrdinaryDirectory $storagePath
     $issuedFiles = @(Get-ChildItem -LiteralPath $storagePath -Force)
@@ -168,7 +167,8 @@ function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId, [guid]$FailedId 
     $batch = [guid]::ParseExact($firstFile[0].Name.Substring(9, 32), 'N')
     $expectedFiles = @('scan.lease', 'coordinator.ready', 'coordinator.batches', $firstFile[0].Name,
         ('complete-' + $batch.ToString('N') + '-' + $SecondId.ToString('N') + '.receipt'))
-    foreach ($extra in $FailedId, $LaterId, $InterruptedId, $CancelledId) {
+    foreach ($extra in $args) {
+        Assert-CoordinatorFixture ($extra -is [guid]) 'Expected an issued request ID.'
         if ($extra -ne [guid]::Empty) {
             $expectedFiles += 'complete-' + $batch.ToString('N') + '-' + $extra.ToString('N') + '.receipt'
         }
@@ -725,9 +725,10 @@ function Test-SharedCatalog {
 }
 
 function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
-    [switch]$FromCmd, [switch]$ObserveRequest, [string]$SharedPhase) {
+    [switch]$FromCmd, [switch]$ObserveRequest, [string]$SharedPhase, [switch]$Interrupt) {
     # Change Windows identity only on the bootstrap. The child still runs the exact engine and -File.
-    $mode = if ($FromCmd) { 'cmd' } else { 'direct' }
+    if ($Interrupt -and ($FromCmd -or -not $SharedPhase)) { throw 'Interrupt requires a direct shared client.' }
+    $mode = if ($Interrupt) { 'interrupt' } elseif ($FromCmd) { 'cmd' } else { 'direct' }
     if ($SharedPhase) { $Options = '-Shared -Verbose ' + $Options }
     Assert-CoordinatorFixture (($engine + $assets) -notmatch '[%"\r\n]' -and $Options -cmatch '^[-a-zA-Z0-9 ]+$') (
         'Unsupported foreground shell fixture arguments.'
@@ -770,6 +771,8 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
         Loaded = $null
         Output = $null
         Error = $null
+        Interrupt = $Interrupt.IsPresent
+        Control = $null
         First = $null
         Decision = $null
     }
@@ -777,8 +780,10 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
     $process = $child.Process
     $child.Job = [ForegroundClientJob]::new($process.Handle)
     $child.Error = $process.StandardError.ReadToEndAsync()
+    if ($Interrupt) { $child.Control = $process.StandardInput }
     $process.StandardInput.WriteLine('start')
-    $process.StandardInput.Close()
+    if ($Interrupt) { $process.StandardInput.Flush() }
+    if (-not $Interrupt) { $process.StandardInput.Close() }
     if ($SharedPhase) {
         $child.Loaded = $process.StandardOutput.ReadLineAsync()
         Assert-CoordinatorFixture ($child.Loaded.Wait(60000) -and
@@ -798,6 +803,14 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
     $child
 }
 
+function Send-ForegroundInterrupt($Child) {
+    Assert-CoordinatorFixture ($Child.Interrupt -and $null -ne $Child.Control -and
+        -not $Child.Process.HasExited) 'The isolated foreground console was unavailable.'
+    $Child.Control.WriteLine('interrupt')
+    $Child.Control.Close()
+    $Child.Control = $null
+}
+
 function Assert-ForegroundExit($Child, [int]$Expected, [string]$Scenario, [int]$ExitMilliseconds) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     Assert-CoordinatorFixture ($Child.Process.WaitForExit($ExitMilliseconds)) "Foreground child stalled for $Scenario."
@@ -813,7 +826,11 @@ function Assert-ForegroundExit($Child, [int]$Expected, [string]$Scenario, [int]$
     }
     $stderr = $Child.Error.Result
     $actual = $Child.Process.ExitCode
-    Assert-CoordinatorFixture ($actual -eq $Expected -and ($Expected -eq 1 -or $stderr.Length -eq 0)) (
+    $validError = if ($Child.Interrupt) {
+        $null -eq $Child.Control -and $stderr -ceq ('FixtureCtrlC' + [Environment]::NewLine)
+    }
+    else { $Expected -eq 1 -or $stderr.Length -eq 0 }
+    Assert-CoordinatorFixture ($actual -eq $Expected -and $validError) (
         "Foreground $Scenario expected exit $Expected, got $actual with $($stderr.Length) stderr characters."
     )
 }
@@ -896,6 +913,10 @@ function Close-ForegroundClients {
         }
         catch { $failed = $true }
         finally {
+            if ($null -ne $entry.Control) {
+                try { $entry.Control.Close() }
+                catch { $failed = $true }
+            }
             if ($null -ne $entry.Job) { $entry.Job.Dispose() }
             $entry.Process.Dispose()
         }
@@ -1160,16 +1181,29 @@ function Test-ForegroundPilot {
     [IO.File]::Delete($config)
 }
 
-function Read-SharedStart($Child, [string]$Scenario) {
+function Read-SharedStart($Child, [string]$Scenario, [switch]$WatchProgress) {
     Assert-CoordinatorFixture ($Child.First.Result -cmatch '^RecoveryId=([0-9a-f-]{36})$') "Missing recovery ID for $Scenario."
     $id = [guid]::ParseExact($Child.First.Result.Substring(11), 'D')
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $Child.Decision = $Child.Process.StandardOutput.ReadLineAsync()
     Assert-CoordinatorFixture ($id -ne [guid]::Empty -and $Child.Decision.Wait(10000) -and
         $Child.Decision.Result -ceq ('ScanId=' + $id.ToString('D'))) "Unconfirmed start for $Scenario."
-    $Child.Output = $Child.Process.StandardOutput.ReadToEndAsync()
+    if (-not $WatchProgress) { $Child.Output = $Child.Process.StandardOutput.ReadToEndAsync() }
     Write-Host ("Shared foreground {0} confirmationMs={1}" -f $Scenario, $watch.ElapsedMilliseconds)
     $id
+}
+
+function Wait-SharedProgress($Child, [string]$Status) {
+    # The first progress update can precede the worker entering the held read.
+    $Child.Output = $Child.Process.StandardOutput.ReadLineAsync()
+    Assert-CoordinatorFixture ($Child.Output.Wait(5000)) "Shared console stalled before $Status."
+    if ($Status -ceq 'Collecting' -and $Child.Output.Result -ceq 'Status=Preparing') {
+        $Child.Output = $Child.Process.StandardOutput.ReadLineAsync()
+        Assert-CoordinatorFixture ($Child.Output.Wait(5000)) 'Shared console stalled after preparation.'
+    }
+    Assert-CoordinatorFixture ($Child.Output.Result -ceq ('Status=' + $Status)) (
+        "Missing $Status progress from the shared console."
+    )
 }
 
 function New-SharedDetailCase {
@@ -1278,7 +1312,7 @@ function Test-SharedForeground {
     $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
     $config = Join-Path $assets 'ADAnalyzer.foreground'
     $script:pilotDrained = $false
-    $held = $command = $lost = $uncertain = $interrupted = $cancelled = $failure = $null
+    $held = $command = $lost = $uncertain = $interrupted = $cancelled = $holder = $failure = $null
     $phase = 'registration'
     try {
         $operators = [string[]]@($a.Sid.Value, $b.Sid.Value)
@@ -1559,6 +1593,71 @@ function Test-SharedForeground {
             $roster.Calls.ToArray() -cnotcontains 'Unexpected') (
             'A restored profile admitted a stale waiter or repeated acquisition.'
         )
+
+        $phase = 'Ctrl+C holder'
+        $roster.Mode = 'Allow'
+        $priorDispatches = $roster.Dispatches.Count
+        $priorCalls = $roster.Calls.Count
+        $job.Pages.Entered.Reset()
+        $job.Pages.Release.Reset()
+        $job.Pages.HoldAt = $job.Pages.Calls.Count + 1
+        # Allow for cold startup and drain of the other disposable console.
+        $job.Pages.HoldSeconds = $defaultHold + 60 + 10 + 10 + 2 + 2 + 5
+        $holder = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Detail' -SharedPhase $phase -Interrupt
+        $consoleId = Read-SharedStart $holder $phase -WatchProgress
+        Assert-CoordinatorFixture ($job.Pages.Entered.Wait(5000) -and $job.Order.Count -eq 21 -and
+            ($job.Order.ToArray()[18..20] -join '|') -ceq 'proof/User|proof/Computer|page/User/') (
+            'Missing the held User page for an admitted console scan.'
+        )
+        Wait-SharedProgress $holder Collecting
+        $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
+        $read = $job.Pages.Calls.ToArray()[-1]
+
+        $phase = 'Ctrl+C waiter'
+        $queued = Start-ForegroundPilotClient $b $pathB '-Profile synthetic' -SharedPhase $phase -Interrupt
+        Assert-CoordinatorFixture ($queued.First.Result -ceq 'Waiting') 'Missing wait before Ctrl+C.'
+        $queued.Output = $queued.Process.StandardOutput.ReadToEndAsync()
+        Send-ForegroundInterrupt $queued
+        Assert-ForegroundExit $queued 5 $phase 10000
+        $view = $broker.GetCatalogProgress($consoleId)
+        Assert-CoordinatorFixture ($queued.Output.Result -ceq ('Cancelled before confirmation.' + [Environment]::NewLine) -and
+            $view.Phase -ceq 'Collecting' -and -not $view.CancellationRequested -and -not $view.Settled -and
+            -not $read.CancellationToken.IsCancellationRequested -and -not $holder.Process.HasExited -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+            'Interrupting the waiting console admitted a request or disturbed the held scan.'
+        )
+
+        $phase = 'Ctrl+C held read'
+        Send-ForegroundInterrupt $holder
+        Wait-SharedProgress $holder Cancelling
+        $holder.Output = $holder.Process.StandardOutput.ReadToEndAsync()
+        $watch.Restart()
+        while (-not $read.CancellationToken.IsCancellationRequested) {
+            Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 5000) 'Ctrl+C did not reach the held page.'
+            Start-Sleep -Milliseconds 20
+        }
+        $view = $broker.GetCatalogProgress($consoleId)
+        Assert-CoordinatorFixture ($view.CancellationRequested -and -not $view.Settled -and -not $view.ResultAvailable -and
+            $view.CatalogPopulationAttempts -eq 2 -and $view.CatalogPageAttempts -eq 1 -and
+            -not $holder.Process.HasExited -and -not $job.Pages.Release.IsSet -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+            'Console cancellation reported completion or freed capacity with an outstanding read.'
+        )
+        $job.Pages.Release.Set()
+        Assert-ForegroundExit $holder 5 $phase 10000
+        Wait-SharedCatalogDrain $broker
+        $view = $broker.GetCatalogProgress($consoleId)
+        $receipt = ($expected -join [Environment]::NewLine) + [Environment]::NewLine
+        $calls = @($roster.Calls.ToArray() | Select-Object -Skip $priorCalls)
+        Assert-CoordinatorFixture (($holder.Output.Result -ceq $receipt -or
+                $holder.Output.Result -ceq ('Status=Settling' + [Environment]::NewLine + $receipt)) -and
+            $view.Settled -and $view.Phase -ceq 'Cancelled' -and $view.CleanupState -ceq 'Complete' -and
+            $null -eq $broker.GetCatalogResult($consoleId) -and $job.Order.Count -eq 21 -and -not $job.Pages.TimedOut -and
+            $roster.Dispatches.Count -eq ($priorDispatches + 1) -and $roster.Dispatches.ToArray()[-1] -ceq 'A.Dispatch' -and
+            @($calls -ceq 'A.Cancel').Count -eq 1 -and $calls -ccontains 'B.Offer' -and
+            -not ($calls -cmatch '^(Unexpected|B\.(?!Offer)|A\.Lookup)')) (
+            'Ctrl+C lost the cancelled result, repeated work, or confirmed a withdrawn waiter.'
+        )
         Assert-SyntheticTrace ''
     }
     catch {
@@ -1580,7 +1679,9 @@ function Test-SharedForeground {
             if ($foregroundClients.Count -eq 0 -and -not [IO.File]::Exists($issuedActive)) {
                 try {
                     $script:foregroundReceipts = @(
-                        Get-ForegroundReceiptNames $broker $job.Id $a.Sid.Value $roster.IntentA @($held, $lost, $uncertain, $cancelled) -Shared
+                        Get-ForegroundReceiptNames $broker $job.Id $a.Sid.Value $roster.IntentA @(
+                            $held, $lost, $uncertain, $cancelled, $holder
+                        ) -Shared
                         Get-ForegroundReceiptNames $broker $job.Id $b.Sid.Value $roster.IntentB @($command, $interrupted) -Shared
                     )
                 }
@@ -1598,9 +1699,9 @@ function Test-SharedForeground {
             [Console]::Error.WriteLine($message)
         }
     }
-    $receipts = Get-IssuedFixturePair $id $second $lostId $pending $last $cancelledId
-    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 6 -and
-        @($foregroundReceipts | Sort-Object -Unique).Count -eq 6 -and
+    $receipts = Get-IssuedFixturePair $id $second $lostId $pending $last $cancelledId $consoleId
+    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 7 -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq 7 -and
         @($foregroundReceipts | Where-Object { $_ -cnotin $receipts.Names }).Count -eq 0) (
         'Shared foreground receipts lost their exact issuing operators.'
     )
@@ -3565,6 +3666,8 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged shared detail distinguished same-evidence positions and stopped at mid-report revocation'
     'PASS packaged shared foreground peer cancellation withheld both provisional families through settlement'
     'PASS packaged shared foreground refused a restored profile at slot release without a delayed start'
+    'PASS packaged shared foreground Ctrl+C withdrew a waiting peer before confirmation without disturbing the holder'
+    'PASS packaged shared foreground Ctrl+C cancelled one held page and exited after settlement'
 
     # Start the ordinary approval window after the durable history trials.
     $routes = @{}
