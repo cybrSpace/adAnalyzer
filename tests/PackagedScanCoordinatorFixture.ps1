@@ -530,6 +530,7 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
         Output = $null
         Error = $null
         First = $null
+        Decision = $null
     }
     $foregroundClients.Add($child)
     $process = $child.Process
@@ -574,6 +575,45 @@ function Assert-ForegroundPilotExit($Child, [int]$Expected, [string]$Scenario, [
     [guid]::ParseExact($requests[0].Substring(8), 'D')
 }
 
+function Assert-ForegroundRefusal($Account, [string]$Root, [string]$ProfileId, [string]$Scenario, [string]$Expected) {
+    # Cold compilation, the access decision, and process cleanup have independent deadlines.
+    $startup = $authorization = $shutdown = -1
+    $stage = 'startup'
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $client = Start-ForegroundPilotClient $Account $Root "-Profile $ProfileId -WaitSeconds 0 -Verbose" -ObserveRequest
+        Assert-CoordinatorFixture ($client.First.Wait(60000) -and
+            $client.First.Result -clike '*Foreground client loaded*') "Foreground startup failed for $Scenario."
+        $startup = $watch.ElapsedMilliseconds
+
+        $stage = 'authorization'
+        $client.Decision = $client.Process.StandardOutput.ReadLineAsync()
+        Assert-CoordinatorFixture ($client.Decision.Wait(10000) -and
+            $client.Decision.Result -clike "*$Expected*") "Foreground refusal mismatch for $Scenario."
+        $authorization = $watch.ElapsedMilliseconds - $startup
+
+        $stage = 'shutdown'
+        $client.Output = $client.Process.StandardOutput.ReadToEndAsync()
+        Assert-ForegroundPilotExit $client 1 $Scenario -ExitMilliseconds 10000
+        $shutdown = $watch.ElapsedMilliseconds - $startup - $authorization
+        $stage = 'validation'
+        Assert-CoordinatorFixture ($client.Output.Result.Length -eq 0 -and
+            ($client.First.Result + $client.Decision.Result) -notmatch 'Request=|Subject=|Evidence=|Findings=' -and
+            $client.Error.Result.Trim() -ceq 'Foreground pilot unavailable. Verify the registered synthetic profile, owner and options.') (
+            "Unexpected foreground refusal output for $Scenario."
+        )
+        Assert-CoordinatorFixture ($roster.Dispatches.Count -eq 0 -and $left.Order.Count -eq 0 -and
+            -not [IO.File]::Exists($issuedActive) -and [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 0) (
+            "Invalid foreground selection admitted work for $Scenario."
+        )
+        $stage = 'complete'
+    }
+    finally {
+        Write-Host ("Foreground {0} startupMs={1} authorizationMs={2} shutdownMs={3} stage={4} elapsedMs={5}" -f
+            $Scenario, $startup, $authorization, $shutdown, $stage, $watch.ElapsedMilliseconds)
+    }
+}
+
 function Close-ForegroundClients {
     $failed = $false
     foreach ($entry in $foregroundClients) {
@@ -586,7 +626,7 @@ function Close-ForegroundClients {
                 $entry.Process.Kill()
             }
             Assert-CoordinatorFixture ($entry.Process.WaitForExit(5000)) 'Foreground host did not exit.'
-            foreach ($reader in @($entry.First, $entry.Output, $entry.Error)) {
+            foreach ($reader in @($entry.First, $entry.Decision, $entry.Output, $entry.Error)) {
                 if ($null -ne $reader -and -not $reader.Wait(2000)) {
                     throw 'Foreground streams did not close.'
                 }
@@ -674,15 +714,10 @@ function Test-ForegroundPilot {
         Assert-ForegroundPilotExit $changed 1 'obsolete registration'
         Assert-CoordinatorFixture ($changed.Error.Result.Contains('current profile')) 'A stale binding was not rejected by the broker.'
         [IO.File]::WriteAllBytes($config, $binding)
-        $phase = 'owner and profile refusals'
-        $other = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -WaitSeconds 0'
-        $wrong = Start-ForegroundPilotClient $a $pathA '-Profile other -WaitSeconds 0'
-        Assert-ForegroundPilotExit $other 1 'wrong owner'
-        Assert-ForegroundPilotExit $wrong 1 'wrong profile'
-        Assert-CoordinatorFixture ($roster.Dispatches.Count -eq 0 -and $left.Order.Count -eq 0 -and
-            -not [IO.File]::Exists($issuedActive) -and [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 0) (
-            'Invalid foreground selection admitted work.'
-        )
+        $phase = 'wrong owner'
+        Assert-ForegroundRefusal $b $pathB synthetic $phase 'Foreground access denied'
+        $phase = 'wrong profile'
+        Assert-ForegroundRefusal $a $pathA other $phase 'Foreground invalid data'
 
         $phase = 'held page'
         $held = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Detail -FailOn Review'
@@ -2775,6 +2810,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged foreground contained real shell descendants and drained all client jobs and streams'
     'PASS packaged foreground PowerShell and cmd clients preserved default, severity, detail and Limited exits'
     'PASS packaged foreground refused wrong owner, profile and busy waits without delayed admission'
+    'PASS packaged foreground isolated owner and profile refusals with startup, authorization and shutdown timings'
     'PASS packaged foreground terminal loss cancelled one held read and retained capacity until settlement'
 
     # Start the ordinary approval window after the durable history trials.
