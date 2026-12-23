@@ -911,6 +911,7 @@ try {
                         'PASS packaged foreground contained real shell descendants and drained all client jobs and streams'
                         'PASS packaged foreground PowerShell and cmd clients preserved default, severity, detail and Limited exits'
                         'PASS packaged foreground refused wrong owner, profile and busy waits without delayed admission'
+                        'PASS packaged foreground isolated owner and profile refusals with startup, authorization and shutdown timings'
                         'PASS packaged foreground terminal loss cancelled one held read and retained capacity until settlement'
                         'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'

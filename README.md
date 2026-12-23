@@ -782,6 +782,8 @@ powershell.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForegrou
 
 The first command prints coverage, evaluation status, severity counts and up to ten affected objects in issue order. The second includes all issued checks, evidence references, reasons, gaps and active exception annotations. A missing reference appears as `~missing`. Escaped characters use `~` followed by four hexadecimal digits. Treat terminal output as private.
 
+Use `-Verbose` to see when the foreground client has loaded and whether it encountered an access denial or invalid data. A loaded client still needs authorization.
+
 The broker allows one active scan and one attached waiter. The default slot wait is 1,800 seconds. Set `-WaitSeconds 0` for an immediate decision. A profile or approval change requires a fresh selection. The command prints the offered request ID before confirming the start. Keep that ID. For a lost reply, use the original owner's `StatusWithCleanup` with that ID. Never assume the work failed to start.
 
 Ctrl+C requests cancellation. Losing the foreground client also requests cancellation. Work retains its slot through cleanup and durable settlement. A cancelled run before evaluation has no verified decisions to display. An already issued result cannot be withdrawn. The pilot does not save reports, run in the background, grant group access or resume private checkpoints.
