@@ -380,7 +380,7 @@ namespace ADAnalyzer.Assessment
             var state = operation.Snapshot();
             if (issued != null)
             {
-                foreach (var line in PilotReport.Lines(issued, detail))
+                foreach (var line in PilotReport.Lines(issued, detail, route.Shared ? (Guid?)operatorRevision : null))
                 {
                     if (!MayObserve(session, route, caller, "Disclose"))
                     {
@@ -711,7 +711,7 @@ namespace ADAnalyzer.Assessment
             return "Family=" + Token(family) + " Subject=" + Token(subject);
         }
 
-        internal static IEnumerable<string> Lines(CatalogResult issued, bool detail)
+        internal static IEnumerable<string> Lines(CatalogResult issued, bool detail, Guid? sharedRevision = null)
         {
             if (issued == null)
                 throw new ArgumentNullException("issued");
@@ -759,6 +759,43 @@ namespace ADAnalyzer.Assessment
             if (!detail)
                 yield break;
 
+            if (sharedRevision.HasValue)
+            {
+                yield return "Profile=" + Token(issued.Plan.ProfileId) + " Scope=" + Token(issued.Plan.ScopeId) +
+                    " Revision=" + sharedRevision.Value.ToString("D") +
+                    " Collection=" + issued.Evidence.CollectionId.ToString("D");
+                bool inventory = false;
+                foreach (var family in issued.Plan.Families)
+                {
+                    int checks = issued.Plan.Rules[family].Count;
+                    inventory |= checks == 0;
+                    CatalogCoverage coverage;
+                    if (issued.Evidence.Population.TryGetValue(family, out coverage))
+                        yield return "PopulationProof=" + Token(family) + " ActiveChecks=" + Number(checks) +
+                            " Expected=" + Number(coverage.Expected) + " Matched=" + Number(coverage.Matched) +
+                            " AdmittedRows=" + Number(coverage.AdmittedRows) + " RepeatedRows=" + Number(coverage.RepeatedRows) +
+                            " IdentityConflicts=" + Number(coverage.IdentityConflicts) +
+                            " UnqualifiedPositions=" + Number(coverage.UnqualifiedPositions);
+                }
+                if (inventory)
+                {
+                    // One subject can have other disputed positions. A row never confirms the object.
+                    foreach (var row in issued.Evidence.Rows)
+                    {
+                        if (issued.Plan.Rules[row.Family].Count != 0)
+                            continue;
+                        if (!row.Qualified || row.Conflict)
+                            yield return "InventoryRow Family=" + Token(row.Family) + " Subject=~missing Reason=" +
+                                (row.Conflict ? "ConflictingEvidence" : "UnqualifiedEvidence");
+                        else if (row.UnboundPage)
+                            yield return "InventoryRow Family=" + Token(row.Family) +
+                                " Subject=~missing Reason=PopulationCoverageUnverified";
+                        else
+                            yield return "InventoryRow " + Identity(row.Family, row.Subject) +
+                                " Evidence=" + Token(row.EvidenceId) + " Scope=PositionOnly ObjectVerdict=None";
+                    }
+                }
+            }
             foreach (var item in issued.BlockedChecks.OrderBy(x => x.Key, StringComparer.Ordinal))
                 yield return "BlockedCheck=" + Token(item.Key) + " Reason=" + Token(item.Value);
             foreach (var item in issued.PositionCoverage.OrderBy(x => x.Key, StringComparer.Ordinal))
@@ -767,11 +804,16 @@ namespace ADAnalyzer.Assessment
                 if (proof.Reason != "Complete")
                     yield return "PositionGap=" + Token(item.Key) + " Reason=" + Token(proof.Reason) +
                         " Missing=" + Number(proof.Missing) + " Unexpected=" + Number(proof.Unexpected);
+                if (sharedRevision.HasValue)
+                    yield return "PositionProof=" + Token(item.Key) + " Reason=" + Token(proof.Reason) +
+                        " Expected=" + Number(proof.Expected) + " Observed=" + Number(proof.Observed) +
+                        " Matched=" + Number(proof.Matched) + " Replayed=" + Number(proof.Replayed);
             }
             foreach (var gap in issued.DimensionGaps)
             {
                 yield return "Gap " + Identity(gap.Family, gap.SubjectId) + " Check=" + Token(gap.CheckId) +
-                    " Missing=" + Number(gap.MissingPositions);
+                    " Missing=" + Number(gap.MissingPositions) + (sharedRevision.HasValue ?
+                        " Expected=" + Number(gap.ExpectedPositions) + " Observed=" + Number(gap.ObservedPositions) : "");
                 foreach (var axis in gap.Context.OrderBy(x => x.Key, StringComparer.Ordinal))
                     yield return "Context=" + Token(axis.Key) + " Value=" + Token(axis.Value);
             }

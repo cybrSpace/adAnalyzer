@@ -1173,9 +1173,83 @@ function Read-SharedStart($Child, [string]$Scenario) {
     $id
 }
 
-function Test-SharedForeground {
+function New-SharedDetailCase {
     $sample = New-OperatorCatalog
-    $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings @{ User = [string[]]@('u1') } $sample.Data
+    $sample.Definition.Families = @('User','Computer')
+    $sample.Bindings.Computer = @{ SourceId = 'host-fixture'; AuthorityId = 'inventory-fixture' }
+    $clean = $sample.Data['User/'].Rows[0].Clone()
+    $clean.SubjectId = 'u2'
+    $clean.EvidenceId = 'e2'
+    $clean.Facts = @{ enabled = $true; passwordNeverExpires = $false }
+    $sample.Data['User/'].Rows = [hashtable[]]@($sample.Data['User/'].Rows[0], $clean)
+    $sample.Data['Computer/'] = @{
+        Reply = 'CompleteFrom'
+        Source = 'host-fixture'
+        Rows = [hashtable[]]@(
+            @{ Family = 'Computer'; SubjectId = 'pc=1'; EvidenceId = 'e3'; Qualified = $true
+               ScopeId = 'approved'; ReaderViewId = 'reader'; Facts = @{} }
+        )
+    }
+    $sample.Roster = @{ User = [string[]]@('u1','u2'); Computer = [string[]]@('pc=1') }
+    $sample
+}
+
+function Test-InventoryDetail {
+    # The command below exercises the authenticated disclosure. Check mixed evidence at the same renderer.
+    $type = [ADAnalyzer.Assessment.ScanCoordinator].Assembly.GetType('ADAnalyzer.Assessment.PilotReport', $true)
+    $render = $type.GetMethod('Lines', [Reflection.BindingFlags]'NonPublic,Static')
+    foreach ($case in 'missing','unqualified','conflict','unbound','distinct positions') {
+        $sample = New-SharedDetailCase
+        $page = $sample.Data['Computer/']
+        $first = $page.Rows[0]
+        $sample.Roster.Computer = [string[]]@('pc=1','peer')
+        if ($case -ceq 'unbound') {
+            $page.Source = 'alternate-fixture'
+        }
+        elseif ($case -cne 'missing') {
+            $peer = $first.Clone()
+            $peer.SubjectId = 'peer'
+            $peer.EvidenceId = 'peer-first'
+            $peer.Qualified = $case -cne 'unqualified'
+            $page.Rows = [hashtable[]]@($first, $peer)
+            if ($case -cin 'conflict','distinct positions') {
+                $again = $peer.Clone()
+                $again.EvidenceId = 'peer-next'
+                if ($case -ceq 'conflict') { $again.Qualified = $false }
+                else { $again.Dimensions = @{ test = 'extra' } }
+                $page.Rows = [hashtable[]]@($first, $peer, $again)
+            }
+        }
+        $work = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
+        $report = Invoke-CatalogWorkerCase $work @('User/','Computer/')
+        $issued = $report.Evaluation
+        $revision = [guid]::NewGuid()
+        $lines = @($render.Invoke($null, [object[]]@($issued, $true, $revision)))
+        $summary = @($render.Invoke($null, [object[]]@($issued, $false, $revision)))
+        $privateDetail = @($render.Invoke($null, [object[]]@($issued, $true, $null)))
+        $expected = @(
+            if ($case -cne 'unbound') {
+                'InventoryRow Family=Computer Subject=pc~003D1 Evidence=e3 Scope=PositionOnly ObjectVerdict=None'
+            }
+            switch ($case) {
+                'unbound' { 'InventoryRow Family=Computer Subject=~missing Reason=PopulationCoverageUnverified' }
+                'unqualified' { 'InventoryRow Family=Computer Subject=~missing Reason=UnqualifiedEvidence' }
+                'conflict' { 'InventoryRow Family=Computer Subject=~missing Reason=ConflictingEvidence' }
+                'distinct positions' {
+                    'InventoryRow Family=Computer Subject=peer Evidence=peer-first Scope=PositionOnly ObjectVerdict=None'
+                    'InventoryRow Family=Computer Subject=peer Evidence=peer-next Scope=PositionOnly ObjectVerdict=None'
+                }
+            }
+        )
+        Assert-CoordinatorFixture ((($lines -clike 'InventoryRow *') -join '|') -ceq ($expected -join '|') -and
+            -not (($summary + $privateDetail) -cmatch '^(InventoryRow |PopulationProof=|Profile=)') -and
+            $issued.Decisions.Count -eq 2 -and $work.Order.Count -eq 4) "Wrong inventory disclosure for $case."
+    }
+}
+
+function Test-SharedForeground {
+    $sample = New-SharedDetailCase
+    $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
     $job.Id = [guid]::NewGuid()
     $job.Pages.HoldAt = 1
     # Only this provider watchdog spans both the cold waiting shell and the peer control client.
@@ -1232,7 +1306,7 @@ function Test-SharedForeground {
         Assert-ForegroundExit $waiter 1 $phase 10000
         Assert-CoordinatorFixture ($roster.ChangedOffers -eq 1 -and $waiter.Output.Result.Length -eq 0 -and
             $waiter.Error.Result.Trim() -ceq $refusal -and -not $held.Process.HasExited -and
-            $job.Order.Count -eq 2 -and $roster.Dispatches.Count -eq 1) 'Changed approval admitted a waiting client.'
+            $job.Order.Count -eq 3 -and $roster.Dispatches.Count -eq 1) 'Changed approval admitted a waiting client.'
 
         $phase = 'current operator withdrawal'
         $roster.Mode = 'RemoveA'
@@ -1253,10 +1327,10 @@ function Test-SharedForeground {
             Start-Sleep -Milliseconds 20
         }
         Assert-CoordinatorFixture (-not $job.Pages.TimedOut -and $progress.Admissions -eq 1 -and
-            $progress.CatalogPopulationAttempts -eq 1 -and $progress.CatalogPageAttempts -eq 1 -and
+            $progress.CatalogPopulationAttempts -eq 2 -and $progress.CatalogPageAttempts -eq 1 -and
             $job.Pages.Entered.IsSet -and -not $job.Pages.Release.IsSet -and
             $progress.CancellationRequested -and -not $progress.Settled -and
-            ($job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/' -and
+            ($job.Order.ToArray() -join '|') -ceq 'proof/User|proof/Computer|page/User/' -and
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
             'Peer cancellation lost the outstanding page or its charge.'
         )
@@ -1279,20 +1353,39 @@ function Test-SharedForeground {
         $result = $broker.GetCatalogResult($second)
         Assert-CoordinatorFixture ($second -ne $id -and $second -ne $unused -and
             $output -notmatch 'Request=|RecoveryId=|ScanId=' -and $output.TrimEnd().EndsWith('Settled') -and
-            [object]::ReferenceEquals($result.Plan, $plan) -and $result.Decisions.Count -eq 1 -and
+            [object]::ReferenceEquals($result.Plan, $plan) -and $result.Decisions.Count -eq 2 -and
+            $result.Decisions[1].SubjectId -ceq 'u2' -and $result.Decisions[1].Outcome -ceq 'ScopedNonfinding' -and
+            $result.Decisions[1].EvidenceId -ceq 'e2' -and
             $result.Decisions[0].Outcome -ceq 'Finding' -and $result.Decisions[0].EvidenceId -ceq 'e1' -and
             $broker.GetCatalogProgress($second).Settled -and -not [IO.File]::Exists($issuedActive) -and
             -not $job.Pages.TimedOut -and -not $job.Pages.WrongThread -and -not $job.Proofs.WrongThread -and
             ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|B.Dispatch' -and
             $roster.Calls.ToArray() -cnotcontains 'Unexpected' -and
-            ($job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/|proof/User|page/User/') (
+            ($job.Order.ToArray() -join '|') -ceq 'proof/User|proof/Computer|page/User/|proof/User|proof/Computer|page/User/|page/Computer/') (
             'The shared result lost its registered plan, repeated work or failed settlement.'
         )
+        $detail = @($output -split '\r?\n')
+        $contextLine = 'Profile=synthetic Scope=approved Revision={0} Collection={1}' -f $roster.Revision, $result.Evidence.CollectionId
+        foreach ($line in @(
+            $contextLine
+            'PopulationProof=User ActiveChecks=1 Expected=2 Matched=2 AdmittedRows=2 RepeatedRows=0 IdentityConflicts=0 UnqualifiedPositions=0'
+            'PopulationProof=Computer ActiveChecks=0 Expected=1 Matched=1 AdmittedRows=1 RepeatedRows=0 IdentityConflicts=0 UnqualifiedPositions=0'
+            'InventoryRow Family=Computer Subject=pc~003D1 Evidence=e3 Scope=PositionOnly ObjectVerdict=None'
+            'Decision Family=User Subject=u2 Check=account.expiry.flag Rule=account.expiry.flag'
+            'Outcome=ScopedNonfinding Reason=ConditionNotMet Severity=Review Evidence=e2'
+        )) {
+            Assert-CoordinatorFixture (@($detail -ceq $line).Count -eq 1) 'Missing or repeated shared detail.'
+        }
+        Assert-CoordinatorFixture (@($detail -clike 'Decision *').Count -eq 2 -and
+            @($detail -clike 'InventoryRow *').Count -eq 1 -and $output -cnotmatch 'S-1-|passwordNeverExpires') (
+            'Shared detail returned a synthetic identifier, a raw value or an extra verdict.'
+        )
+
         $phase = 'shared terminal loss'
         $roster.Mode = 'Allow'
         $job.Pages.Entered.Reset()
         $job.Pages.Release.Reset()
-        $job.Pages.HoldAt = 3
+        $job.Pages.HoldAt = 4
         $job.Pages.HoldSeconds = $defaultHold
         $lost = Start-ForegroundPilotClient $a $pathA '-Profile synthetic' -SharedPhase $phase
         $lostId = Read-SharedStart $lost $phase
@@ -1304,7 +1397,7 @@ function Test-SharedForeground {
         )
         $watch = [Diagnostics.Stopwatch]::StartNew()
         while (-not $broker.GetCatalogProgress($lostId).CancellationRequested -or
-            -not $job.Pages.Calls.ToArray()[2].CancellationToken.IsCancellationRequested) {
+            -not $job.Pages.Calls.ToArray()[3].CancellationToken.IsCancellationRequested) {
             Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 10000) 'Shared terminal loss did not cancel.'
             Start-Sleep -Milliseconds 20
         }
@@ -1321,7 +1414,7 @@ function Test-SharedForeground {
         }
         $state = $broker.GetCatalogProgress($lostId)
         Assert-CoordinatorFixture ($state.Phase -ceq 'Cancelled' -and $state.CleanupState -ceq 'Complete' -and
-            $null -eq $broker.GetCatalogResult($lostId) -and $job.Order.Count -eq 6 -and
+            $null -eq $broker.GetCatalogResult($lostId) -and $job.Order.Count -eq 10 -and
             ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|B.Dispatch|A.Dispatch') (
             'Terminal loss invented a shared result or repeated acquisition.'
         )
@@ -1347,7 +1440,7 @@ function Test-SharedForeground {
         }
         Wait-SharedCatalogDrain $broker
         Assert-CoordinatorFixture ($broker.GetCatalogProgress($pending).Phase -ceq 'Failed' -and
-            $job.Order.Count -eq 6 -and $null -eq $broker.GetCatalogResult($pending) -and
+            $job.Order.Count -eq 10 -and $null -eq $broker.GetCatalogResult($pending) -and
             @($roster.Calls.ToArray() | Where-Object { $_ -ceq 'A.Confirm' }).Count -eq 3) (
             'An unconfirmed start retried, reached a provider or produced results.'
         )
@@ -3340,6 +3433,7 @@ function Invoke-CoordinatorUserReply {
     $foregroundStorage = $true
     $foregroundReceipts = @()
     Test-SharedForeground
+    Test-InventoryDetail
     [ScanCoordinatorFixtureState]::VerifyForegroundWithdrawal([ADAnalyzer.Assessment.ScanCoordinator])
     $storageOwned = $false
     $foregroundStorage = $false
@@ -3349,6 +3443,8 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged shared foreground charged a lost terminal through cancellation and settled without replay'
     'PASS packaged shared foreground reconciled an undisclosed start once without publishing a scan ID'
     'PASS packaged shared foreground joined a withdrawal during dispatch approval'
+    'PASS packaged shared detail tied clean and inventory-only observations to the issued collection'
+    'PASS packaged shared detail withheld disputed inventory and preserved unrelated qualified observations'
 
     # Start the ordinary approval window after the durable history trials.
     $routes = @{}
