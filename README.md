@@ -782,7 +782,7 @@ powershell.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForegrou
 pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Verbose -Profile synthetic -Detail -FailOn Review
 ```
 
-With `-Shared -Detail`, match the profile revision and collection ID to the scan. Population counts distinguish expected objects from the ones observed. A decision names its check, outcome and evidence. An `InventoryRow` records one position in a family with no enabled checks. Several positions can belong to the same object. They carry no verdict. A disputed, unqualified or unbound position withholds its subject and evidence reference.
+With `-Shared -Detail`, match the profile revision and collection ID to the scan. Population counts distinguish expected objects from the ones observed. A decision names its check, outcome and evidence. An `InventoryRow` records one position in a family with no enabled checks. Several positions can belong to the same object and share an evidence reference. For dimensional observations, `InventoryPosition` gives the one-based row number within this collection's inventory output. Use it only within that collection. Inventory rows carry no verdict. A disputed, unqualified or unbound position withholds its subject and evidence reference.
 
 Keep the `RecoveryId` from the offer. Only `ScanId` confirms the start. On an unresolved reply the command checks the same ID once. Use `StatusWithCleanup` on that ID before considering another scan. If a waiting profile is no longer approved, check the revision and scope before starting a new command.
 

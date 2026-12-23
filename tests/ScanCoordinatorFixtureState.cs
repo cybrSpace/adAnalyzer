@@ -194,6 +194,7 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
     public ManualResetEventSlim Held, Release;
     public CountdownEvent Drained;
     public int ChangedOffers;
+    public int DisclosureLimit, Disclosures;
     public volatile bool TimedOut;
     public volatile string Mode = "Allow";
     public readonly ConcurrentQueue<string> Dispatches = new ConcurrentQueue<string>();
@@ -242,6 +243,15 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
             }
         }
 
+        if (mode == "InterruptDetail" && !primary)
+        {
+            // A status refresh starts its own disclosure sequence. Count the last
+            // progress (or start), report admission, then one grant per delivered line.
+            if (purpose == "Status")
+                Interlocked.Exchange(ref Disclosures, 0);
+            if (purpose == "Disclose" && Interlocked.Increment(ref Disclosures) > DisclosureLimit)
+                mode = Mode = "Removed";
+        }
         var members = new[] { SidA, SidB };
         if (mode == "RemoveA")
             members = new[] { SidB };

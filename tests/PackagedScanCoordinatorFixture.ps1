@@ -158,7 +158,7 @@ function New-CoordinatorDirectory([string]$Path, [Security.Principal.SecurityIde
 }
 
 function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId, [guid]$FailedId = [guid]::Empty,
-    [guid]$LaterId = [guid]::Empty) {
+    [guid]$LaterId = [guid]::Empty, [guid]$InterruptedId = [guid]::Empty) {
     # The disposable fixed root may contain only this mode and the exact completed receipts.
     Assert-OrdinaryDirectory $storagePath
     $issuedFiles = @(Get-ChildItem -LiteralPath $storagePath -Force)
@@ -168,11 +168,10 @@ function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId, [guid]$FailedId 
     $batch = [guid]::ParseExact($firstFile[0].Name.Substring(9, 32), 'N')
     $expectedFiles = @('scan.lease', 'coordinator.ready', 'coordinator.batches', $firstFile[0].Name,
         ('complete-' + $batch.ToString('N') + '-' + $SecondId.ToString('N') + '.receipt'))
-    if ($FailedId -ne [guid]::Empty) {
-        $expectedFiles += 'complete-' + $batch.ToString('N') + '-' + $FailedId.ToString('N') + '.receipt'
-    }
-    if ($LaterId -ne [guid]::Empty) {
-        $expectedFiles += 'complete-' + $batch.ToString('N') + '-' + $LaterId.ToString('N') + '.receipt'
+    foreach ($extra in $FailedId, $LaterId, $InterruptedId) {
+        if ($extra -ne [guid]::Empty) {
+            $expectedFiles += 'complete-' + $batch.ToString('N') + '-' + $extra.ToString('N') + '.receipt'
+        }
     }
     Assert-CoordinatorFixture ($batch -ne [guid]::Empty -and $issuedFiles.Count -eq $expectedFiles.Count -and
         @($issuedFiles | Where-Object {
@@ -1237,7 +1236,7 @@ function Test-InventoryDetail {
                 'conflict' { 'InventoryRow Family=Computer Subject=~missing Reason=ConflictingEvidence' }
                 'distinct positions' {
                     'InventoryRow Family=Computer Subject=peer Evidence=peer-first Scope=PositionOnly ObjectVerdict=None'
-                    'InventoryRow Family=Computer Subject=peer Evidence=peer-next Scope=PositionOnly ObjectVerdict=None'
+                    'InventoryRow Family=Computer Subject=peer Evidence=peer-next Scope=PositionOnly ObjectVerdict=None InventoryPosition=3'
                 }
             }
         )
@@ -1249,6 +1248,12 @@ function Test-InventoryDetail {
 
 function Test-SharedForeground {
     $sample = New-SharedDetailCase
+    # One piece of evidence can describe two positions on the same object.
+    $one = $sample.Data['Computer/'].Rows[0]
+    $two = $one.Clone()
+    $one.Dimensions = @{ test = 'private-left' }
+    $two.Dimensions = @{ test = 'private-right' }
+    $sample.Data['Computer/'].Rows = [hashtable[]]@($one, $two)
     $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
     $job.Id = [guid]::NewGuid()
     $job.Pages.HoldAt = 1
@@ -1262,7 +1267,7 @@ function Test-SharedForeground {
     $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
     $config = Join-Path $assets 'ADAnalyzer.foreground'
     $script:pilotDrained = $false
-    $held = $command = $lost = $uncertain = $failure = $null
+    $held = $command = $lost = $uncertain = $interrupted = $failure = $null
     $phase = 'registration'
     try {
         $operators = [string[]]@($a.Sid.Value, $b.Sid.Value)
@@ -1369,15 +1374,17 @@ function Test-SharedForeground {
         foreach ($line in @(
             $contextLine
             'PopulationProof=User ActiveChecks=1 Expected=2 Matched=2 AdmittedRows=2 RepeatedRows=0 IdentityConflicts=0 UnqualifiedPositions=0'
-            'PopulationProof=Computer ActiveChecks=0 Expected=1 Matched=1 AdmittedRows=1 RepeatedRows=0 IdentityConflicts=0 UnqualifiedPositions=0'
-            'InventoryRow Family=Computer Subject=pc~003D1 Evidence=e3 Scope=PositionOnly ObjectVerdict=None'
+            'PopulationProof=Computer ActiveChecks=0 Expected=1 Matched=1 AdmittedRows=2 RepeatedRows=0 IdentityConflicts=0 UnqualifiedPositions=0'
+            'InventoryRow Family=Computer Subject=pc~003D1 Evidence=e3 Scope=PositionOnly ObjectVerdict=None InventoryPosition=1'
+            'InventoryRow Family=Computer Subject=pc~003D1 Evidence=e3 Scope=PositionOnly ObjectVerdict=None InventoryPosition=2'
             'Decision Family=User Subject=u2 Check=account.expiry.flag Rule=account.expiry.flag'
             'Outcome=ScopedNonfinding Reason=ConditionNotMet Severity=Review Evidence=e2'
         )) {
             Assert-CoordinatorFixture (@($detail -ceq $line).Count -eq 1) 'Missing or repeated shared detail.'
         }
         Assert-CoordinatorFixture (@($detail -clike 'Decision *').Count -eq 2 -and
-            @($detail -clike 'InventoryRow *').Count -eq 1 -and $output -cnotmatch 'S-1-|passwordNeverExpires') (
+            @($detail -clike 'InventoryRow *').Count -eq 2 -and
+            $output -cnotmatch 'S-1-|passwordNeverExpires|private-left|private-right') (
             'Shared detail returned a synthetic identifier, a raw value or an extra verdict.'
         )
 
@@ -1444,6 +1451,28 @@ function Test-SharedForeground {
             @($roster.Calls.ToArray() | Where-Object { $_ -ceq 'A.Confirm' }).Count -eq 3) (
             'An unconfirmed start retried, reached a provider or produced results.'
         )
+
+        $phase = 'withdrawn detail'
+        # Admit the start or last progress and the report, then stop after its first inventory position.
+        $roster.DisclosureLimit = 2 + 11
+        $roster.Mode = 'InterruptDetail'
+        $interrupted = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -Detail' -SharedPhase $phase
+        $last = Read-SharedStart $interrupted $phase
+        Assert-ForegroundExit $interrupted 1 $phase 10000
+        Wait-SharedCatalogDrain $broker
+        $lines = @($interrupted.Output.Result -split '\r?\n' | Where-Object { $_ -and $_ -cnotlike 'Status=*' })
+        $retained = $broker.GetCatalogResult($last)
+        Assert-CoordinatorFixture ($lines.Count -eq 11 -and $roster.Mode -ceq 'Removed' -and
+            $roster.Disclosures -eq ($roster.DisclosureLimit + 1) -and
+            $lines[-1] -ceq 'InventoryRow Family=Computer Subject=pc~003D1 Evidence=e3 Scope=PositionOnly ObjectVerdict=None InventoryPosition=1' -and
+            $interrupted.Error.Result.Trim() -ceq 'Report interrupted. Access is no longer approved.' -and
+            $interrupted.Output.Result -cnotmatch 'InventoryPosition=2|Decision Family=|Outcome=|Settled|private-left|private-right' -and
+            $last -ne $second -and $retained.Evidence.CollectionId -ne $result.Evidence.CollectionId -and
+            $retained.Decisions.Count -eq 2 -and $broker.GetCatalogProgress($last).Settled -and
+            $job.Order.Count -eq 14 -and $roster.Dispatches.ToArray()[-1] -ceq 'B.Dispatch' -and
+            ($job.Order.ToArray()[10..13] -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/') (
+            'Revocation failed to stop detail or changed the settled assessment.'
+        )
         Assert-SyntheticTrace ''
     }
     catch {
@@ -1466,7 +1495,7 @@ function Test-SharedForeground {
                 try {
                     $script:foregroundReceipts = @(
                         Get-ForegroundReceiptNames $broker $job.Id $a.Sid.Value $roster.IntentA @($held, $lost, $uncertain) -Shared
-                        Get-ForegroundReceiptNames $broker $job.Id $b.Sid.Value $roster.IntentB @($command) -Shared
+                        Get-ForegroundReceiptNames $broker $job.Id $b.Sid.Value $roster.IntentB @($command, $interrupted) -Shared
                     )
                 }
                 catch { $problems.Add('receipt binding') }
@@ -1483,9 +1512,9 @@ function Test-SharedForeground {
             [Console]::Error.WriteLine($message)
         }
     }
-    $receipts = Get-IssuedFixturePair $id $second $lostId $pending
-    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 4 -and
-        @($foregroundReceipts | Sort-Object -Unique).Count -eq 4 -and
+    $receipts = Get-IssuedFixturePair $id $second $lostId $pending $last
+    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 5 -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq 5 -and
         @($foregroundReceipts | Where-Object { $_ -cnotin $receipts.Names }).Count -eq 0) (
         'Shared foreground receipts lost their exact issuing operators.'
     )
@@ -3445,6 +3474,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged shared foreground joined a withdrawal during dispatch approval'
     'PASS packaged shared detail tied clean and inventory-only observations to the issued collection'
     'PASS packaged shared detail withheld disputed inventory and preserved unrelated qualified observations'
+    'PASS packaged shared detail distinguished same-evidence positions and stopped at mid-report revocation'
 
     # Start the ordinary approval window after the durable history trials.
     $routes = @{}

@@ -780,10 +780,12 @@ namespace ADAnalyzer.Assessment
                 if (inventory)
                 {
                     // One subject can have other disputed positions. A row never confirms the object.
+                    int position = 0;
                     foreach (var row in issued.Evidence.Rows)
                     {
                         if (issued.Plan.Rules[row.Family].Count != 0)
                             continue;
+                        position++;
                         if (!row.Qualified || row.Conflict)
                             yield return "InventoryRow Family=" + Token(row.Family) + " Subject=~missing Reason=" +
                                 (row.Conflict ? "ConflictingEvidence" : "UnqualifiedEvidence");
@@ -792,7 +794,8 @@ namespace ADAnalyzer.Assessment
                                 " Subject=~missing Reason=PopulationCoverageUnverified";
                         else
                             yield return "InventoryRow " + Identity(row.Family, row.Subject) +
-                                " Evidence=" + Token(row.EvidenceId) + " Scope=PositionOnly ObjectVerdict=None";
+                                " Evidence=" + Token(row.EvidenceId) + " Scope=PositionOnly ObjectVerdict=None" +
+                                (row.Dimensions.Count == 0 ? "" : " InventoryPosition=" + Number(position));
                     }
                 }
             }
