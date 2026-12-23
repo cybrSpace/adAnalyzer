@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -28,6 +29,7 @@ namespace ADAnalyzer.Assessment
     public sealed class OperatorRequest
     {
         public string CallerSid { get; private set; }
+        public string ReaderSid { get; private set; }
         public Guid RouteId { get; private set; }
         public Guid Revision { get; private set; }
         public string Intent { get; private set; }
@@ -42,6 +44,12 @@ namespace ADAnalyzer.Assessment
             Intent = intent;
             Purpose = purpose;
             StartedAt = DateTimeOffset.UtcNow;
+        }
+
+        internal OperatorRequest(string caller, Guid route, Guid revision, string intent, string purpose, string readerSid)
+            : this(caller, route, revision, intent, purpose)
+        {
+            ReaderSid = readerSid;
         }
 
         // The trusted host supplies a fresh complete direct roster and independent profile approval.
@@ -403,6 +411,8 @@ namespace ADAnalyzer.Assessment
 
         private static readonly AsyncLocal<bool> resolvingOperator = new AsyncLocal<bool>();
         private readonly Guid operatorRevision;
+        private Route sharedRoute;
+        private SharedApprovals approvals;
         private readonly Func<OperatorRequest, OperatorGrant> operatorReader;
 
         private ScanCoordinator(Guid revision, Func<OperatorRequest, OperatorGrant> reader) : this()
@@ -440,15 +450,20 @@ namespace ADAnalyzer.Assessment
         // Only the server calls this reader. Never run it while holding the journal or active-control lock.
         private bool Approved(Route route, string caller, string purpose)
         {
-            if (route.OperatorSid != caller)
+            if (!route.Admits(caller))
                 return false;
             if (operatorReader == null)
-                return true;
+                return !route.Shared;
             if (resolvingOperator.Value)
                 return false;
-            var elapsed = Stopwatch.StartNew();
             var request = new OperatorRequest(caller, route.Id, operatorRevision,
-                Convert.ToBase64String(route.Intent), purpose);
+                Convert.ToBase64String(route.Intent), purpose, route.ReaderSid);
+            return route.Shared ? approvals.Check(() => ReadApproval(request)) : ReadApproval(request);
+        }
+
+        private bool ReadApproval(OperatorRequest request)
+        {
+            var elapsed = Stopwatch.StartNew();
             try
             {
                 resolvingOperator.Value = true;
@@ -465,6 +480,64 @@ namespace ADAnalyzer.Assessment
             finally
             {
                 resolvingOperator.Value = false;
+            }
+        }
+
+        // A timed-out reader still owns its slot. Use dedicated workers so a stalled
+        // membership source cannot exhaust the pool serving the pipe or the scan.
+        private sealed class SharedApprovals
+        {
+            private const int Capacity = CoordinatorPipe.Instances + 1;
+            private const int Budget = CoordinatorPipe.TimeoutMilliseconds / 5;
+            private readonly BlockingCollection<Action> work = new BlockingCollection<Action>(Capacity);
+            private readonly List<Task> readers = new List<Task>();
+            private int outstanding;
+
+            internal bool Check(Func<bool> read)
+            {
+                var elapsed = Stopwatch.StartNew();
+                var answer = new TaskCompletionSource<bool>();
+                lock (readers)
+                {
+                    if (work.IsAddingCompleted || outstanding == Capacity)
+                        return false;
+                    if (readers.Count == outstanding)
+                        readers.Add(Task.Factory.StartNew(Consume, CancellationToken.None,
+                            TaskCreationOptions.LongRunning, TaskScheduler.Default));
+                    outstanding++;
+                    work.Add(() =>
+                    {
+                        bool allowed = false;
+                        try { allowed = elapsed.ElapsedMilliseconds < Budget && read(); }
+                        finally
+                        {
+                            lock (readers)
+                                outstanding--;
+                            answer.TrySetResult(allowed);
+                        }
+                    });
+                }
+                var remaining = Budget - (int)Math.Min(Budget, elapsed.ElapsedMilliseconds);
+                return remaining > 0 && answer.Task.Wait(remaining) &&
+                    elapsed.ElapsedMilliseconds < Budget && answer.Task.Result;
+            }
+
+            private void Consume()
+            {
+                foreach (var read in work.GetConsumingEnumerable())
+                    read();
+            }
+
+            internal async Task Drain()
+            {
+                Task done;
+                lock (readers)
+                {
+                    work.CompleteAdding();
+                    done = Task.WhenAll(readers);
+                }
+                await done.ConfigureAwait(false);
+                work.Dispose();
             }
         }
 
@@ -524,6 +597,28 @@ namespace ADAnalyzer.Assessment
             Func<CatalogPageRequest, CatalogPage> pages, Func<CatalogPopulationRequest, CatalogPopulation> populations,
             object bindings)
         {
+            byte[] intent;
+            var catalog = CreateCatalog(definition, pages, populations, bindings, null, out intent);
+            Register(new Route(route, operatorSid, catalog, intent));
+            return catalog.Plan();
+        }
+
+        // Transport eligibility never supplies authority. The host must still prove
+        // current direct membership and approval for the exact registered intent.
+        public CatalogPlan RegisterSharedCatalog(Guid route, string[] operatorSids, string readerSid, object definition,
+            Func<CatalogPageRequest, CatalogPage> pages, Func<CatalogPopulationRequest, CatalogPopulation> populations,
+            object bindings)
+        {
+            byte[] intent;
+            var catalog = CreateCatalog(definition, pages, populations, bindings, readerSid, out intent);
+            Register(new Route(route, operatorSids, readerSid, catalog, intent));
+            return catalog.Plan();
+        }
+
+        private CatalogProfile CreateCatalog(object definition, Func<CatalogPageRequest, CatalogPage> pages,
+            Func<CatalogPopulationRequest, CatalogPopulation> populations, object bindings, string readerSid,
+            out byte[] intent)
+        {
             if (operatorReader == null)
                 throw new InvalidOperationException("Catalog scans require a restricted coordinator.");
 
@@ -533,20 +628,24 @@ namespace ADAnalyzer.Assessment
                 supplied == null ? definition : supplied.Definition, bindings,
                 supplied == null ? null : supplied.Inventory
             });
-            var intent = CatalogIntent(inputs, supplied != null);
+            intent = CatalogIntent(inputs, supplied != null, readerSid);
             var profile = supplied == null ? inputs[0] : DomainProfile.WithInventory(inputs[0], inputs[2]);
-            var catalog = CatalogAnalyzer.CreateManagedWorker(profile, pages, populations, inputs[1]).Assessment;
-            Register(new Route(route, operatorSid, catalog, intent));
-            return catalog.Plan();
+            return CatalogAnalyzer.CreateManagedWorker(profile, pages, populations, inputs[1]).Assessment;
         }
 
-        private static byte[] CatalogIntent(object[] inputs, bool inventory)
+        private static byte[] CatalogIntent(object[] inputs, bool inventory, string readerSid)
         {
             using (var hash = SHA256.Create())
             using (var stream = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write))
             using (var writer = new BinaryWriter(stream, new UTF8Encoding(false, true)))
             {
-                writer.Write("ADAnalyzer.CatalogRegistration.v1");
+                if (readerSid == null)
+                    writer.Write("ADAnalyzer.CatalogRegistration.v1");
+                else
+                {
+                    writer.Write("ADAnalyzer.SharedCatalog.v1");
+                    writer.Write(readerSid);
+                }
                 writer.Write(inventory);
                 WriteCatalogInput(writer, inputs);
                 stream.FlushFinalBlock();
@@ -634,9 +733,18 @@ namespace ADAnalyzer.Assessment
                 {
                     if (closing || server != null || routes.Count >= MaximumRoutes || routes.ContainsKey(route.Id))
                         throw new InvalidOperationException("Configure a distinct approved route before starting the coordinator.");
+                    // The control frame contains a request ID only. Bind the shared profile
+                    // before any receipt lookup, even for a nonexistent or busy request.
+                    if (sharedRoute != null || (route.Shared && routes.Count != 0))
+                        throw new InvalidOperationException("Use one shared catalog on a separate restricted coordinator.");
                     if (operatorReader != null)
                         route.BindRevision(operatorRevision);
                     routes.Add(route.Id, route);
+                    if (route.Shared)
+                    {
+                        sharedRoute = route;
+                        approvals = new SharedApprovals();
+                    }
                 }
                 catch
                 {
@@ -655,12 +763,14 @@ namespace ADAnalyzer.Assessment
                 var storage = new CheckpointProfile(StoragePath);
                 using (var identity = WindowsIdentity.GetCurrent())
                 {
-                    if (identity.User == null || routes.Values.Any(route => route.OperatorSid == identity.User.Value))
+                    if (identity.User == null || routes.Values.Any(route => route.Admits(identity.User.Value)))
                         throw new UnauthorizedAccessException("The coordinator must be run by a separate Windows account.");
                     journal = new CoordinatorJournal(storage, operatorReader != null);
                     try
                     {
-                        var operators = routes.Values.Select(route => route.OperatorSid).Distinct(StringComparer.Ordinal).ToArray();
+                        var operators = sharedRoute == null ?
+                            routes.Values.Select(route => route.OperatorSid).Distinct(StringComparer.Ordinal).ToArray() :
+                            sharedRoute.Operators;
                         int count = CoordinatorPipe.Instances + (pilotRoute == null ? 0 : 2);
                         for (int i = 0; i < count; i++)
                             listeners.Add(CoordinatorPipe.CreateServer(identity.User, operators, i == 0, count));
@@ -1013,7 +1123,7 @@ namespace ADAnalyzer.Assessment
             {
                 if (closing || faulted)
                     return CoordinatorPhase.Unavailable;
-                if (!journal.IssuedRequests || !routes.TryGetValue(id, out route) || route.OperatorSid != caller)
+                if (!journal.IssuedRequests || !routes.TryGetValue(id, out route) || !route.Admits(caller))
                     return CoordinatorPhase.Denied;
                 if (Reservation != null)
                     return CoordinatorPhase.Busy;
@@ -1062,7 +1172,7 @@ namespace ADAnalyzer.Assessment
                 Route current;
                 if (closing || faulted || Retiring || !journal.IssuedRequests)
                     return new CoordinatorProgress(CoordinatorPhase.Unavailable);
-                if (!routes.TryGetValue(route.Id, out current) || current != route || route.OperatorSid != caller)
+                if (!routes.TryGetValue(route.Id, out current) || current != route || !route.Admits(caller))
                     return new CoordinatorProgress(CoordinatorPhase.Denied);
                 if (Reservation != null)
                     return new CoordinatorProgress(CoordinatorPhase.Busy);
@@ -1124,6 +1234,8 @@ namespace ADAnalyzer.Assessment
         {
             var unavailable = new CoordinatorProgress(CoordinatorPhase.Unavailable);
             var denied = new CoordinatorProgress(CoordinatorPhase.Denied);
+            if (sharedRoute != null && !Approved(sharedRoute, caller, "Lookup"))
+                return denied;
             CoordinatorRecord record;
             CoordinatorProgress response = null;
             lock (controls)
@@ -1169,7 +1281,8 @@ namespace ADAnalyzer.Assessment
             Route route;
             var request = record.Request;
             if (!routes.TryGetValue(request.Route, out route) || route.IsCheckpoint ||
-                !request.Matches(new CoordinatorRequest(id, route.Id, caller, route.Intent)) ||
+                !request.Matches(new CoordinatorRequest(id, route.Id,
+                    route.Shared ? request.OperatorSid : caller, route.Intent)) ||
                 !Approved(route, caller, cancel ? "Cancel" : "Status"))
                 return denied;
 
@@ -1548,6 +1661,8 @@ namespace ADAnalyzer.Assessment
 
             if (turnover != null)
                 await Task.WhenAny(turnover).ConfigureAwait(false);
+            if (approvals != null)
+                await approvals.Drain().ConfigureAwait(false);
             var fault = listener == null ? null : listener.Exception;
             var retirementFault = turnover == null ? null : turnover.Exception;
             if (journal != null)
@@ -1603,6 +1718,15 @@ namespace ADAnalyzer.Assessment
             internal byte[] Intent { get; private set; }
             private readonly Operations assessment;
             private readonly CatalogProfile catalog;
+            internal readonly string ReaderSid;
+            internal readonly string[] Operators;
+            internal bool Shared { get { return ReaderSid != null; } }
+
+            internal bool Admits(string caller)
+            {
+                return Shared ? Array.IndexOf(Operators, caller) >= 0 : OperatorSid == caller;
+            }
+
             private readonly Plan plan;
             private readonly CheckpointScanPlan checkpoint;
             private readonly Guid checkpointRequestId;
@@ -1622,6 +1746,30 @@ namespace ADAnalyzer.Assessment
                     throw new ArgumentException("Select an explicit Windows operator account SID.", "operatorSid");
                 Id = id;
                 OperatorSid = sid.Value;
+            }
+
+            internal Route(Guid id, string[] operatorSids, string readerSid, CatalogProfile catalog, byte[] intent)
+            {
+                if (id == Guid.Empty || operatorSids == null || operatorSids.Length == 0 ||
+                    operatorSids.Length > MaximumRoutes)
+                    throw new ArgumentException("Select a shared route and a bounded set of operator accounts.");
+                Id = id;
+                this.catalog = catalog;
+                Intent = intent;
+                ReaderSid = RequireAccount(readerSid);
+                Operators = (string[])operatorSids.Clone();
+                var distinct = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var sid in Operators)
+                    if (!distinct.Add(RequireAccount(sid)) || sid == ReaderSid)
+                        throw new ArgumentException("Select distinct operator accounts separate from the reader.");
+            }
+
+            private static string RequireAccount(string value)
+            {
+                var sid = new SecurityIdentifier(value);
+                if (sid.AccountDomainSid == null || !sid.IsAccountSid() || sid.Value != value)
+                    throw new ArgumentException("Select a canonical Windows account SID.");
+                return value;
             }
 
             internal Route(Guid id, string operatorSid, CatalogProfile catalog, byte[] intent) : this(id, operatorSid)

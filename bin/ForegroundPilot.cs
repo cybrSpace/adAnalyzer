@@ -28,7 +28,7 @@ namespace ADAnalyzer.Assessment
             {
                 Route route;
                 if (closing || server != null || pilotRoute != null || operatorReader == null ||
-                    !routes.TryGetValue(routeId, out route) || route.PilotPlan == null)
+                    !routes.TryGetValue(routeId, out route) || route.Shared || route.PilotPlan == null)
                     throw new InvalidOperationException("Select one restricted catalog before listening.");
 
                 byte[] binding;

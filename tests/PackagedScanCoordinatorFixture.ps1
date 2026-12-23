@@ -280,7 +280,7 @@ function Test-CatalogSummaryFrame($Definition, $Row, $Issued) {
     }
 }
 
-function Test-RestrictedCatalog {
+function New-OperatorCatalog {
     $rule = (Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1')).Rules[0]
     Assert-CoordinatorFixture ($rule.id -ceq 'account.expiry.flag') 'The catalog fixture needs the original check.'
     $definition = @{ ProfileId = 'synthetic'; ScopeId = 'approved'; ReaderViewId = 'reader'; Families = @('User'); Rules = @($rule) }
@@ -289,6 +289,15 @@ function Test-RestrictedCatalog {
         @{ Family = 'User'; SubjectId = 'u1'; EvidenceId = 'e1'; Qualified = $true; ScopeId = 'approved'; ReaderViewId = 'reader'
             Facts = @{ enabled = $true; passwordNeverExpires = $true } }
     ) } }
+    @{ Definition = $definition; Bindings = $bindings; Data = $data }
+}
+
+function Test-RestrictedCatalog {
+    $inputCase = New-OperatorCatalog
+    $definition = $inputCase.Definition
+    $rule = $definition.Rules[0]
+    $bindings = $inputCase.Bindings
+    $data = $inputCase.Data
     $left = New-CatalogWorkerCase $definition $bindings @{ User = [string[]]@('u1') } $data
     $right = New-CatalogWorkerCase $definition $bindings @{ User = [string[]]@('u1') } $data
     foreach ($job in $left, $right) {
@@ -482,6 +491,203 @@ function Test-RestrictedCatalog {
         'A catalog dispatch was repeated, skipped or performed while reopening a receipt.'
     )
     $pair = Get-IssuedFixturePair $leftId $rightId $failedId $laterId
+    foreach ($file in $pair.Files) { [IO.File]::Delete($file.FullName) }
+    [IO.Directory]::Delete($storagePath)
+}
+
+function Test-SharedCatalog {
+    $sample = New-OperatorCatalog
+    $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings @{ User = [string[]]@('u1') } $sample.Data
+    $job.Id = [guid]::NewGuid()
+    $job.Pages.HoldAt = 1
+    $job.Pages.Entered = [Threading.ManualResetEventSlim]::new()
+    $job.Pages.Release = [Threading.ManualResetEventSlim]::new()
+    $roster = New-OperatorRoster $job $job
+    $roster.ReaderSid = 'S-1-5-21-1-2-3-1190'
+    $roster.Held = [Threading.ManualResetEventSlim]::new()
+    $roster.Release = [Threading.ManualResetEventSlim]::new()
+    $roster.Drained = [Threading.CountdownEvent]::new(5)
+    $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+    $failure = $null
+    try {
+        $operators = [string[]]@($a.Sid.Value, $b.Sid.Value)
+        $refused = $false
+        try {
+            $null = $broker.RegisterSharedCatalog($job.Id, $operators, $operators[1], $sample.Definition,
+                $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+        }
+        catch { $refused = $_.Exception.GetBaseException() -is [ArgumentException] }
+        Assert-CoordinatorFixture $refused 'Shared reader must be separate from both operators.'
+        $plan = $broker.RegisterSharedCatalog($job.Id, $operators, $roster.ReaderSid, $sample.Definition,
+            $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+        $roster.IntentA = $broker.GetApprovedIntent($job.Id)
+        $roster.IntentB = $roster.IntentA
+        Assert-OperatorRefusal { $broker.EnableForegroundPilot($job.Id) } 'Select one restricted catalog before listening.'
+        Assert-OperatorRefusal {
+            $null = $broker.RegisterCatalog([guid]::NewGuid(), $operators[0], $sample.Definition,
+                $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+        } 'Use one shared catalog on a separate restricted coordinator.'
+        foreach ($reader in $null, 'S-1-5-21-1-2-3-1191') {
+            $other = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+            try {
+                if ($null -eq $reader) {
+                    $null = $other.RegisterCatalog($job.Id, $operators[0], $sample.Definition,
+                        $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+                }
+                else {
+                    $null = $other.RegisterSharedCatalog($job.Id, $operators, $reader, $sample.Definition,
+                        $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+                }
+                Assert-CoordinatorFixture ($roster.IntentA -cne $other.GetApprovedIntent($job.Id)) (
+                    'Shared approval did not distinguish a different reader or an owner-only registration.'
+                )
+            }
+            finally { $other.Dispose() }
+        }
+        $operators[1] = $roster.ReaderSid
+        $sample.Definition.Rules[0].parameters.allowNeverExpires = $true
+        $broker.StartListening()
+
+        # Load both ordinary Windows clients before starting any timed operation.
+        $first = Start-CoordinatorClient $a SharedStarter $pathA $pathB $job.Id ([guid]::NewGuid()) ([guid]::NewGuid())
+        Wait-ControlSignal $first ready 45000
+        $peer = Start-CoordinatorClient $b SharedPeer $pathB $pathA $job.Id ([guid]::NewGuid()) ([guid]::NewGuid())
+        Wait-ControlSignal $peer ready 45000
+        Send-ControlSignal $first offer
+        Wait-ControlSignal $first offered
+        $roster.Mode = 'RemoveA'
+        Send-ControlSignal $first confirm
+        Wait-ControlSignal $first withdrawn
+        Assert-RosterReads 'A.Offer|A.DiscloseOffer|A.Confirm'
+        Assert-CoordinatorFixture ($job.Order.Count -eq 0 -and $roster.Dispatches.Count -eq 0 -and
+            -not [IO.File]::Exists($issuedActive) -and [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 0) (
+            'Revocation before confirmation admitted work.'
+        )
+
+        $roster.Mode = 'Allow'
+        Send-ControlSignal $first start
+        Wait-ControlSignal $first started
+        $id = [guid]::ParseExact([IO.File]::ReadAllText($first.PhaseFile + '.issued'), 'D')
+        Assert-CoordinatorFixture ($job.Pages.Entered.Wait(5000)) 'Missing held shared catalog page.'
+        Assert-RosterReads 'A.Offer|A.DiscloseOffer|A.Confirm|A.Admit|A.Disclose'
+        $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
+        [IO.File]::WriteAllText($peer.PhaseFile + '.other', $id.ToString('D'))
+        $roster.Mode = 'HoldCancelA'
+        Send-ControlSignal $first stall
+        Assert-CoordinatorFixture ($roster.Held.Wait(4500)) 'The operator lookup never reached the barrier.'
+        Send-ControlSignal $peer inspect
+        Wait-ControlSignal $peer observed 4500
+        Wait-ControlSignal $first bounded 4500
+        Assert-RosterReads 'A.Lookup|A.Cancel|B.Lookup|B.Status|B.Disclose'
+        $roster.Mode = 'RemoveA'
+        Send-ControlSignal $first revoked
+        Wait-ControlSignal $first refused
+        Assert-RosterReads 'A.Lookup|A.Lookup|A.Lookup|A.Lookup|A.Offer'
+        Send-ControlSignal $peer cancel
+        Wait-ControlSignal $peer cancelled 4500
+        Assert-RosterReads 'B.Lookup|B.Status|B.Disclose|B.Lookup|B.Cancel|B.Disclose|B.Offer|B.DiscloseOffer'
+
+        # Timed-out calls continue to occupy their reader slots until their actual return.
+        $roster.Mode = 'HoldStatusA'
+        Send-ControlSignal $first saturate
+        Wait-ControlSignal $first denied 10000
+        Assert-RosterReads 'A.Lookup|A.Status|A.Lookup|A.Status|A.Lookup|A.Status|A.Lookup|A.Status'
+        $progress = $broker.GetCatalogProgress($id)
+        Assert-CoordinatorFixture (-not $roster.TimedOut -and -not $job.Pages.TimedOut -and
+            $progress.Admissions -eq 1 -and $progress.CancellationRequested -and -not $progress.Settled -and
+            $progress.ReadOutstanding -and ($job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/' -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+            'The blocked reader or page timed out, lost capacity or changed the reservation.'
+        )
+        $roster.Mode = 'RemoveA'
+        $roster.Release.Set()
+        Assert-CoordinatorFixture ($roster.Drained.Wait(4500) -and -not $roster.TimedOut) (
+            'Shared readers did not all return after release.'
+        )
+        # The fixture signals from inside the callback. Wait for the broker's actual retirement too.
+        $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+        $pool = $broker.GetType().GetField('approvals', $flags).GetValue($broker)
+        $poolGate = $pool.GetType().GetField('readers', $flags).GetValue($pool)
+        $charged = $pool.GetType().GetField('outstanding', $flags)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            Assert-CoordinatorFixture ([Threading.Monitor]::TryEnter($poolGate, 500)) 'Reader accounting stalled.'
+            try { $remaining = $charged.GetValue($pool) }
+            finally { [Threading.Monitor]::Exit($poolGate) }
+            if ($remaining -eq 0) { break }
+            Assert-CoordinatorFixture ($timer.ElapsedMilliseconds -lt 3500) 'Authorization charge leaked.'
+            [Threading.Thread]::Sleep(10)
+        } while ($true)
+        $job.Pages.Release.Set()
+        Send-ControlSignal $peer settle
+        Assert-CoordinatorClientExit $peer
+        $second = [guid]::ParseExact([IO.File]::ReadAllText($peer.PhaseFile + '.issued'), 'D')
+        $result = $broker.GetCatalogResult($second)
+        Assert-CoordinatorFixture ($second -ne $id -and [object]::ReferenceEquals($plan, $result.Plan) -and
+            $result.Decisions.Count -eq 1 -and $result.Decisions[0].Outcome -ceq 'Finding' -and
+            ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|B.Dispatch') (
+            'The second operator lost the unchanged shared intent or started more than once.'
+        )
+        $trace = $roster.Calls.ToArray() -join '|'
+        # A poll may lose a race with the terminal write. Require full authorization on both terminal replies.
+        $poll = '(B[.]Lookup[|](B[.]Status[|](B[.]Disclose[|])?)?)*B[.]Lookup[|]B[.]Status[|]B[.]Disclose'
+        Assert-CoordinatorFixture ($trace -cmatch ('^' + $poll + '[|]' +
+            'B[.]Offer[|]B[.]DiscloseOffer[|]B[.]Confirm[|]B[.]Admit[|]B[.]Disclose' +
+            '[|]' + $poll + '$')) 'Missing authorization on settlement or readmission.'
+        Assert-RosterReads $trace
+        [IO.File]::WriteAllText($first.PhaseFile + '.other', $second.ToString('D'))
+        $roster.Mode = 'Allow'
+        Send-ControlSignal $first read
+        Wait-ControlSignal $first readDone
+        Assert-RosterReads 'A.Summary|A.Disclose'
+        foreach ($stage in 'Summary', 'Disclose') {
+            $roster.Mode = 'RemoveAt' + $stage
+            Send-ControlSignal $first $stage
+            Wait-ControlSignal $first ('denied' + $stage)
+            Assert-RosterReads $(if ($stage -ceq 'Summary') { 'A.Summary' } else { 'A.Summary|A.Disclose' })
+        }
+        Assert-CoordinatorClientExit $first
+        Assert-CoordinatorFixture (-not $job.Pages.WrongThread -and -not $job.Proofs.WrongThread -and
+            ($job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/|proof/User|page/User/') (
+            'Shared control or retrieval repeated collection.'
+        )
+        Assert-SyntheticTrace ''
+
+        # A peer control cannot transfer the original durable issuer.
+        $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+        $journal = $broker.GetType().GetField('journal', $flags).GetValue($broker)
+        $find = $journal.GetType().GetMethod('FindCompleted', $flags)
+        foreach ($client in $first, $peer) {
+            $issued = [guid]::ParseExact([IO.File]::ReadAllText($client.PhaseFile + '.issued'), 'D')
+            $record = $find.Invoke($journal, [object[]]@($issued))
+            $request = $record.GetType().GetField('Request', $flags).GetValue($record)
+            $type = $request.GetType()
+            Assert-CoordinatorFixture ($type.GetField('OperatorSid', $flags).GetValue($request) -ceq $client.Sid -and
+                $type.GetField('Route', $flags).GetValue($request) -eq $job.Id -and
+                [Convert]::ToBase64String($type.GetField('Intent', $flags).GetValue($request)) -ceq $roster.IntentA) (
+                'Lost original shared issuer or intent.'
+            )
+        }
+    }
+    catch {
+        $failure = $_
+        throw
+    }
+    finally {
+        $roster.Release.Set()
+        $job.Pages.Release.Set()
+        try {
+            $broker.Dispose()
+            foreach ($signal in $roster.Held, $roster.Release, $roster.Drained, $job.Pages.Entered, $job.Pages.Release) {
+                $signal.Dispose()
+            }
+        }
+        catch {
+            if ($null -eq $failure) { throw }
+            [Console]::Error.WriteLine('Shared coordinator cleanup did not finish.')
+        }
+    }
+    $pair = Get-IssuedFixturePair $id $second
     foreach ($file in $pair.Files) { [IO.File]::Delete($file.FullName) }
     [IO.Directory]::Delete($storagePath)
 }
@@ -2791,6 +2997,15 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
     'PASS packaged Windows catalog retained only the exact approved receipt after restart'
     'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
+
+    New-CoordinatorDirectory $storagePath @() $null
+    $storageOwned = $true
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    Test-SharedCatalog
+    $storageOwned = $false
+    'PASS packaged shared catalog revoked the connected initiator and allowed the authenticated peer to cancel'
+    'PASS packaged shared catalog retained stalled authorization charges and preserved both operation issuers'
+    'PASS packaged shared catalog rechecked peer summary disclosure without additional reads'
 
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true

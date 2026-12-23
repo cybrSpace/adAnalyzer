@@ -156,7 +156,10 @@ public static class ScanCoordinatorFixtureState
 public sealed class CoordinatorRoster<TRequest, TGrant>
 {
     public Guid Revision, RouteA, RouteB;
-    public string SidA, SidB, IntentA, IntentB;
+    public string SidA, SidB, IntentA, IntentB, ReaderSid;
+    public ManualResetEventSlim Held, Release;
+    public CountdownEvent Drained;
+    public volatile bool TimedOut;
     public volatile string Mode = "Allow";
     public readonly ConcurrentQueue<string> Dispatches = new ConcurrentQueue<string>();
     public readonly ConcurrentQueue<string> Calls = new ConcurrentQueue<string>();
@@ -177,7 +180,8 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
         var route = primary ? RouteA : RouteB;
         var intent = primary ? IntentA : IntentB;
         if ((!primary && caller != SidB) || (Guid)Field(request, "Revision") != Revision ||
-            (Guid)Field(request, "RouteId") != route || (string)Field(request, "Intent") != intent)
+            (Guid)Field(request, "RouteId") != route || (string)Field(request, "Intent") != intent ||
+            (string)Field(request, "ReaderSid") != ReaderSid)
         {
             Calls.Enqueue("Unexpected");
             throw new InvalidOperationException("The authenticated request changed.");
@@ -190,8 +194,22 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
             return default(TGrant);
         if (mode == "Replay")
             return previous;
+        bool held = primary && ((mode == "HoldStatusA" && purpose == "Status") ||
+            (mode == "HoldCancelA" && purpose == "Cancel"));
+        if (held)
+        {
+            // A valid late response must not grant access or release a reader slot early.
+            Held.Set();
+            if (!Release.Wait(30000))
+            {
+                TimedOut = true;
+                throw new TimeoutException();
+            }
+        }
 
         var members = new[] { SidA, SidB };
+        if (mode == "RemoveA")
+            members = new[] { SidB };
         if (mode == "Removed" || mode == "RemoveAt" + purpose)
             members = new string[0];
         if (mode == "Indirect")
@@ -213,6 +231,8 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
         });
         if (mode == "Allow" && purpose == "Status")
             previous = grant;
+        if (held)
+            Drained.Signal();
         return grant;
     }
 }
