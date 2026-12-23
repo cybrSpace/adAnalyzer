@@ -925,6 +925,8 @@ try {
                         'PASS packaged shared detail tied clean and inventory-only observations to the issued collection'
                         'PASS packaged shared detail withheld disputed inventory and preserved unrelated qualified observations'
                         'PASS packaged shared detail distinguished same-evidence positions and stopped at mid-report revocation'
+                        'PASS packaged shared foreground peer cancellation withheld both provisional families through settlement'
+                        'PASS packaged shared foreground refused a restored profile at slot release without a delayed start'
                         'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
                         'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'

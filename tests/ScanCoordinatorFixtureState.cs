@@ -193,7 +193,9 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
     public string SidA, SidB, IntentA, IntentB, ReaderSid;
     public ManualResetEventSlim Held, Release;
     public CountdownEvent Drained;
-    public int ChangedOffers;
+    public int ChangedOffers, RestoredOffers;
+    public Guid RestoredRevision;
+    public string RestoredIntent;
     public int DisclosureLimit, Disclosures;
     public volatile bool TimedOut;
     public volatile string Mode = "Allow";
@@ -272,11 +274,16 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
         bool changed = mode == "ChangedWaitingProfile" && !primary && purpose == "Offer";
         if (changed)
             Interlocked.Increment(ref ChangedOffers);
+        // Switch the new-start approval at the first free slot. Existing control
+        // and disclosure requests still refer to the holder's frozen scan.
+        bool restored = mode == "RestoreAtOffer" && !primary && purpose == "DiscloseOffer";
+        if (restored)
+            Interlocked.Increment(ref RestoredOffers);
         var grant = (TGrant)typeof(TRequest).GetMethod("Bind").Invoke(request, new object[] {
             mode == "OtherGroup" ? "S-1-5-32-545" : "S-1-5-32-544",
             mode == "OtherRoute" ? RouteB : route,
-            mode == "OtherRevision" || changed ? RouteB : Revision,
-            mode == "OtherIntent" ? IntentB : intent,
+            restored ? RestoredRevision : (mode == "OtherRevision" || changed ? RouteB : Revision),
+            restored ? RestoredIntent : (mode == "OtherIntent" ? IntentB : intent),
             members, mode != "Partial", observed
         });
         if (mode == "Allow" && purpose == "Status")

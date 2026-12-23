@@ -786,6 +786,8 @@ With `-Shared -Detail`, match the profile revision and collection ID to the scan
 
 Keep the `RecoveryId` from the offer. Only `ScanId` confirms the start. On an unresolved reply the command checks the same ID once. Use `StatusWithCleanup` on that ID before considering another scan. If a waiting profile is no longer approved, check the revision and scope before starting a new command.
 
+If a shared scan is cancelled before it issues decisions, the command returns exit 5 after settlement. All selected families remain unassessed, even if a page has already arrived. With `-Detail`, each `Unassessed` line gives the family and its active check count. Zero identifies an inventory-only family. Check the current profile before starting over. Restoring a previous profile's contents under a new approval revision requires a new command.
+
 The wait, display, severity and exit options match the owner pilot. Closing an authorized terminal requests cancellation. Losing approval ends that operator's access. A currently approved peer can still monitor and cancel the exact scan. This foreground command does not save reports. The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery have separate requirements.
 
 ### Run the owner-only foreground pilot

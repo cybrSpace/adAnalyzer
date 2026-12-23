@@ -378,9 +378,12 @@ namespace ADAnalyzer.Assessment
             // Hold the exact admitted operation across turnover. The latest-result slot can already differ.
             var issued = operation.GetAvailableCatalogResult();
             var state = operation.Snapshot();
-            if (issued != null)
+            bool unassessed = route.Shared && state.Settled && !faulted && state.Phase == "Cancelled" && issued == null;
+            if (issued != null || (unassessed && detail))
             {
-                foreach (var line in PilotReport.Lines(issued, detail, route.Shared ? (Guid?)operatorRevision : null))
+                var lines = unassessed ? PilotReport.Unassessed(route.PilotPlan) :
+                    PilotReport.Lines(issued, detail, route.Shared ? (Guid?)operatorRevision : null);
+                foreach (var line in lines)
                 {
                     if (!MayObserve(session, route, caller, "Disclose"))
                     {
@@ -397,7 +400,9 @@ namespace ADAnalyzer.Assessment
             if (!state.Settled || faulted)
                 await ForegroundPilot.Send(pipe, 1, "Settlement unresolved. Check the original request ID.", token).ConfigureAwait(false);
             else if (state.Phase == "Cancelled")
-                await ForegroundPilot.Send(pipe, 5, "Cancelled. Remaining scope unassessed.", token).ConfigureAwait(false);
+                await ForegroundPilot.Send(pipe, 5, unassessed ?
+                    "Cancelled. No decisions issued. All selected families remain unassessed." :
+                    "Cancelled. Remaining scope unassessed.", token).ConfigureAwait(false);
             else if (state.Phase != "Completed" || issued == null)
                 await ForegroundPilot.Send(pipe, 1, "Assessment failed.", token).ConfigureAwait(false);
             else
@@ -709,6 +714,13 @@ namespace ADAnalyzer.Assessment
         private static string Identity(string family, string subject)
         {
             return "Family=" + Token(family) + " Subject=" + Token(subject);
+        }
+
+        internal static IEnumerable<string> Unassessed(CatalogPlan plan)
+        {
+            // Until issuance, even a returned page can be invalidated by later evidence.
+            foreach (var family in plan.Families)
+                yield return "Unassessed=" + Token(family) + " ActiveChecks=" + Number(plan.Rules[family].Count);
         }
 
         internal static IEnumerable<string> Lines(CatalogResult issued, bool detail, Guid? sharedRevision = null)

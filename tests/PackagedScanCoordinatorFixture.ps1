@@ -158,7 +158,7 @@ function New-CoordinatorDirectory([string]$Path, [Security.Principal.SecurityIde
 }
 
 function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId, [guid]$FailedId = [guid]::Empty,
-    [guid]$LaterId = [guid]::Empty, [guid]$InterruptedId = [guid]::Empty) {
+    [guid]$LaterId = [guid]::Empty, [guid]$InterruptedId = [guid]::Empty, [guid]$CancelledId = [guid]::Empty) {
     # The disposable fixed root may contain only this mode and the exact completed receipts.
     Assert-OrdinaryDirectory $storagePath
     $issuedFiles = @(Get-ChildItem -LiteralPath $storagePath -Force)
@@ -168,7 +168,7 @@ function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId, [guid]$FailedId 
     $batch = [guid]::ParseExact($firstFile[0].Name.Substring(9, 32), 'N')
     $expectedFiles = @('scan.lease', 'coordinator.ready', 'coordinator.batches', $firstFile[0].Name,
         ('complete-' + $batch.ToString('N') + '-' + $SecondId.ToString('N') + '.receipt'))
-    foreach ($extra in $FailedId, $LaterId, $InterruptedId) {
+    foreach ($extra in $FailedId, $LaterId, $InterruptedId, $CancelledId) {
         if ($extra -ne [guid]::Empty) {
             $expectedFiles += 'complete-' + $batch.ToString('N') + '-' + $extra.ToString('N') + '.receipt'
         }
@@ -1246,6 +1246,17 @@ function Test-InventoryDetail {
     }
 }
 
+function Get-SharedFixtureIntent($Revision, $Definition, $Sample, $Job, $Roster, $Operators) {
+    # Register without listening. Use the production revision and reader binding.
+    $registration = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($Revision, $Roster.Callback)
+    try {
+        $null = $registration.RegisterSharedCatalog($Job.Id, $Operators, $Roster.ReaderSid, $Definition,
+            $Job.Pages.Callback, $Job.Proofs.Callback, $Sample.Bindings)
+        $registration.GetApprovedIntent($Job.Id)
+    }
+    finally { $registration.Dispose() }
+}
+
 function Test-SharedForeground {
     $sample = New-SharedDetailCase
     # One piece of evidence can describe two positions on the same object.
@@ -1267,7 +1278,7 @@ function Test-SharedForeground {
     $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
     $config = Join-Path $assets 'ADAnalyzer.foreground'
     $script:pilotDrained = $false
-    $held = $command = $lost = $uncertain = $interrupted = $failure = $null
+    $held = $command = $lost = $uncertain = $interrupted = $cancelled = $failure = $null
     $phase = 'registration'
     try {
         $operators = [string[]]@($a.Sid.Value, $b.Sid.Value)
@@ -1473,6 +1484,81 @@ function Test-SharedForeground {
             ($job.Order.ToArray()[10..13] -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/') (
             'Revocation failed to stop detail or changed the settled assessment.'
         )
+
+        $phase = 'cancel after first family'
+        $priorDispatches = $roster.Dispatches.Count
+        $roster.Mode = 'Allow'
+        $job.Pages.Entered.Reset()
+        $job.Pages.Release.Reset()
+        $job.Pages.HoldAt = $job.Pages.Calls.Count + 2
+        # Both a cold waiter and a peer must attach before this read can return.
+        $job.Pages.HoldSeconds = $defaultHold + 60 + 10 + 45
+        $cancelled = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Detail -FailOn Review' -SharedPhase $phase
+        $cancelledId = Read-SharedStart $cancelled $phase
+        Assert-CoordinatorFixture ($job.Pages.Entered.Wait(5000) -and $job.Order.Count -eq 18 -and
+            ($job.Order.ToArray()[14..17] -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/') (
+            'The provisional User page did not precede the held Computer page.'
+        )
+        $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
+        $waiting = Start-ForegroundPilotClient $b $pathB '-Profile synthetic' -FromCmd -SharedPhase 'restore while waiting'
+        Assert-CoordinatorFixture ($waiting.First.Result -ceq 'Waiting') 'Missing wait before profile restoration.'
+        $waiting.Output = $waiting.Process.StandardOutput.ReadToEndAsync()
+
+        # The trusted fixture stages an edit and restores the original definition
+        # under a new revision. Make it current at the slot's disclosure fence.
+        $edited = $sample.Definition.Clone()
+        $edited.ScopeId = 'edited'
+        $revision8 = [guid]::NewGuid()
+        $revision9 = [guid]::NewGuid()
+        $intent8 = Get-SharedFixtureIntent $revision8 $edited $sample $job $roster $operators
+        $restored = $sample.Definition.Clone()
+        $repeat = Get-SharedFixtureIntent $roster.Revision $restored $sample $job $roster $operators
+        $roster.RestoredRevision = $revision9
+        $roster.RestoredIntent = Get-SharedFixtureIntent $revision9 $restored $sample $job $roster $operators
+        Assert-CoordinatorFixture ($repeat -ceq $roster.IntentB -and $restored.ScopeId -ceq 'approved' -and
+            $intent8 -cne $repeat -and $roster.RestoredIntent -cne $repeat -and
+            $roster.RestoredIntent -cne $intent8 -and $roster.RestoredOffers -eq 0) (
+            'Restored contents did not retain an independent approval revision.'
+        )
+        $roster.Mode = 'RestoreAtOffer'
+        $control = Start-CoordinatorClient $b ForegroundPeer $pathB $pathA $job.Id $cancelledId ([guid]::NewGuid())
+        Wait-ControlSignal $control cancelled 45000
+        $watch.Restart()
+        while (-not $job.Pages.Calls.ToArray()[-1].CancellationToken.IsCancellationRequested) {
+            Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 5000) 'Cancellation missed the Computer page.'
+            Start-Sleep -Milliseconds 20
+        }
+        $view = $broker.GetCatalogProgress($cancelledId)
+        Assert-CoordinatorFixture ($view.CancellationRequested -and -not $view.Settled -and -not $view.ResultAvailable -and
+            $view.CatalogPopulationAttempts -eq 2 -and $view.CatalogPageAttempts -eq 2 -and
+            -not $waiting.Process.HasExited -and -not $cancelled.Process.HasExited -and
+            $roster.RestoredOffers -eq 0 -and -not $job.Pages.Release.IsSet -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+            'Cancellation issued provisional decisions or released the slot early.'
+        )
+        $job.Pages.Release.Set()
+        Send-ControlSignal $control settle
+        Assert-CoordinatorClientExit $control
+        Assert-ForegroundExit $cancelled 5 $phase 10000
+        Assert-ForegroundExit $waiting 1 'restore while waiting' 10000
+        Wait-SharedCatalogDrain $broker
+        $lines = @($cancelled.Output.Result -split '\r?\n' | Where-Object { $_ -and $_ -cnotlike 'Status=*' })
+        $expected = @(
+            'Unassessed=User ActiveChecks=1'
+            'Unassessed=Computer ActiveChecks=0'
+            'Cancelled. No decisions issued. All selected families remain unassessed.'
+        )
+        Assert-CoordinatorFixture (($lines -join '|') -ceq ($expected -join '|') -and
+            $cancelled.Error.Result.Length -eq 0 -and $broker.GetCatalogProgress($cancelledId).Phase -ceq 'Cancelled' -and
+            $null -eq $broker.GetCatalogResult($cancelledId) -and -not $job.Pages.TimedOut) (
+            'Cancellation lost unassessed scope or exposed provisional decisions.'
+        )
+        Assert-CoordinatorFixture ($roster.RestoredOffers -eq 1 -and $waiting.Output.Result.Length -eq 0 -and
+            $waiting.Error.Result.Trim() -ceq $refusal -and $job.Order.Count -eq 18 -and
+            $roster.Dispatches.Count -eq ($priorDispatches + 1) -and $roster.Dispatches.ToArray()[-1] -ceq 'A.Dispatch' -and
+            $roster.Calls.ToArray() -cnotcontains 'Unexpected') (
+            'A restored profile admitted a stale waiter or repeated acquisition.'
+        )
         Assert-SyntheticTrace ''
     }
     catch {
@@ -1494,7 +1580,7 @@ function Test-SharedForeground {
             if ($foregroundClients.Count -eq 0 -and -not [IO.File]::Exists($issuedActive)) {
                 try {
                     $script:foregroundReceipts = @(
-                        Get-ForegroundReceiptNames $broker $job.Id $a.Sid.Value $roster.IntentA @($held, $lost, $uncertain) -Shared
+                        Get-ForegroundReceiptNames $broker $job.Id $a.Sid.Value $roster.IntentA @($held, $lost, $uncertain, $cancelled) -Shared
                         Get-ForegroundReceiptNames $broker $job.Id $b.Sid.Value $roster.IntentB @($command, $interrupted) -Shared
                     )
                 }
@@ -1512,9 +1598,9 @@ function Test-SharedForeground {
             [Console]::Error.WriteLine($message)
         }
     }
-    $receipts = Get-IssuedFixturePair $id $second $lostId $pending $last
-    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 5 -and
-        @($foregroundReceipts | Sort-Object -Unique).Count -eq 5 -and
+    $receipts = Get-IssuedFixturePair $id $second $lostId $pending $last $cancelledId
+    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 6 -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq 6 -and
         @($foregroundReceipts | Where-Object { $_ -cnotin $receipts.Names }).Count -eq 0) (
         'Shared foreground receipts lost their exact issuing operators.'
     )
@@ -2211,7 +2297,9 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
     foreach ($name in 'TEMP', 'TMP') {
         $startup.EnvironmentVariables[$name] = $childTemp
     }
-    $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $Root ('analysis-' + $ClientRole)
+    $cache = 'analysis-' + $ClientRole
+    if ($ClientRole -ceq 'ForegroundPeer') { $cache += '-' + $Request.ToString('N') }
+    $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $Root $cache
     $process = [Diagnostics.Process]::Start($startup)
     $process.StandardInput.Close()
     $entryRecord = [pscustomobject]@{
@@ -3475,6 +3563,8 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged shared detail tied clean and inventory-only observations to the issued collection'
     'PASS packaged shared detail withheld disputed inventory and preserved unrelated qualified observations'
     'PASS packaged shared detail distinguished same-evidence positions and stopped at mid-report revocation'
+    'PASS packaged shared foreground peer cancellation withheld both provisional families through settlement'
+    'PASS packaged shared foreground refused a restored profile at slot release without a delayed start'
 
     # Start the ordinary approval window after the durable history trials.
     $routes = @{}
