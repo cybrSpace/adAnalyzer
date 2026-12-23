@@ -187,6 +187,9 @@ try {
             $cancelled = $client.Cancel($id)
             Assert-ClientFixture ($cancelled.Phase -ceq 'Cancelling' -and $cancelled.CancellationRequested -and
                 -not $cancelled.Settled -and -not $cancelled.ResultAvailable) 'The authorized peer lost cancellation.'
+            $detail = $client.StatusWithCleanup($id)
+            Assert-ClientFixture ($detail.Phase -ceq 'Cancelling' -and $detail.CancellationRequested -and
+                $detail.ReadOutstanding -and -not $detail.Settled) 'The peer lost the outstanding page after cancellation.'
             $state = @{ Id = [guid]::Empty; Calls = 0 }
             $remember = [Action[guid]]({
                 param([guid]$Id)

@@ -495,6 +495,25 @@ function Test-RestrictedCatalog {
     [IO.Directory]::Delete($storagePath)
 }
 
+function Wait-SharedCatalogDrain($Broker) {
+    # A settled worker can still own a terminal journal write.
+    $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+    $type = $Broker.GetType()
+    $gate = $type.GetField('gate', $flags).GetValue($Broker)
+    $active = $type.GetField('activeWork', $flags)
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ([Threading.Monitor]::TryEnter($gate, 100)) {
+            try {
+                if ($null -eq $active.GetValue($Broker) -and -not [IO.File]::Exists($issuedActive)) { return }
+            }
+            finally { [Threading.Monitor]::Exit($gate) }
+        }
+        Start-Sleep -Milliseconds 20
+    } while ($watch.ElapsedMilliseconds -lt 10000)
+    throw 'Shared catalog retained an unsettled reservation.'
+}
+
 function Test-SharedCatalog {
     $sample = New-OperatorCatalog
     $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings @{ User = [string[]]@('u1') } $sample.Data
@@ -508,7 +527,8 @@ function Test-SharedCatalog {
     $roster.Release = [Threading.ManualResetEventSlim]::new()
     $roster.Drained = [Threading.CountdownEvent]::new(5)
     $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
-    $failure = $null
+    $script:pilotDrained = $false
+    $failure = $first = $peer = $null
     try {
         $operators = [string[]]@($a.Sid.Value, $b.Sid.Value)
         $refused = $false
@@ -585,7 +605,8 @@ function Test-SharedCatalog {
         Assert-RosterReads 'A.Lookup|A.Lookup|A.Lookup|A.Lookup|A.Offer'
         Send-ControlSignal $peer cancel
         Wait-ControlSignal $peer cancelled 4500
-        Assert-RosterReads 'B.Lookup|B.Status|B.Disclose|B.Lookup|B.Cancel|B.Disclose|B.Offer|B.DiscloseOffer'
+        Assert-RosterReads ('B.Lookup|B.Status|B.Disclose|B.Lookup|B.Cancel|B.Disclose|' +
+            'B.Lookup|B.Status|B.Disclose|B.Offer|B.DiscloseOffer')
 
         # Timed-out calls continue to occupy their reader slots until their actual return.
         $roster.Mode = 'HoldStatusA'
@@ -595,7 +616,10 @@ function Test-SharedCatalog {
         $progress = $broker.GetCatalogProgress($id)
         Assert-CoordinatorFixture (-not $roster.TimedOut -and -not $job.Pages.TimedOut -and
             $progress.Admissions -eq 1 -and $progress.CancellationRequested -and -not $progress.Settled -and
-            $progress.ReadOutstanding -and ($job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/' -and
+            $progress.CatalogPopulationAttempts -eq 1 -and $progress.CatalogPageAttempts -eq 1 -and
+            $job.Pages.Entered.IsSet -and -not $job.Pages.Release.IsSet -and
+            $job.Pages.Calls.ToArray()[0].CancellationToken.IsCancellationRequested -and
+            ($job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/' -and
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
             'The blocked reader or page timed out, lost capacity or changed the reservation.'
         )
@@ -654,20 +678,11 @@ function Test-SharedCatalog {
         Assert-SyntheticTrace ''
 
         # A peer control cannot transfer the original durable issuer.
-        $flags = [Reflection.BindingFlags]'NonPublic,Instance'
-        $journal = $broker.GetType().GetField('journal', $flags).GetValue($broker)
-        $find = $journal.GetType().GetMethod('FindCompleted', $flags)
-        foreach ($client in $first, $peer) {
+        $script:foregroundReceipts = @(foreach ($client in $first, $peer) {
             $issued = [guid]::ParseExact([IO.File]::ReadAllText($client.PhaseFile + '.issued'), 'D')
-            $record = $find.Invoke($journal, [object[]]@($issued))
-            $request = $record.GetType().GetField('Request', $flags).GetValue($record)
-            $type = $request.GetType()
-            Assert-CoordinatorFixture ($type.GetField('OperatorSid', $flags).GetValue($request) -ceq $client.Sid -and
-                $type.GetField('Route', $flags).GetValue($request) -eq $job.Id -and
-                [Convert]::ToBase64String($type.GetField('Intent', $flags).GetValue($request)) -ceq $roster.IntentA) (
-                'Lost original shared issuer or intent.'
-            )
-        }
+            Get-IssuedReceiptName $broker $job.Id $client.Sid $roster.IntentA $issued
+        })
+        Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 2) 'Lost original shared issuer or intent.'
     }
     catch {
         $failure = $_
@@ -676,8 +691,24 @@ function Test-SharedCatalog {
     finally {
         $roster.Release.Set()
         $job.Pages.Release.Set()
+        if ($null -ne $failure) {
+            try {
+                Wait-SharedCatalogDrain $broker
+                $script:foregroundReceipts = @(foreach ($client in $first, $peer) {
+                    if ($null -eq $client) { continue }
+                    $path = $client.PhaseFile + '.issued'
+                    if (-not [IO.File]::Exists($path)) { continue }
+                    $file = [IO.FileInfo]::new($path)
+                    if ($file.Length -ne 36 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                    $issued = [guid]::ParseExact([IO.File]::ReadAllText($path), 'D')
+                    Get-IssuedReceiptName $broker $job.Id $client.Sid $roster.IntentA $issued
+                })
+            }
+            catch { [Console]::Error.WriteLine('Shared control receipts remain unverified.') }
+        }
         try {
             $broker.Dispose()
+            $script:pilotDrained = $true
             foreach ($signal in $roster.Held, $roster.Release, $roster.Drained, $job.Pages.Entered, $job.Pages.Release) {
                 $signal.Dispose()
             }
@@ -688,6 +719,8 @@ function Test-SharedCatalog {
         }
     }
     $pair = Get-IssuedFixturePair $id $second
+    Assert-CoordinatorFixture (@($foregroundReceipts | Sort-Object -Unique).Count -eq 2 -and
+        @($foregroundReceipts | Where-Object { $_ -cnotin $pair.Names }).Count -eq 0) 'Wrong shared receipt set.'
     foreach ($file in $pair.Files) { [IO.File]::Delete($file.FullName) }
     [IO.Directory]::Delete($storagePath)
 }
@@ -850,8 +883,7 @@ function Close-ForegroundClients {
     $foregroundClients.Clear()
 }
 
-function Get-ForegroundReceiptNames($Broker, $RouteId, $OperatorSid, $ApprovedIntent, $Clients) {
-    # Client output is only a lead. Require a terminal receipt from this fixture's single batch.
+function Get-IssuedReceiptName($Broker, $RouteId, $OperatorSid, $ApprovedIntent, [guid]$Id) {
     $flags = [Reflection.BindingFlags]'NonPublic,Instance'
     $journal = $Broker.GetType().GetField('journal', $flags).GetValue($Broker)
     $type = $journal.GetType()
@@ -859,23 +891,28 @@ function Get-ForegroundReceiptNames($Broker, $RouteId, $OperatorSid, $ApprovedIn
     Assert-CoordinatorFixture ($batch -ne [guid]::Empty -and
         $type.GetField('previous', $flags).GetValue($journal) -eq [guid]::Empty) 'Unexpected foreground batch.'
     $find = $type.GetMethod('FindCompleted', $flags)
+    $record = $find.Invoke($journal, [object[]]@($id))
+    if ($null -eq $record) { return }
+    $request = $record.GetType().GetField('Request', $flags).GetValue($record)
+    $requestType = $request.GetType()
+    $intent = $requestType.GetField('Intent', $flags).GetValue($request)
+    Assert-CoordinatorFixture ($id -ne [guid]::Empty -and
+        $requestType.GetField('Id', $flags).GetValue($request) -eq $id -and
+        $requestType.GetField('Route', $flags).GetValue($request) -eq $RouteId -and
+        $requestType.GetField('OperatorSid', $flags).GetValue($request) -ceq $OperatorSid -and
+        [Convert]::ToBase64String($intent) -ceq $ApprovedIntent) 'Unexpected foreground receipt owner.'
+    'complete-' + $batch.ToString('N') + '-' + $id.ToString('N') + '.receipt'
+}
+
+function Get-ForegroundReceiptNames($Broker, $RouteId, $OperatorSid, $ApprovedIntent, $Clients) {
+    # Client output is only a lead. Require a terminal receipt from this fixture's single batch.
     foreach ($client in $Clients) {
         foreach ($reader in @($client.First, $client.Output)) {
             if ($null -eq $reader -or $reader.Status -ne 'RanToCompletion') { continue }
             foreach ($line in ($reader.Result -split '\r?\n')) {
                 if ($line -cnotmatch '^Request=([0-9a-f-]{36})$') { continue }
                 $id = [guid]::ParseExact($Matches[1], 'D')
-                $record = $find.Invoke($journal, [object[]]@($id))
-                if ($null -eq $record) { continue }
-                $request = $record.GetType().GetField('Request', $flags).GetValue($record)
-                $requestType = $request.GetType()
-                $intent = $requestType.GetField('Intent', $flags).GetValue($request)
-                Assert-CoordinatorFixture ($id -ne [guid]::Empty -and
-                    $requestType.GetField('Id', $flags).GetValue($request) -eq $id -and
-                    $requestType.GetField('Route', $flags).GetValue($request) -eq $RouteId -and
-                    $requestType.GetField('OperatorSid', $flags).GetValue($request) -ceq $OperatorSid -and
-                    [Convert]::ToBase64String($intent) -ceq $ApprovedIntent) 'Unexpected foreground receipt owner.'
-                'complete-' + $batch.ToString('N') + '-' + $id.ToString('N') + '.receipt'
+                Get-IssuedReceiptName $Broker $RouteId $OperatorSid $ApprovedIntent $id
             }
         }
     }
@@ -3001,8 +3038,11 @@ function Invoke-CoordinatorUserReply {
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    $foregroundStorage = $true
     Test-SharedCatalog
     $storageOwned = $false
+    $foregroundStorage = $false
+    $foregroundReceipts = @()
     'PASS packaged shared catalog revoked the connected initiator and allowed the authenticated peer to cancel'
     'PASS packaged shared catalog retained stalled authorization charges and preserved both operation issuers'
     'PASS packaged shared catalog rechecked peer summary disclosure without additional reads'
