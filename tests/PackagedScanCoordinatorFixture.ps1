@@ -181,9 +181,9 @@ function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId) {
 }
 
 function New-OperatorRoster($RouteA, $RouteB) {
-    $type = [ScanCoordinatorFixtureState].Assembly.GetType('CoordinatorRoster`2', $true)
+    $type = [ScanCoordinatorFixtureState].Assembly.GetType('CoordinatorRoster`3', $true)
     $closed = $type.MakeGenericType([type[]]@(
-        [ADAnalyzer.Assessment.OperatorRequest], [ADAnalyzer.Assessment.OperatorGrant]
+        [ADAnalyzer.Assessment.OperatorRequest], [ADAnalyzer.Assessment.OperatorGrant], [ADAnalyzer.Assessment.CatalogApproval]
     ))
     $roster = [Activator]::CreateInstance($closed)
     $roster.SidA = $a.Sid.Value
@@ -1291,6 +1291,31 @@ function Get-SharedFixtureIntent($Revision, $Definition, $Sample, $Job, $Roster,
     finally { $registration.Dispose() }
 }
 
+function New-IndependentApproval([string]$BrokerSid, [guid]$Route, [guid]$Revision, [string]$Change) {
+    # Rebuild the trusted inputs before registration. Never use the listening route's digest as approval.
+    $approved = New-SharedDetailCase
+    $reader = 'S-1-5-21-1-2-3-1190'
+    switch ($Change) {
+        'Broker'    { $BrokerSid = 'S-1-5-21-1-2-3-1192' }
+        'Route'     { $Route = [guid]::NewGuid() }
+        'Revision'  { $Revision = [guid]::NewGuid() }
+        'Reader'    { $reader = 'S-1-5-21-1-2-3-1193' }
+        'Profile'   { $approved.Definition.ProfileId = 'other-profile' }
+        'View'      { $approved.Definition.ReaderViewId = 'other-view' }
+        'Source'    { $approved.Bindings.User.SourceId = 'other-source' }
+        'Authority' { $approved.Bindings.Computer.AuthorityId = 'other-inventory' }
+        'Rule'      { $approved.Definition.Rules[0].parameters.allowNeverExpires = $true }
+        'Scope'     { $approved.Definition.ScopeId = 'other-scope' }
+        'Approved'  { }
+        default     { throw 'Unknown approval control.' }
+    }
+    $approval = [ADAnalyzer.Assessment.CatalogApproval]::new(
+        $BrokerSid, $Route, $Revision, $reader, $approved.Definition, $approved.Bindings)
+    $approved.Definition.ScopeId = 'changed-after-approval'
+    $approved.Bindings.User.SourceId = 'changed-after-approval'
+    $approval
+}
+
 function Test-SharedForeground {
     $sample = New-SharedDetailCase
     # One piece of evidence can describe two positions on the same object.
@@ -1315,14 +1340,35 @@ function Test-SharedForeground {
     $held = $command = $lost = $uncertain = $interrupted = $cancelled = $holder = $failure = $null
     $phase = 'registration'
     try {
+        $roster.Approval = New-IndependentApproval $ownerSid.Value $job.Id $roster.Revision 'Approved'
+        $roster.Mismatches = @(
+            foreach ($change in 'Broker','Route','Revision','Reader','Profile','View','Source','Authority','Rule','Scope') {
+                New-IndependentApproval $ownerSid.Value $job.Id $roster.Revision $change
+            }
+        )
         $operators = [string[]]@($a.Sid.Value, $b.Sid.Value)
         $plan = $broker.RegisterSharedCatalog($job.Id, $operators, $roster.ReaderSid, $sample.Definition,
             $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+        # Retain the actual intent only to check what the broker presented and persisted.
         $roster.IntentA = $broker.GetApprovedIntent($job.Id)
         $roster.IntentB = $roster.IntentA
         $binding = $broker.EnableSharedForeground($job.Id)
         [IO.File]::WriteAllBytes($config, $binding)
         $broker.StartListening()
+
+        $phase = 'independent approval'
+        $roster.Mode = 'Independent'
+        $denied = Start-ForegroundPilotClient $a $pathA '-Profile synthetic' -SharedPhase $phase
+        $denied.Output = $denied.Process.StandardOutput.ReadToEndAsync()
+        Assert-ForegroundExit $denied 1 $phase 10000
+        Assert-CoordinatorFixture ($roster.Refusals -eq 10 -and $null -eq $denied.First.Result -and
+            $denied.Output.Result.Length -eq 0 -and
+            $denied.Error.Result.Trim() -ceq 'Check the current profile and approval before running again.' -and
+            $job.Order.Count -eq 0 -and $roster.Dispatches.Count -eq 0 -and
+            -not [IO.File]::Exists($issuedActive) -and [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 0) (
+            'A different approval was accepted or a refused registration reached admission.'
+        )
+        Assert-RosterReads 'A.Offer'
 
         $phase = 'withdrawn confirmation'
         $roster.Mode = 'RemoveAtConfirm'
@@ -3655,6 +3701,7 @@ function Invoke-CoordinatorUserReply {
     [ScanCoordinatorFixtureState]::VerifyForegroundWithdrawal([ADAnalyzer.Assessment.ScanCoordinator])
     $storageOwned = $false
     $foregroundStorage = $false
+    'PASS packaged shared foreground checked ten independent approval mismatches before admission'
     'PASS packaged shared foreground distinguished a withdrawn recovery ID from a confirmed PowerShell scan'
     'PASS packaged shared foreground refused a waiting cmd approval revision change before a second dispatch'
     'PASS packaged shared foreground revoked the attachment, allowed peer cancellation and settled cmd detail under the original issuers'

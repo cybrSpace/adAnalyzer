@@ -916,6 +916,7 @@ try {
                         'PASS packaged foreground refused wrong owner, profile and busy waits without delayed admission'
                         'PASS packaged foreground isolated owner and profile refusals with startup, authorization and shutdown timings'
                         'PASS packaged foreground terminal loss cancelled one held read and retained capacity until settlement'
+                        'PASS packaged shared foreground checked ten independent approval mismatches before admission'
                         'PASS packaged shared foreground distinguished a withdrawn recovery ID from a confirmed PowerShell scan'
                         'PASS packaged shared foreground refused a waiting cmd approval revision change before a second dispatch'
                         'PASS packaged shared foreground revoked the attachment, allowed peer cancellation and settled cmd detail under the original issuers'

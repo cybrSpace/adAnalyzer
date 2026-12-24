@@ -28,6 +28,7 @@ namespace ADAnalyzer.Assessment
 
     public sealed class OperatorRequest
     {
+        internal readonly string BrokerSid;
         public string CallerSid { get; private set; }
         public string ReaderSid { get; private set; }
         public Guid RouteId { get; private set; }
@@ -46,10 +47,12 @@ namespace ADAnalyzer.Assessment
             StartedAt = DateTimeOffset.UtcNow;
         }
 
-        internal OperatorRequest(string caller, Guid route, Guid revision, string intent, string purpose, string readerSid)
+        internal OperatorRequest(string caller, Guid route, Guid revision, string intent, string purpose,
+            string readerSid, string brokerSid)
             : this(caller, route, revision, intent, purpose)
         {
             ReaderSid = readerSid;
+            BrokerSid = brokerSid;
         }
 
         // The trusted host supplies a fresh complete direct roster and independent profile approval.
@@ -71,6 +74,34 @@ namespace ADAnalyzer.Assessment
                     listed = true;
             }
             return listed ? new OperatorGrant(this) : null;
+        }
+    }
+
+    // Construct from the host's approved inputs, independently of the listening registration.
+    public sealed class CatalogApproval
+    {
+        private readonly string brokerSid, readerSid, intent;
+        private readonly Guid route, revision;
+
+        public CatalogApproval(string brokerSid, Guid route, Guid revision, string readerSid,
+            object definition, object bindings)
+        {
+            if (String.IsNullOrWhiteSpace(brokerSid) || String.IsNullOrWhiteSpace(readerSid) ||
+                route == Guid.Empty || revision == Guid.Empty)
+                throw new ArgumentException("Supply the approved broker, route, revision and reader.");
+            this.brokerSid = brokerSid;
+            this.readerSid = readerSid;
+            this.route = route;
+            this.revision = revision;
+            intent = ScanCoordinator.SharedIntent(revision, readerSid, definition, bindings);
+        }
+
+        public OperatorGrant Bind(OperatorRequest request, string groupSid, string[] directMembers,
+            bool complete, DateTimeOffset observedAt)
+        {
+            if (request == null || request.BrokerSid != brokerSid || request.ReaderSid != readerSid)
+                return null;
+            return request.Bind(groupSid, route, revision, intent, directMembers, complete, observedAt);
         }
     }
 
@@ -414,6 +445,7 @@ namespace ADAnalyzer.Assessment
         private Route sharedRoute;
         private SharedApprovals approvals;
         private readonly Func<OperatorRequest, OperatorGrant> operatorReader;
+        private string brokerSid;
 
         private ScanCoordinator(Guid revision, Func<OperatorRequest, OperatorGrant> reader) : this()
         {
@@ -457,7 +489,7 @@ namespace ADAnalyzer.Assessment
             if (resolvingOperator.Value)
                 return false;
             var request = new OperatorRequest(caller, route.Id, operatorRevision,
-                Convert.ToBase64String(route.Intent), purpose, route.ReaderSid);
+                Convert.ToBase64String(route.Intent), purpose, route.ReaderSid, brokerSid);
             return route.Shared ? approvals.Check(() => ReadApproval(request)) : ReadApproval(request);
         }
 
@@ -622,15 +654,35 @@ namespace ADAnalyzer.Assessment
             if (operatorReader == null)
                 throw new InvalidOperationException("Catalog scans require a restricted coordinator.");
 
+            bool inventory;
+            var inputs = CopyCatalogInputs(definition, bindings, out inventory);
+            intent = CatalogIntent(inputs, inventory, readerSid);
+            var profile = inventory ? DomainProfile.WithInventory(inputs[0], inputs[2]) : inputs[0];
+            return CatalogAnalyzer.CreateManagedWorker(profile, pages, populations, inputs[1]).Assessment;
+        }
+
+        private static object[] CopyCatalogInputs(object definition, object bindings, out bool inventory)
+        {
             var wrapper = definition as PSObject;
             var supplied = (wrapper == null ? definition : wrapper.ImmediateBaseObject) as DomainProfile.Inputs;
-            var inputs = DomainProfile.CopyInputs(new object[] {
+            inventory = supplied != null;
+            return DomainProfile.CopyInputs(new object[] {
                 supplied == null ? definition : supplied.Definition, bindings,
                 supplied == null ? null : supplied.Inventory
             });
-            intent = CatalogIntent(inputs, supplied != null, readerSid);
-            var profile = supplied == null ? inputs[0] : DomainProfile.WithInventory(inputs[0], inputs[2]);
-            return CatalogAnalyzer.CreateManagedWorker(profile, pages, populations, inputs[1]).Assessment;
+        }
+
+        internal static string SharedIntent(Guid revision, string readerSid, object definition, object bindings)
+        {
+            bool inventory;
+            var inputs = CopyCatalogInputs(definition, bindings, out inventory);
+            return Convert.ToBase64String(WithRevision(revision, CatalogIntent(inputs, inventory, readerSid)));
+        }
+
+        private static byte[] WithRevision(Guid revision, byte[] intent)
+        {
+            using (var hash = SHA256.Create())
+                return hash.ComputeHash(revision.ToByteArray().Concat(intent).ToArray());
         }
 
         private static byte[] CatalogIntent(object[] inputs, bool inventory, string readerSid)
@@ -765,6 +817,7 @@ namespace ADAnalyzer.Assessment
                 {
                     if (identity.User == null || routes.Values.Any(route => route.Admits(identity.User.Value)))
                         throw new UnauthorizedAccessException("The coordinator must be run by a separate Windows account.");
+                    brokerSid = identity.User.Value;
                     journal = new CoordinatorJournal(storage, operatorReader != null);
                     try
                     {
@@ -1827,8 +1880,7 @@ namespace ADAnalyzer.Assessment
             {
                 // Persist the authority revision in the existing receipt digest. Restored content
                 // or a legacy owner-only receipt cannot silently become a current authorization.
-                using (var hash = SHA256.Create())
-                    Intent = hash.ComputeHash(revision.ToByteArray().Concat(Intent).ToArray());
+                Intent = WithRevision(revision, Intent);
             }
 
             private byte[] Fingerprint()

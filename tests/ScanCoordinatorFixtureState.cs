@@ -187,8 +187,11 @@ public static class ScanCoordinatorFixtureState
 
 // The synthetic reader never changes Windows groups. The pipe must authenticate
 // each account and ask about its exact, independently registered route.
-public sealed class CoordinatorRoster<TRequest, TGrant>
+public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApproval : class
 {
+    public TApproval Approval;
+    public TApproval[] Mismatches;
+    public int Refusals;
     public Guid Revision, RouteA, RouteB;
     public string SidA, SidB, IntentA, IntentB, ReaderSid;
     public ManualResetEventSlim Held, Release;
@@ -279,13 +282,34 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
         bool restored = mode == "RestoreAtOffer" && !primary && purpose == "DiscloseOffer";
         if (restored)
             Interlocked.Increment(ref RestoredOffers);
-        var grant = (TGrant)typeof(TRequest).GetMethod("Bind").Invoke(request, new object[] {
-            mode == "OtherGroup" ? "S-1-5-32-545" : "S-1-5-32-544",
-            mode == "OtherRoute" ? RouteB : route,
-            restored ? RestoredRevision : (mode == "OtherRevision" || changed ? RouteB : Revision),
-            restored ? RestoredIntent : (mode == "OtherIntent" ? IntentB : intent),
-            members, mode != "Partial", observed
-        });
+        var group = mode == "OtherGroup" ? "S-1-5-32-545" : "S-1-5-32-544";
+        TGrant grant;
+        if (Approval != null && !changed && !restored)
+        {
+            var bind = typeof(TApproval).GetMethod("Bind");
+            var args = new object[] { request, group, members, mode != "Partial", observed };
+            grant = (TGrant)bind.Invoke(Approval, args);
+            if (mode == "Independent")
+            {
+                // Use one authenticated offer and exactly the same fresh roster for each comparison.
+                if ((object)grant == null || purpose != "Offer")
+                    throw new InvalidOperationException("Expected the approved control to bind.");
+                foreach (var candidate in Mismatches)
+                {
+                    grant = (TGrant)bind.Invoke(candidate, args);
+                    if ((object)grant != null)
+                        throw new InvalidOperationException("A different approval granted the request.");
+                    Interlocked.Increment(ref Refusals);
+                }
+            }
+        }
+        else
+            grant = (TGrant)typeof(TRequest).GetMethod("Bind").Invoke(request, new object[] {
+                group, mode == "OtherRoute" ? RouteB : route,
+                restored ? RestoredRevision : (mode == "OtherRevision" || changed ? RouteB : Revision),
+                restored ? RestoredIntent : (mode == "OtherIntent" ? IntentB : intent),
+                members, mode != "Partial", observed
+            });
         if (mode == "Allow" && purpose == "Status")
             previous = grant;
         if (held)
