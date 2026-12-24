@@ -6911,6 +6911,91 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
         }
         return $request.Complete($rows)
     }.GetNewClosure()
+    # Vary one boundary at a time. The extra check keeps every over-limit ID otherwise valid.
+    & {
+        $templates = foreach ($n in 1..129) {
+            $copy = $Lookup[$age].Clone()
+            $copy.configuredCheckId = "inactivity-$n"
+            $copy
+        }
+        $candidate = [ADAnalyzer.Assessment.DomainProfile]::Create(
+            'override-limits', 'example.invalid', 'reader', $templates)
+        $candidate.PolicyAuthority = @{ DomainId = 'example.invalid'; ForestId = 'forest'; SourceId = 'page' }
+        function Assert-RolePlan([string]$Case, [object[]]$Roles, [bool]$Allowed) {
+            $candidate.DomainPolicy.Roles = $Roles
+            $admitted = $null
+            $refused = $false
+            try { $admitted = (New-ADAnalyzer -CatalogProfile $candidate -PageSource $source).Assessment.Plan() }
+            catch {
+                $problem = $_.Exception.GetBaseException()
+                if ($Allowed -or $problem -isnot [ArgumentException] -or
+                    $problem.Message -cne 'Invalid, unsupported or unbound catalog input.') { throw }
+                $refused = $true
+            }
+            if ($reads.Count -or $attempts.Count -or ($refused -eq $Allowed) -or
+                ($Allowed -and ($null -eq $admitted -or $admitted.ActiveChecks.Count -ne 129 -or
+                    $admitted.RequiredFacts('User') -cnotcontains 'role.name'))) {
+                throw "Unexpected role admission or provider attempt for $Case."
+            }
+        }
+        $single = New-RoleDefinition 'One' @{ NamePrefix = 'R-' } 'inactivity-1' $key 30
+        Assert-RolePlan 'integer' @($single) $true
+        foreach ($limit in 'MaximumPageAttempts','MaximumRetainedBytes','CollectionDeadlineMilliseconds') {
+            foreach ($bad in '4096', ([long]4096), 1.5, $false, 0, -1) {
+                $candidate[$limit] = $bad
+                Assert-RolePlan "invalid $limit $($bad.GetType().Name) $bad" @($single) $false
+            }
+            $candidate.Remove($limit)
+        }
+        $candidate.MaximumPageAttempts = 3
+        $candidate.MaximumRetainedBytes = 16777216
+        $candidate.CollectionDeadlineMilliseconds = 10000
+        $frozen = (New-ADAnalyzer -CatalogProfile $candidate -PageSource $source).Assessment.Plan()
+        $candidate.ScopeId = 'wider.invalid'
+        $candidate.MaximumPageAttempts = 4
+        $candidate.MaximumRetainedBytes = 33554432
+        if ($reads.Count -or $attempts.Count -or $frozen.ScopeId -cne 'example.invalid' -or
+            $frozen.DomainId -cne 'example.invalid' -or $frozen.UsesAutomaticPaging() -or
+            $frozen.MaximumPageAttempts -ne 3 -or $frozen.MaximumRetainedBytes -ne 16777216) {
+            throw 'The selected scope or explicit limits changed after admission.'
+        }
+        $candidate.ScopeId = 'example.invalid'
+        $candidate.Remove('MaximumPageAttempts')
+        $candidate.Remove('MaximumRetainedBytes')
+        $candidate.Remove('CollectionDeadlineMilliseconds')
+        foreach ($value in '30', ([long]30), -1) {
+            $single.Overrides[0].Value = $value
+            Assert-RolePlan "invalid $($value.GetType().Name) $value" @($single) $false
+        }
+        $single.Overrides[0].Value = 30
+        $single.Family = 'Computer'
+        Assert-RolePlan 'wrong family' @($single) $false
+        $single.Family = 'User'
+        $single.Overrides[0].CheckId = 'unknown'
+        Assert-RolePlan 'unknown check' @($single) $false
+        $single.Overrides[0].CheckId = 'inactivity-1'
+        $candidate.PolicyAuthority.DomainId = 'other.invalid'
+        Assert-RolePlan 'wrong authority domain' @($single) $false
+        $candidate.PolicyAuthority.DomainId = 'example.invalid'
+        $roles = foreach ($n in 1..129) {
+            New-RoleDefinition "Role-$n" @{ NamePrefix = "R-$n-" } 'inactivity-1' $key 30
+        }
+        Assert-RolePlan '128 roles' $roles[0..127] $true
+        Assert-RolePlan '129 roles' $roles $false
+        $roles[1].Id = 'ROLE-1'
+        Assert-RolePlan 'duplicate role' $roles[0..1] $false
+        $roles[1].Id = 'Role-2'
+        $changes = foreach ($n in 1..129) {
+            @{ CheckId = "inactivity-$n"; Parameter = $key; Value = 30 }
+        }
+        $roles[0].Overrides = $changes
+        Assert-RolePlan '129 changes in one role' @($roles[0]) $false
+        foreach ($n in 0..3) { $roles[$n].Overrides = $changes[0..127] }
+        Assert-RolePlan '4 roles with 128 changes each' $roles[0..3] $true
+        Assert-RolePlan '513 changes across 5 roles' $roles[0..4] $false
+        Write-Host "PASS domain typed overrides and role limits before acquisition via $Loader"
+    }
+
     $factory = (New-ADAnalyzer -CatalogProfile $profile -PageSource $source).Assessment
     $direct = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($profile).Assessment
     [array]::Reverse($profile.DomainPolicy.Roles)

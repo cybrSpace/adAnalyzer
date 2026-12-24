@@ -618,6 +618,7 @@ try {
                 "PASS user expiry and invalid service flags via $case"
                 "PASS domain inventory admission and check isolation via $case"
                 "PASS separate domain profiles and effective assignments via $case"
+                "PASS domain typed overrides and role limits before acquisition via $case"
                 "PASS domain role selection and pre-read conflict detection via $case"
                 "PASS catalog role paths via $case, GUID and SID disputes, 2 page orders, 24 evaluations, exact and rejected page limits"
                 "PASS domain lifecycle and managed identity evidence via $case"
