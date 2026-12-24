@@ -81,6 +81,49 @@ function Wait-ClientSettlement([guid]$OperationId = $Request) {
     } while ($true)
 }
 
+function Test-StaleForegroundAnswer {
+    # Keep this pipe open until the broker explicitly rejects the stale answer.
+    $pipe = $client.GetType().Assembly.GetType('ADAnalyzer.Assessment.CoordinatorPipe', $true)
+    $connect = New-ClientPipeDelegate $pipe 'Connect'
+    $read = New-ClientPipeDelegate $pipe 'ReadFrame'
+    $write = New-ClientPipeDelegate $pipe 'WriteFrame'
+    $token = [Threading.CancellationToken]::None
+    $frame = [byte[]]::new(72)
+    $frame[0] = 4
+    $frame[1] = 5
+    $Route.ToByteArray().CopyTo($frame, 2)
+    $Request.ToByteArray().CopyTo($frame, 18)
+    $binding = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'ADAnalyzer.foreground'))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $sha.ComputeHash($binding).CopyTo($frame, 34) }
+    finally { $sha.Dispose() }
+    $frame[70] = 2
+    $stream = $connect.Invoke([Security.Principal.SecurityIdentifier]::new($CoordinatorSid))
+    try {
+        $null = $write.Invoke($stream, $frame, $token).GetAwaiter().GetResult()
+        foreach ($kind in 7, 12, 1) {
+            $header = $read.Invoke($stream, 3, $token).GetAwaiter().GetResult()
+            Assert-ClientFixture ($header[0] -eq $kind) 'Unexpected shared confirmation frame.'
+            $size = [int]$header[1] + 256 * $header[2]
+            $body = [Text.Encoding]::ASCII.GetString($read.Invoke($stream, $size, $token).GetAwaiter().GetResult())
+            if ($kind -eq 1) {
+                Assert-ClientFixture ($body -ceq 'Profile or approval unavailable. Check the selection and run again.') (
+                    'A stale response was not explicitly refused.'
+                )
+                break
+            }
+            if ($kind -eq 7) { $offer = [guid]::ParseExact($body, 'D') }
+            else {
+                Assert-ClientFixture ($body.Length -eq 73 -and $body.StartsWith($offer.ToString('D') + ' ') -and
+                    [guid]::ParseExact($body.Substring(37), 'D') -notin $offer,[guid]::Empty) 'Missing fresh challenge.'
+            }
+            $null = $write.Invoke($stream, $offer.ToByteArray(), $token).GetAwaiter().GetResult()
+        }
+    }
+    finally { $stream.Dispose() }
+    Assert-EmptyReply ($client.StatusWithCleanup($offer)) Denied
+}
+
 function Assert-EmptyReply($Progress, [string]$Phase) {
     Assert-ClientFixture ($Progress.Phase -ceq $Phase -and $null -eq $Progress.CleanupState -and $null -eq $Progress.ReadOutstanding -and
         $Progress.DirectoryReadAttempts -eq 0 -and
@@ -231,6 +274,11 @@ try {
                 Assert-ClientFixture ($denied -ceq 'Refused') 'Revocation before edit publication was ignored.'
             }
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            if ($Role -ceq 'ProfileContender') {
+                Wait-ClientSignal challenge $phaseFile 90000
+                Test-StaleForegroundAnswer
+                [IO.File]::WriteAllText($phaseFile + '.refused', '')
+            }
             # Four additional cold shell starts and their drains precede the original r7 edit race.
             # Only the fixture's editor watchdog spans them. No command wait or approval budget changes.
             Wait-ClientSignal race $phaseFile (240000 + 4 * (60000 + 10000 + 10000 + 2000 + 2000 + 5000))

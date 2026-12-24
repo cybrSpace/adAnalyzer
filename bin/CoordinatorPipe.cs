@@ -190,15 +190,6 @@ namespace ADAnalyzer.Assessment
             return Read(pipe, pipe.SafePipeHandle, signal, 0, stopping);
         }
 
-        // The peer can close before the queued completion of our withdrawal read.
-        // Inspect the same overlapped pipe without consuming the watcher's signal.
-        internal static bool ForegroundConnected(NamedPipeServerStream pipe)
-        {
-            uint available;
-            return PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, out available, IntPtr.Zero)
-                && available == 0;
-        }
-
         internal static async Task WaitForPeerClose(PipeStream pipe, CancellationToken stopping)
         {
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping))
@@ -350,11 +341,6 @@ namespace ADAnalyzer.Assessment
         [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool RevertToSelf();
-
-        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool PeekNamedPipe(SafePipeHandle handle, IntPtr buffer, uint size,
-            IntPtr read, out uint available, IntPtr remaining);
 
         [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

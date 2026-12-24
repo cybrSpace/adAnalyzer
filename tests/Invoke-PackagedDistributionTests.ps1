@@ -935,6 +935,7 @@ try {
                         'PASS packaged shared status required both current and original approval for an earlier terminal receipt'
                         'PASS packaged shared foreground checked the 1800 default and exact session expiry boundaries'
                         'PASS packaged shared foreground lost the confirming cmd tree and checked its recovery ID without a reservation'
+                        'PASS packaged shared foreground refused a stale confirmation on a connected client before reservation'
                         'PASS packaged shared foreground kept one r7 waiter through contention and refused delayed starts after Busy and terminal loss'
                         'PASS packaged shared foreground released the restored r9 slot to one bounded PowerShell waiter'
                         'PASS packaged shared registration after drain served operator 64 on a second profile and refused 65'

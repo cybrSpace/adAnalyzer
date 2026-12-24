@@ -86,7 +86,6 @@ namespace ADAnalyzer.Assessment
             }
 
             internal Task<int> Withdrawal;
-            internal NamedPipeServerStream AdmissionPipe;
             internal ScanOperation Operation { get; private set; }
 
             internal void Attach(ScanOperation operation)
@@ -103,10 +102,6 @@ namespace ADAnalyzer.Assessment
             // Zero means one immediate offer, still subject to the normal confirmation timeout.
             internal bool Expired { get { return WaitSeconds > 0 && Clock.ElapsedMilliseconds >= 1000L * WaitSeconds; } }
             internal bool Detached { get { return Withdrawal.IsCompleted; } }
-            internal bool WithdrawnBeforeAdmission
-            {
-                get { return Detached || (Shared && (!CoordinatorPipe.ForegroundConnected(AdmissionPipe) || Detached)); }
-            }
         }
 
         private async Task ServeForeground(NamedPipeServerStream pipe, byte[] frame, string caller)
@@ -289,15 +284,31 @@ namespace ADAnalyzer.Assessment
                                 if (ParseGuid(answer, 0) != id || CoordinatorPipe.GetClientSid(pipe).Value != caller)
                                     break;
 
-                                // EOF or a cancellation byte ends this attachment even during slow admission.
-                                session.AdmissionPipe = pipe;
-                                session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
+                                if (!route.Shared)
+                                    session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
                                 if (!Approved(route, caller, "Confirm") || !Approved(route, caller, "Admit"))
                                 {
                                     refused = true;
                                     break;
                                 }
-                                if (session.Expired || session.WithdrawnBeforeAdmission)
+                                if (route.Shared)
+                                {
+                                    // An earlier echo cannot prove the client survived the approval callbacks.
+                                    // Require a fresh response on this pipe under the original offer deadline.
+                                    if (session.Expired)
+                                        break;
+                                    Guid challenge = Guid.NewGuid();
+                                    await ForegroundPilot.Send(pipe, ForegroundPilot.Ready,
+                                        id.ToString("D") + " " + challenge.ToString("D"), deadline.Token).ConfigureAwait(false);
+                                    var echo = await CoordinatorPipe.ReadFrame(pipe, 16, deadline.Token).ConfigureAwait(false);
+                                    if (ParseGuid(echo, 0) != challenge || CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                                    {
+                                        refused = true;
+                                        break;
+                                    }
+                                    session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
+                                }
+                                if (session.Expired || session.Detached)
                                     break;
                                 session.RequestId = id;
                                 CoordinatorProgress status;
@@ -425,11 +436,11 @@ namespace ADAnalyzer.Assessment
     public static class ForegroundPilot
     {
         internal const string PilotKind = "ADAnalyzer.SyntheticForeground.1";
-        internal const string SharedKind = "ADAnalyzer.SharedForeground.1";
+        internal const string SharedKind = "ADAnalyzer.SharedForeground.2";
         internal const byte Version = 4;
         internal const int OptionsLength = 38;
         internal const byte SharedOption = 2;
-        internal const byte Wait = 6, Offer = 7, Progress = 8, Line = 9, Started = 10, Unresolved = 11;
+        internal const byte Wait = 6, Offer = 7, Progress = 8, Line = 9, Started = 10, Unresolved = 11, Ready = 12;
 
         internal static Task Send(PipeStream pipe, int kind, string text, CancellationToken stopping)
         {
@@ -515,6 +526,7 @@ namespace ADAnalyzer.Assessment
                     throw;
             }
             Guid offered = Guid.Empty;
+            bool acknowledged = false;
             bool confirmed = false;
             try
             {
@@ -527,7 +539,7 @@ namespace ADAnalyzer.Assessment
                     {
                         byte[] header = Read(client, 3);
                         int size = header[1] + 256 * header[2];
-                        if (size < 1 || size > 4093 || header[0] > (shared ? Unresolved : Line))
+                        if (size < 1 || size > 4093 || header[0] > (shared ? Ready : Line))
                             throw new InvalidDataException("Malformed foreground frame.");
                         string line = Encoding.ASCII.GetString(Read(client, size));
                         if (line.Any(c => c < ' ' || c > '~'))
@@ -564,7 +576,7 @@ namespace ADAnalyzer.Assessment
                                 throw new InvalidDataException("Empty request ID.");
                             if (cancelled.IsSet)
                                 return Withdraw();
-                            // Retain the ID before sending the only confirmation on this connection.
+                            // Retain the ID before responding to the offer.
                             Console.WriteLine((shared ? "RecoveryId=" : "Request=") + line);
                             Console.Out.Flush();
                             if (cancelled.IsSet)
@@ -572,7 +584,19 @@ namespace ADAnalyzer.Assessment
                             offered = id;
                             Write(client, id.ToByteArray());
                         }
-                        else if (shared && header[0] == Started && !confirmed && offered != Guid.Empty)
+                        else if (shared && header[0] == Ready && offered != Guid.Empty && !acknowledged)
+                        {
+                            Guid challenge;
+                            if (line.Length != 73 || !line.StartsWith(offered.ToString("D") + " ", StringComparison.Ordinal) ||
+                                !Guid.TryParseExact(line.Substring(37), "D", out challenge) ||
+                                challenge == Guid.Empty || challenge == offered)
+                                throw new InvalidDataException("Unexpected foreground confirmation.");
+                            if (cancelled.IsSet)
+                                return Withdraw();
+                            Write(client, challenge.ToByteArray());
+                            acknowledged = true;
+                        }
+                        else if (shared && header[0] == Started && !confirmed && acknowledged)
                         {
                             if (line != offered.ToString("D"))
                                 throw new InvalidDataException("The start did not match the original offer.");

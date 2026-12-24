@@ -1779,7 +1779,7 @@ function Test-ForegroundOfferLoss($Broker, $Job, $Roster, [ref]$LostOffer) {
         Assert-CoordinatorFixture ($offered.First.Result -cmatch '^RecoveryId=([0-9a-f-]{36})$' -and
             $Roster.Held.Wait(5000) -and -not $offered.Process.HasExited) 'No live client at the confirmation barrier.'
         $recovery = [guid]::ParseExact($offered.First.Result.Substring(11), 'D')
-        # Kill only this job while the broker has the answer and its withdrawal read is armed.
+        # Kill only this job after the initial echo but before fresh confirmation.
         $total = $offered.Job.Drain($true)
     }
     finally { $Roster.Release.Set() }
@@ -1956,6 +1956,15 @@ function Test-ProfileEdits {
                     'Interrupted or withdrawn edit changed protected selection or started a scan.'
                 )
                 $roster.Mode = 'Allow'
+                $phase = 'stale confirmation on a connected client'
+                Send-ControlSignal $peer challenge
+                Wait-ControlSignal $peer refused
+                Wait-ForegroundAttachments $broker 0 0
+                Assert-RosterReads 'B.Offer|B.Offer|B.DiscloseOffer|B.Confirm|B.Admit|B.Lookup'
+                Assert-CoordinatorFixture ($job.Order.Count -eq 0 -and $roster.Dispatches.Count -eq 0 -and
+                    -not [IO.File]::Exists($issuedActive) -and [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 0) (
+                    'A stale response reserved a scan or allowed a read.'
+                )
                 $phase = 'frozen r7 scan'
                 $running = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Detail' -SharedPhase $phase
                 $id = Read-SharedStart $running $phase
@@ -2285,6 +2294,9 @@ function Test-RestrictedOperators {
     Assert-OperatorMode $left $right $true
     $roster = New-OperatorRoster $left $right
     $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+    $first = $second = $failure = $null
+    $script:pilotDrained = $false
+    $phase = 'register'
     try {
         $broker.RegisterScan($left.Id, $a.Sid.Value, $left.Assessment, $left.Plan, $left.Credential)
         $broker.RegisterScan($right.Id, $b.Sid.Value, $right.Assessment, $right.Plan, $right.Credential)
@@ -2323,6 +2335,7 @@ function Test-RestrictedOperators {
                 [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 0) 'Refused authority charged a request.'
         }
 
+        $phase = 'denied dispatch'
         $roster.Mode = 'RemoveAtDispatch'
         Send-ControlSignal $first rejectDispatch
         Wait-ControlSignal $first failedDispatch
@@ -2336,6 +2349,7 @@ function Test-RestrictedOperators {
         Assert-RosterReads $trace
         Assert-SyntheticTrace ''
 
+        $phase = 'held operator page'
         [ScanCoordinatorFixtureState]::HoldNextDomainPage()
         try {
             $roster.Mode = 'Allow'
@@ -2375,6 +2389,7 @@ function Test-RestrictedOperators {
         }
         finally { [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage() }
 
+        $phase = 'cancelled operator settlement'
         Send-ControlSignal $first settled
         Wait-ControlSignal $first verified
         $trace = $roster.Calls.ToArray() -join '|'
@@ -2389,6 +2404,7 @@ function Test-RestrictedOperators {
         Assert-SyntheticTrace 'Domain.Identity|Domain.Page1'
 
         $roster.Mode = 'Allow'
+        $phase = 'independent operator completion'
         $second = Start-CoordinatorClient $b IssuedAccepted $pathB $pathA $right.Id ([guid]::NewGuid()) $leftId
         Assert-CoordinatorClientExit $second
         $rightId = [guid]::ParseExact([IO.File]::ReadAllText($second.PhaseFile + '.issued'), 'D')
@@ -2401,7 +2417,38 @@ function Test-RestrictedOperators {
         Assert-RosterReads $trace
         Assert-SyntheticTrace ('Domain.Identity|Domain.Page1|' + $issuedTrace)
     }
-    finally { $broker.Dispose() }
+    catch {
+        $failure = $_
+        [Console]::Error.WriteLine(('Restricted operators failed in {0} at line {1}. Dispatch count {2}.' -f
+            $phase, $_.InvocationInfo.ScriptLineNumber, $roster.Dispatches.Count))
+        throw
+    }
+    finally {
+        if ($null -ne $failure) {
+            # The held page was released above. Preserve the primary error while the journal settles.
+            try {
+                Wait-SharedCatalogDrain $broker
+                $script:foregroundReceipts = @(foreach ($entry in $first, $second) {
+                    if ($null -eq $entry) { continue }
+                    $source = if ($entry -eq $first) { $left } else { $right }
+                    $intent = if ($entry -eq $first) { $roster.IntentA } else { $roster.IntentB }
+                    foreach ($suffix in '.failed', '.issued') {
+                        $file = [IO.FileInfo]::new($entry.PhaseFile + $suffix)
+                        if (-not $file.Exists -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            $file.Length -ne 36) { continue }
+                        $issued = [guid]::ParseExact([IO.File]::ReadAllText($file.FullName), 'D')
+                        Get-IssuedReceiptName $broker $source.Id $entry.Sid $intent $issued
+                    }
+                })
+            }
+            catch { [Console]::Error.WriteLine('Restricted operator receipts remain unverified.') }
+        }
+        try { $broker.Dispose(); $script:pilotDrained = $true }
+        catch {
+            if ($null -eq $failure) { throw }
+            [Console]::Error.WriteLine('Restricted operator shutdown did not settle.')
+        }
+    }
 
     $originalIntent = $roster.IntentB
     foreach ($mode in 'RestrictedCurrent', 'RestrictedPrevious') {
@@ -4160,7 +4207,10 @@ function Invoke-CoordinatorUserReply {
     $storageOwned = $true
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    $foregroundStorage = $true
+    $foregroundReceipts = @()
     Test-RestrictedOperators
+    $foregroundStorage = $false
     $storageOwned = $false
     while ([ScanCoordinatorFixtureState]::Trace.TryDequeue([ref]$verifiedIssued)) {
         # Drain the two asserted operator-bound executions before the ordinary scenarios.
@@ -4251,6 +4301,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged shared status required both current and original approval for an earlier terminal receipt'
     'PASS packaged shared foreground checked the 1800 default and exact session expiry boundaries'
     'PASS packaged shared foreground lost the confirming cmd tree and checked its recovery ID without a reservation'
+    'PASS packaged shared foreground refused a stale confirmation on a connected client before reservation'
     'PASS packaged shared foreground kept one r7 waiter through contention and refused delayed starts after Busy and terminal loss'
     'PASS packaged shared foreground released the restored r9 slot to one bounded PowerShell waiter'
 
