@@ -500,6 +500,9 @@ public sealed class CoordinatorOutputFixture : StringWriter
             [IO.File]::WriteAllText($phaseFile + '.checked', '')
             if ($Role -ceq 'CatalogSuccess') {
                 Wait-ClientSignal pending
+                Assert-EmptyReply ($client.StartNew($Route, $remember)) Busy
+                Assert-ClientFixture ($state.Calls -eq 1) 'A second request was admitted during report capture.'
+                [IO.File]::WriteAllText($phaseFile + '.busyCapture', '')
                 $wait = [Diagnostics.Stopwatch]::StartNew()
                 do {
                     $early = $client.ReadSummary($Route, $id)
@@ -575,6 +578,34 @@ public sealed class CoordinatorOutputFixture : StringWriter
             $status = $client.StatusWithCleanup($Request)
             Assert-ClientFixture ($status.Phase -ceq 'Completed' -and $status.DirectoryReadAttempts -eq 0 -and
                 $status.Settled -and -not $status.ResultAvailable) 'A retained receipt invented a live result.'
+            # Reuse this warm authenticated client only after the original receipt checks finish.
+            [IO.File]::WriteAllText($phaseFile + '.retained', '')
+            $state = @{ Id = [guid]::Empty; Calls = 0 }
+            $remember = [Action[guid]]({ param([guid]$Id) $state.Id = $Id; $state.Calls++ }.GetNewClosure())
+            foreach ($phase in 'recordComplete','recordGaps','recordCancelled') {
+                Wait-ClientSignal $phase
+                $prior = $state.Id
+                $state.Calls = 0
+                $null = $client.StartNew($ForeignRequest, $remember)
+                Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -notin @([guid]::Empty, $prior, $Request)) (
+                    'The recording client did not receive one new request.'
+                )
+                [IO.File]::WriteAllText($phaseFile + '.' + $phase + 'Id', $state.Id.ToString('D'))
+                $cancel = $phase -ceq 'recordCancelled'
+                if ($cancel) {
+                    Wait-ClientSignal cancelRecording
+                    $detail = $client.Cancel($state.Id)
+                    Assert-ClientFixture ($detail.CancellationRequested -and -not $detail.Settled) (
+                        'Cancellation settled before the held page returned.'
+                    )
+                    [IO.File]::WriteAllText($phaseFile + '.cancellationSeen', '')
+                }
+                $terminal = Wait-ClientSettlement $state.Id
+                $expected = if ($cancel) { 'Cancelled' } else { 'Completed' }
+                Assert-ClientFixture ($terminal.Phase -ceq $expected -and $terminal.ResultAvailable -ne $cancel -and
+                    $terminal.CancellationRequested -eq $cancel) 'Missing final recording settlement.'
+                [IO.File]::WriteAllText($phaseFile + '.' + $phase + 'Done', '')
+            }
         }
         'RestrictedOwner' {
             $state = @{

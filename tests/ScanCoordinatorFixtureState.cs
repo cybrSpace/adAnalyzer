@@ -285,7 +285,8 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
             return default(TGrant);
         if (mode == "Replay")
             return previous;
-        bool held = primary && ((mode == "HoldStatusA" && purpose == "Status") ||
+        bool held = (!primary && mode == "HoldCaptureB" && purpose == "Capture") ||
+            primary && ((mode == "HoldStatusA" && purpose == "Status") ||
             (mode == "HoldCancelA" && purpose == "Cancel") ||
             (mode == "HoldConfirmA" && purpose == "Confirm"));
         if (held)

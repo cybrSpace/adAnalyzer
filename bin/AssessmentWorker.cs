@@ -62,6 +62,7 @@ namespace ADAnalyzer.Assessment
         private bool settled;
 
         public Guid Id { get; private set; }
+        internal DateTimeOffset CatalogCompletedAt { get; private set; }
         internal object Owner { get; private set; }
         internal DomainBudget Budget { get; private set; }
         internal DomainCheckpointStep DomainStep { get; private set; }
@@ -401,6 +402,8 @@ namespace ADAnalyzer.Assessment
                         outcome.Error = new OperationCanceledException("The assessment scan was cancelled.");
                     }
                     phase = cancelled ? "Cancelled" : outcome.Error == null ? "Completed" : "Failed";
+                    if (phase == "Completed" && catalogResult != null)
+                        CatalogCompletedAt = DateTimeOffset.UtcNow;
                     release();
                 }
                 completion.SetResult(outcome);

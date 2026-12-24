@@ -160,6 +160,7 @@ namespace ADAnalyzer.Assessment
     // reference to the rule's bindings, input facts or evaluation buffers.
     internal sealed class CatalogLabels
     {
+        internal const int Version = 1;
         internal readonly string Id, CheckId, Family, Severity, Guidance, Kind;
 
         internal CatalogLabels(Dictionary<string, object> rule)
@@ -286,7 +287,7 @@ namespace ADAnalyzer.Assessment
             }
             else if (source != "ADEnvironment" && source != "HardeningPlaybook" && source != "ResultantPolicy")
                 throw CatalogInput.Invalid();
-            if (!Int32.Equals(1, CatalogInput.Require(rule, "definitionVersion")) ||
+            if (!Int32.Equals(CatalogLabels.Version, CatalogInput.Require(rule, "definitionVersion")) ||
                 !(CatalogInput.Require(rule, "enabled") is bool))
                 throw CatalogInput.Invalid();
             Fields = new HashSet<string>(CatalogInput.Names(CatalogInput.Require(rule, "facts")), StringComparer.Ordinal);
@@ -1106,6 +1107,8 @@ namespace ADAnalyzer.Assessment
 
         internal readonly DomainPolicy Domain;
         internal readonly bool ManagedWorker;
+        internal readonly Dictionary<string, CatalogLabels> CheckOwners =
+            new Dictionary<string, CatalogLabels>(StringComparer.OrdinalIgnoreCase);
         public string DomainId { get { return Domain == null ? null : Domain.DomainId; } }
         public string InventorySourceId { get { return Domain == null ? null : Domain.Inventory.PinnedSource; } }
         public int? InventoryVersion { get { return Domain == null ? null : Domain.Inventory.PinnedVersion; } }
@@ -1168,7 +1171,6 @@ namespace ADAnalyzer.Assessment
             PopulationBindings = approved.Freeze();
             if (managedWorker && PopulationBindings.Count != Families.Count)
                 throw CatalogInput.Invalid();
-            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var active = new List<string>();
             var disabled = new List<string>();
             var evidence = domain == null ? null : new DomainEvidence(domain.DomainId, ScopeId);
@@ -1176,8 +1178,9 @@ namespace ADAnalyzer.Assessment
             {
                 var rule = new CatalogRule(item, domain != null,
                     domain == null ? null : domain.Inventory, policyAuthority != null, Membership != null, evidence);
-                if (!ids.Add(rule.CheckId))
+                if (CheckOwners.ContainsKey(rule.CheckId))
                     throw CatalogInput.Invalid();
+                CheckOwners.Add(rule.CheckId, rule.Labels);
                 if (!rule.Active)
                 {
                     disabled.Add(rule.CheckId);
@@ -2080,7 +2083,22 @@ namespace ADAnalyzer.Assessment
         public int? Missing { get { return Expected - Matched; } }
         public int? Unexpected { get { return Observed - Matched; } }
         public string Reason { get; private set; }
-        internal DateTimeOffset ValidUntil;
+        // Keep the independently admitted reference window, never its subject index.
+        internal sealed class ReferenceWindow
+        {
+            internal readonly string Source, Cohort;
+            internal readonly DateTimeOffset From, Until;
+
+            internal ReferenceWindow(PopulationSnapshot proof)
+            {
+                Source = proof.Source;
+                Cohort = proof.Cohort;
+                From = proof.From;
+                Until = proof.Until;
+            }
+        }
+
+        internal ReferenceWindow Reference { get; private set; }
         internal CatalogPositionReference Positions;
         internal string PositionFailure = "PositionCoverageUnverified";
 
@@ -2195,7 +2213,7 @@ namespace ADAnalyzer.Assessment
             {
                 Expected = reference.Subjects.Length;
                 Matched = matches;
-                ValidUntil = reference.Until;
+                Reference = new ReferenceWindow(reference);
                 if (IdentityConflicts == 0 && UnqualifiedPositions == 0)
                 {
                     Positions = reference.Positions;
@@ -2212,8 +2230,9 @@ namespace ADAnalyzer.Assessment
 
         internal void Seal(DateTimeOffset now)
         {
-            if (Expected.HasValue && now >= ValidUntil)
+            if (Reference != null && now >= Reference.Until)
             {
+                Reference = null;
                 Expected = Matched = null;
                 Positions = null;
                 PositionFailure = "PositionCoverageUnverified";
@@ -2416,6 +2435,7 @@ namespace ADAnalyzer.Assessment
         public int Observed { get { return Rows.Count; } }
 
         public Guid CollectionId { get; private set; }
+        internal readonly DateTimeOffset SealedAt;
         public int PagesAttempted { get; private set; }
         public ReadOnlyDictionary<string, string> FamilyStatus { get; private set; }
 
@@ -2528,10 +2548,10 @@ namespace ADAnalyzer.Assessment
             // constructed. Preserve the greater of the two simultaneous charges.
             EstimatedResultBytes = EstimatedBytes;
             EstimatedBytes = Math.Max(EstimatedBytes, EstimatedCollectionPeakBytes);
-            var sealedAt = DateTimeOffset.UtcNow;
-            InventoryExpired |= plan.Domain != null && sealedAt >= plan.Domain.Inventory.ExpiresUtc;
+            SealedAt = DateTimeOffset.UtcNow;
+            InventoryExpired |= plan.Domain != null && SealedAt >= plan.Domain.Inventory.ExpiresUtc;
             foreach (var item in coverage.Values)
-                item.Seal(sealedAt);
+                item.Seal(SealedAt);
             Population = coverage.Freeze();
             FamilyStatus = status.Freeze();
         }
@@ -2811,7 +2831,7 @@ namespace ADAnalyzer.Assessment
         public PolicyReference Policy { get; private set; }
         public string RuleId { get { return labels.Id; } }
         public string CheckId { get { return labels.CheckId; } }
-        public int DefinitionVersion { get { return 1; } }
+        public int DefinitionVersion { get { return CatalogLabels.Version; } }
         public string Family { get { return labels.Family; } }
         public string SubjectId { get; private set; }
         public ReadOnlyDictionary<string, string> Dimensions { get; private set; }
@@ -2934,6 +2954,34 @@ namespace ADAnalyzer.Assessment
 
     public sealed class CatalogResult
     {
+        internal readonly Guid EvaluationId;
+        internal readonly DateTimeOffset EvaluatedAt;
+
+        // Inventory is positional. Even on a disputed object, an admissible row is not a verdict.
+        internal struct InventoryPosition
+        {
+            internal readonly string Family, Subject, EvidenceId, Reason;
+            internal readonly int? Position;
+
+            internal InventoryPosition(CatalogRow row, int ordinal)
+            {
+                Family = row.Family;
+                Reason = row.Conflict ? "ConflictingEvidence" : !row.Qualified ? "UnqualifiedEvidence" :
+                    row.UnboundPage ? "PopulationCoverageUnverified" : null;
+                Subject = Reason == null ? row.Subject : null;
+                EvidenceId = Reason == null ? row.EvidenceId : null;
+                Position = Reason == null && row.Dimensions.Count != 0 ? (int?)ordinal : null;
+            }
+        }
+
+        internal IEnumerable<InventoryPosition> Inventory()
+        {
+            int position = 0;
+            foreach (var row in Evidence.Rows)
+                if (Plan.Rules[row.Family].Count == 0)
+                    yield return new InventoryPosition(row, ++position);
+        }
+
         public CatalogPlan Plan { get; private set; }
         public CatalogEvidence Evidence { get; private set; }
         public ReadOnlyCollection<CatalogDecision> Decisions { get; private set; }
@@ -3069,6 +3117,11 @@ namespace ADAnalyzer.Assessment
             {
                 // One time boundary for the evaluation, including replay of an earlier collection.
                 at = DateTimeOffset.UtcNow;
+                if (Plan.ManagedWorker)
+                {
+                    EvaluationId = Guid.NewGuid();
+                    EvaluatedAt = at;
+                }
                 inventoryActive = Plan.Domain != null && !evidence.InventoryExpired && at < Plan.Domain.Inventory.ExpiresUtc;
                 foreach (CatalogRule rule in Plan.Rules.Values.SelectMany(list => list))
                 {

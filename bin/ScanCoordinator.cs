@@ -1868,6 +1868,31 @@ namespace ADAnalyzer.Assessment
                 lastResultId == record.Request.Id && (lastScan != null || lastCatalog != null || lastCheckpoint != null));
         }
 
+        // Only the opted-in capture holds this binding, and only during encoding.
+        internal sealed class IssuedCatalog
+        {
+            internal readonly CatalogResult Result;
+            internal readonly CatalogSummary Summary;
+            internal readonly Guid OperationId, Revision;
+            internal readonly DateTimeOffset CompletedAt;
+            internal readonly string OperatorSid, ReaderSid, BrokerSid, Intent;
+
+            internal IssuedCatalog(CatalogResult result, ScanOperation operation, CoordinatorRequest request,
+                ScanCoordinator broker, CatalogSummary summary)
+            {
+                Result = result;
+                OperationId = operation.Id;
+                CompletedAt = operation.CatalogCompletedAt;
+                Summary = summary;
+                // A later profile edit cannot relabel the admitted operation.
+                Revision = broker.operatorRevision;
+                OperatorSid = request.OperatorSid;
+                ReaderSid = broker.sharedRoute == null ? null : broker.sharedRoute.ReaderSid;
+                BrokerSid = broker.brokerSid;
+                Intent = Convert.ToBase64String(request.Intent);
+            }
+        }
+
         private void WorkerEnded(Task completion)
         {
             Work work;
@@ -1902,6 +1927,9 @@ namespace ADAnalyzer.Assessment
                     lock (controls)
                         pendingSummary = summary;
                 }
+                // The worker still owns the slot. Recording cannot change its business result.
+                var recording = summary != null && recordingRoute != null && recordingRoute.Id == summary.RouteId ?
+                    RecordSelected(new IssuedCatalog(catalog, work.Operation, settling.Request, this, summary)) : null;
                 var progress = work.Checkpoint == null ? null : work.Checkpoint.LastCommittedProgress;
                 work.Dispose();
                 journal.Complete(CoordinatorProgress.Observe(snapshot, true));
@@ -1917,6 +1945,7 @@ namespace ADAnalyzer.Assessment
                     lastResultId = settling.Request.Id;
                     lastScan = scan;
                     lastCatalog = catalog;
+                    lastRecording = recording;
                     lastCatalogProgress = work.Operation.Owner is CatalogProfile ? snapshot : null;
                     lastCheckpoint = progress;
                     activeWork = null;
