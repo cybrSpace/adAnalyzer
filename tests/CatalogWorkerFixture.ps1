@@ -13,6 +13,8 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
     public ConcurrentQueue<string> Order;
     public Hashtable Inputs;
     public int HoldAt, ConfiguredReads;
+    public bool HoldAfterCapture;
+    public string LastHeldReply;
     public int HoldSeconds = 45;
     public ManualResetEventSlim Entered, Release;
     public bool WrongThread, TimedOut, RejectedSelfWait;
@@ -50,6 +52,18 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
         return typeof(TRequest).GetProperty(name).GetValue(request, null);
     }
 
+    // A cancelled request refuses new capture. Hold an already formed reply at the return boundary.
+    private void HoldReply(string method)
+    {
+        LastHeldReply = method;
+        Entered.Set();
+        if (!Release.Wait(TimeSpan.FromSeconds(HoldSeconds)))
+        {
+            TimedOut = true;
+            throw new TimeoutException();
+        }
+    }
+
     public TReply Read(TRequest request)
     {
         Calls.Enqueue(request);
@@ -58,7 +72,8 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
         bool proof = typeof(TRequest).Name == "CatalogPopulationRequest";
         var key = proof ? family : family + "/" + (string)Field(request, "ContinuationToken");
         Order.Enqueue((proof ? "proof/" : "page/") + key);
-        if (HoldAt == Calls.Count)
+        bool held = HoldAt == Calls.Count;
+        if (held && !HoldAfterCapture)
         {
             var token = (CancellationToken)Field(request, "CancellationToken");
             if (Notifying != null) token.Register(OnCancel);
@@ -80,7 +95,11 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
         if (response == null) throw new InvalidOperationException("Unapproved synthetic request.");
         string method = (string)response["Reply"];
         if (method == "Throw") throw ProviderFailure;
-        if (method == "Missing") return default(TReply);
+        if (method == "Missing")
+        {
+            if (held && HoldAfterCapture) HoldReply(method);
+            return default(TReply);
+        }
         if (method == "Failure") throw new InvalidOperationException("Synthetic read failure.");
         object[] args;
         if (proof)
@@ -134,6 +153,7 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
         // Advance only this fixture's inventory expiry between the two page requests.
         if (response.ContainsKey("Expire"))
             ((System.Reflection.MethodInfo)response["Expire"]).Invoke(response["Inventory"], new object[] { DateTimeOffset.MinValue });
+        if (held && HoldAfterCapture) HoldReply(method);
         return result;
     }
 }

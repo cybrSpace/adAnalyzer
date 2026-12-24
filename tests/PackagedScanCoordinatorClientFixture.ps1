@@ -5,7 +5,7 @@ param(
         'DomainAttestationRejected', 'ReceiptUnavailable', 'DomainStart', 'DomainSettling', 'DomainSettlingPeer',
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
-        'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer',
+        'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer', 'ConflictPeer',
         'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
@@ -149,7 +149,7 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
+    if ($Role -cin 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
@@ -376,6 +376,29 @@ public sealed class CoordinatorOutputFixture : StringWriter
             $terminal = Wait-ClientSettlement $Request
             Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and -not $terminal.ResultAvailable -and
                 $null -eq $client.ReadSummary($Route, $Request)) 'Peer saw a result for cancelled foreground work.'
+        }
+        'ConflictPeer' {
+            $prior = $client.StatusWithCleanup($ForeignRequest)
+            Assert-ClientFixture ($prior.Settled -and $prior.Phase -ceq 'Cancelled' -and
+                -not $prior.ResultAvailable -and $null -eq $client.ReadSummary($Route, $ForeignRequest)) (
+                'A cancelled prefix supplied a terminal result.'
+            )
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            Wait-ClientSignal issued
+            $view = $client.Cancel($Request)
+            Assert-ClientFixture ($view.Phase -ceq 'Unresolved' -and -not $view.Settled -and
+                -not $view.CancellationRequested -and $view.ResultAvailable) (
+                'A late cancellation changed the issued result or claimed durable settlement.'
+            )
+            [IO.File]::WriteAllText($phaseFile + '.checked', '')
+            Wait-ClientSignal settle
+            $terminal = Wait-ClientSettlement $Request
+            $summary = $client.ReadSummary($Route, $Request)
+            Assert-ClientFixture ($terminal.Phase -ceq 'Completed' -and $terminal.ResultAvailable -and
+                -not $terminal.CancellationRequested -and $null -ne $summary -and $summary.RequestId -eq $Request -and
+                $summary.RouteId -eq $Route -and $summary.PopulationCoverage -ceq 'Limited' -and
+                $summary.EvaluationStatus -ceq 'Limited' -and $summary.Decisions -eq 2 -and
+                $summary.Findings -eq 1 -and $summary.Unknown -eq 1) 'The issued conflict was lost at settlement.'
         }
         'SharedPeer' {
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
