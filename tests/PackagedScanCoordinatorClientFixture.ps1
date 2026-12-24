@@ -6,7 +6,7 @@ param(
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer',
-        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ForegroundRecovery', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
+        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -149,7 +149,7 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ForegroundRecovery', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
+    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
@@ -310,7 +310,61 @@ try {
             Assert-EmptyReply $view Denied
             [IO.File]::WriteAllText($phaseFile + '.checked', '')
         }
-        'ForegroundPeer' {
+        'HeldOutput' {
+            # Stop in the packaged client's actual write, not in a relay copying a buffered pipe.
+            Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+
+public sealed class CoordinatorOutputFixture : StringWriter
+{
+    public Action<string> BeforeWrite;
+    public override void WriteLine(string line)
+    {
+        BeforeWrite(line);
+        base.WriteLine(line);
+    }
+}
+'@
+            $sink = [CoordinatorOutputFixture]::new()
+            $sink.BeforeWrite = [Action[string]]{
+                param([string]$Line)
+                if ($Line.StartsWith('ScanId=', [StringComparison]::Ordinal)) {
+                    [IO.File]::WriteAllText($phaseFile + '.id', $Line.Substring(7))
+                }
+                if ($Line -ceq 'Status=Collecting') {
+                    [IO.File]::WriteAllText($phaseFile + '.holding', '')
+                    Wait-ClientSignal drain
+                    [IO.File]::WriteAllText($phaseFile + '.released', '')
+                }
+                if ($Line -ceq 'Status=Cancelling') {
+                    [IO.File]::WriteAllText($phaseFile + '.cancelling', '')
+                }
+            }
+            $prior = [Console]::Out
+            try {
+                [Console]::SetOut($sink)
+                $code = [ADAnalyzer.Assessment.ForegroundPilot]::RunShared(
+                    (Join-Path $PSScriptRoot 'ADAnalyzer.foreground'), 'synthetic', '0', $false, $null)
+            }
+            finally {
+                [Console]::SetOut($prior)
+                $sink.Dispose()
+            }
+            $confirmed = [IO.File]::ReadAllText($phaseFile + '.id')
+            $lines = @($sink.ToString() -split '\r?\n' | Where-Object { $_ -and $_ -cnotmatch '^Status=[A-Za-z]+$' })
+            Assert-ClientFixture ($code -eq 5 -and $lines.Count -eq 3 -and
+                $lines[0] -ceq ('RecoveryId=' + $confirmed) -and $lines[1] -ceq ('ScanId=' + $confirmed) -and
+                $lines[2] -ceq 'Cancelled. No decisions issued. All selected families remain unassessed.') (
+                'A blocked output consumer lost the exact confirmation or the cancelled outcome.'
+            )
+        }
+        { $_ -cin 'ForegroundPeer', 'OutputPeer' } {
+            if ($Role -ceq 'OutputPeer') {
+                [IO.File]::WriteAllText($phaseFile + '.ready', '')
+                Wait-ClientSignal inspect
+                $Request = [guid]::ParseExact([IO.File]::ReadAllText($phaseFile + '.other'), 'D')
+            }
             $view = $client.StatusWithCleanup($Request)
             Assert-ClientFixture ($view.Phase -ceq 'Collecting' -and $view.ReadOutstanding -and
                 -not $view.CancellationRequested -and -not $view.Settled) 'Revocation cancelled or lost the shared scan.'

@@ -882,6 +882,7 @@ try {
                         'PASS packaged pair refused while the scan worker owns capacity'
                         'PASS packaged worker self-dependent wait and disposal refusal'
                         'PASS packaged worker usable result while cleanup owns capacity'
+                        'PASS packaged worker settled while its foreground observer reentered Status and waited for the issued result'
                         'PASS packaged worker independent scoped decisions and known population gaps'
                         'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
                     )
@@ -933,6 +934,7 @@ try {
                         'PASS packaged shared foreground Ctrl+C cancelled one held page and exited after settlement'
                         'PASS packaged shared detail stopped on one and two Ctrl+C signals and preserved the issued result'
                         'PASS packaged shared detail preserved the authorized prefix and issuer on a closed pipe sink'
+                        'PASS packaged shared foreground kept peer status and cancellation live through held client output'
                         'PASS packaged shared profile edits serialized two operators, refused a stale waiter and reopened the restored revision'
                         'PASS packaged shared status required both current and original approval for an earlier terminal receipt'
                         'PASS packaged shared foreground checked the 1800 default and exact session expiry boundaries'

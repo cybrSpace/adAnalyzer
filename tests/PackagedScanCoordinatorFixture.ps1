@@ -1346,6 +1346,7 @@ function Test-SharedForeground {
     $script:pilotDrained = $false
     $displayClients = [Collections.Generic.List[object]]::new()
     $displayIds = [Collections.Generic.List[guid]]::new()
+    $outputId = [guid]::Empty
     $held = $command = $lost = $uncertain = $interrupted = $cancelled = $holder = $failure = $null
     $phase = 'registration'
     try {
@@ -1781,6 +1782,78 @@ function Test-SharedForeground {
                 "Changed work, repeated acquisition or output beyond the prefix at $phase."
             )
         }
+
+        $phase = 'blocked foreground output'
+        $priorReads = $job.Order.Count
+        Wait-ForegroundAttachments $broker 0 0
+        $priorCalls = $roster.Calls.Count
+        $priorDispatches = $roster.Dispatches.Count
+        $job.Pages.Entered.Reset()
+        $job.Pages.Release.Reset()
+        $job.Pages.HoldAt = $job.Pages.Calls.Count + 1
+        $job.Pages.HoldSeconds = $defaultHold
+        # Warm the independent peer before holding stdout. No cold shell launch is on the control clock.
+        $reader = Start-CoordinatorClient $b OutputPeer $pathB $pathA $job.Id ([guid]::NewGuid()) ([guid]::NewGuid())
+        Wait-ControlSignal $reader ready 45000
+        # Reissue both synthetic proofs for this run after all preceding display and peer startups.
+        $asOf = [DateTimeOffset]::UtcNow
+        foreach ($proof in $job.Proofs.Inputs.Values) {
+            $proof.Grant.ValidFrom = $asOf.AddMinutes(-1)
+            $proof.Grant.ValidUntil = $asOf.AddMinutes(5)
+        }
+        $writer = $null
+        try {
+            $writer = Start-CoordinatorClient $a HeldOutput $pathA $pathB $job.Id ([guid]::NewGuid()) ([guid]::NewGuid())
+            Wait-ControlSignal $writer holding 45000
+            $outputId = [guid]::ParseExact([IO.File]::ReadAllText($writer.PhaseFile + '.id'), 'D')
+            Assert-CoordinatorFixture ($outputId -ne [guid]::Empty -and $job.Pages.Entered.Wait(5000) -and
+                (@($job.Order.ToArray() | Select-Object -Skip $priorReads) -join '|') -ceq 'proof/User|proof/Computer|page/User/') (
+                'The held output did not overlap the first page of the confirmed scan.'
+            )
+            $read = $job.Pages.Calls.ToArray()[-1]
+            $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
+            [IO.File]::WriteAllText($reader.PhaseFile + '.other', $outputId.ToString('D'))
+            Send-ControlSignal $reader inspect
+            Wait-ControlSignal $reader cancelled 4500
+            $watch.Restart()
+            while (-not $read.CancellationToken.IsCancellationRequested) {
+                Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 5000) 'Peer cancellation missed the held page.'
+                Start-Sleep -Milliseconds 20
+            }
+            $view = $broker.GetCatalogProgress($outputId)
+            $calls = @($roster.Calls.ToArray() | Select-Object -Skip $priorCalls)
+            Assert-CoordinatorFixture ($view.Admissions -eq 1 -and $view.CatalogPopulationAttempts -eq 2 -and
+                $view.CancellationRequested -and
+                -not $view.Settled -and -not $view.ResultAvailable -and $view.CatalogPageAttempts -eq 1 -and
+                -not $writer.Process.HasExited -and -not [IO.File]::Exists($writer.PhaseFile + '.released') -and
+                -not $job.Pages.Release.IsSet -and -not $job.Pages.TimedOut -and
+                $calls -ccontains 'B.Status' -and @($calls -ceq 'B.Cancel').Count -eq 1 -and
+                $calls -cnotcontains 'A.Cancel' -and $calls -cnotcontains 'Unexpected' -and
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+                'Peer control required output progress or released the charge before settlement.'
+            )
+            Send-ControlSignal $writer drain
+            Wait-ControlSignal $writer cancelling 5000
+            Assert-CoordinatorFixture ([IO.File]::Exists($writer.PhaseFile + '.released') -and
+                -not $job.Pages.Release.IsSet -and -not $writer.Process.HasExited) 'Output did not drain independently.'
+            $job.Pages.Release.Set()
+            Send-ControlSignal $reader settle
+            Assert-CoordinatorClientExit $reader
+            Assert-CoordinatorClientExit $writer
+        }
+        finally {
+            if ($null -ne $writer -and -not [IO.File]::Exists($writer.PhaseFile + '.drain')) { Send-ControlSignal $writer drain }
+            $job.Pages.Release.Set()
+            if (-not [IO.File]::Exists($reader.PhaseFile + '.settle')) { Send-ControlSignal $reader settle }
+        }
+        Wait-SharedCatalogDrain $broker
+        Wait-ForegroundAttachments $broker 0 0
+        $view = $broker.GetCatalogProgress($outputId)
+        Assert-CoordinatorFixture ($view.Settled -and $view.Phase -ceq 'Cancelled' -and $view.CleanupState -ceq 'Complete' -and
+            $null -eq $broker.GetCatalogResult($outputId) -and $job.Order.Count -eq ($priorReads + 3) -and -not $job.Pages.TimedOut -and
+            $roster.Dispatches.Count -eq ($priorDispatches + 1) -and $roster.Dispatches.ToArray()[-1] -ceq 'A.Dispatch') (
+            'Blocked foreground output lost settlement, replayed the scan or published a result.'
+        )
         Assert-SyntheticTrace ''
     }
     catch {
@@ -1807,6 +1880,9 @@ function Test-SharedForeground {
                         ) -Shared
                         Get-ForegroundReceiptNames $broker $job.Id $b.Sid.Value $roster.IntentB @($command, $interrupted) -Shared
                         Get-ForegroundReceiptNames $broker $job.Id $b.Sid.Value $roster.IntentB $displayClients -Shared
+                        if ($outputId -ne [guid]::Empty) {
+                            Get-IssuedReceiptName $broker $job.Id $a.Sid.Value $roster.IntentA $outputId
+                        }
                     )
                 }
                 catch { $problems.Add('receipt binding') }
@@ -1823,9 +1899,9 @@ function Test-SharedForeground {
             [Console]::Error.WriteLine($message)
         }
     }
-    $receipts = Get-IssuedFixturePair $id $second $lostId $pending $last $cancelledId $consoleId ($displayIds[0]) ($displayIds[1]) ($displayIds[2])
-    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 10 -and
-        @($foregroundReceipts | Sort-Object -Unique).Count -eq 10 -and
+    $receipts = Get-IssuedFixturePair $id $second $lostId $pending $last $cancelledId $consoleId ($displayIds[0]) ($displayIds[1]) ($displayIds[2]) $outputId
+    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 11 -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq 11 -and
         @($foregroundReceipts | Where-Object { $_ -cnotin $receipts.Names }).Count -eq 0) (
         'Shared foreground receipts lost their exact issuing operators.'
     )
@@ -4378,6 +4454,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged shared foreground Ctrl+C cancelled one held page and exited after settlement'
     'PASS packaged shared detail stopped on one and two Ctrl+C signals and preserved the issued result'
     'PASS packaged shared detail preserved the authorized prefix and issuer on a closed pipe sink'
+    'PASS packaged shared foreground kept peer status and cancellation live through held client output'
 
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true
