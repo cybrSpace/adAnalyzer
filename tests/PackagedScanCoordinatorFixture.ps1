@@ -471,9 +471,22 @@ trap {
     exit 1
 }
 $env:ADPS_LoadDefaultDrive = '0'
+# Consume all eight synthetic records before host initialization, independent of console encoding.
+$source = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false,$true), $true)
+try {
+    $frame = [string[]]::new(8)
+    for ($i = 0; $i -lt $frame.Length; $i++) {
+        $frame[$i] = $source.ReadLine()
+        if ([string]::IsNullOrEmpty($frame[$i])) { throw 'Missing reader input.' }
+    }
+    if ($null -ne $source.ReadLine()) { throw 'Excess reader input.' }
+}
+finally { $source.Dispose() }
 $env:PSModulePath = Join-Path $PSHOME 'Modules'
-$root = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine()))
-$mode = [Console]::ReadLine()
+Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility -ErrorAction Stop
+$PSModuleAutoLoadingPreference = 'None'
+$root = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($frame[0]))
+$mode = $frame[1]
 if ($mode -cnotin 'RecordedOnly', 'ObservedRead' -or ('ADAnalyzer.Assessment.ScanCoordinator' -as [type])) {
     throw 'Expected a fresh reader.'
 }
@@ -488,7 +501,7 @@ foreach ($name in 'Resolve-DnsName','Resolve-Path','Resolve-ADAnalyzerFilePath',
     'Read-ADAnalyzerGroupPage','Read-ADAnalyzerGpoPage','New-ADAnalyzer','Get-ADRootDSE','Get-ADUser',
     'Get-ADObject','Import-Module','New-PSDrive','Get-CimInstance','Invoke-WebRequest','Invoke-RestMethod') {
     Set-Alias -Name $name -Value Stop-RecordedEffect -Scope Script -Force
-    if ((Get-Command -Name $name).Definition -cne 'Stop-RecordedEffect') { throw 'Missing cold guard.' }
+    if ((Get-Command -Name $name -CommandType Alias).Definition -cne 'Stop-RecordedEffect') { throw 'Missing cold guard.' }
 }
 try { Resolve-DnsName } catch { }
 try { Get-ADUser } catch { }
@@ -530,9 +543,10 @@ function Refuse([byte[]]$Payload, [string]$Approval, [switch]$Substitution) {
 }
 foreach ($expected in 'Limited','Complete') {
     $phase = $expected
-    $selection = [Console]::ReadLine()
-    $binding = [Console]::ReadLine()
-    $bytes = [Convert]::FromBase64String([Console]::ReadLine())
+    $index = if ($expected -ceq 'Limited') { 2 } else { 5 }
+    $selection = $frame[$index]
+    $binding = $frame[$index + 1]
+    $bytes = [Convert]::FromBase64String($frame[$index + 2])
     if ($expected -ceq 'Limited') { $other = $selection }
     else {
         $phase = 'Refuse'
@@ -623,9 +637,14 @@ if ($script:attempts.Count -or ($null -ne $observer -and $observer::Drain()) -or
         )
         $child = Start-CoordinatorCrashChild ('-NoLogo -NoProfile -NonInteractive -File "{0}"' -f $scriptPath) -RedirectInput
         $inputBytes = [Text.Encoding]::ASCII.GetBytes(($lines -join [Environment]::NewLine) + [Environment]::NewLine)
-        $sent = $child.Process.StandardInput.BaseStream.WriteAsync($inputBytes, 0, $inputBytes.Length)
-        Assert-CoordinatorFixture ($sent.Wait(30000)) 'The recorded reader did not consume its fixture.'
-        $child.Process.StandardInput.Close()
+        $send = $close = 'OK'
+        try {
+            $sent = $child.Process.StandardInput.BaseStream.WriteAsync($inputBytes, 0, $inputBytes.Length)
+            if (-not $sent.Wait(30000)) { $send = 'Timeout' }
+        }
+        catch { $send = $_.Exception.GetBaseException().GetType().Name }
+        try { $child.Process.StandardInput.Close() }
+        catch { $close = $_.Exception.GetBaseException().GetType().Name }
         Assert-CoordinatorFixture ($child.Process.WaitForExit(60000)) ('Reader timeout for ' + $mode)
         $stdoutDone = $child.Out.Wait(5000)
         $stderrDone = $child.Error.Wait(5000)
@@ -635,9 +654,10 @@ if ($script:attempts.Count -or ($null -ne $observer -and $observer::Drain()) -or
         $detail = if ($stderr.Trim() -cmatch '^Reader/(Input|Guards|Load|Observe|Refuse|Limited|Complete|Final)/[0-9]{1,5}/[A-Za-z]{1,64}Exception$') {
             $stderr.Trim()
         } else { 'No stage receipt' }
-        Assert-CoordinatorFixture ($child.Process.ExitCode -eq 0 -and $stderr.Length -eq 0 -and $marker) (
-            'Fresh packaged recorded inspection failed for {0} (exit {1}, stdout {2}, stderr {3}, marker {4}, {5})' -f
-            $mode, $child.Process.ExitCode, $child.Out.Result.Length, $stderr.Length, $marker, $detail
+        Assert-CoordinatorFixture ($send -ceq 'OK' -and $close -ceq 'OK' -and
+            $child.Process.ExitCode -eq 0 -and $stderr.Length -eq 0 -and $marker) (
+            'Fresh packaged recorded inspection failed for {0} ({1}, exit {2}, stdout {3}, stderr {4}, marker {5}, write {6}, close {7})' -f
+            $mode, $detail, $child.Process.ExitCode, $child.Out.Result.Length, $stderr.Length, $marker, $send, $close
         )
     }
     'PASS supplemental cold catalog probes observed each accepted and refused read without managed reacquisition or evaluation'
@@ -2780,13 +2800,25 @@ function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charg
     Assert-ForegroundExit $bounded 4 'r7 finite wait' $remaining
     Wait-ForegroundAttachments $Broker 1 0
     $offers = @($Roster.Calls.ToArray() | Select-Object -Skip $before | Where-Object { $_ -clike 'B.*' })
-    Assert-CoordinatorFixture ($bounded.Output.Result.Length -eq 0 -and $offers.Count -gt 2 -and
-        -not ($offers -cne 'B.Offer')) 'A bounded wait did not poll or reached an offer after expiry.'
+    # If the waiting client wakes after expiry there must be no further offer. Observe a
+    # real repeat poll separately on the default bounded waiter, before testing contention.
+    Assert-CoordinatorFixture ($bounded.Output.Result.Length -eq 0 -and $offers.Count -ge 2 -and
+        -not ($offers -cne 'B.Offer')) 'The finite waiter disclosed an ID or entered admission.'
 
+    $before = $Roster.Calls.Count
     $lost = Start-ForegroundPilotClient $b $pathB '-Profile synthetic' -SharedPhase 'r7 default waiter'
     $lost.Output = $lost.Process.StandardOutput.ReadToEndAsync()
     Assert-CoordinatorFixture ($lost.First.Result -ceq 'Waiting') 'No default waiter on the occupied slot.'
     Wait-ForegroundAttachments $Broker 2 1
+    $pollClock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $polls = @($Roster.Calls.ToArray() | Select-Object -Skip $before | Where-Object { $_ -clike 'B.*' })
+        if ($polls.Count -ge 3) { break }
+        Start-Sleep -Milliseconds 25
+    } while ($pollClock.ElapsedMilliseconds -lt 5000)
+    Assert-CoordinatorFixture ($polls.Count -gt 2 -and -not ($polls -cne 'B.Offer') -and
+        -not $lost.Process.HasExited -and -not $Job.Pages.Release.IsSet) 'No confirmed repeat poll on the held r7 scan.'
+    Write-Host ('Shared foreground r7 finiteOffers={0} defaultOffers={1}' -f $offers.Count, $polls.Count)
     $other = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -WaitSeconds 10' -FromCmd -SharedPhase 'r7 extra waiter'
     $other.Output = $other.Process.StandardOutput.ReadToEndAsync()
     Assert-ForegroundExit $other 4 'r7 extra waiter' 5000
