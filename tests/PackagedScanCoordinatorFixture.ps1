@@ -463,6 +463,13 @@ function Test-DetachedCatalogRead($Limited, $Complete) {
     $program = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$phase = 'Input'
+trap {
+    # Only return fixed diagnostic fields. Never print report contents or the admission proof.
+    [Console]::Error.WriteLine(('Reader/{0}/{1}/{2}' -f $phase, $_.InvocationInfo.ScriptLineNumber,
+        $_.Exception.GetBaseException().GetType().Name))
+    exit 1
+}
 $env:ADPS_LoadDefaultDrive = '0'
 $env:PSModulePath = Join-Path $PSHOME 'Modules'
 $root = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine()))
@@ -470,6 +477,7 @@ $mode = [Console]::ReadLine()
 if ($mode -cnotin 'RecordedOnly', 'ObservedRead' -or ('ADAnalyzer.Assessment.ScanCoordinator' -as [type])) {
     throw 'Expected a fresh reader.'
 }
+$phase = 'Guards'
 $script:attempts = [Collections.Generic.List[string]]::new()
 function Stop-RecordedEffect {
     $script:attempts.Add($MyInvocation.InvocationName)
@@ -490,8 +498,10 @@ if (($script:attempts -join '|') -cne 'Resolve-DnsName|Get-ADUser|Get-ADAnalyzer
     throw 'Observer calibration failed.'
 }
 $script:attempts.Clear()
+$phase = 'Load'
 . (Join-Path $root 'bin/AssessmentHost.ps1')
 Initialize-ADAnalyzerAssessmentTypes
+$phase = 'Observe'
 $read = [ADAnalyzer.Assessment.ScanCoordinator].GetMethod('ReadReport', [Reflection.BindingFlags]'Static,NonPublic')
 $observer = $read.DeclaringType.Assembly.GetType('ADAnalyzer.Assessment.RecordedReadProbe')
 if ($mode -ceq 'ObservedRead') {
@@ -519,11 +529,13 @@ function Refuse([byte[]]$Payload, [string]$Approval, [switch]$Substitution) {
     throw 'An unqualified input returned a reader.'
 }
 foreach ($expected in 'Limited','Complete') {
+    $phase = $expected
     $selection = [Console]::ReadLine()
     $binding = [Console]::ReadLine()
     $bytes = [Convert]::FromBase64String([Console]::ReadLine())
     if ($expected -ceq 'Limited') { $other = $selection }
     else {
+        $phase = 'Refuse'
         Refuse $bytes $other
         Refuse ([byte[]]::new(16MB + 1)) $selection
         Refuse $bytes[0..($bytes.Length - 2)] $selection
@@ -544,6 +556,7 @@ foreach ($expected in 'Limited','Complete') {
         finally { $hash.Dispose() }
         Refuse $shifted ($parts -join ':') -Substitution
     }
+    $phase = $expected
     $reader = $read.Invoke($null, [object[]]@($bytes, $selection))
     [Array]::Clear($bytes, 0, $bytes.Length)
     $document = [Xml.XmlDocument]::new()
@@ -580,13 +593,23 @@ foreach ($expected in 'Limited','Complete') {
         }
     }
 }
+$phase = 'Final'
 if ($script:attempts.Count -or ($null -ne $observer -and $observer::Drain()) -or
     @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -ceq 'Microsoft.ActiveDirectory.Management' }).Count) {
     throw 'Forbidden cold activity.'
 }
 [Console]::WriteLine($mode)
 '@
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($program))
+    # Use the same file host as the other child fixtures. Keep stdin for the approved inputs only.
+    $directory = Join-Path $FixtureRoot 'recorded-reader'
+    New-CoordinatorDirectory $directory @() $null
+    $scriptPath = Join-Path $directory 'Read.ps1'
+    $stream = [IO.File]::Open($scriptPath, 'CreateNew', 'Write', 'None')
+    try {
+        $writer = [IO.StreamWriter]::new($stream, [Text.UTF8Encoding]::new($true))
+        try { $writer.Write($program) } finally { $writer.Dispose() }
+    }
+    finally { $stream.Dispose() }
     foreach ($mode in 'RecordedOnly', 'ObservedRead') {
         $root = if ($mode -ceq 'RecordedOnly') { $PackageRoot } else { New-RecordedReadObserver }
         $lines = @(
@@ -598,13 +621,24 @@ if ($script:attempts.Count -or ($null -ne $observer -and $observer::Drain()) -or
                 [Convert]::ToBase64String($sample.Bytes)
             }
         )
-        $child = Start-CoordinatorCrashChild ('-NoLogo -NoProfile -NonInteractive -EncodedCommand ' + $encoded) -RedirectInput
-        $sent = $child.Process.StandardInput.WriteLineAsync(($lines -join [Environment]::NewLine))
+        $child = Start-CoordinatorCrashChild ('-NoLogo -NoProfile -NonInteractive -File "{0}"' -f $scriptPath) -RedirectInput
+        $inputBytes = [Text.Encoding]::ASCII.GetBytes(($lines -join [Environment]::NewLine) + [Environment]::NewLine)
+        $sent = $child.Process.StandardInput.BaseStream.WriteAsync($inputBytes, 0, $inputBytes.Length)
         Assert-CoordinatorFixture ($sent.Wait(30000)) 'The recorded reader did not consume its fixture.'
         $child.Process.StandardInput.Close()
-        Assert-CoordinatorFixture ($child.Process.WaitForExit(60000) -and $child.Process.ExitCode -eq 0 -and
-            $child.Out.Wait(5000) -and $child.Error.Wait(5000) -and $child.Error.Result.Length -eq 0 -and
-            $child.Out.Result.Trim() -ceq $mode) ('Fresh packaged recorded inspection failed for ' + $mode)
+        Assert-CoordinatorFixture ($child.Process.WaitForExit(60000)) ('Reader timeout for ' + $mode)
+        $stdoutDone = $child.Out.Wait(5000)
+        $stderrDone = $child.Error.Wait(5000)
+        Assert-CoordinatorFixture ($stdoutDone -and $stderrDone) ('Reader streams did not close for ' + $mode)
+        $stderr = $child.Error.Result
+        $marker = $child.Out.Result.Trim() -ceq $mode
+        $detail = if ($stderr.Trim() -cmatch '^Reader/(Input|Guards|Load|Observe|Refuse|Limited|Complete|Final)/[0-9]{1,5}/[A-Za-z]{1,64}Exception$') {
+            $stderr.Trim()
+        } else { 'No stage receipt' }
+        Assert-CoordinatorFixture ($child.Process.ExitCode -eq 0 -and $stderr.Length -eq 0 -and $marker) (
+            'Fresh packaged recorded inspection failed for {0} (exit {1}, stdout {2}, stderr {3}, marker {4}, {5})' -f
+            $mode, $child.Process.ExitCode, $child.Out.Result.Length, $stderr.Length, $marker, $detail
+        )
     }
     'PASS supplemental cold catalog probes observed each accepted and refused read without managed reacquisition or evaluation'
 }
