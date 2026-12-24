@@ -6,7 +6,7 @@ param(
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer',
-        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ProfileEditor', 'ProfileContender',
+        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -106,7 +106,7 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ProfileEditor', 'ProfileContender') {
+    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
@@ -172,6 +172,41 @@ try {
                 Wait-ClientSignal $stage
                 Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $other)) 'Withdrawn peer accessed a result.'
                 [IO.File]::WriteAllText($phaseFile + '.denied' + $stage, '')
+            }
+        }
+        'RefreshedMember' {
+            Assert-EmptyReply ($client.StatusWithCleanup($Request)) Denied
+            Assert-EmptyReply ($client.Cancel($Request)) Denied
+            Assert-EmptyReply ($client.Status($ForeignRequest)) Denied
+            Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $Request)) 'Unrelated registration exposed a result.'
+            $state = @{ Calls = 0; Id = [guid]::Empty }
+            $remember = [Action[guid]]({ param([guid]$Id) $state.Id = $Id; $state.Calls++ }.GetNewClosure())
+            $null = $client.StartNew($Route, $remember)
+            Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -ne [guid]::Empty -and $state.Id -ne $Request) (
+                'The refreshed member did not receive a new operation.'
+            )
+            [IO.File]::WriteAllText($phaseFile + '.issued', $state.Id.ToString('D'))
+            $result = Wait-ClientSettlement $state.Id
+            Assert-ClientFixture ($result.Phase -ceq 'Completed') 'The refreshed operation did not complete.'
+        }
+        'PriorReceipt' {
+            foreach ($view in $client.Status($Request), $client.StatusWithCleanup($Request)) {
+                Assert-ClientFixture ($view.Phase -ceq 'Completed' -and $view.Settled -and
+                    $view.DirectoryReadAttempts -eq 0 -and -not $view.CancellationRequested -and
+                    -not $view.ResultAvailable -and $null -eq $view.CleanupState -and $null -eq $view.ReadOutstanding) (
+                    'The old receipt lost its terminal status or exposed live data.'
+                )
+            }
+            Assert-EmptyReply ($client.Cancel($Request)) Denied
+            Assert-EmptyReply ($client.Start($Route, $Request)) Denied
+            Assert-EmptyReply ($client.Status($ForeignRequest)) Denied
+            Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $Request)) 'A retired edition supplied a summary.'
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            foreach ($stage in 'WrongEdition', 'Status', 'ReceiptStatus', 'Disclose', 'ReceiptDisclose', 'Removed') {
+                Wait-ClientSignal $stage
+                Assert-EmptyReply ($client.StatusWithCleanup($Request)) Denied
+                if ($stage -ceq 'Removed') { Assert-EmptyReply ($client.Status($ForeignRequest)) Denied }
+                [IO.File]::WriteAllText($phaseFile + '.done' + $stage, '')
             }
         }
         { $_ -cin 'ProfileEditor', 'ProfileContender' } {

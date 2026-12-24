@@ -1882,6 +1882,38 @@ function Test-ProfileEdits {
                 )
             }
             else {
+                $phase = 'settled r7 status through r9'
+                $roster.ReceiptApproval = $editions[0]
+                $clientB = Start-CoordinatorClient $b PriorReceipt $pathB $pathA $job.Id $firstId ([guid]::NewGuid())
+                Wait-ControlSignal $clientB ready 60000
+                $lookup = 'B.Lookup|B.Status|B.ReceiptStatus'
+                $complete = $lookup + '|B.Disclose|B.ReceiptDisclose'
+                Assert-RosterReads ($complete + '|' + $complete + '|B.Lookup|B.Lookup|B.Summary')
+                $cases = [ordered]@{
+                    WrongEdition = $lookup
+                    Status = 'B.Lookup|B.Status'
+                    ReceiptStatus = $lookup
+                    Disclose = $lookup + '|B.Disclose'
+                    ReceiptDisclose = $complete
+                    Removed = 'B.Lookup|B.Lookup'
+                }
+                foreach ($stage in $cases.Keys) {
+                    # r9 restored the r7 content but cannot approve disclosure of an r7 receipt.
+                    $roster.ReceiptApproval = if ($stage -ceq 'WrongEdition') { $editions[2] } else { $editions[0] }
+                    $roster.Mode = switch ($stage) {
+                        'WrongEdition' { 'Allow' }
+                        'Removed' { 'Removed' }
+                        default { 'RemoveAt' + $stage }
+                    }
+                    Send-ControlSignal $clientB $stage
+                    Wait-ControlSignal $clientB ('done' + $stage)
+                    Assert-RosterReads $cases[$stage]
+                }
+                Assert-CoordinatorClientExit $clientB
+                $roster.Mode = 'Allow'
+                Assert-CoordinatorFixture ($roster.Dispatches.Count -eq 0 -and $null -eq $broker.GetCatalogResult($firstId)) (
+                    'An earlier receipt started work or revived a volatile result.'
+                )
                 $phase = 'fresh r9 command after broker restart'
                 Assert-CoordinatorFixture (($job.Order.ToArray() -join '|') -ceq $order -and
                     $roster.IntentB -cne $originalIntent) 'Restored content reused r7 or reopening dispatched work.'
@@ -1960,6 +1992,108 @@ function Test-ProfileEdits {
     foreach ($file in $entries) { [IO.File]::Delete($file.FullName) }
     [IO.Directory]::Delete($profileRoot)
     foreach ($file in $receipts.Files) { [IO.File]::Delete($file.FullName) }
+    [IO.Directory]::Delete($storagePath)
+}
+
+function Test-SharedRosterRefresh {
+    $first = [guid]::Empty
+    # Reuse the route and revision token across two profiles. Neither identifies the approved content alone.
+    $routeId = [guid]::NewGuid()
+    $revisionId = [guid]::NewGuid()
+    $config = Join-Path $assets 'ADAnalyzer.foreground'
+    foreach ($profileName in 'synthetic', 'approved-second') {
+        $initial = $first -eq [guid]::Empty
+        $sample = New-SharedDetailCase
+        $sample.Definition.ProfileId = $profileName
+        $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
+        $job.Id = $routeId
+        $roster = New-OperatorRoster $job $job
+        $roster.Revision = $revisionId
+        $roster.ReaderSid = 'S-1-5-21-1-2-3-1190'
+        $roster.DirectMembers = [string[]]@($a.Sid.Value)
+        if (-not $initial) {
+            # Make the real second client the last entry. A truncated registration cannot serve it.
+            $members = @(1..63 | ForEach-Object { 'S-1-5-21-1-2-3-' + (2000 + $_) })
+            $roster.DirectMembers = [string[]]@($members + $b.Sid.Value)
+        }
+        $approval = New-SharedDetailCase
+        $approval.Definition.ProfileId = $profileName
+        $roster.Approval = [ADAnalyzer.Assessment.CatalogApproval]::Prepare($ownerSid.Value, $job.Id,
+            $roster.Revision, $roster.ReaderSid, $approval.Definition, $job.Pages.Callback,
+            $job.Proofs.Callback, $approval.Bindings)
+        $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+        $script:pilotDrained = $false
+        $failure = $null
+        try {
+            if (-not $initial) {
+                $limit = $false
+                try {
+                    $null = $broker.RegisterSharedCatalog($job.Id, [string[]]@($roster.DirectMembers + $a.Sid.Value),
+                        $roster.ReaderSid, $sample.Definition, $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+                }
+                catch {
+                    $errorCause = $_.Exception.GetBaseException()
+                    $limit = $errorCause -is [ArgumentException] -and
+                        $errorCause.Message -ceq 'Select a shared route and a bounded set of operator accounts.'
+                }
+                Assert-CoordinatorFixture ($limit -and $roster.DirectMembers.Length -eq 64) 'Expected 65 distinct operators to be refused.'
+            }
+            $plan = $broker.RegisterSharedCatalog($job.Id, $roster.DirectMembers, $roster.ReaderSid,
+                $sample.Definition, $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+            $roster.IntentA = $broker.GetApprovedIntent($job.Id)
+            $roster.IntentB = $roster.IntentA
+            if ($initial) { [IO.File]::WriteAllBytes($config, $broker.EnableSharedForeground($job.Id)) }
+            $broker.StartListening()
+            Assert-OperatorRefusal {
+                $null = $broker.RegisterSharedCatalog([guid]::NewGuid(), [string[]]@($b.Sid.Value), $roster.ReaderSid,
+                    $sample.Definition, $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+            } 'Configure a distinct approved route before starting the coordinator.'
+            Assert-CoordinatorFixture ($job.Order.Count -eq 0 -and $roster.Dispatches.Count -eq 0) 'Registration triggered a read.'
+            if ($initial) {
+                $clientA = Start-ForegroundPilotClient $a $pathA '-Profile synthetic' -SharedPhase 'initial member'
+                $first = Read-SharedStart $clientA 'initial member'
+                Assert-ForegroundExit $clientA 0 'initial member' 10000
+                $id = $first
+                $issuer = $a.Sid.Value
+                $dispatch = 'A.Dispatch'
+            }
+            else {
+                $clientB = Start-CoordinatorClient $b RefreshedMember $pathB $pathA $job.Id $first ([guid]::NewGuid())
+                Wait-ControlSignal $clientB issued 60000
+                Assert-CoordinatorClientExit $clientB
+                $id = [guid]::ParseExact([IO.File]::ReadAllText($clientB.PhaseFile + '.issued'), 'D')
+                $issuer = $b.Sid.Value
+                $dispatch = 'B.Dispatch'
+            }
+            Wait-SharedCatalogDrain $broker
+            $result = $broker.GetCatalogResult($id)
+            Assert-CoordinatorFixture ([object]::ReferenceEquals($result.Plan, $plan) -and
+                $plan.ProfileId -ceq $profileName -and $result.Decisions.Count -eq 2 -and
+                ($job.Order.ToArray() -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/' -and
+                ($roster.Dispatches.ToArray() -join '|') -ceq $dispatch -and
+                $roster.Calls.ToArray() -cnotcontains 'Unexpected') 'The refreshed listener changed profile or issuer.'
+            $name = Get-IssuedReceiptName $broker $job.Id $issuer $roster.IntentA $id
+            Assert-CoordinatorFixture ($null -ne $name) 'The authorized receipt was missing.'
+            $script:foregroundReceipts += $name
+            Assert-SyntheticTrace ''
+        }
+        catch { $failure = $_; throw }
+        finally {
+            try { Close-ForegroundClients }
+            finally {
+                try { $broker.Dispose(); $script:pilotDrained = $true }
+                catch {
+                    if ($null -eq $failure) { throw }
+                    [Console]::Error.WriteLine('The registration did not drain during cleanup.')
+                }
+            }
+        }
+        if ($initial) { [IO.File]::Delete($config) }
+    }
+    $pair = Get-IssuedFixturePair $first $id
+    Assert-CoordinatorFixture (@($foregroundReceipts | Sort-Object -Unique).Count -eq 2 -and
+        @($foregroundReceipts | Where-Object { $_ -cnotin $pair.Names }).Count -eq 0) 'Lost a receipt during turnover.'
+    foreach ($file in $pair.Files) { [IO.File]::Delete($file.FullName) }
     [IO.Directory]::Delete($storagePath)
 }
 
@@ -3932,6 +4066,17 @@ function Invoke-CoordinatorUserReply {
     $storageOwned = $false
     $foregroundStorage = $false
     'PASS packaged shared profile edits serialized two operators, refused a stale waiter and reopened the restored revision'
+    'PASS packaged shared status required both current and original approval for an earlier terminal receipt'
+
+    New-CoordinatorDirectory $storagePath @() $null
+    $storageOwned = $true
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    $foregroundStorage = $true
+    $foregroundReceipts = @()
+    Test-SharedRosterRefresh
+    $storageOwned = $false
+    $foregroundStorage = $false
+    'PASS packaged shared registration after drain served operator 64 on a second profile and refused 65'
 
     # Start the ordinary approval window after the durable history trials.
     $routes = @{}

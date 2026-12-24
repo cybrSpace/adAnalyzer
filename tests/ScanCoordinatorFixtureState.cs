@@ -189,7 +189,8 @@ public static class ScanCoordinatorFixtureState
 // each account and ask about its exact, independently registered route.
 public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApproval : class
 {
-    public TApproval Approval;
+    public TApproval Approval, ReceiptApproval;
+    public string[] DirectMembers;
     public TApproval[] EditApprovals;
     public TApproval[] Mismatches;
     public int Refusals;
@@ -239,8 +240,9 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
             }
             return default(TGrant);
         }
-        if ((!primary && caller != SidB) || (Guid)Field(request, "Revision") != Revision ||
-            (Guid)Field(request, "RouteId") != route || (string)Field(request, "Intent") != intent ||
+        bool receipt = purpose == "ReceiptStatus" || purpose == "ReceiptDisclose";
+        if ((!primary && caller != SidB) || (Guid)Field(request, "RouteId") != route ||
+            (!receipt && ((Guid)Field(request, "Revision") != Revision || (string)Field(request, "Intent") != intent)) ||
             (string)Field(request, "ReaderSid") != ReaderSid)
         {
             Calls.Enqueue("Unexpected");
@@ -276,7 +278,7 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
             if (purpose == "Disclose" && Interlocked.Increment(ref Disclosures) > DisclosureLimit)
                 mode = Mode = "Removed";
         }
-        var members = new[] { SidA, SidB };
+        var members = DirectMembers ?? new[] { SidA, SidB };
         if (mode == "RemoveA")
             members = new[] { SidB };
         if (mode == "Removed" || mode == "RemoveAt" + purpose ||
@@ -303,11 +305,13 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
             Interlocked.Increment(ref RestoredOffers);
         var group = mode == "OtherGroup" ? "S-1-5-32-545" : "S-1-5-32-544";
         TGrant grant;
-        if (Approval != null && !changed && !restored)
+        if (receipt && ReceiptApproval == null)
+            return default(TGrant);
+        if (receipt || (Approval != null && !changed && !restored))
         {
             var bind = typeof(TApproval).GetMethod("Bind");
             var args = new object[] { request, group, members, mode != "Partial", observed };
-            grant = (TGrant)bind.Invoke(Approval, args);
+            grant = (TGrant)bind.Invoke(receipt ? ReceiptApproval : Approval, args);
             if (mode == "Independent")
             {
                 // Use one authenticated offer and exactly the same fresh roster for each comparison.

@@ -578,6 +578,8 @@ namespace ADAnalyzer.Assessment
             private const string Anchor = "profile.origin";
             private readonly CheckpointProfile store;
             private readonly CatalogApproval[] editions;
+            private readonly Dictionary<string, CatalogApproval> prior =
+                new Dictionary<string, CatalogApproval>(StringComparer.Ordinal);
             private readonly string storeId;
             private volatile int index;
 
@@ -619,7 +621,15 @@ namespace ADAnalyzer.Assessment
                             entry.Reader != first.Reader || !seen.Add(entry.Revision))
                             throw new InvalidDataException("The approved profile history does not match this route.");
                     index = ReadSelection(directory);
+                    // Only authenticated predecessors of this registration can explain old receipts.
+                    for (int i = 0; i < index; i++)
+                        prior.Add(editions[i].Intent, editions[i]);
                 }
+            }
+
+            internal bool TryPrior(byte[] intent, out CatalogApproval approval)
+            {
+                return prior.TryGetValue(Convert.ToBase64String(intent), out approval);
             }
 
             private int ReadSelection(CheckpointDirectory directory)
@@ -728,7 +738,7 @@ namespace ADAnalyzer.Assessment
         }
 
         // Only the server calls this reader. Never run it while holding the journal or active-control lock.
-        private bool Approved(Route route, string caller, string purpose)
+        private bool Approved(Route route, string caller, string purpose, CatalogApproval prior = null)
         {
             if (!route.Admits(caller))
                 return false;
@@ -742,6 +752,13 @@ namespace ADAnalyzer.Assessment
                 purpose == "Confirm" || purpose == "Admit" || purpose == "Dispatch";
             if (admission && !CurrentEdition)
                 return false;
+            if (prior != null)
+            {
+                // Both grants share the ordinary permission deadline and reader slot.
+                return route.Shared && CurrentEdition && approvals.Check(() => ReadApproval(request),
+                    () => ReadApproval(new OperatorRequest(caller, prior.Route, prior.Revision, prior.Intent,
+                        "Receipt" + purpose, prior.Reader, brokerSid)));
+            }
             bool allowed = route.Shared ? approvals.Check(() => ReadApproval(request)) : ReadApproval(request);
             return allowed && (!admission || CurrentEdition);
         }
@@ -778,7 +795,7 @@ namespace ADAnalyzer.Assessment
             private readonly List<Task> readers = new List<Task>();
             private int outstanding;
 
-            internal bool Check(Func<bool> read)
+            internal bool Check(Func<bool> read, Func<bool> second = null)
             {
                 var elapsed = Stopwatch.StartNew();
                 var answer = new TaskCompletionSource<bool>();
@@ -793,7 +810,11 @@ namespace ADAnalyzer.Assessment
                     work.Add(() =>
                     {
                         bool allowed = false;
-                        try { allowed = elapsed.ElapsedMilliseconds < Budget && read(); }
+                        try
+                        {
+                            allowed = elapsed.ElapsedMilliseconds < Budget && read() &&
+                                (second == null || (elapsed.ElapsedMilliseconds < Budget && second()));
+                        }
                         finally
                         {
                             lock (readers)
@@ -1555,6 +1576,8 @@ namespace ADAnalyzer.Assessment
                 return denied;
             CoordinatorRecord record;
             CoordinatorProgress response = null;
+            bool completed = false;
+            Task batch = null;
             lock (controls)
             {
                 record = activeWork != null ? Reservation : null;
@@ -1579,6 +1602,8 @@ namespace ADAnalyzer.Assessment
                             return unavailable;
                         if (record == null)
                             return denied;
+                        completed = true;
+                        batch = turnover;
                         response = CompletedProgress(record);
                     }
                 }
@@ -1597,10 +1622,18 @@ namespace ADAnalyzer.Assessment
 
             Route route;
             var request = record.Request;
-            if (!routes.TryGetValue(request.Route, out route) || route.IsCheckpoint ||
-                !request.Matches(new CoordinatorRequest(id, route.Id,
-                    route.Shared ? request.OperatorSid : caller, route.Intent)) ||
-                !Approved(route, caller, cancel ? "Cancel" : "Status"))
+            if (!routes.TryGetValue(request.Route, out route) || route.IsCheckpoint)
+                return denied;
+            CatalogApproval prior = null;
+            if (!request.Matches(new CoordinatorRequest(id, route.Id,
+                route.Shared ? request.OperatorSid : caller, route.Intent)))
+            {
+                // Never consult history for a reservation, cancellation or scheduled request.
+                if (cancel || !completed || route != sharedRoute || request.Id != id || request.DueUtc.HasValue ||
+                    profileHistory == null || !profileHistory.TryPrior(request.Intent, out prior))
+                    return denied;
+            }
+            if (!Approved(route, caller, cancel ? "Cancel" : "Status", prior))
                 return denied;
 
             if (response == null)
@@ -1613,7 +1646,24 @@ namespace ADAnalyzer.Assessment
                     response = ObserveActive(cancel);
                 }
             }
-            return Approved(route, caller, "Disclose") ? response : denied;
+            if (!Approved(route, caller, "Disclose", prior))
+                return denied;
+            if (prior == null)
+                return response;
+
+            // A delayed grant cannot revive a retired batch or expose a live result.
+            if (!Monitor.TryEnter(gate))
+                return unavailable;
+            try
+            {
+                if (closing || faulted || Retiring || turnover != batch || !CurrentEdition)
+                    return unavailable;
+                return new CoordinatorProgress(response.State, response.DirectoryReadAttempts, response.CancellationRequested);
+            }
+            finally
+            {
+                Monitor.Exit(gate);
+            }
         }
 
         // A sharing violation on another receipt leaves its disposition unknown. Refuse
