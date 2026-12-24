@@ -5,10 +5,15 @@ param(
     [string]$WaitSeconds = '1800',
     [switch]$Detail,
     [string]$FailOn,
-    [switch]$Shared
+    [Alias('S')][switch]$Shared,
+    [switch]$Save
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Save -and -not $Shared) {
+    [Console]::Error.WriteLine('Save requires -Shared.')
+    exit 1
+}
 $loaded = $false
 try {
     $binding = if ($Shared) { 'ADAnalyzer.foreground' } else { 'ADAnalyzer.pilot' }
@@ -20,7 +25,12 @@ try {
     Initialize-ADAnalyzerAssessmentTypes
     $loaded = $true
     Write-Verbose 'Foreground client loaded'
-    if ($Shared) {
+    if ($Save) {
+        $code = [ADAnalyzer.Assessment.ForegroundPilot]::RunShared(
+            $registration, $ProfileId, $WaitSeconds, $Detail.IsPresent, $FailOn, $true
+        )
+    }
+    elseif ($Shared) {
         $code = [ADAnalyzer.Assessment.ForegroundPilot]::RunShared(
             $registration, $ProfileId, $WaitSeconds, $Detail.IsPresent, $FailOn
         )

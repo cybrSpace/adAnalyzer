@@ -923,6 +923,13 @@ try {
                         'PASS packaged fresh recorded reader preserved Limited and Complete detail and rejected a substituted configured position'
                         'PASS supplemental cold catalog probes observed each accepted and refused read without managed reacquisition or evaluation'
                         'PASS packaged recorded one missing audit position and preserved the exact approved exception link'
+                        'PASS packaged shared Save preserved the issued answer and charge through create-only publication'
+                        'PASS packaged shared Save recovered the exact original by request on two fresh listeners without dispatch'
+                        'PASS packaged shared Save retained complete results and the original bytes through one-byte and full-profile quota refusals'
+                        'PASS packaged shared Save retained one charged result and receipt after client loss between report commit and journal settlement'
+                        'PASS fresh packaged broker reconciled the lost reply twice by exact request without restarting work'
+                        'PASS packaged Save refused all eleven authority cuts and recovered without republishing after a discarded reply'
+                        'PASS packaged Save distinguished byte-identical competition, changed custody, lease contention and host quota'
                         'PASS packaged shared foreground withheld cancelled prefixes before a missing continuation and a late duplicate'
                         'PASS packaged shared foreground retained the issued conflict through peer cancellation and durable settlement'
                         'PASS packaged shared foreground checked ten independent approval mismatches before admission'
@@ -1086,7 +1093,14 @@ catch {
     throw
 }
 finally {
-    try { Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction Stop }
+    try {
+        # Only the coordinator fixture can validate individual Save files before removal.
+        $coordinatorRoot = Join-Path $temporaryRoot 'PackagedScanCoordinatorFixture'
+        if ([IO.Directory]::Exists($coordinatorRoot) -and [IO.Directory]::GetFileSystemEntries($coordinatorRoot, 'saved').Length) {
+            throw 'Preserving the unverified report fixture store.'
+        }
+        Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction Stop
+    }
     catch {
         if ($null -eq $packageFailure) { throw }
         [Console]::Error.WriteLine('Package cleanup also failed: ' + $_.Exception.GetType().Name)

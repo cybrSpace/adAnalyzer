@@ -65,6 +65,9 @@ namespace ADAnalyzer.Assessment
             internal int WaitSeconds;
             internal Guid RequestId;
             internal bool Shared;
+            internal bool Save;
+            internal CatalogPublication Publication;
+            internal string SaveOutcome = "Unresolved";
             internal volatile bool Revoked;
             internal bool WithdrawalClaimed;
             internal readonly byte[] Signal = new byte[1];
@@ -111,12 +114,14 @@ namespace ADAnalyzer.Assessment
             var route = pilotRoute;
             var options = await CoordinatorPipe.ReadFrame(pipe, ForegroundPilot.OptionsLength, token).ConfigureAwait(false);
             session.WaitSeconds = BitConverter.ToInt32(options, 32);
-            bool detail = (options[36] & 1) != 0;
+            bool detail = (options[36] & ForegroundPilot.DetailOption) != 0;
             session.Shared = (options[36] & ForegroundPilot.SharedOption) != 0;
+            session.Save = (options[36] & ForegroundPilot.SaveOption) != 0;
             string threshold = PilotReport.Threshold(options[37]);
             if (route == null || route.Id != ParseGuid(frame, 2) || route.Shared != session.Shared ||
                 !route.Admits(caller) || (route.Shared && CoordinatorPipe.GetClientSid(pipe).Value != caller) ||
-                session.WaitSeconds < 0 || options[36] > 3 || (options[37] != 0 && threshold == null))
+                session.WaitSeconds < 0 || (options[36] & ~ForegroundPilot.KnownOptions) != 0 ||
+                (session.Save && !session.Shared) || (options[37] != 0 && threshold == null))
             {
                 await ForegroundPilot.Send(pipe, 1, "Foreground request refused.", token).ConfigureAwait(false);
                 return;
@@ -125,6 +130,12 @@ namespace ADAnalyzer.Assessment
                 !Approved(route, caller, "Offer"))
             {
                 await ForegroundPilot.Send(pipe, 1, "Check the current profile and approval before running again.", token).ConfigureAwait(false);
+                return;
+            }
+            if (session.Save && !CanSaveReport(route.Id, caller))
+            {
+                await ForegroundPilot.Send(pipe, 1, "Report saving is unavailable for this shared profile.", token)
+                    .ConfigureAwait(false);
                 return;
             }
 
@@ -395,6 +406,14 @@ namespace ADAnalyzer.Assessment
             // Hold the exact admitted operation across turnover. The latest-result slot can already differ.
             var issued = operation.GetAvailableCatalogResult();
             var state = operation.Snapshot();
+            // A display interruption or journal failure cannot undo a committed report.
+            if (session.Save && state.Settled)
+            {
+                if (!MayObserve(session, route, caller, "Disclose"))
+                    throw new UnauthorizedAccessException("Report access is no longer approved.");
+                await ForegroundPilot.Send(pipe, ForegroundPilot.Line,
+                    ForegroundPilot.SaveReceipt(session.SaveOutcome, session.RequestId), token).ConfigureAwait(false);
+            }
             bool unassessed = route.Shared && state.Settled && !faulted && state.Phase == "Cancelled" && issued == null;
             if (issued != null || (unassessed && detail))
             {
@@ -427,6 +446,13 @@ namespace ADAnalyzer.Assessment
                 int exit = PilotReport.ExitCode(issued, threshold);
                 if (!MayObserve(session, route, caller, "Disclose"))
                     throw new UnauthorizedAccessException("Report access is no longer approved.");
+                if (session.Save && session.SaveOutcome != "Published")
+                {
+                    await ForegroundPilot.Send(pipe, 1,
+                        "Assessment settled. Report save was not confirmed. Check the original request ID.", token)
+                        .ConfigureAwait(false);
+                    return;
+                }
                 await ForegroundPilot.Send(pipe, exit, exit == 1 ? "Cannot rank an issued severity." : "Settled", token)
                     .ConfigureAwait(false);
             }
@@ -439,8 +465,18 @@ namespace ADAnalyzer.Assessment
         internal const string SharedKind = "ADAnalyzer.SharedForeground.2";
         internal const byte Version = 4;
         internal const int OptionsLength = 38;
-        internal const byte SharedOption = 2;
+        internal const byte DetailOption = 1, SharedOption = 2, SaveOption = 4;
+        internal const byte KnownOptions = DetailOption | SharedOption | SaveOption;
         internal const byte Wait = 6, Offer = 7, Progress = 8, Line = 9, Started = 10, Unresolved = 11, Ready = 12;
+
+        private static readonly string[] SaveOutcomes = { "Published", "Conflict", "Failed", "Unresolved", "Withheld" };
+
+        internal static string SaveReceipt(string outcome, Guid request)
+        {
+            if (!SaveOutcomes.Contains(outcome, StringComparer.Ordinal))
+                outcome = "Unresolved";
+            return "Save=" + outcome + " Request=" + request.ToString("D");
+        }
 
         internal static Task Send(PipeStream pipe, int kind, string text, CancellationToken stopping)
         {
@@ -456,16 +492,22 @@ namespace ADAnalyzer.Assessment
 
         public static int Run(string registration, string profile, string seconds, bool detail, string failOn)
         {
-            return RunClient(registration, profile, seconds, detail, failOn, false);
+            return RunClient(registration, profile, seconds, detail, failOn, false, false);
         }
 
         public static int RunShared(string registration, string profile, string seconds, bool detail, string failOn)
         {
-            return RunClient(registration, profile, seconds, detail, failOn, true);
+            return RunShared(registration, profile, seconds, detail, failOn, false);
+        }
+
+        public static int RunShared(string registration, string profile, string seconds, bool detail, string failOn,
+            bool save)
+        {
+            return RunClient(registration, profile, seconds, detail, failOn, true, save);
         }
 
         private static int RunClient(string registration, string profile, string seconds, bool detail, string failOn,
-            bool shared)
+            bool shared, bool save)
         {
             if (failOn == String.Empty)
                 failOn = null;
@@ -501,9 +543,11 @@ namespace ADAnalyzer.Assessment
             using (var hash = SHA256.Create())
                 hash.ComputeHash(binding).CopyTo(frame, ScanCoordinator.RequestLength);
             BitConverter.GetBytes(limit).CopyTo(frame, ScanCoordinator.RequestLength + 32);
-            frame[frame.Length - 2] = detail ? (byte)1 : (byte)0;
+            frame[frame.Length - 2] = detail ? DetailOption : (byte)0;
             if (shared)
                 frame[frame.Length - 2] |= SharedOption;
+            if (save)
+                frame[frame.Length - 2] |= SaveOption;
             frame[frame.Length - 1] = PilotReport.ThresholdCode(failOn);
 
             var owner = new SecurityIdentifier(fields[1]);
@@ -530,6 +574,7 @@ namespace ADAnalyzer.Assessment
             Guid offered = Guid.Empty;
             bool acknowledged = false;
             bool confirmed = false;
+            string saveOutcome = null;
             try
             {
                 using (var client = CoordinatorPipe.Connect(owner))
@@ -554,6 +599,9 @@ namespace ADAnalyzer.Assessment
                             if (shared && ((!confirmed && header[0] != 1 && header[0] != 4) ||
                                 (confirmed && header[0] == 4)))
                                 throw new InvalidDataException("Unexpected foreground completion.");
+                            if (save && confirmed && header[0] != 1 &&
+                                (saveOutcome == null || (header[0] != 5 && saveOutcome != "Published")))
+                                throw new InvalidDataException("Missing or inconsistent save outcome.");
                             if (header[0] == 1)
                                 Console.Error.WriteLine(line);
                             else
@@ -615,6 +663,14 @@ namespace ADAnalyzer.Assessment
                         else if (offered != Guid.Empty && (!shared || confirmed) &&
                             (header[0] == Progress || header[0] == Line))
                         {
+                            if (header[0] == Line && line.StartsWith("Save=", StringComparison.Ordinal))
+                            {
+                                if (!save || saveOutcome != null)
+                                    throw new InvalidDataException("Unexpected save receipt.");
+                                saveOutcome = SaveOutcomes.FirstOrDefault(value => SaveReceipt(value, offered) == line);
+                                if (saveOutcome == null)
+                                    throw new InvalidDataException("Invalid save receipt for the confirmed scan.");
+                            }
                             if (header[0] == Progress && cancelled.IsSet && !withdrawing)
                             {
                                 Write(client, new byte[] { 0 });
@@ -653,6 +709,8 @@ namespace ADAnalyzer.Assessment
                 string phase = "Unavailable";
                 try { phase = new ScanCoordinatorClient(fields[1]).StatusWithCleanup(offered).Phase; }
                 catch (Exception) { }
+                if (save && saveOutcome == null)
+                    Console.Error.WriteLine("Save unconfirmed. Reconcile the original request ID.");
                 Console.Error.WriteLine((shared && !confirmed ? "Start unresolved. Original recovery status: " :
                     "Foreground interrupted. Original request status: ") + phase + ". Do not resubmit.");
                 return 1;

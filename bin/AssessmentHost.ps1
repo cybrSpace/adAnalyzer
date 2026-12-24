@@ -13,6 +13,7 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'CatalogPolicy.cs'
             Join-Path $PSScriptRoot 'CatalogProfile.cs'
             Join-Path $PSScriptRoot 'CatalogRecording.cs'
+            Join-Path $PSScriptRoot 'CatalogPublication.cs'
             Join-Path $PSScriptRoot 'DomainProfile.cs'
             Join-Path $PSScriptRoot 'DomainDefaults.cs'
             Join-Path $PSScriptRoot 'DomainInventory.cs'

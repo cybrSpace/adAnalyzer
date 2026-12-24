@@ -31,13 +31,13 @@ namespace ADAnalyzer.Assessment
         }
 
         // Called once before releasing the reservation. Neither the grant nor encoding owns a coordinator lock.
-        private RecordedReport RecordSelected(IssuedCatalog issued)
+        private RecordedReport RecordSelected(IssuedCatalog issued, Route route, int budget)
         {
             try
             {
-                if (!Approved(recordingRoute, issued.OperatorSid, "Capture"))
+                if (!Approved(route, issued.OperatorSid, "Capture"))
                     return new RecordedReport(issued, "CaptureRefused");
-                return RecordedReport.Create(issued, recordingBudget);
+                return RecordedReport.Create(issued, budget);
             }
             catch (RecordedReport.LimitExceeded)
             {
@@ -83,7 +83,8 @@ namespace ADAnalyzer.Assessment
             internal readonly string Selection;
             // Never serialize private registration metadata into the inspectable report.
             internal readonly string OperatorSid, BrokerSid, ReaderSid, Intent;
-            internal const string Audience = "BrokerOnly", Role = "RecordedOriginal";
+            internal const string Role = "RecordedOriginal";
+            internal readonly string Audience;
             public Guid RequestId { get; private set; }
             public Guid RouteId { get; private set; }
             public Guid Revision { get; private set; }
@@ -109,6 +110,7 @@ namespace ADAnalyzer.Assessment
                 ReaderSid = source.ReaderSid;
                 BrokerSid = source.BrokerSid;
                 Intent = source.Intent;
+                Audience = source.Audience;
                 Status = status;
                 payload = data;
                 length = size;
@@ -120,6 +122,15 @@ namespace ADAnalyzer.Assessment
                 if (payload == null)
                     throw new InvalidOperationException("No recorded answer was issued.");
                 return Open(payload, length, Selection);
+            }
+
+            // Stream the issuer-owned payload without publishing the mutable backing array.
+            internal void WriteTo(FileStream stage)
+            {
+                if (payload == null || stage == null || stage.Position != 0 || stage.Length != 0)
+                    throw new InvalidOperationException("Select an issued recording and an empty protected stage.");
+                using (Read()) { }
+                stage.Write(payload, 0, length);
             }
 
             internal byte[] Copy()
@@ -190,7 +201,7 @@ namespace ADAnalyzer.Assessment
                 var summary = issued.Summary;
                 // Only the broker holds the private principals. Bind, but do not emit, those labels.
                 var credentials = Utf8.GetBytes(String.Join("\0", issued.OperationId.ToString("D"),
-                    issued.BrokerSid, issued.OperatorSid, issued.ReaderSid, issued.Intent, Audience, Role));
+                    issued.BrokerSid, issued.OperatorSid, issued.ReaderSid, issued.Intent, issued.Audience, Role));
                 string authority;
                 try { authority = Digest(credentials, credentials.Length); }
                 finally { Array.Clear(credentials, 0, credentials.Length); }

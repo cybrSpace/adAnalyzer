@@ -808,7 +808,19 @@ If a shared scan is cancelled before it issues decisions, the command returns ex
 
 Once `-Detail` starts printing report lines, Ctrl+C stops further detail and returns exit 1 at the next line boundary. An output writer reporting a closed consumer also ends display with exit 1. Neither case changes the issued result. Check the original request ID. Do not resubmit. A stalled write must return before the client can stop.
 
-The wait, display, severity and exit options match the owner pilot. Closing an authorized terminal requests cancellation. Losing approval ends that operator's access. A currently approved peer can still monitor and cancel the exact scan. This foreground command does not save reports. The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery have separate requirements.
+The wait, display, severity and exit options match the owner pilot. Closing an authorized terminal requests cancellation. Losing approval ends that operator's access. A currently approved peer can still monitor and cancel the exact scan. The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery have separate requirements.
+
+#### Save a shared report
+
+On a synthetic Windows host where the broker has approved a private report store for this profile, add `-Save` to a shared command. Without this option the command leaves no saved report. The owner-only pilot cannot save a shared report.
+
+```powershell
+pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Detail -Save
+```
+
+Keep the request ID. `Save=Published` confirms creation. The report contains the recorded assessment, including any coverage limits. A completed scan can still return exit 1 if saving fails. If the receipt is missing or unresolved, ask the broker operator to reconcile the original request. Starting another scan creates a different request.
+
+The broker enforces a host budget and a configurable profile budget for saved report bytes. Both must have space. A failed save leaves earlier reports in place. The controlled host also bounds each in-memory recording at 16 MiB or the lower configured capture limit. These limits do not reserve free disk space for Windows or recovery. A cancelled scan with no issued decisions has no report to publish.
 
 ### Run the owner-only foreground pilot
 

@@ -1770,6 +1770,13 @@ namespace ADAnalyzer.Assessment
             {
                 // Reservation and engine startup may have stalled after the confirmation.
                 // Recheck the same authenticated route in the worker, outside both coordinator locks.
+                Action prepare = null;
+                if (session != null && session.Save)
+                    prepare = () =>
+                    {
+                        if (!session.CanDispatch(() => SelectReport(session, route, request)))
+                            throw new UnauthorizedAccessException("Report selection could not be confirmed.");
+                    };
                 Action beforeExecution = null;
                 if (operatorReader != null)
                     beforeExecution = () =>
@@ -1792,10 +1799,14 @@ namespace ADAnalyzer.Assessment
                         journal.ReserveIssued(request, generation.Value);
                     else
                         journal.Reserve(request, admittedUtc);
-                }), beforeExecution);
+                }), beforeExecution, prepare);
                 heldStore = null;
                 if (session != null)
+                {
+                    if (session.Save)
+                        admitted.Saving = session;
                     session.Attach(admitted.Operation);
+                }
                 lock (controls)
                     activeWork = admitted;
                 activeWork.Operation.Completion.ContinueWith(WorkerEnded, CancellationToken.None,
@@ -1875,11 +1886,12 @@ namespace ADAnalyzer.Assessment
             internal readonly CatalogSummary Summary;
             internal readonly Guid OperationId, Revision;
             internal readonly DateTimeOffset CompletedAt;
-            internal readonly string OperatorSid, ReaderSid, BrokerSid, Intent;
+            internal readonly string OperatorSid, ReaderSid, BrokerSid, Intent, Audience;
 
             internal IssuedCatalog(CatalogResult result, ScanOperation operation, CoordinatorRequest request,
-                ScanCoordinator broker, CatalogSummary summary)
+                ScanCoordinator broker, CatalogSummary summary, bool publish)
             {
+                Audience = publish ? CatalogPublication.Audience : "BrokerOnly";
                 Result = result;
                 OperationId = operation.Id;
                 CompletedAt = operation.CatalogCompletedAt;
@@ -1928,8 +1940,13 @@ namespace ADAnalyzer.Assessment
                         pendingSummary = summary;
                 }
                 // The worker still owns the slot. Recording cannot change its business result.
-                var recording = summary != null && recordingRoute != null && recordingRoute.Id == summary.RouteId ?
-                    RecordSelected(new IssuedCatalog(catalog, work.Operation, settling.Request, this, summary)) : null;
+                var selected = work.Saving;
+                bool capture = summary != null && recordingRoute != null && recordingRoute.Id == summary.RouteId;
+                var recording = summary != null && (capture || selected != null) ?
+                    RecordSelected(new IssuedCatalog(catalog, work.Operation, settling.Request, this, summary, selected != null),
+                        capture ? recordingRoute : sharedRoute, capture ? recordingBudget : RecordedReport.Maximum) : null;
+                if (selected != null)
+                    FinishReport(selected, recording);
                 var progress = work.Checkpoint == null ? null : work.Checkpoint.LastCommittedProgress;
                 work.Dispose();
                 journal.Complete(CoordinatorProgress.Observe(snapshot, true));
@@ -1945,7 +1962,7 @@ namespace ADAnalyzer.Assessment
                     lastResultId = settling.Request.Id;
                     lastScan = scan;
                     lastCatalog = catalog;
-                    lastRecording = recording;
+                    lastRecording = capture ? recording : null;
                     lastCatalogProgress = work.Operation.Owner is CatalogProfile ? snapshot : null;
                     lastCheckpoint = progress;
                     activeWork = null;
@@ -2090,6 +2107,7 @@ namespace ADAnalyzer.Assessment
         private sealed class Work : IDisposable
         {
             internal readonly ScanOperation Operation;
+            internal ForegroundSession Saving;
             internal readonly CheckpointScanOperation Checkpoint;
             private readonly CheckpointDirectory heldStore;
 
@@ -2402,10 +2420,10 @@ namespace ADAnalyzer.Assessment
                     writer.Write(value.Value.ToByteArray());
             }
 
-            internal Work Begin(CheckpointDirectory heldStore, Action beforeDispatch, Action beforeExecution)
+            internal Work Begin(CheckpointDirectory heldStore, Action beforeDispatch, Action beforeExecution, Action prepare)
             {
                 if (catalog != null)
-                    return new Work(ScanWorker.StartCatalog(catalog, false, beforeDispatch, beforeExecution));
+                    return new Work(ScanWorker.StartCatalog(catalog, false, beforeDispatch, beforeExecution, prepare));
                 if (checkpoint == null)
                     return new Work(assessment.StartScan(plan, credential, "Start", beforeDispatch, beforeExecution));
                 var operation = assessment.RunCheckpointStep(checkpoint, checkpointRequestId, storage, credential,
