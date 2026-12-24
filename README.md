@@ -734,6 +734,10 @@ Use `StartNew` and retain the offered ID as above. The broker rechecks permissio
 
 For an approved catalog route, the restricted broker can call `RegisterCatalog` before listening. Supply the operator SID, definition, page and population readers and approved bindings. Registration freezes the inputs without reading the population. A new approval revision is required when the profile or scope changes, even if someone later restores the same settings.
 
+**Shared catalog controls for a trusted fixture host.** Use a separate restricted coordinator with one `RegisterSharedCatalog` route. Give it a route ID, a bounded list of eligible Windows client SIDs, a distinct approved directory reader SID, the definition, both readers and the approved bindings. The list sets pipe access only. The host must independently approve the profile revision, scope, reader and registration intent and supply a fresh complete direct roster for `S-1-5-32-544`. Keep the owner-only route if that authority is unavailable. Changing the client list requires a listener restart. Removing approval takes effect on the next authorization check.
+
+A currently approved peer can use `StatusWithCleanup`, `Cancel` and `ReadSummary` for this shared route. The original operator remains on the receipt. An expired authorization wait denies that request. Each shared lookup has a one-second limit and continues to count against the five concurrent lookups until it returns. If shutdown times out, retain the coordinator and retry disposal after the reader recovers. This controlled route uses synthetic membership evidence. It grants no access to raw storage or private Resume and does not qualify native group lookup, elevation behavior or a managed installation. The owner-only foreground pilot stays separate.
+
 Use matching client and broker packages. A catalog page or population read can be outstanding while the raw directory attempt count is zero. The trusted broker can inspect the exact request with `GetCatalogProgress` and `GetCatalogResult` while it is active or the most recently settled operation. A failed cancellation notification is visible in the broker's progress. A retained receipt after restart does not restore a result.
 
 The registered owner can use `ReadSummary(routeId, requestId)` on a matching client to recover counts after a later scan replaces the full result. Check both `EvaluationStatus` and `PopulationCoverage`. All observed checks may have answers even when expected objects were missing. A summary can appear before the broker records completion. Use `StatusWithCleanup` to check settlement.
@@ -768,6 +772,23 @@ $progress = $coordinator.AdvanceScheduledScan($occurrence)
 Queue records the occurrence without starting provider work. Advance checks the same approved route and the time when it acquires the shared slot. It records that UTC admission before the worker starts. The four-hour limit applies to waiting for the slot. A scan that acquired it in time can continue through durable admission and settlement after the deadline. Advance or a later eligible ordinary Start records `Skipped` if the waiter expires before acquisition. An unresolved admitted occurrence stays charged through broker restart. Status reads the stored disposition without starting a scan or expiring a pending occurrence. The broker must keep a trusted UTC clock across restart. This API requires an explicit broker invocation and does not register a Windows task or service. Use one qualified broker generation for the protected journal.
 
 The trusted broker can call `$coordinator.CancelScheduledScan($occurrence)` for an exact occurrence it is running. The cancellation request leaves the slot charged through worker cleanup and durable settlement. A pending occurrence keeps its original deadline, and a settled occurrence returns its recorded disposition.
+
+### Run a shared foreground scan on the synthetic host
+
+Use a fresh Windows shell in the unpacked client directory. The fixture host registers one shared catalog, calls `EnableSharedForeground` with that route ID before listening and provisions the returned binding as `ADAnalyzer.foreground` beside the package. The host controls the profile, scope, reader and approval revision. Do not create a binding from an untrusted profile.
+
+```text
+powershell.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Verbose -Profile synthetic
+pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Verbose -Profile synthetic -Detail -FailOn Review
+```
+
+With `-Shared -Detail`, match the profile revision and collection ID to the scan. Population counts distinguish expected objects from the ones observed. A decision names its check, outcome and evidence. An `InventoryRow` records one position in a family with no enabled checks. Several positions can belong to the same object and share an evidence reference. For dimensional observations, `InventoryPosition` gives the one-based row number within this collection's inventory output. Use it only within that collection. Inventory rows carry no verdict. A disputed, unqualified or unbound position withholds its subject and evidence reference.
+
+Keep the `RecoveryId` from the offer. Only `ScanId` confirms the start. On an unresolved reply the command checks the same ID once. Use `StatusWithCleanup` on that ID before considering another scan. If a waiting profile is no longer approved, check the revision and scope before starting a new command.
+
+If a shared scan is cancelled before it issues decisions, the command returns exit 5 after settlement. All selected families remain unassessed, even if a page has already arrived. With `-Detail`, each `Unassessed` line gives the family and its active check count. Zero identifies an inventory-only family. Check the current profile before starting over. Restoring a previous profile's contents under a new approval revision requires a new command.
+
+The wait, display, severity and exit options match the owner pilot. Closing an authorized terminal requests cancellation. Losing approval ends that operator's access. A currently approved peer can still monitor and cancel the exact scan. This foreground command does not save reports. The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery have separate requirements.
 
 ### Run the owner-only foreground pilot
 

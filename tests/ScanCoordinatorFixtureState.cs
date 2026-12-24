@@ -20,6 +20,40 @@ public static class ScanCoordinatorFixtureState
     public static string ExpectedModulePath { get; set; }
     public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 
+    // Place the disconnect inside the grant callback, before the worker decides to send.
+    public static void VerifyForegroundWithdrawal(Type coordinator)
+    {
+        const BindingFlags fields = BindingFlags.NonPublic | BindingFlags.Instance;
+        var type = coordinator.GetNestedType("ForegroundSession", BindingFlags.NonPublic);
+        var session = Activator.CreateInstance(type, true);
+        var withdrawal = new TaskCompletionSource<int>();
+        var cancellation = new TaskCompletionSource<bool>();
+        type.GetField("Withdrawal", fields).SetValue(session, withdrawal.Task);
+        ((TaskCompletionSource<Task>)type.GetField("Watcher", fields).GetValue(session)).SetResult(cancellation.Task);
+        using (var entered = new ManualResetEventSlim())
+        {
+            Func<bool> grant = () =>
+            {
+                withdrawal.SetResult(0);
+                entered.Set();
+                return true;
+            };
+            var check = Task.Run(() => (bool)type.GetMethod("CanDispatch", fields).Invoke(session, new object[] { grant }));
+            try
+            {
+                if (!entered.Wait(5000) || check.Wait(100))
+                    throw new InvalidOperationException("Dispatch did not join the pending withdrawal.");
+            }
+            finally
+            {
+                cancellation.SetResult(true);
+            }
+            if (!check.Wait(5000) || check.Result)
+                throw new InvalidOperationException("A withdrawn foreground session could dispatch.");
+        }
+    }
+
+
     public static void Observe(string label, Guid runspace)
     {
         if (runspace == Guid.Empty || runspace == Foreground)
@@ -156,7 +190,14 @@ public static class ScanCoordinatorFixtureState
 public sealed class CoordinatorRoster<TRequest, TGrant>
 {
     public Guid Revision, RouteA, RouteB;
-    public string SidA, SidB, IntentA, IntentB;
+    public string SidA, SidB, IntentA, IntentB, ReaderSid;
+    public ManualResetEventSlim Held, Release;
+    public CountdownEvent Drained;
+    public int ChangedOffers, RestoredOffers;
+    public Guid RestoredRevision;
+    public string RestoredIntent;
+    public int DisclosureLimit, Disclosures;
+    public volatile bool TimedOut;
     public volatile string Mode = "Allow";
     public readonly ConcurrentQueue<string> Dispatches = new ConcurrentQueue<string>();
     public readonly ConcurrentQueue<string> Calls = new ConcurrentQueue<string>();
@@ -177,7 +218,8 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
         var route = primary ? RouteA : RouteB;
         var intent = primary ? IntentA : IntentB;
         if ((!primary && caller != SidB) || (Guid)Field(request, "Revision") != Revision ||
-            (Guid)Field(request, "RouteId") != route || (string)Field(request, "Intent") != intent)
+            (Guid)Field(request, "RouteId") != route || (string)Field(request, "Intent") != intent ||
+            (string)Field(request, "ReaderSid") != ReaderSid)
         {
             Calls.Enqueue("Unexpected");
             throw new InvalidOperationException("The authenticated request changed.");
@@ -190,9 +232,33 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
             return default(TGrant);
         if (mode == "Replay")
             return previous;
+        bool held = primary && ((mode == "HoldStatusA" && purpose == "Status") ||
+            (mode == "HoldCancelA" && purpose == "Cancel"));
+        if (held)
+        {
+            // A valid late response must not grant access or release a reader slot early.
+            Held.Set();
+            if (!Release.Wait(30000))
+            {
+                TimedOut = true;
+                throw new TimeoutException();
+            }
+        }
 
+        if (mode == "InterruptDetail" && !primary)
+        {
+            // A status refresh starts its own disclosure sequence. Count the last
+            // progress (or start), report admission, then one grant per delivered line.
+            if (purpose == "Status")
+                Interlocked.Exchange(ref Disclosures, 0);
+            if (purpose == "Disclose" && Interlocked.Increment(ref Disclosures) > DisclosureLimit)
+                mode = Mode = "Removed";
+        }
         var members = new[] { SidA, SidB };
-        if (mode == "Removed" || mode == "RemoveAt" + purpose)
+        if (mode == "RemoveA")
+            members = new[] { SidB };
+        if (mode == "Removed" || mode == "RemoveAt" + purpose ||
+            (mode == "Unconfirmed" && (purpose == "Dispatch" || purpose == "Disclose")))
             members = new string[0];
         if (mode == "Indirect")
             members = new[] { SidB, "S-1-5-32-545" }; // The first disposable client belongs to Users.
@@ -204,15 +270,26 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
         if (mode == "Future")
             observed = observed.AddDays(1);
 
+        // Simulate a new approval revision only for the waiting client's next offer.
+        bool changed = mode == "ChangedWaitingProfile" && !primary && purpose == "Offer";
+        if (changed)
+            Interlocked.Increment(ref ChangedOffers);
+        // Switch the new-start approval at the first free slot. Existing control
+        // and disclosure requests still refer to the holder's frozen scan.
+        bool restored = mode == "RestoreAtOffer" && !primary && purpose == "DiscloseOffer";
+        if (restored)
+            Interlocked.Increment(ref RestoredOffers);
         var grant = (TGrant)typeof(TRequest).GetMethod("Bind").Invoke(request, new object[] {
             mode == "OtherGroup" ? "S-1-5-32-545" : "S-1-5-32-544",
             mode == "OtherRoute" ? RouteB : route,
-            mode == "OtherRevision" ? RouteB : Revision,
-            mode == "OtherIntent" ? IntentB : intent,
+            restored ? RestoredRevision : (mode == "OtherRevision" || changed ? RouteB : Revision),
+            restored ? RestoredIntent : (mode == "OtherIntent" ? IntentB : intent),
             members, mode != "Partial", observed
         });
         if (mode == "Allow" && purpose == "Status")
             previous = grant;
+        if (held)
+            Drained.Signal();
         return grant;
     }
 }

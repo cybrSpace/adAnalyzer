@@ -6,6 +6,7 @@ param(
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer',
+        'SharedStarter', 'SharedPeer', 'ForegroundPeer',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -105,13 +106,126 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent') {
+    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
         Assert-ClientFixture $rawDenied 'Direct operator approval must leave raw storage private.'
     }
     switch -CaseSensitive ($Role) {
+        'SharedStarter' {
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            Wait-ClientSignal offer
+            $state = @{ Id = [guid]::Empty; Calls = 0; Signal = $phaseFile }
+            $remember = [Action[guid]]({
+                param([guid]$Id)
+                $state.Id = $Id
+                $state.Calls++
+                if ($state.Calls -eq 1) {
+                    # Keep the offer connection open across the roster change.
+                    [IO.File]::WriteAllText($state.Signal + '.offered', '')
+                    $timer = [Diagnostics.Stopwatch]::StartNew()
+                    while (-not [IO.File]::Exists($state.Signal + '.confirm')) {
+                        if ($timer.ElapsedMilliseconds -ge 3500) { throw 'Missing shared withdrawal.' }
+                        [Threading.Thread]::Sleep(5)
+                    }
+                }
+            }.GetNewClosure())
+            Assert-EmptyReply ($client.StartNew($Route, $remember)) Denied
+            $withdrawn = $state.Id
+            Assert-ClientFixture ($state.Calls -eq 1 -and $withdrawn -ne [guid]::Empty) 'No shared offer to withdraw.'
+            [IO.File]::WriteAllText($phaseFile + '.withdrawn', '')
+            Wait-ClientSignal start
+            $initial = $client.StartNew($Route, $remember)
+            $id = $state.Id
+            Assert-ClientFixture ($state.Calls -eq 2 -and $id -ne $withdrawn -and $id -ne [guid]::Empty -and
+                $initial.Phase -cin 'Preparing', 'Collecting') 'Shared start lost its new operation.'
+            [IO.File]::WriteAllText($phaseFile + '.issued', $id.ToString('D'))
+            [IO.File]::WriteAllText($phaseFile + '.started', '')
+
+            Wait-ClientSignal stall
+            Assert-EmptyReply ($client.Cancel($id)) Denied
+            [IO.File]::WriteAllText($phaseFile + '.bounded', '')
+            Wait-ClientSignal revoked
+            foreach ($target in $id, $withdrawn) {
+                Assert-EmptyReply ($client.StatusWithCleanup($target)) Denied
+                Assert-EmptyReply ($client.Cancel($target)) Denied
+            }
+            Assert-EmptyReply ($client.StartNew($Route, $remember)) Denied
+            Assert-ClientFixture ($state.Calls -eq 2) 'Revoked operator received an offer.'
+            [IO.File]::WriteAllText($phaseFile + '.refused', '')
+
+            Wait-ClientSignal saturate
+            # One lookup is still blocked. Four more fill the bound. The sixth must not enter the reader.
+            for ($index = 0; $index -lt 5; $index++) { Assert-EmptyReply ($client.Status($id)) Denied }
+            [IO.File]::WriteAllText($phaseFile + '.denied', '')
+            Wait-ClientSignal read
+            $other = [guid]::ParseExact([IO.File]::ReadAllText($phaseFile + '.other'), 'D')
+            $summary = $client.ReadSummary($Route, $other)
+            Assert-ClientFixture ($null -ne $summary -and $summary.RequestId -eq $other -and $other -ne $id -and
+                $summary.RouteId -eq $Route -and $summary.Findings -eq 1 -and $summary.Decisions -eq 1 -and
+                $summary.EvaluationStatus -ceq 'Complete' -and $summary.PopulationCoverage -ceq 'Complete') (
+                'The authorized operator lost the peer summary.'
+            )
+            [IO.File]::WriteAllText($phaseFile + '.readDone', '')
+            foreach ($stage in 'Summary', 'Disclose') {
+                Wait-ClientSignal $stage
+                Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $other)) 'Withdrawn peer accessed a result.'
+                [IO.File]::WriteAllText($phaseFile + '.denied' + $stage, '')
+            }
+        }
+        'ForegroundPeer' {
+            $view = $client.StatusWithCleanup($Request)
+            Assert-ClientFixture ($view.Phase -ceq 'Collecting' -and $view.ReadOutstanding -and
+                -not $view.CancellationRequested -and -not $view.Settled) 'Revocation cancelled or lost the shared scan.'
+            $cancelled = $client.Cancel($Request)
+            Assert-ClientFixture ($cancelled.Phase -ceq 'Cancelling' -and $cancelled.CancellationRequested -and
+                -not $cancelled.Settled -and -not $cancelled.ResultAvailable) 'The authorized peer lost cancellation.'
+            [IO.File]::WriteAllText($phaseFile + '.cancelled', '')
+            Wait-ClientSignal settle
+            $terminal = Wait-ClientSettlement $Request
+            Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and -not $terminal.ResultAvailable -and
+                $null -eq $client.ReadSummary($Route, $Request)) 'Peer saw a result for cancelled foreground work.'
+        }
+        'SharedPeer' {
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            Wait-ClientSignal inspect
+            $id = [guid]::ParseExact([IO.File]::ReadAllText($phaseFile + '.other'), 'D')
+            $view = $client.StatusWithCleanup($id)
+            Assert-ClientFixture ($view.Phase -ceq 'Collecting' -and $view.ReadOutstanding -and
+                -not $view.CancellationRequested -and -not $view.Settled) 'Peer lost the exact active request.'
+            [IO.File]::WriteAllText($phaseFile + '.observed', '')
+            Wait-ClientSignal cancel
+            Assert-ClientFixture ($client.Status($id).Phase -ceq 'Collecting') 'A revoked client cancelled the worker.'
+            $cancelled = $client.Cancel($id)
+            Assert-ClientFixture ($cancelled.Phase -ceq 'Cancelling' -and $cancelled.CancellationRequested -and
+                -not $cancelled.Settled -and -not $cancelled.ResultAvailable) 'The authorized peer lost cancellation.'
+            $detail = $client.StatusWithCleanup($id)
+            Assert-ClientFixture ($detail.Phase -ceq 'Cancelling' -and $detail.CancellationRequested -and
+                $detail.ReadOutstanding -and -not $detail.Settled) 'The peer lost the outstanding page after cancellation.'
+            $state = @{ Id = [guid]::Empty; Calls = 0 }
+            $remember = [Action[guid]]({
+                param([guid]$Id)
+                $state.Id = $Id
+                $state.Calls++
+            }.GetNewClosure())
+            Assert-EmptyReply ($client.StartNew($Route, $remember)) Busy
+            Assert-ClientFixture ($state.Calls -eq 0) 'A held page lost its charge.'
+            [IO.File]::WriteAllText($phaseFile + '.cancelled', '')
+            Wait-ClientSignal settle
+            $terminal = Wait-ClientSettlement $id
+            Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and -not $terminal.ResultAvailable) (
+                'The peer did not observe cancelled settlement.'
+            )
+            $initial = $client.StartNew($Route, $remember)
+            Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -ne [guid]::Empty -and $state.Id -ne $id -and
+                $initial.Phase -cin 'Preparing','Collecting','Evaluating','Settling','Unresolved','Completed') (
+                'The other operator could not start after settlement.'
+            )
+            $success = Wait-ClientSettlement $state.Id
+            Assert-ClientFixture ($success.Phase -ceq 'Completed' -and $success.ResultAvailable) 'Missing second result.'
+            [IO.File]::WriteAllText($phaseFile + '.issued', $state.Id.ToString('D'))
+        }
         { $_ -cin 'CatalogHeld', 'CatalogSuccess' } {
             $state = @{ Id = [guid]::Empty; Calls = 0 }
             $remember = [Action[guid]]({
