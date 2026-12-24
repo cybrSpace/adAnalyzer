@@ -20,6 +20,35 @@ public static class ScanCoordinatorFixtureState
     public static string ExpectedModulePath { get; set; }
     public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 
+    // Use only a new, unattached session. Its stopped clock never belongs to a listener.
+    public static void VerifyForegroundWait(Type coordinator)
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var type = coordinator.GetNestedType("ForegroundSession", BindingFlags.NonPublic);
+        var session = Activator.CreateInstance(type, true);
+        var clock = (System.Diagnostics.Stopwatch)type.GetField("Clock", flags).GetValue(session);
+        clock.Stop();
+        var ticks = clock.GetType().GetField("_elapsed", flags) ?? clock.GetType().GetField("elapsed", flags);
+        if (ticks == null || ticks.FieldType != typeof(long))
+            throw new InvalidOperationException("No supported stopped-clock fixture on this engine.");
+        var wait = type.GetField("WaitSeconds", flags);
+        var expired = type.GetProperty("Expired", flags);
+        foreach (int seconds in new[] { 0, 1, 1800 })
+        {
+            wait.SetValue(session, seconds);
+            long limit = seconds == 0 ? 1800000L : 1000L * seconds;
+            foreach (long ms in new[] { limit - 1, limit, limit + 1 })
+            {
+                // Stopwatch reports whole milliseconds. Check the fixture input independently.
+                long raw = (long)(((decimal)ms + 0.5m) * System.Diagnostics.Stopwatch.Frequency / 1000m);
+                ticks.SetValue(clock, raw);
+                if (clock.ElapsedMilliseconds != ms ||
+                    (bool)expired.GetValue(session, null) != (seconds > 0 && ms >= limit))
+                    throw new InvalidOperationException("Incorrect foreground expiry at " + ms + " ms.");
+            }
+        }
+    }
+
     // Place the disconnect inside the grant callback, before the worker decides to send.
     public static void VerifyForegroundWithdrawal(Type coordinator)
     {
@@ -257,7 +286,8 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
         if (mode == "Replay")
             return previous;
         bool held = primary && ((mode == "HoldStatusA" && purpose == "Status") ||
-            (mode == "HoldCancelA" && purpose == "Cancel"));
+            (mode == "HoldCancelA" && purpose == "Cancel") ||
+            (mode == "HoldConfirmA" && purpose == "Confirm"));
         if (held)
         {
             // A valid late response must not grant access or release a reader slot early.

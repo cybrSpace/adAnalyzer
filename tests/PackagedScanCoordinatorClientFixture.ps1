@@ -6,7 +6,7 @@ param(
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer',
-        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
+        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ForegroundRecovery', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -106,7 +106,7 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
+    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ForegroundRecovery', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
@@ -231,8 +231,9 @@ try {
                 Assert-ClientFixture ($denied -ceq 'Refused') 'Revocation before edit publication was ignored.'
             }
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
-            # The parent starts two foreground consoles before releasing the editors.
-            Wait-ClientSignal race $phaseFile 240000
+            # Four additional cold shell starts and their drains precede the original r7 edit race.
+            # Only the fixture's editor watchdog spans them. No command wait or approval budget changes.
+            Wait-ClientSignal race $phaseFile (240000 + 4 * (60000 + 10000 + 10000 + 2000 + 2000 + 5000))
             $outcome = $client.SelectProfileRevision($Route, $Request, $ForeignRequest)
             Assert-ClientFixture ($outcome -cin 'Selected','Refused') 'The profile race was unresolved.'
             [IO.File]::WriteAllText($phaseFile + '.outcome', $outcome)
@@ -250,6 +251,11 @@ try {
                 }
                 finally { $stream.Dispose() }
             }
+        }
+        'ForegroundRecovery' {
+            # A separate process gets only the retained offer, never a new Start.
+            Assert-EmptyReply ($client.StatusWithCleanup($Request)) Denied
+            [IO.File]::WriteAllText($phaseFile + '.checked', '')
         }
         'ForegroundPeer' {
             $view = $client.StatusWithCleanup($Request)
