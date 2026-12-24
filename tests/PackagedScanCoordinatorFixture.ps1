@@ -725,10 +725,13 @@ function Test-SharedCatalog {
 }
 
 function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
-    [switch]$FromCmd, [switch]$ObserveRequest, [string]$SharedPhase, [switch]$Interrupt) {
-    # Change Windows identity only on the bootstrap. The child still runs the exact engine and -File.
+    [switch]$FromCmd, [switch]$ObserveRequest, [string]$SharedPhase, [switch]$Interrupt,
+    [ValidateSet('detail','repeat','closed')][string]$DisplayCase) {
+    # Only the display controls use a -File wrapper to attach an output sink before the packaged script.
     if ($Interrupt -and ($FromCmd -or -not $SharedPhase)) { throw 'Interrupt requires a direct shared client.' }
-    $mode = if ($Interrupt) { 'interrupt' } elseif ($FromCmd) { 'cmd' } else { 'direct' }
+    if ($DisplayCase -and (-not $SharedPhase -or ($FromCmd.IsPresent -ne ($DisplayCase -eq 'closed')) -or
+            ($Interrupt.IsPresent -eq $FromCmd.IsPresent))) { throw 'Invalid foreground display control.' }
+    $mode = if ($DisplayCase) { $DisplayCase } elseif ($Interrupt) { 'interrupt' } elseif ($FromCmd) { 'cmd' } else { 'direct' }
     if ($SharedPhase) { $Options = '-Shared -Verbose ' + $Options }
     Assert-CoordinatorFixture (($engine + $assets) -notmatch '[%"\r\n]' -and $Options -cmatch '^[-a-zA-Z0-9 ]+$') (
         'Unsupported foreground shell fixture arguments.'
@@ -811,7 +814,8 @@ function Send-ForegroundInterrupt($Child) {
     $Child.Control = $null
 }
 
-function Assert-ForegroundExit($Child, [int]$Expected, [string]$Scenario, [int]$ExitMilliseconds) {
+function Assert-ForegroundExit($Child, [int]$Expected, [string]$Scenario, [int]$ExitMilliseconds,
+    [string]$DisplayError = '') {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     Assert-CoordinatorFixture ($Child.Process.WaitForExit($ExitMilliseconds)) "Foreground child stalled for $Scenario."
     $exitMs = $watch.ElapsedMilliseconds
@@ -826,7 +830,10 @@ function Assert-ForegroundExit($Child, [int]$Expected, [string]$Scenario, [int]$
     }
     $stderr = $Child.Error.Result
     $actual = $Child.Process.ExitCode
-    $validError = if ($Child.Interrupt) {
+    $validError = if ($DisplayError) {
+        $null -eq $Child.Control -and $stderr -ceq $DisplayError
+    }
+    elseif ($Child.Interrupt) {
         $null -eq $Child.Control -and $stderr -ceq ('FixtureCtrlC' + [Environment]::NewLine)
     }
     else { $Expected -eq 1 -or $stderr.Length -eq 0 }
@@ -1337,6 +1344,8 @@ function Test-SharedForeground {
     $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
     $config = Join-Path $assets 'ADAnalyzer.foreground'
     $script:pilotDrained = $false
+    $displayClients = [Collections.Generic.List[object]]::new()
+    $displayIds = [Collections.Generic.List[guid]]::new()
     $held = $command = $lost = $uncertain = $interrupted = $cancelled = $holder = $failure = $null
     $phase = 'registration'
     try {
@@ -1704,6 +1713,74 @@ function Test-SharedForeground {
             -not ($calls -cmatch '^(Unexpected|B\.(?!Offer)|A\.Lookup)')) (
             'Ctrl+C lost the cancelled result, repeated work, or confirmed a withdrawn waiter.'
         )
+
+        $complete = @($detail | Where-Object { $_ -and $_ -cnotlike 'Status=*' })
+        foreach ($case in 'detail', 'repeat', 'closed') {
+            $phase = "issued detail $case"
+            # Each independent run receives a current synthetic reference, even after slow cold launches.
+            $asOf = [DateTimeOffset]::UtcNow
+            foreach ($proof in $job.Proofs.Inputs.Values) {
+                $proof.Grant.ValidFrom = $asOf.AddMinutes(-1)
+                $proof.Grant.ValidUntil = $asOf.AddMinutes(5)
+            }
+            $priorCalls = $roster.Calls.Count
+            $priorDispatches = $roster.Dispatches.Count
+            $priorReads = $job.Order.Count
+            $options = @{
+                SharedPhase = $phase
+                DisplayCase = $case
+                Interrupt = $case -ne 'closed'
+                FromCmd = $case -eq 'closed'
+            }
+            $display = Start-ForegroundPilotClient $b $pathB '-ProfileId synthetic -Detail -FailOn Review' @options
+            $displayClients.Add($display)
+            $displayId = Read-SharedStart $display $phase -WatchProgress
+            $displayIds.Add($displayId)
+            $prefix = [Collections.Generic.List[string]]::new()
+            $watch.Restart()
+            while ($prefix.Count -lt 11) {
+                Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 10000) 'No first inventory position.'
+                $display.Output = $display.Process.StandardOutput.ReadLineAsync()
+                Assert-CoordinatorFixture ($display.Output.Wait(5000) -and $display.Output.Result) 'Missing shared detail prefix.'
+                if ($display.Output.Result -cnotlike 'Status=*') { $prefix.Add($display.Output.Result) }
+            }
+            $issued = $broker.GetCatalogResult($displayId)
+            $expectedPrefix = ($complete[0..10] -join '|').Replace($result.Evidence.CollectionId.ToString(), $issued.Evidence.CollectionId.ToString())
+            $receiptName = Get-IssuedReceiptName $broker $job.Id $b.Sid.Value $roster.IntentB $displayId
+            Assert-CoordinatorFixture (($prefix -join '|') -ceq $expectedPrefix -and
+                $prefix[10] -ceq 'InventoryRow Family=Computer Subject=pc~003D1 Evidence=e3 Scope=PositionOnly ObjectVerdict=None InventoryPosition=1' -and
+                $issued.Evidence.CollectionId -ne $result.Evidence.CollectionId -and $receiptName -and
+                $broker.GetCatalogProgress($displayId).Settled -and -not [IO.File]::Exists($issuedActive)) (
+                "Unexpected prefix or unsettled issuer at $phase."
+            )
+            $display.Output = $display.Process.StandardOutput.ReadToEndAsync()
+            $nl = [Environment]::NewLine
+            if ($display.Interrupt) {
+                # The shell cannot release its write until it observes every requested Ctrl+C.
+                Send-ForegroundInterrupt $display
+                $count = if ($case -eq 'repeat') { 2 } else { 1 }
+                $diagnostic = (('FixtureCtrlC' + $nl) * $count) + 'FixtureChildExit=1' + $nl +
+                    (('FixtureDisplayCtrlC' + $nl) * $count)
+            }
+            else { $diagnostic = 'FixtureClosedConsumer' + $nl }
+            $diagnostic += 'Report display interrupted. Check the original request ID. Do not resubmit.' + $nl
+            Assert-ForegroundExit $display 1 $phase 15000 $diagnostic
+            Wait-ForegroundAttachments $broker 0 0
+            Wait-SharedCatalogDrain $broker
+            $view = $broker.GetCatalogProgress($displayId)
+            $calls = @($roster.Calls.ToArray() | Select-Object -Skip $priorCalls)
+            $reads = @($job.Order.ToArray() | Select-Object -Skip $priorReads)
+            Assert-CoordinatorFixture ($display.Output.Result.Length -eq 0 -and
+                [object]::ReferenceEquals($issued, $broker.GetCatalogResult($displayId)) -and
+                $view.Settled -and $view.Phase -ceq 'Completed' -and -not $view.CancellationRequested -and
+                $view.CleanupState -ceq 'Complete' -and $issued.Decisions.Count -eq 2 -and
+                $issued.Decisions[0].Outcome -ceq 'Finding' -and $issued.Decisions[1].Outcome -ceq 'ScopedNonfinding' -and
+                $roster.Dispatches.Count -eq ($priorDispatches + 1) -and $roster.Dispatches.ToArray()[-1] -ceq 'B.Dispatch' -and
+                -not ($calls -cmatch '^(Unexpected|B\.(Lookup|Cancel))') -and
+                ($reads -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/') (
+                "Changed work, repeated acquisition or output beyond the prefix at $phase."
+            )
+        }
         Assert-SyntheticTrace ''
     }
     catch {
@@ -1729,6 +1806,7 @@ function Test-SharedForeground {
                             $held, $lost, $uncertain, $cancelled, $holder
                         ) -Shared
                         Get-ForegroundReceiptNames $broker $job.Id $b.Sid.Value $roster.IntentB @($command, $interrupted) -Shared
+                        Get-ForegroundReceiptNames $broker $job.Id $b.Sid.Value $roster.IntentB $displayClients -Shared
                     )
                 }
                 catch { $problems.Add('receipt binding') }
@@ -1745,9 +1823,9 @@ function Test-SharedForeground {
             [Console]::Error.WriteLine($message)
         }
     }
-    $receipts = Get-IssuedFixturePair $id $second $lostId $pending $last $cancelledId $consoleId
-    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 7 -and
-        @($foregroundReceipts | Sort-Object -Unique).Count -eq 7 -and
+    $receipts = Get-IssuedFixturePair $id $second $lostId $pending $last $cancelledId $consoleId ($displayIds[0]) ($displayIds[1]) ($displayIds[2])
+    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 10 -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq 10 -and
         @($foregroundReceipts | Where-Object { $_ -cnotin $receipts.Names }).Count -eq 0) (
         'Shared foreground receipts lost their exact issuing operators.'
     )
@@ -4269,6 +4347,16 @@ function Invoke-CoordinatorUserReply {
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
     $foregroundStorage = $true
     $foregroundReceipts = @()
+    [IO.File]::WriteAllLines((Join-Path $assets 'ForegroundDisplayFixture.ps1'), [string[]]@(
+        '[CmdletBinding()]'
+        'param([string]$OutputCase, [switch]$Shared, [string]$ProfileId, [switch]$Detail, [string]$FailOn)'
+        '$ErrorActionPreference = "Stop"'
+        '[void][Reflection.Assembly]::LoadFrom((Join-Path $PSScriptRoot "ForegroundClientFixture.exe"))'
+        '[ForegroundDisplayGate]::Attach($OutputCase)'
+        '[void]$PSBoundParameters.Remove("OutputCase")'
+        '& (Join-Path $PSScriptRoot "bin\Invoke-ADAnalyzerForeground.ps1") @PSBoundParameters'
+        'exit $LASTEXITCODE'
+    ))
     Test-SharedForeground
     Test-InventoryDetail
     [ScanCoordinatorFixtureState]::VerifyForegroundWithdrawal([ADAnalyzer.Assessment.ScanCoordinator])
@@ -4288,6 +4376,8 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged shared foreground refused a restored profile at slot release without a delayed start'
     'PASS packaged shared foreground Ctrl+C withdrew a waiting peer before confirmation without disturbing the holder'
     'PASS packaged shared foreground Ctrl+C cancelled one held page and exited after settlement'
+    'PASS packaged shared detail stopped on one and two Ctrl+C signals and preserved the issued result'
+    'PASS packaged shared detail preserved the authorized prefix and issuer on a closed pipe sink'
 
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true

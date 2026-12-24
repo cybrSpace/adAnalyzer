@@ -84,6 +84,76 @@ public sealed class ForegroundClientJob : IDisposable
     public void Dispose() { job.Dispose(); }
 }
 
+// Only the output sink is gated. The console and the packaged client handle each interrupt.
+public sealed class ForegroundDisplayGate : TextWriter
+{
+    private readonly TextWriter output;
+    private readonly string mode;
+    private bool closed;
+
+    private ForegroundDisplayGate(string mode) { output = Console.Out; this.mode = mode; }
+    public static void Attach(string mode) { Console.SetOut(new ForegroundDisplayGate(mode)); }
+    public override System.Text.Encoding Encoding { get { return output.Encoding; } }
+    public override void Write(char value) { output.Write(value); }
+    public override void Write(string value) { output.Write(value); }
+    public override void Flush() { output.Flush(); }
+
+    public override void WriteLine(string line)
+    {
+        if (closed)
+        {
+            // The next real detail write goes to a local pipe whose only reader has closed.
+            using (var pipe = new System.IO.Pipes.AnonymousPipeServerStream(System.IO.Pipes.PipeDirection.Out))
+            {
+                pipe.DisposeLocalCopyOfClientHandle();
+                byte[] data = Encoding.GetBytes(line + NewLine);
+                try { pipe.Write(data, 0, data.Length); }
+                catch (IOException) { Console.Error.WriteLine("FixtureClosedConsumer"); throw; }
+            }
+            throw new InvalidOperationException("Closed consumer accepted data.");
+        }
+        if (line == null || !line.EndsWith(" InventoryPosition=1", StringComparison.Ordinal))
+        {
+            output.WriteLine(line);
+            return;
+        }
+        if (mode == "closed")
+        {
+            output.WriteLine(line);
+            output.Flush();
+            closed = true;
+            return;
+        }
+
+        // Subscribe after the client and before the parent can observe the barrier.
+        int count = 0;
+        var signals = new TaskCompletionSource<bool>[mode == "repeat" ? 2 : 1];
+        for (int i = 0; i < signals.Length; i++)
+            signals[i] = new TaskCompletionSource<bool>();
+        ConsoleCancelEventHandler observed = (sender, args) =>
+        {
+            if (args.SpecialKey != ConsoleSpecialKey.ControlC)
+                return;
+            int index = Interlocked.Increment(ref count) - 1;
+            if (index < signals.Length)
+                signals[index].TrySetResult(true);
+        };
+        Console.CancelKeyPress += observed;
+        try
+        {
+            output.WriteLine(line);
+            output.Flush();
+            foreach (var signal in signals)
+            {
+                if (!signal.Task.Wait(15000))
+                    throw new TimeoutException("Missing foreground interrupt.");
+                Console.Error.WriteLine("FixtureDisplayCtrlC");
+            }
+        }
+        finally { Console.CancelKeyPress -= observed; }
+    }
+}
+
 // The alternate Windows logon starts this fixture only. Start the real -File
 // process under the resulting identity, with no second logon or inherited console.
 internal static class ForegroundClientHost
@@ -93,14 +163,18 @@ internal static class ForegroundClientHost
         if (args.Length < 2)
             return 90;
         var control = new StreamReader(Console.OpenStandardInput());
-        bool interrupt = args[1] == "interrupt";
+        bool display = args[1] == "detail" || args[1] == "repeat" || args[1] == "closed";
+        bool interrupt = args[1] == "interrupt" || (display && args[1] != "closed");
         if (interrupt ? !ReadSignal(control, "start") : control.ReadLine() != "start")
             return 90;
         string engine = args[0];
-        string entry = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bin", "Invoke-ADAnalyzerForeground.ps1");
+        string entry = display ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ForegroundDisplayFixture.ps1") :
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bin", "Invoke-ADAnalyzerForeground.ps1");
         string options = String.Join(" ", args, 2, args.Length - 2);
+        if (display)
+            options = "-OutputCase " + args[1] + " " + options;
         string arguments = "-NoLogo -NoProfile -NonInteractive -File \"" + entry + "\" " + options;
-        if (args[1] == "cmd")
+        if (args[1] == "cmd" || args[1] == "closed")
         {
             arguments = "/d /s /v:off /c \"\"" + engine + "\" " + arguments + "\"";
             engine = Path.Combine(Environment.SystemDirectory, "cmd.exe");
@@ -114,7 +188,7 @@ internal static class ForegroundClientHost
             RedirectStandardError = true
         };
         if (interrupt)
-            return RunWithInterrupt(start, control, Console.OpenStandardOutput(), Console.OpenStandardError());
+            return RunWithInterrupt(start, control, Console.OpenStandardOutput(), Console.OpenStandardError(), args[1]);
         using (var shell = Process.Start(start))
         {
             shell.StandardInput.Close();
@@ -161,7 +235,7 @@ internal static class ForegroundClientHost
     private static extern bool GenerateConsoleCtrlEvent(uint kind, uint group);
 
     // Drain the shell from startup. Only the controller acknowledgement writes to stderr before exit.
-    private static async Task<int> CaptureError(Stream source, byte[] kept)
+    private static async Task<int> CaptureError(Stream source, byte[] kept, TaskCompletionSource<bool> first)
     {
         int total = 0;
         var block = new byte[1024];
@@ -171,11 +245,14 @@ internal static class ForegroundClientHost
             if (total < kept.Length)
                 Buffer.BlockCopy(block, 0, kept, total, Math.Min(count, kept.Length - total));
             total = Math.Min(total + count, kept.Length + 1);
+            const string ack = "FixtureDisplayCtrlC\r\n";
+            if (first != null && total >= ack.Length)
+                first.TrySetResult(System.Text.Encoding.ASCII.GetString(kept, 0, ack.Length) == ack);
         }
         return total;
     }
 
-    private static int RunWithInterrupt(ProcessStartInfo start, StreamReader control, Stream output, Stream error)
+    private static int RunWithInterrupt(ProcessStartInfo start, StreamReader control, Stream output, Stream error, string mode)
     {
         // Preserve the controller's redirected streams. Never attach to another process's console.
         if (!FreeConsole() || !AllocConsole())
@@ -196,22 +273,37 @@ internal static class ForegroundClientHost
                 shell.StandardInput.Close();
                 var stdout = shell.StandardOutput.BaseStream.CopyToAsync(output);
                 var diagnostic = new byte[4096];
-                var stderr = CaptureError(shell.StandardError.BaseStream, diagnostic);
+                var first = mode == "repeat" ? new TaskCompletionSource<bool>() : null;
+                var stderr = CaptureError(shell.StandardError.BaseStream, diagnostic, first);
                 if (!ReadSignal(control, "interrupt") || shell.HasExited || received)
                     return 93;
 
                 // Ctrl+C reaches the whole console. Only this bootstrap and its direct child may share it.
                 uint child = (uint)shell.Id;
-                if (GetConsoleProcessList(members, 2) != 2 ||
-                    !((members[0] == self && members[1] == child) || (members[1] == self && members[0] == child)))
-                    return 94;
-                if (!GenerateConsoleCtrlEvent(0, 0) || !SpinWait.SpinUntil(() => received, 5000))
-                    return 95;
-
-                byte[] marker = System.Text.Encoding.ASCII.GetBytes("FixtureCtrlC\r\n");
-                error.Write(marker, 0, marker.Length);
-                error.Flush();
-                if (!shell.WaitForExit(60000) || !Task.WaitAll(new Task[] { stdout, stderr }, 5000))
+                for (int i = 0; i < (first == null ? 1 : 2); i++)
+                {
+                    // Send a second event only after this shell observed the first.
+                    if (i != 0 && (!first.Task.Wait(5000) || !first.Task.Result))
+                        return 98;
+                    if (shell.HasExited || GetConsoleProcessList(members, 2) != 2 ||
+                        !((members[0] == self && members[1] == child) || (members[1] == self && members[0] == child)))
+                        return 94;
+                    received = false;
+                    if (!GenerateConsoleCtrlEvent(0, 0) || !SpinWait.SpinUntil(() => received, 5000))
+                        return 95;
+                    byte[] marker = System.Text.Encoding.ASCII.GetBytes("FixtureCtrlC\r\n");
+                    error.Write(marker, 0, marker.Length);
+                    error.Flush();
+                }
+                if (!shell.WaitForExit(60000))
+                    return 96;
+                if (mode != "interrupt")
+                {
+                    byte[] exit = System.Text.Encoding.ASCII.GetBytes("FixtureChildExit=" + shell.ExitCode + "\r\n");
+                    error.Write(exit, 0, exit.Length);
+                    error.Flush();
+                }
+                if (!Task.WaitAll(new Task[] { stdout, stderr }, 5000))
                     return 96;
                 if (stderr.Result != 0)
                 {

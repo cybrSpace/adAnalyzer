@@ -508,9 +508,11 @@ namespace ADAnalyzer.Assessment
 
             var owner = new SecurityIdentifier(fields[1]);
             var cancelled = new ManualResetEventSlim();
+            int interrupts = 0;
             ConsoleCancelEventHandler interrupt = (sender, args) =>
             {
                 args.Cancel = true;
+                Interlocked.Increment(ref interrupts);
                 cancelled.Set();
             };
             bool listening = false;
@@ -534,6 +536,7 @@ namespace ADAnalyzer.Assessment
                 {
                     Write(client, frame);
                     bool withdrawing = false;
+                    int? displayStart = null;
                     string previous = null;
                     while (true)
                     {
@@ -617,7 +620,23 @@ namespace ADAnalyzer.Assessment
                                 Write(client, new byte[] { 0 });
                                 withdrawing = true;
                             }
-                            if (header[0] == Line || line != previous)
+                            if (header[0] == Line && detail)
+                            {
+                                // Earlier cancellation must still display its unassessed scope.
+                                int observed = Volatile.Read(ref interrupts);
+                                if (!displayStart.HasValue)
+                                    displayStart = observed;
+                                else if (displayStart.Value != observed)
+                                    return DisplayInterrupted();
+
+                                try { Console.WriteLine(line); }
+                                catch (IOException) { return DisplayInterrupted(); }
+                                catch (ObjectDisposedException) { return DisplayInterrupted(); }
+                                // A signal delivered during output must not wait for another pipe read.
+                                if (displayStart.Value != Volatile.Read(ref interrupts))
+                                    return DisplayInterrupted();
+                            }
+                            else if (header[0] == Line || line != previous)
                                 Console.WriteLine(header[0] == Line ? line : "Status=" + line);
                             previous = line;
                         }
@@ -643,6 +662,12 @@ namespace ADAnalyzer.Assessment
                 if (listening)
                     Console.CancelKeyPress -= interrupt;
             }
+        }
+
+        private static int DisplayInterrupted()
+        {
+            Console.Error.WriteLine("Report display interrupted. Check the original request ID. Do not resubmit.");
+            return 1;
         }
 
         private static int Withdraw()

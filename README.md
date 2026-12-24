@@ -800,6 +800,8 @@ Use the broker and shared client from the same package. Refresh the shared bindi
 
 If a shared scan is cancelled before it issues decisions, the command returns exit 5 after settlement. All selected families remain unassessed, even if a page has already arrived. With `-Detail`, each `Unassessed` line gives the family and its active check count. Zero identifies an inventory-only family. Check the current profile before starting over. Restoring a previous profile's contents under a new approval revision requires a new command.
 
+Once `-Detail` starts printing report lines, Ctrl+C stops further detail and returns exit 1 at the next line boundary. An output writer reporting a closed consumer also ends display with exit 1. Neither case changes the issued result. Check the original request ID. Do not resubmit. A stalled write must return before the client can stop.
+
 The wait, display, severity and exit options match the owner pilot. Closing an authorized terminal requests cancellation. Losing approval ends that operator's access. A currently approved peer can still monitor and cancel the exact scan. This foreground command does not save reports. The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery have separate requirements.
 
 ### Run the owner-only foreground pilot
