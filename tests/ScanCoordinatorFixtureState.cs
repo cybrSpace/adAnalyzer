@@ -190,6 +190,7 @@ public static class ScanCoordinatorFixtureState
 public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApproval : class
 {
     public TApproval Approval;
+    public TApproval[] EditApprovals;
     public TApproval[] Mismatches;
     public int Refusals;
     public Guid Revision, RouteA, RouteB;
@@ -220,6 +221,24 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
         var primary = caller == SidA;
         var route = primary ? RouteA : RouteB;
         var intent = primary ? IntentA : IntentB;
+        if (purpose == "EditCurrent" || purpose == "EditNext")
+        {
+            if ((!primary && caller != SidB) || (Guid)Field(request, "RouteId") != route ||
+                (string)Field(request, "ReaderSid") != ReaderSid || EditApprovals == null)
+                throw new InvalidOperationException("Unexpected profile editor or route.");
+            Calls.Enqueue((primary ? "A." : "B.") + purpose);
+            if (mode == "RemoveAt" + purpose || mode == "Removed")
+                return default(TGrant);
+            foreach (var approval in EditApprovals)
+            {
+                var permission = typeof(TApproval).GetMethod("Bind").Invoke(approval, new object[] {
+                    request, "S-1-5-32-544", new[] { SidA, SidB }, true, DateTimeOffset.UtcNow
+                });
+                if (permission != null)
+                    return (TGrant)permission;
+            }
+            return default(TGrant);
+        }
         if ((!primary && caller != SidB) || (Guid)Field(request, "Revision") != Revision ||
             (Guid)Field(request, "RouteId") != route || (string)Field(request, "Intent") != intent ||
             (string)Field(request, "ReaderSid") != ReaderSid)

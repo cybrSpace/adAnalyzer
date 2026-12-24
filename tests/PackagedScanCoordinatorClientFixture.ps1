@@ -6,7 +6,7 @@ param(
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer',
-        'SharedStarter', 'SharedPeer', 'ForegroundPeer',
+        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ProfileEditor', 'ProfileContender',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -89,10 +89,10 @@ function Assert-EmptyReply($Progress, [string]$Phase) {
     )
 }
 
-function Wait-ClientSignal([string]$Name, [string]$SignalRoot = $phaseFile) {
+function Wait-ClientSignal([string]$Name, [string]$SignalRoot = $phaseFile, [int]$Deadline = 55000) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while (-not [IO.File]::Exists($SignalRoot + '.' + $Name)) {
-        Assert-ClientFixture ($timer.ElapsedMilliseconds -lt 55000) ('Missing controller signal ' + $Name + '.')
+        Assert-ClientFixture ($timer.ElapsedMilliseconds -lt $Deadline) ('Missing controller signal ' + $Name + '.')
         Start-Sleep -Milliseconds 10
     }
 }
@@ -106,7 +106,7 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer') {
+    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'ProfileEditor', 'ProfileContender') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
@@ -172,6 +172,48 @@ try {
                 Wait-ClientSignal $stage
                 Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $other)) 'Withdrawn peer accessed a result.'
                 [IO.File]::WriteAllText($phaseFile + '.denied' + $stage, '')
+            }
+        }
+        { $_ -cin 'ProfileEditor', 'ProfileContender' } {
+            # Both ordinary accounts select the same transition from the same predecessor.
+            if ($Role -ceq 'ProfileEditor') {
+                $pipe = $client.GetType().Assembly.GetType('ADAnalyzer.Assessment.CoordinatorPipe', $true)
+                $owner = [Security.Principal.SecurityIdentifier]::new($CoordinatorSid)
+                $connect = New-ClientPipeDelegate $pipe 'Connect'
+                $write = New-ClientPipeDelegate $pipe 'WriteFrame'
+                $header = [byte[]]::new(34)
+                $header[0] = 5
+                $header[1] = 8
+                $Route.ToByteArray().CopyTo($header, 2)
+                $Request.ToByteArray().CopyTo($header, 18)
+                $stream = $connect.Invoke($owner)
+                try {
+                    # Disconnect before the broker has received a proposed edition.
+                    $null = $write.Invoke($stream, $header, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+                }
+                finally { $stream.Dispose() }
+                $denied = $client.SelectProfileRevision($Route, $Request, $ForeignRequest)
+                Assert-ClientFixture ($denied -ceq 'Refused') 'Revocation before edit publication was ignored.'
+            }
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            # The parent starts two foreground consoles before releasing the editors.
+            Wait-ClientSignal race $phaseFile 240000
+            $outcome = $client.SelectProfileRevision($Route, $Request, $ForeignRequest)
+            Assert-ClientFixture ($outcome -cin 'Selected','Refused') 'The profile race was unresolved.'
+            [IO.File]::WriteAllText($phaseFile + '.outcome', $outcome)
+            [IO.File]::WriteAllText($phaseFile + '.done', '')
+            if ($Role -ceq 'ProfileEditor') {
+                Wait-ClientSignal restore
+                $restored = [guid]::ParseExact([IO.File]::ReadAllText($phaseFile + '.revision'), 'D')
+                $ForeignRequest.ToByteArray().CopyTo($header, 18)
+                $stream = $connect.Invoke($owner)
+                try {
+                    $null = $write.Invoke($stream, $header, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+                    $null = $write.Invoke($stream, $restored.ToByteArray(), [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+                    # Keep the pipe open through publication, then lose the response without reading it.
+                    Wait-ClientSignal published
+                }
+                finally { $stream.Dispose() }
             }
         }
         'ForegroundPeer' {

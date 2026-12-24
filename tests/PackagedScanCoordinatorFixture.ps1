@@ -1756,6 +1756,213 @@ function Test-SharedForeground {
     [IO.File]::Delete($config)
 }
 
+function Test-ProfileEdits {
+    $profileRoot = Join-Path $FixtureRoot ('editions-' + [guid]::NewGuid().ToString('N'))
+    New-CoordinatorDirectory $profileRoot @() $null
+    $store = [ADAnalyzer.Assessment.CheckpointProfile]::new($profileRoot)
+    $sample = New-SharedDetailCase
+    $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
+    $job.Id = [guid]::NewGuid()
+    $reader = 'S-1-5-21-1-2-3-1190'
+    $operators = [string[]]@($a.Sid.Value, $b.Sid.Value)
+    $r7, $r8, $r9 = [guid]::NewGuid(), [guid]::NewGuid(), [guid]::NewGuid()
+    $editions = [ADAnalyzer.Assessment.CatalogApproval[]]@(
+        foreach ($revision in $r7, $r8, $r9) {
+            # Rebuild the approved inputs independently of the listening registration.
+            $source = New-SharedDetailCase
+            if ($revision -eq $r8) {
+                $source.Definition.ScopeId = 'edited'
+                $source.Definition.Rules[0].parameters.allowNeverExpires = $true
+            }
+            [ADAnalyzer.Assessment.CatalogApproval]::Prepare($ownerSid.Value, $job.Id, $revision, $reader,
+                $source.Definition, $job.Pages.Callback, $job.Proofs.Callback, $source.Bindings)
+        }
+    )
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeProfileEdits($store, $editions[0])
+    $next7 = 'profile-' + $r7.ToString('N') + '.next'
+    $next8 = 'profile-' + $r8.ToString('N') + '.next'
+    $config = Join-Path $assets 'ADAnalyzer.foreground'
+    $order = 'proof/User|proof/Computer|page/User/|page/Computer/'
+    $job.Pages.HoldAt = 1
+    $job.Pages.HoldSeconds += 60 + 10 + 45
+    $job.Pages.Entered = [Threading.ManualResetEventSlim]::new()
+    $job.Pages.Release = [Threading.ManualResetEventSlim]::new()
+    $firstId = $firstCollection = $null
+    foreach ($revision in $r7, $r9) {
+        $initial = $revision -eq $r7
+        $recovered = [ADAnalyzer.Assessment.ScanCoordinator]::ReadSelectedProfileRevision($store, $editions)
+        Assert-CoordinatorFixture ($recovered -eq $revision) 'The protected profile history selected the wrong revision.'
+        if (-not $initial) {
+            $incomplete = $false
+            try {
+                $null = [ADAnalyzer.Assessment.ScanCoordinator]::ReadSelectedProfileRevision($store,
+                    [ADAnalyzer.Assessment.CatalogApproval[]]@($editions[0], $editions[2]))
+            }
+            catch { $incomplete = $_.Exception.GetBaseException() -is [IO.InvalidDataException] }
+            Assert-CoordinatorFixture $incomplete 'Reopening accepted an omitted intermediate revision.'
+        }
+        $roster = New-OperatorRoster $job $job
+        $roster.ReaderSid = $reader
+        $roster.Revision = $revision
+        $roster.EditApprovals = $editions
+        $roster.Approval = if ($initial) { $editions[0] } else { $editions[2] }
+        $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($revision, $roster.Callback)
+        $script:pilotDrained = $false
+        $running = $failure = $null
+        $phase = 'protected profile selection'
+        try {
+            $plan = $broker.RegisterSharedCatalog($job.Id, $operators, $reader, $sample.Definition,
+                $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+            $roster.IntentA = $broker.GetApprovedIntent($job.Id)
+            $roster.IntentB = $roster.IntentA
+            $broker.EnableProfileEdits($store, $editions)
+            Assert-CoordinatorFixture ($broker.SelectedProfileRevision -eq $revision) (
+                'The broker failed to recover the selected profile revision.'
+            )
+            $binding = $broker.EnableSharedForeground($job.Id)
+            [IO.File]::WriteAllBytes($config, $binding)
+            $broker.StartListening()
+            if ($initial) {
+                $phase = 'withdrawn edit authority'
+                $roster.Mode = 'RemoveAtEditNext'
+                $editor = Start-CoordinatorClient $a ProfileEditor $pathA $pathB $job.Id $r7 $r8
+                $peer = Start-CoordinatorClient $b ProfileContender $pathB $pathA $job.Id $r7 $r8
+                Wait-ControlSignal $editor ready 60000
+                Wait-ControlSignal $peer ready 60000
+                Assert-RosterReads 'A.EditCurrent|A.EditNext'
+                Assert-CoordinatorFixture ($broker.SelectedProfileRevision -eq $r7 -and
+                    -not [IO.File]::Exists((Join-Path $profileRoot $next7)) -and
+                    $job.Order.Count -eq 0 -and $roster.Dispatches.Count -eq 0) (
+                    'Interrupted or withdrawn edit changed protected selection or started a scan.'
+                )
+                $roster.Mode = 'Allow'
+                $phase = 'frozen r7 scan'
+                $running = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Detail' -SharedPhase $phase
+                $id = Read-SharedStart $running $phase
+                Assert-CoordinatorFixture ($job.Pages.Entered.Wait(5000)) 'The r7 worker did not hold the first page.'
+                $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
+                $phase = 'r7 waiter'
+                $waiter = Start-ForegroundPilotClient $b $pathB '-Profile synthetic' -FromCmd -SharedPhase $phase
+                Assert-CoordinatorFixture ($waiter.First.Result -ceq 'Waiting') 'The command did not wait on r7.'
+                $waiter.Output = $waiter.Process.StandardOutput.ReadToEndAsync()
+
+                $phase = 'competing r8 edits'
+                Send-ControlSignal $editor race
+                Send-ControlSignal $peer race
+                Wait-ControlSignal $editor done
+                Wait-ControlSignal $peer done
+                $results = @(foreach ($child in $editor, $peer) { [IO.File]::ReadAllText($child.PhaseFile + '.outcome') })
+                Assert-CoordinatorFixture (@($results -ceq 'Selected').Count -eq 1 -and
+                    @($results -ceq 'Refused').Count -eq 1 -and $broker.SelectedProfileRevision -eq $r8 -and
+                    [IO.File]::Exists((Join-Path $profileRoot $next7)) -and
+                    -not [IO.File]::Exists((Join-Path $profileRoot $next8))) 'The r7 transition had no single winner.'
+
+                $phase = 'r9 reply loss'
+                [IO.File]::WriteAllText($editor.PhaseFile + '.revision', $r9.ToString('D'))
+                Send-ControlSignal $editor restore
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                while ($broker.SelectedProfileRevision -ne $r9) {
+                    Assert-CoordinatorFixture ($clock.ElapsedMilliseconds -lt 5000) 'The broker did not publish r9.'
+                    Start-Sleep -Milliseconds 10
+                }
+                Send-ControlSignal $editor published
+                Assert-CoordinatorClientExit $editor
+                Assert-CoordinatorClientExit $peer
+                $view = $broker.GetCatalogProgress($id)
+                Assert-CoordinatorFixture (-not $view.CancellationRequested -and -not $view.Settled -and
+                    -not $running.Process.HasExited -and $job.Order.Count -eq 3 -and $roster.Dispatches.Count -eq 1 -and
+                    [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+                    'An edit changed the active operation or its reservation.'
+                )
+                $job.Pages.Release.Set()
+                Assert-ForegroundExit $waiter 1 'stale r7 waiter' 10000
+                Assert-CoordinatorFixture ($waiter.Output.Result.Length -eq 0 -and
+                    $waiter.Error.Result.Trim() -ceq 'Profile or approval unavailable. Check the selection and run again.') (
+                    'A stale waiting command received an offer or the wrong refusal.'
+                )
+            }
+            else {
+                $phase = 'fresh r9 command after broker restart'
+                Assert-CoordinatorFixture (($job.Order.ToArray() -join '|') -ceq $order -and
+                    $roster.IntentB -cne $originalIntent) 'Restored content reused r7 or reopening dispatched work.'
+                $running = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -Detail' -FromCmd -SharedPhase $phase
+                $id = Read-SharedStart $running $phase
+            }
+            Assert-ForegroundExit $running 0 $phase 10000
+            Wait-SharedCatalogDrain $broker
+            $result = $broker.GetCatalogResult($id)
+            $context = 'Profile=synthetic Scope=approved Revision={0} Collection={1}' -f $revision, $result.Evidence.CollectionId
+            $issuer = if ($initial) { 'A.Dispatch' } else { 'B.Dispatch' }
+            Assert-CoordinatorFixture ([object]::ReferenceEquals($result.Plan, $plan) -and
+                @($running.Output.Result -split '\r?\n' -ceq $context).Count -eq 1 -and
+                $running.Output.Result.Contains('Coverage=Complete Evaluation=Complete') -and
+                $result.Decisions.Count -eq 2 -and $result.Decisions[0].Outcome -ceq 'Finding' -and
+                $result.Decisions[1].Outcome -ceq 'ScopedNonfinding' -and
+                ($roster.Dispatches.ToArray() -join '|') -ceq $issuer -and
+                $roster.Calls.ToArray() -cnotcontains 'Unexpected' -and -not $job.Pages.TimedOut) (
+                'An edit changed an issued result, the frozen revision or its issuer.'
+            )
+            if ($initial) {
+                $firstId = $id
+                $firstCollection = $result.Evidence.CollectionId
+                $originalIntent = $roster.IntentA
+            }
+            else {
+                Assert-CoordinatorFixture ($id -ne $firstId -and $result.Evidence.CollectionId -ne $firstCollection -and
+                    ($job.Order.ToArray() -join '|') -ceq ($order + '|' + $order)) (
+                    'The fresh r9 command replayed an earlier request or changed provider calls.'
+                )
+            }
+            Assert-SyntheticTrace ''
+        }
+        catch {
+            $failure = $_
+            [Console]::Error.WriteLine(('Profile edits phase {0}, line {1}, {2}.' -f $phase,
+                $_.InvocationInfo.ScriptLineNumber, $_.Exception.GetType().Name))
+            throw
+        }
+        finally {
+            $job.Pages.Release.Set()
+            try {
+                Close-ForegroundClients
+                Wait-SharedCatalogDrain $broker
+                $sid = if ($initial) { $a.Sid.Value } else { $b.Sid.Value }
+                $script:foregroundReceipts += @(Get-ForegroundReceiptNames $broker $job.Id $sid $roster.IntentA @($running) -Shared)
+            }
+            catch {
+                if ($null -eq $failure) { throw }
+                [Console]::Error.WriteLine('Could not reconcile the profile command receipts.')
+            }
+            finally {
+                try { $broker.Dispose(); $script:pilotDrained = $true }
+                catch {
+                    if ($null -eq $failure) { throw }
+                    [Console]::Error.WriteLine('Profile broker did not settle.')
+                }
+            }
+        }
+        [IO.File]::Delete($config)
+    }
+    $job.Pages.Entered.Dispose()
+    $job.Pages.Release.Dispose()
+    $receipts = Get-IssuedFixturePair $firstId $id
+    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 2 -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq 2 -and
+        @($foregroundReceipts | Where-Object { $_ -cnotin $receipts.Names }).Count -eq 0) (
+        'Missing exact r7 or r9 receipt.'
+    )
+    Assert-OrdinaryDirectory $profileRoot
+    $entries = @(Get-ChildItem -LiteralPath $profileRoot -Force)
+    Assert-CoordinatorFixture ($entries.Count -eq 3 -and @($entries | Where-Object {
+        $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $_.Name -cnotin @('profile.origin', $next7, $next8)
+    }).Count -eq 0) 'Unexpected profile edition store contents.'
+    foreach ($file in $entries) { [IO.File]::Delete($file.FullName) }
+    [IO.Directory]::Delete($profileRoot)
+    foreach ($file in $receipts.Files) { [IO.File]::Delete($file.FullName) }
+    [IO.Directory]::Delete($storagePath)
+}
+
 function Test-RestrictedOperators {
     $left = New-CoordinatorDomainRoute ([guid]::NewGuid()) 2
     $right = New-CoordinatorDomainRoute ([guid]::NewGuid()) 3
@@ -3715,6 +3922,16 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged shared foreground refused a restored profile at slot release without a delayed start'
     'PASS packaged shared foreground Ctrl+C withdrew a waiting peer before confirmation without disturbing the holder'
     'PASS packaged shared foreground Ctrl+C cancelled one held page and exited after settlement'
+
+    New-CoordinatorDirectory $storagePath @() $null
+    $storageOwned = $true
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    $foregroundStorage = $true
+    $foregroundReceipts = @()
+    Test-ProfileEdits
+    $storageOwned = $false
+    $foregroundStorage = $false
+    'PASS packaged shared profile edits serialized two operators, refused a stale waiter and reopened the restored revision'
 
     # Start the ordinary approval window after the durable history trials.
     $routes = @{}

@@ -82,6 +82,12 @@ namespace ADAnalyzer.Assessment
     {
         private readonly string brokerSid, readerSid, intent;
         private readonly Guid route, revision;
+        internal string ProfileId { get; private set; }
+        internal Guid Revision { get { return revision; } }
+        internal Guid Route { get { return route; } }
+        internal string Broker { get { return brokerSid; } }
+        internal string Reader { get { return readerSid; } }
+        internal string Intent { get { return intent; } }
 
         public CatalogApproval(string brokerSid, Guid route, Guid revision, string readerSid,
             object definition, object bindings)
@@ -94,6 +100,21 @@ namespace ADAnalyzer.Assessment
             this.route = route;
             this.revision = revision;
             intent = ScanCoordinator.SharedIntent(revision, readerSid, definition, bindings);
+        }
+
+        // Only validated, independently supplied editions may enter the edit history.
+        public static CatalogApproval Prepare(string brokerSid, Guid route, Guid revision, string readerSid,
+            object definition, Func<CatalogPageRequest, CatalogPage> pages,
+            Func<CatalogPopulationRequest, CatalogPopulation> populations, object bindings)
+        {
+            bool inventory;
+            var inputs = ScanCoordinator.CopyCatalogInputs(definition, bindings, out inventory);
+            var profile = inventory ? DomainProfile.WithInventory(inputs[0], inputs[2]) : inputs[0];
+            var plan = CatalogAnalyzer.CreateManagedWorker(profile, pages, populations, inputs[1]).Assessment.Plan();
+            return new CatalogApproval(brokerSid, route, revision, readerSid, profile, inputs[1])
+            {
+                ProfileId = plan.ProfileId
+            };
         }
 
         public OperatorGrant Bind(OperatorRequest request, string groupSid, string[] directMembers,
@@ -394,7 +415,7 @@ namespace ADAnalyzer.Assessment
     public sealed partial class ScanCoordinator : IDisposable
     {
         internal const int RequestLength = 34;
-        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary }
+        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary, Edit }
         internal const int OfferLength = 18;
         private int issuing;
         private Task turnover;
@@ -468,6 +489,233 @@ namespace ADAnalyzer.Assessment
             return new ScanCoordinator(revision, read);
         }
 
+        private ProfileHistory profileHistory;
+
+        public static void InitializeProfileEdits(CheckpointProfile store, CatalogApproval original)
+        {
+            ProfileHistory.Initialize(store, original);
+        }
+
+        // Reconcile an interrupted reply before registering a new listener.
+        public static Guid ReadSelectedProfileRevision(CheckpointProfile store, CatalogApproval[] editions)
+        {
+            return new ProfileHistory(store, editions).Selected;
+        }
+
+        // The host supplies the approved sequence. Clients can select the next edition only.
+        public void EnableProfileEdits(CheckpointProfile store, CatalogApproval[] editions)
+        {
+            lock (gate)
+            {
+                if (server != null || closing || sharedRoute == null || profileHistory != null)
+                    throw new InvalidOperationException("Configure the shared profile before listening.");
+                var history = new ProfileHistory(store, editions);
+                history.RequireRegistration(sharedRoute, operatorRevision);
+                profileHistory = history;
+            }
+        }
+
+        public Guid SelectedProfileRevision
+        {
+            get { return profileHistory == null ? operatorRevision : profileHistory.Selected; }
+        }
+
+        private bool CurrentEdition
+        {
+            get { return profileHistory == null || profileHistory.Selected == operatorRevision; }
+        }
+
+        private bool ApproveEdit(string caller, CatalogApproval selected, string purpose)
+        {
+            var request = new OperatorRequest(caller, selected.Route, selected.Revision,
+                selected.Intent, purpose, selected.Reader, brokerSid);
+            return approvals.Check(() => ReadApproval(request));
+        }
+
+        private byte SelectRevision(string caller, Guid route, Guid expected, Guid proposed)
+        {
+            var history = profileHistory;
+            if (history == null || route != sharedRoute.Id || !sharedRoute.Admits(caller) ||
+                !Monitor.TryEnter(history))
+                return 0;
+            try
+            {
+                CatalogApproval current, next;
+                if (!history.TrySelect(expected, proposed, out current, out next) ||
+                    !ApproveEdit(caller, current, "EditCurrent") || !ApproveEdit(caller, next, "EditNext"))
+                    return 0;
+
+                // Order retirement against reservation. Storage never runs under a scan lock
+                // or in a membership callback that could outlive the permission deadline.
+                if (!Monitor.TryEnter(gate, TimeSpan.FromMilliseconds(250)))
+                    return 0;
+                try
+                {
+                    if (closing || faulted)
+                        return 0;
+                    history.Suspend();
+                }
+                finally { Monitor.Exit(gate); }
+                try
+                {
+                    history.Commit(current, next, caller);
+                    return 1;
+                }
+                catch (Exception error)
+                {
+                    if (!IsJournalFailure(error) && !(error is InvalidOperationException) &&
+                        !(error is ArgumentException))
+                        throw;
+                    // Only reopening the protected history can resolve an uncertain write.
+                    return 2;
+                }
+            }
+            finally { Monitor.Exit(history); }
+        }
+
+        private sealed class ProfileHistory
+        {
+            private const string Anchor = "profile.origin";
+            private readonly CheckpointProfile store;
+            private readonly CatalogApproval[] editions;
+            private readonly string storeId;
+            private volatile int index;
+
+            internal Guid Selected
+            {
+                get
+                {
+                    int current = index;
+                    return current < 0 ? Guid.Empty : editions[current].Revision;
+                }
+            }
+
+            internal static void Initialize(CheckpointProfile store, CatalogApproval original)
+            {
+                if (store == null || original == null || original.ProfileId == null)
+                    throw new ArgumentException("Supply a validated initial profile and private directory.");
+                using (var directory = store.Open())
+                {
+                    if (directory.OwnerSid != original.Broker || Directory.EnumerateFileSystemEntries(directory.Root).Any())
+                        throw new InvalidOperationException("Use a fresh broker-owned profile directory.");
+                    CheckpointStore.EnsureProtected(directory, Anchor, Binding(directory, original), 1024);
+                }
+            }
+
+            internal ProfileHistory(CheckpointProfile store, CatalogApproval[] approvals)
+            {
+                if (store == null || approvals == null || approvals.Length == 0)
+                    throw new ArgumentException("Supply the approved profile history.");
+                this.store = store;
+                editions = (CatalogApproval[])approvals.Clone();
+                using (var directory = store.Open())
+                {
+                    storeId = directory.StoreId;
+                    var first = editions[0];
+                    var seen = new HashSet<Guid>();
+                    foreach (var entry in editions)
+                        if (entry == null || entry.ProfileId == null || entry.ProfileId != first.ProfileId ||
+                            entry.Broker != directory.OwnerSid || entry.Route != first.Route ||
+                            entry.Reader != first.Reader || !seen.Add(entry.Revision))
+                            throw new InvalidDataException("The approved profile history does not match this route.");
+                    index = ReadSelection(directory);
+                }
+            }
+
+            private int ReadSelection(CheckpointDirectory directory)
+            {
+                var anchor = CheckpointStore.ReadProtected(directory, Anchor, 1024);
+                if (anchor == null || !anchor.SequenceEqual(Binding(directory, editions[0])))
+                    throw new InvalidDataException("The original profile approval is unavailable.");
+                int selected = 0;
+                for (int i = 0; i < editions.Length; i++)
+                {
+                    byte[] bytes = CheckpointStore.ReadProtected(directory, Name(editions[i]), 1024);
+                    if (bytes == null)
+                        continue;
+                    if (i != selected || i + 1 >= editions.Length ||
+                        !Matches(bytes, directory, editions[i], editions[i + 1]))
+                        throw new InvalidDataException("The profile change history is incomplete or inconsistent.");
+                    selected = i + 1;
+                }
+                return selected;
+            }
+
+            internal void RequireRegistration(Route route, Guid revision)
+            {
+                var entry = editions[index];
+                if (entry.Revision != revision || entry.Route != route.Id || entry.Reader != route.ReaderSid ||
+                    entry.ProfileId != route.PilotPlan.ProfileId || entry.Intent != Convert.ToBase64String(route.Intent))
+                    throw new InvalidDataException("Register the exact selected profile and revision.");
+            }
+
+            internal void VerifyRegistration(Route route, Guid revision)
+            {
+                // A different listener could have published an edit after this host was configured.
+                var latest = new ProfileHistory(store, editions);
+                latest.RequireRegistration(route, revision);
+                if (latest.storeId != storeId)
+                    throw new InvalidDataException("The profile directory changed before startup.");
+            }
+
+            internal bool TrySelect(Guid expected, Guid proposed, out CatalogApproval current, out CatalogApproval next)
+            {
+                int i = index;
+                current = next = null;
+                if (i < 0 || i + 1 >= editions.Length || editions[i].Revision != expected ||
+                    editions[i + 1].Revision != proposed)
+                    return false;
+                current = editions[i];
+                next = editions[i + 1];
+                return true;
+            }
+
+            internal void Suspend() { index = -1; }
+
+            internal void Commit(CatalogApproval current, CatalogApproval next, string caller)
+            {
+                using (var directory = store.Open())
+                {
+                    if (directory.StoreId != storeId || directory.OwnerSid != current.Broker ||
+                        editions[ReadSelection(directory)] != current)
+                        throw new InvalidDataException("The profile directory or selected revision changed.");
+                    var change = Change(directory, current, next, caller, DateTimeOffset.UtcNow.UtcTicks);
+                    CheckpointStore.EnsureProtected(directory, Name(current), change, 1024);
+                    index = Array.IndexOf(editions, next);
+                }
+            }
+
+            private static string Name(CatalogApproval entry)
+            {
+                return "profile-" + entry.Revision.ToString("N") + ".next";
+            }
+
+            private static byte[] Binding(CheckpointDirectory directory, CatalogApproval entry)
+            {
+                return CheckpointStore.HashCustody(directory).Concat(entry.Route.ToByteArray())
+                    .Concat(entry.Revision.ToByteArray()).Concat(Convert.FromBase64String(entry.Intent)).ToArray();
+            }
+
+            private static byte[] Change(CheckpointDirectory directory, CatalogApproval previous,
+                CatalogApproval current, string editor, long ticks)
+            {
+                return Binding(directory, previous).Concat(Binding(directory, current))
+                    .Concat(BitConverter.GetBytes(ticks)).Concat(Encoding.ASCII.GetBytes(editor)).ToArray();
+            }
+
+            private static bool Matches(byte[] bytes, CheckpointDirectory directory,
+                CatalogApproval previous, CatalogApproval current)
+            {
+                var binding = Binding(directory, previous).Concat(Binding(directory, current)).ToArray();
+                if (bytes.Length <= binding.Length + 8 || !bytes.Take(binding.Length).SequenceEqual(binding))
+                    return false;
+                long ticks = BitConverter.ToInt64(bytes, binding.Length);
+                var editor = Encoding.ASCII.GetString(bytes, binding.Length + 8, bytes.Length - binding.Length - 8);
+                return ticks > 0 && ticks <= DateTimeOffset.MaxValue.UtcTicks &&
+                    new SecurityIdentifier(editor).Value == editor;
+            }
+        }
+
         public string GetApprovedIntent(Guid routeId)
         {
             lock (gate)
@@ -490,7 +738,12 @@ namespace ADAnalyzer.Assessment
                 return false;
             var request = new OperatorRequest(caller, route.Id, operatorRevision,
                 Convert.ToBase64String(route.Intent), purpose, route.ReaderSid, brokerSid);
-            return route.Shared ? approvals.Check(() => ReadApproval(request)) : ReadApproval(request);
+            bool admission = purpose == "Offer" || purpose == "DiscloseOffer" ||
+                purpose == "Confirm" || purpose == "Admit" || purpose == "Dispatch";
+            if (admission && !CurrentEdition)
+                return false;
+            bool allowed = route.Shared ? approvals.Check(() => ReadApproval(request)) : ReadApproval(request);
+            return allowed && (!admission || CurrentEdition);
         }
 
         private bool ReadApproval(OperatorRequest request)
@@ -661,7 +914,7 @@ namespace ADAnalyzer.Assessment
             return CatalogAnalyzer.CreateManagedWorker(profile, pages, populations, inputs[1]).Assessment;
         }
 
-        private static object[] CopyCatalogInputs(object definition, object bindings, out bool inventory)
+        internal static object[] CopyCatalogInputs(object definition, object bindings, out bool inventory)
         {
             var wrapper = definition as PSObject;
             var supplied = (wrapper == null ? definition : wrapper.ImmediateBaseObject) as DomainProfile.Inputs;
@@ -828,6 +1081,8 @@ namespace ADAnalyzer.Assessment
                         for (int i = 0; i < count; i++)
                             listeners.Add(CoordinatorPipe.CreateServer(identity.User, operators, i == 0, count));
 
+                        if (profileHistory != null)
+                            profileHistory.VerifyRegistration(sharedRoute, operatorRevision);
                         server = Task.WhenAll(listeners.Select(listener => Task.Run(() => ServeAsync(listener))));
                     }
                     catch
@@ -1055,7 +1310,15 @@ namespace ADAnalyzer.Assessment
                     accepted = true;
                     byte[] frame = await CoordinatorPipe.ReadFrame(listener, RequestLength, stopping.Token).ConfigureAwait(false);
                     string caller = CoordinatorPipe.GetClientSid(listener).Value;
-                    if (pilotRoute != null && frame[0] == ForegroundPilot.Version && frame[1] == (byte)Command.Issue)
+                    if (frame[0] == 5 && frame[1] == (byte)Command.Edit)
+                    {
+                        var next = await CoordinatorPipe.ReadFrame(listener, 16, stopping.Token).ConfigureAwait(false);
+                        byte reply = CoordinatorPipe.GetClientSid(listener).Value == caller
+                            ? SelectRevision(caller, ParseGuid(frame, 2), ParseGuid(frame, 18), new Guid(next))
+                            : (byte)0;
+                        await CoordinatorPipe.WriteFrame(listener, new[] { reply }, stopping.Token).ConfigureAwait(false);
+                    }
+                    else if (pilotRoute != null && frame[0] == ForegroundPilot.Version && frame[1] == (byte)Command.Issue)
                     {
                         await ServeForeground(listener, frame, caller).ConfigureAwait(false);
                     }
@@ -1176,7 +1439,7 @@ namespace ADAnalyzer.Assessment
             {
                 if (closing || faulted)
                     return CoordinatorPhase.Unavailable;
-                if (!journal.IssuedRequests || !routes.TryGetValue(id, out route) || !route.Admits(caller))
+                if (!CurrentEdition || !journal.IssuedRequests || !routes.TryGetValue(id, out route) || !route.Admits(caller))
                     return CoordinatorPhase.Denied;
                 if (Reservation != null)
                     return CoordinatorPhase.Busy;
@@ -1225,7 +1488,8 @@ namespace ADAnalyzer.Assessment
                 Route current;
                 if (closing || faulted || Retiring || !journal.IssuedRequests)
                     return new CoordinatorProgress(CoordinatorPhase.Unavailable);
-                if (!routes.TryGetValue(route.Id, out current) || current != route || !route.Admits(caller))
+                if (!routes.TryGetValue(route.Id, out current) || current != route || !route.Admits(caller) ||
+                    !CurrentEdition)
                     return new CoordinatorProgress(CoordinatorPhase.Denied);
                 if (Reservation != null)
                     return new CoordinatorProgress(CoordinatorPhase.Busy);
@@ -1470,7 +1734,8 @@ namespace ADAnalyzer.Assessment
                 var admitted = route.Begin(heldStore, () => RecordSlotAdmission(observeSlotAcquisition, admittedUtc =>
                 {
                     // Once reservation starts, the saved ID owns any uncertain reply.
-                    if (deadline.IsCancellationRequested || (session != null && (session.Expired || session.Detached)))
+                    if (!CurrentEdition || deadline.IsCancellationRequested ||
+                        (session != null && (session.Expired || session.Detached)))
                         throw new InvalidOperationException("The coordinator offer expired before admission.");
                     reservationAttempted = true;
                     if (generation.HasValue)
@@ -2089,6 +2354,25 @@ namespace ADAnalyzer.Assessment
         public CoordinatorProgress Start(Guid route, Guid request)
         {
             return Send(ScanCoordinator.Command.Start, route, request);
+        }
+
+        // A lost reply is not a refusal. Reconcile the broker's protected selection before retrying.
+        public string SelectProfileRevision(Guid route, Guid expected, Guid proposed)
+        {
+            if (route == Guid.Empty || expected == Guid.Empty || proposed == Guid.Empty || expected == proposed)
+                throw new ArgumentException("Select a route and two different profile revisions.");
+            using (var pipe = CoordinatorPipe.Connect(owner))
+            {
+                var frame = new byte[ScanCoordinator.RequestLength + 16];
+                frame[0] = 5;
+                frame[1] = (byte)ScanCoordinator.Command.Edit;
+                route.ToByteArray().CopyTo(frame, 2);
+                expected.ToByteArray().CopyTo(frame, 18);
+                proposed.ToByteArray().CopyTo(frame, ScanCoordinator.RequestLength);
+                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
+                var reply = CoordinatorPipe.ReadFrame(pipe, 1, CancellationToken.None).GetAwaiter().GetResult();
+                return reply[0] == 1 ? "Selected" : reply[0] == 0 ? "Refused" : "Uncertain";
+            }
         }
 
         // Retain the ID before confirming. If the final reply is lost, query Status with
