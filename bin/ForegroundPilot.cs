@@ -86,6 +86,7 @@ namespace ADAnalyzer.Assessment
             }
 
             internal Task<int> Withdrawal;
+            internal NamedPipeServerStream AdmissionPipe;
             internal ScanOperation Operation { get; private set; }
 
             internal void Attach(ScanOperation operation)
@@ -102,6 +103,10 @@ namespace ADAnalyzer.Assessment
             // Zero means one immediate offer, still subject to the normal confirmation timeout.
             internal bool Expired { get { return WaitSeconds > 0 && Clock.ElapsedMilliseconds >= 1000L * WaitSeconds; } }
             internal bool Detached { get { return Withdrawal.IsCompleted; } }
+            internal bool WithdrawnBeforeAdmission
+            {
+                get { return Detached || (Shared && (!CoordinatorPipe.ForegroundConnected(AdmissionPipe) || Detached)); }
+            }
         }
 
         private async Task ServeForeground(NamedPipeServerStream pipe, byte[] frame, string caller)
@@ -285,13 +290,14 @@ namespace ADAnalyzer.Assessment
                                     break;
 
                                 // EOF or a cancellation byte ends this attachment even during slow admission.
+                                session.AdmissionPipe = pipe;
                                 session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
                                 if (!Approved(route, caller, "Confirm") || !Approved(route, caller, "Admit"))
                                 {
                                     refused = true;
                                     break;
                                 }
-                                if (session.Expired || session.Detached)
+                                if (session.Expired || session.WithdrawnBeforeAdmission)
                                     break;
                                 session.RequestId = id;
                                 CoordinatorProgress status;

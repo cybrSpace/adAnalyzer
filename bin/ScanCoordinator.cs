@@ -1785,7 +1785,7 @@ namespace ADAnalyzer.Assessment
                 {
                     // Once reservation starts, the saved ID owns any uncertain reply.
                     if (!CurrentEdition || deadline.IsCancellationRequested ||
-                        (session != null && (session.Expired || session.Detached)))
+                        (session != null && (session.Expired || session.WithdrawnBeforeAdmission)))
                         throw new InvalidOperationException("The coordinator offer expired before admission.");
                     reservationAttempted = true;
                     if (generation.HasValue)

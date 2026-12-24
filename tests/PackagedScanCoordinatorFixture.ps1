@@ -1767,13 +1767,14 @@ function Wait-ForegroundAttachments($Broker, [int]$Count, [int]$Waiting) {
     }
 }
 
-function Test-ForegroundOfferLoss($Broker, $Job, $Roster) {
+function Test-ForegroundOfferLoss($Broker, $Job, $Roster, [ref]$LostOffer) {
     $Roster.Held = [Threading.ManualResetEventSlim]::new()
     $Roster.Release = [Threading.ManualResetEventSlim]::new()
     $Roster.Drained = [Threading.CountdownEvent]::new(1)
     $Roster.Mode = 'HoldConfirmA'
     try {
         $offered = Start-ForegroundPilotClient $a $pathA '-Profile synthetic' -FromCmd -SharedPhase 'lost r7 confirmation'
+        $LostOffer.Value = $offered
         $offered.Output = $offered.Process.StandardOutput.ReadToEndAsync()
         Assert-CoordinatorFixture ($offered.First.Result -cmatch '^RecoveryId=([0-9a-f-]{36})$' -and
             $Roster.Held.Wait(5000) -and -not $offered.Process.HasExited) 'No live client at the confirmation barrier.'
@@ -1790,6 +1791,12 @@ function Test-ForegroundOfferLoss($Broker, $Job, $Roster) {
     )
     Wait-ForegroundAttachments $Broker 0 0
     $Roster.Mode = 'Allow'
+    if ($Job.Order.Count -or $Roster.Dispatches.Count -or [IO.File]::Exists($issuedActive) -or
+        [IO.Directory]::GetFiles($storagePath, '*.receipt').Length) {
+        [Console]::Error.WriteLine(('Unexpected offer state. Reads {0}, dispatches {1}, active {2}, receipts {3}.' -f
+            $Job.Order.Count, $Roster.Dispatches.Count, [IO.File]::Exists($issuedActive),
+            [IO.Directory]::GetFiles($storagePath, '*.receipt').Length))
+    }
     $probe = Start-CoordinatorClient $a ForegroundRecovery $pathA $pathB $Job.Id $recovery ([guid]::NewGuid())
     Wait-ControlSignal $probe checked 60000
     Assert-CoordinatorClientExit $probe
@@ -1919,7 +1926,7 @@ function Test-ProfileEdits {
         $roster.Approval = if ($initial) { $editions[0] } else { $editions[2] }
         $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($revision, $roster.Callback)
         $script:pilotDrained = $false
-        $running = $failure = $null
+        $running = $lostOffer = $failure = $null
         $phase = 'protected profile selection'
         try {
             $plan = $broker.RegisterSharedCatalog($job.Id, $operators, $reader, $sample.Definition,
@@ -1935,7 +1942,7 @@ function Test-ProfileEdits {
             $broker.StartListening()
             if ($initial) {
                 $phase = 'loss between recovery and admission'
-                $abandonedId = Test-ForegroundOfferLoss $broker $job $roster
+                $abandonedId = Test-ForegroundOfferLoss $broker $job $roster ([ref]$lostOffer)
                 $phase = 'withdrawn edit authority'
                 $roster.Mode = 'RemoveAtEditNext'
                 $editor = Start-CoordinatorClient $a ProfileEditor $pathA $pathB $job.Id $r7 $r8
@@ -2123,7 +2130,7 @@ function Test-ProfileEdits {
                 Close-ForegroundClients
                 Wait-SharedCatalogDrain $broker
                 $sid = if ($initial) { $a.Sid.Value } else { $b.Sid.Value }
-                $script:foregroundReceipts += @(Get-ForegroundReceiptNames $broker $job.Id $sid $roster.IntentA @($running) -Shared)
+                $script:foregroundReceipts += @(Get-ForegroundReceiptNames $broker $job.Id $sid $roster.IntentA @($running, $lostOffer) -Shared)
                 if ($null -ne $admitted) {
                     $script:foregroundReceipts += @(Get-ForegroundReceiptNames $broker $job.Id $a.Sid.Value $roster.IntentA @($admitted) -Shared)
                 }

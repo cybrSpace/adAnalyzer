@@ -254,7 +254,12 @@ try {
         }
         'ForegroundRecovery' {
             # A separate process gets only the retained offer, never a new Start.
-            Assert-EmptyReply ($client.StatusWithCleanup($Request)) Denied
+            $view = $client.StatusWithCleanup($Request)
+            if ($view.Phase -cne 'Denied') {
+                [Console]::Error.WriteLine(('Recovery phase {0}, settled {1}, result available {2}.' -f
+                    $view.Phase, $view.Settled, $view.ResultAvailable))
+            }
+            Assert-EmptyReply $view Denied
             [IO.File]::WriteAllText($phaseFile + '.checked', '')
         }
         'ForegroundPeer' {
