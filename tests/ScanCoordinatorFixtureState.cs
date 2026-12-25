@@ -214,6 +214,25 @@ public static class ScanCoordinatorFixtureState
     private static extern bool CreateDirectoryW(string path, ref SecurityAttributes attributes);
 }
 
+// Report time is private to one broker and independent of the scheduler and approval timestamps.
+public sealed class SyntheticReportClock
+{
+    private long ticks;
+    public int Reads;
+    public Func<DateTimeOffset> Callback { get { return Read; } }
+
+    public void Set(DateTimeOffset value)
+    {
+        Interlocked.Exchange(ref ticks, value.UtcTicks);
+    }
+
+    private DateTimeOffset Read()
+    {
+        Interlocked.Increment(ref Reads);
+        return new DateTimeOffset(Interlocked.Read(ref ticks), TimeSpan.Zero);
+    }
+}
+
 // The synthetic reader never changes Windows groups. The pipe must authenticate
 // each account and ask about its exact, independently registered route.
 public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApproval : class

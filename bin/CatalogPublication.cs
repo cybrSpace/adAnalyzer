@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Xml;
 
 namespace ADAnalyzer.Assessment
@@ -15,6 +17,10 @@ namespace ADAnalyzer.Assessment
         private string reportCustody;
         private Guid reportPartition;
         private long hostBudget, profileBudget;
+        private int reportRetentionDays;
+        private Func<DateTimeOffset> reportClock = () => DateTimeOffset.UtcNow;
+        private readonly SemaphoreSlim reportWake = new SemaphoreSlim(0, 1);
+        private int completedReportSweeps;
 
         // Trusted host provisioning only. The interactive client never supplies a path or a partition.
         public static string InspectReportStore(CheckpointProfile store)
@@ -32,7 +38,14 @@ namespace ADAnalyzer.Assessment
         public void EnableReportStore(CheckpointProfile store, string approvedCustody, Guid partition,
             CatalogApproval approval, long hostBytes, long profileBytes)
         {
+            EnableReportStore(store, approvedCustody, partition, approval, hostBytes, profileBytes, 30);
+        }
+
+        public void EnableReportStore(CheckpointProfile store, string approvedCustody, Guid partition,
+            CatalogApproval approval, long hostBytes, long profileBytes, int retentionDays)
+        {
             if (approval == null || partition == Guid.Empty || hostBytes < 1 ||
+                retentionDays < 1 || retentionDays > (DateTimeOffset.MaxValue - DateTimeOffset.UtcNow).Days ||
                 profileBytes < 1 || profileBytes > hostBytes || String.IsNullOrEmpty(approvedCustody) ||
                 InspectReportStore(store) != approvedCustody)
                 throw new ArgumentException("Approve a private report store, profile and capacity.");
@@ -53,6 +66,7 @@ namespace ADAnalyzer.Assessment
                 reportApproval = approval;
                 hostBudget = hostBytes;
                 profileBudget = profileBytes;
+                reportRetentionDays = retentionDays;
                 reportStore = store;
             }
         }
@@ -75,14 +89,14 @@ namespace ADAnalyzer.Assessment
         private CatalogPublication BindReport(string caller, Guid request, Guid attempt)
         {
             return new CatalogPublication(reportStore, reportCustody, reportPartition, reportApproval, caller,
-                request, attempt, hostBudget, profileBudget, PermitReport);
+                request, attempt, hostBudget, profileBudget, PermitReport) { RetentionDays = reportRetentionDays };
         }
 
         // Recovery is a broker duty. Revoking a starter or draining a revision must not strand a
         // settled claim. This authority cannot issue, publish or disclose a report.
         private bool PermitRecovery(CatalogPublication operation, string purpose, string selection)
         {
-            return (purpose == "Reconcile" || purpose == "Release") && !closing && !faulted &&
+            return (purpose == "Reconcile" || purpose == "Release" || purpose == "Retention") && !closing && !faulted &&
                 operation.Custody == reportCustody && operation.Partition == reportPartition &&
                 operation.Original.Broker == brokerSid && operation.Original.Route == reportApproval.Route &&
                 operation.Original.ProfileId == reportApproval.ProfileId;
@@ -133,7 +147,33 @@ namespace ADAnalyzer.Assessment
                 return "Unresolved/Unverified";
             string visible;
             var outcome = operation.Reconcile(true, out visible);
+            if (outcome == "Published" && visible == "OriginalBytes")
+                RepairReportSettlement(operation);
             return outcome + "/" + visible;
+        }
+
+        // A crash after the terminal journal write can leave a published report without its ticket.
+        // Restore it only while the exact completed request is still independently provable.
+        private void RepairReportSettlement(CatalogPublication saved, bool retiringBatch = false)
+        {
+            try
+            {
+                var log = journal;
+                if (log == null || closing || faulted || log.Outstanding != null || (Retiring && !retiringBatch))
+                    return;
+                var completed = log.FindCompleted(saved.Request);
+                if (completed == null || completed.Skipped || !completed.Progress.Settled ||
+                    !completed.Request.Matches(new CoordinatorRequest(saved.Request, saved.Original.Route,
+                        saved.OperatorSid, Convert.FromBase64String(saved.Original.Intent))))
+                    return;
+                if (!closing && !faulted && log == journal && log.Outstanding == null && (!Retiring || retiringBatch))
+                    saved.ConfirmSettlement();
+            }
+            catch (Exception error)
+            {
+                if (!RetentionUnavailable(error))
+                    throw;
+            }
         }
 
         private CatalogPublication RecoverReport(Guid request, Func<CatalogPublication, string, string, bool> permit)
@@ -148,6 +188,91 @@ namespace ADAnalyzer.Assessment
                 return null;
             return new CatalogPublication(reportStore, reportCustody, reportPartition, original,
                 issuer, request, attempt, hostBudget, profileBudget, permit);
+        }
+
+        // Only after journal.Complete returns. A published file alone cannot establish settlement.
+        private void ConfirmReportSettlement(ForegroundSession session)
+        {
+            try
+            {
+                var issued = session.Publication;
+                var saved = RecoverReport(issued.Request, PermitRecovery);
+                if (saved != null && saved.Attempt == issued.Attempt && saved.OperatorSid == issued.OperatorSid)
+                    saved.ConfirmSettlement();
+            }
+            catch (Exception e)
+            {
+                if (!RetentionUnavailable(e))
+                    throw;
+                // Keep the original Save outcome. Missing retirement proof always preserves the payload.
+            }
+        }
+
+        internal static bool RetentionUnavailable(Exception e)
+        {
+            return IsJournalFailure(e) || e is InvalidOperationException || e is FormatException || e is ArgumentException;
+        }
+
+        // One coalesced retry after an expired reader lets go, and a periodic pass on idle hosts.
+        private void WakeReportMaintenance()
+        {
+            if (closing)
+                return;
+            try { reportWake.Release(); }
+            catch (SemaphoreFullException) { }
+            catch (ObjectDisposedException) { }
+        }
+
+        private async Task MaintainReports()
+        {
+            var token = stopping.Token;
+            while (!token.IsCancellationRequested)
+            {
+                try { await reportWake.WaitAsync(TimeSpan.FromHours(1), token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                SweepExpiredReports();
+                Interlocked.Increment(ref completedReportSweeps);
+            }
+        }
+
+        private bool MaintenanceAllowed()
+        {
+            if (!Monitor.TryEnter(gate))
+                return false;
+            try { return !closing && !faulted && activeWork == null && !Retiring && CurrentEdition; }
+            finally { Monitor.Exit(gate); }
+        }
+
+        private void RestoreSettlement(Guid request, bool retiringBatch)
+        {
+            var operation = RecoverReport(request, PermitRecovery);
+            if (operation != null)
+                RepairReportSettlement(operation, retiringBatch);
+        }
+
+        // Broker maintenance only. Never run under the admission, status or cancellation locks.
+        internal void SweepExpiredReports()
+        {
+            MaintainReportStore(false);
+        }
+
+        private void MaintainReportStore(bool retiringBatch)
+        {
+            if (reportStore == null || reportApproval.Broker != brokerSid || journal == null)
+                return;
+            try
+            {
+                // At turnover the journal belongs to this task. Repair missing tickets before
+                // discarding their independent terminal receipts, without expiring reports here.
+                CatalogPublication.Sweep(reportStore, reportCustody, reportPartition, reportApproval,
+                    reportClock, () => retiringBatch ? !closing && !faulted && CurrentEdition : MaintenanceAllowed(),
+                    id => RestoreSettlement(id, retiringBatch), retiringBatch);
+            }
+            catch (Exception e)
+            {
+                if (!RetentionUnavailable(e))
+                    throw;
+            }
         }
 
         // The publisher stays in the authenticated choice. Only the connected peer receives a grant.
@@ -169,19 +294,22 @@ namespace ADAnalyzer.Assessment
                 purpose == "ReportRead" && MayReadReport(caller, selected.Original, purpose));
             if (operation == null)
                 throw new UnauthorizedAccessException();
-            return operation.OpenPublished(() => MayReadReport(caller, operation.Original, "ReportDisclose"));
+            return operation.OpenPublished(() => MayReadReport(caller, operation.Original, "ReportDisclose"),
+                reportClock, WakeReportMaintenance);
         }
 
         internal sealed class SavedCatalog : IDisposable
         {
             private readonly FileStream pin;
             private readonly Func<bool> permitted;
+            private readonly Action afterClose;
             private readonly byte[] bytes;
             internal readonly XmlReader Reader;
 
-            internal SavedCatalog(FileStream pin, XmlReader reader, Func<bool> permitted, byte[] bytes)
+            internal SavedCatalog(FileStream pin, XmlReader reader, Func<bool> permitted, byte[] bytes, Action afterClose)
             {
                 this.pin = pin;
+                this.afterClose = afterClose;
                 Reader = reader;
                 this.permitted = permitted;
                 this.bytes = bytes;
@@ -200,6 +328,7 @@ namespace ADAnalyzer.Assessment
                 {
                     Array.Clear(bytes, 0, bytes.Length);
                     pin.Dispose();
+                    afterClose();
                 }
             }
         }
@@ -219,6 +348,7 @@ namespace ADAnalyzer.Assessment
         private readonly long hostBytes, profileBytes;
         internal readonly CatalogApproval Original;
         internal readonly Guid Partition, Request, Attempt;
+        internal int RetentionDays = 30;
 
         internal CatalogPublication(CheckpointProfile store, string custody, Guid partition, CatalogApproval original,
             string operatorSid, Guid request, Guid attempt, long hostLimit, long profileLimit,
@@ -314,7 +444,8 @@ namespace ADAnalyzer.Assessment
                 Require(directory, "Select", null);
                 using (var lease = directory.TryAcquireScanLease())
                 {
-                    if (lease == null || Read(directory, Outstanding) != null || Read(directory, prefix + ".choice") != null)
+                    if (lease == null || Read(directory, Outstanding) != null || Read(directory, prefix + ".choice") != null ||
+                        Read(directory, prefix + ".settled") != null || Read(directory, prefix + ".retiring") != null)
                         throw new InvalidOperationException("Resolve the existing report request first.");
                     Require(directory, "Select", null);
                     Confirm(directory, prefix + ".choice", choice);
@@ -356,7 +487,8 @@ namespace ADAnalyzer.Assessment
             var content = new Content(selection);
             byte[] intent = Encode("Intent", Digest(choice), selection, issued.OperationId.ToString("D"),
                 issued.CollectionId.ToString("D"), issued.EvaluationId.ToString("D"),
-                issued.CompletedAt.ToString("o", CultureInfo.InvariantCulture));
+                issued.CompletedAt.ToString("o", CultureInfo.InvariantCulture),
+                RetentionDays.ToString(CultureInfo.InvariantCulture));
             using (var directory = store.Open())
             {
                 Require(directory, "Reserve", selection);
@@ -522,8 +654,164 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        private static string PartitionBinding(string custody, string key, CatalogApproval approval)
+        {
+            return Digest(Encode("ReportPartition", custody, key, approval.Broker,
+                approval.ProfileId, approval.Route.ToString("D")));
+        }
+
+        // This ticket survives request-batch turnover. Each digest binds the receipt for this
+        // exact publication, including its original edition and attempt, even after partial removal.
+        internal void ConfirmSettlement()
+        {
+            using (var directory = store.Open())
+            using (var lease = directory.TryAcquireScanLease(false))
+            {
+                if (lease == null || Read(directory, Outstanding) != null)
+                    return;
+                byte[] intent;
+                Content content;
+                string identity;
+                if (ReadOutcome(directory, "Retention", out intent, out content, out identity) != "Published" ||
+                    !content.Expires.HasValue || Read(directory, prefix + ".retiring") != null)
+                    return;
+                string owned = Digest(Encode("Owned", Digest(intent), identity));
+                string prepared = Digest(Encode("Prepared", owned, destination));
+                var ticket = Encode("Settled", PartitionBinding(Custody, prefix, Original),
+                    content.Expires.Value.ToString("o", CultureInfo.InvariantCulture), content.Selection,
+                    identity, Attempt.ToString("N"), Digest(choice), Digest(intent), owned, prepared,
+                    Digest(Encode("Done", prepared, "Published")));
+                Require(directory, "Retention", content.Selection);
+                Confirm(directory, prefix + ".settled", ticket);
+            }
+        }
+
+        internal static void Sweep(CheckpointProfile store, string custody, Guid partition, CatalogApproval approval,
+            Func<DateTimeOffset> clock, Func<bool> current, Action<Guid> repair, bool repairOnly)
+        {
+            var now = clock();
+            if (now.Offset != TimeSpan.Zero || !current())
+                return;
+            using (var directory = store.Open())
+            {
+                if (directory.OwnerSid != approval.Broker || Convert.ToBase64String(CheckpointStore.HashCustody(directory)) != custody)
+                    return;
+                string start = "report-" + partition.ToString("N") + "-";
+                foreach (string suffix in repairOnly ? new[] { ".done" } : new[] { ".retiring", ".done", ".settled" })
+                foreach (string path in Directory.EnumerateFiles(directory.Root, start + "*" + suffix))
+                {
+                    if (!current())
+                        return;
+                    string name = Path.GetFileName(path);
+                    Guid id;
+                    if (name.Length != start.Length + 32 + suffix.Length ||
+                        !Guid.TryParseExact(name.Substring(start.Length, 32), "N", out id) ||
+                        id == Guid.Empty || name != Key(partition, id) + suffix)
+                        continue;
+                    string key = Key(partition, id);
+                    try
+                    {
+                        if (suffix == ".done")
+                        {
+                            if (!File.Exists(Path.Combine(directory.Root, key + ".settled")) &&
+                                !File.Exists(Path.Combine(directory.Root, key + ".retiring")))
+                                repair(id);
+                            continue;
+                        }
+                        using (var lease = directory.TryAcquireScanLease(false))
+                        {
+                            if (lease == null || Read(directory, Outstanding) != null)
+                                return;
+                            Retire(directory, key, PartitionBinding(custody, key, approval),
+                                suffix == ".retiring", now, clock, current);
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        if (!ScanCoordinator.RetentionUnavailable(e))
+                            throw;
+                        // Busy readers, changed files and malformed tickets never grant deletion.
+                    }
+                }
+            }
+        }
+
+        private static void Retire(CheckpointDirectory directory, string key, string binding, bool resume,
+            DateTimeOffset now, Func<DateTimeOffset> clock, Func<bool> current)
+        {
+            var pending = Read(directory, key + ".retiring");
+            if (resume != (pending != null) || Read(directory, key + ".failed") != null)
+                return;
+            var settled = Read(directory, key + ".settled");
+            byte[] ticket = resume ? Convert.FromBase64String(Fields(pending, "Retiring", binding, 3)[0]) : settled;
+            if (ticket == null)
+                return;
+            if (settled != null)
+                Match(settled, ticket);
+            var fields = Fields(ticket, "Settled", binding, 11);
+            var due = DateTimeOffset.ParseExact(fields[0], "o", CultureInfo.InvariantCulture);
+            if (due.Offset != TimeSpan.Zero || now < due)
+                return;
+            var content = new Content(fields[1]);
+            var attempt = Guid.ParseExact(fields[3], "N");
+            using (var stage = CheckpointStore.OpenExisting(directory, key + "-" + attempt.ToString("N") + ".stage"))
+                if (stage != null)
+                    return;
+
+            Action guard = () =>
+            {
+                var observed = clock();
+                if (!current() || observed.Offset != TimeSpan.Zero || observed < now || Read(directory, Outstanding) != null)
+                    throw new InvalidOperationException("Report retirement is no longer current.");
+                now = observed;
+            };
+            var children = new[] { ".choice", ".intent", ".owned", ".prepared", ".done" };
+            for (int i = 0; i < children.Length; i++)
+            {
+                var record = Read(directory, key + children[i]);
+                if (record == null ? !resume : Digest(record) != fields[4 + i])
+                    return;
+            }
+            // An active reader denies this exclusive open. A durable retirement claim is
+            // required before deleting the original and for every restart with missing children.
+            string destination = key + ".catalog";
+            if (!directory.DiscardAuthenticatedChild(destination, file =>
+            {
+                if (directory.GetProtectedChildIdentity(file, destination) != fields[2] || !content.Matches(file))
+                    throw new InvalidDataException("Report ownership or content changed.");
+                guard();
+                if (!resume)
+                {
+                    pending = Encode("Retiring", binding, Convert.ToBase64String(ticket));
+                    Confirm(directory, key + ".retiring", pending);
+                }
+                guard();
+            }) && !resume)
+                return;
+
+            // Keep the restart claim pinned while removing exactly the authenticated receipt set.
+            directory.DiscardAuthenticatedChild(key + ".retiring", claim =>
+            {
+                Match(CheckpointStore.ReadProtected(claim, MetadataLimit), pending);
+                for (int i = children.Length - 1; i >= 0; --i)
+                    directory.DiscardAuthenticatedChild(key + children[i], file =>
+                    {
+                        if (Digest(CheckpointStore.ReadProtected(file, MetadataLimit)) != fields[4 + i])
+                            throw new InvalidDataException("A retained report receipt changed.");
+                        guard();
+                    });
+                directory.DiscardAuthenticatedChild(key + ".settled", file =>
+                {
+                    Match(CheckpointStore.ReadProtected(file, MetadataLimit), ticket);
+                    guard();
+                });
+                guard();
+            });
+        }
+
         // A read never releases a pending claim. Keep only the approved file pinned during disclosure.
-        internal ScanCoordinator.SavedCatalog OpenPublished(Func<bool> permitted)
+        internal ScanCoordinator.SavedCatalog OpenPublished(Func<bool> permitted, Func<DateTimeOffset> clock,
+            Action expired)
         {
             FileStream file = null;
             byte[] bytes = null;
@@ -539,7 +827,8 @@ namespace ADAnalyzer.Assessment
                             throw new InvalidOperationException("The report store is occupied.");
                         byte[] intent;
                         string identity;
-                        if (ReadOutcome(directory, "ReportRead", out intent, out content, out identity) != "Published")
+                        if (ReadOutcome(directory, "ReportRead", out intent, out content, out identity) != "Published" ||
+                            !content.CanRead(clock()) || Read(directory, prefix + ".retiring") != null)
                             throw new InvalidDataException("A settled report is required.");
                         var active = Read(directory, Outstanding);
                         if (active != null && active.SequenceEqual(intent))
@@ -565,7 +854,9 @@ namespace ADAnalyzer.Assessment
                 try
                 {
                     ScanCoordinator.RecordedReport.VerifyPublication(bytes, Original, OperatorSid, Request, content.Issued);
-                    var saved = new ScanCoordinator.SavedCatalog(file, reader, permitted, bytes);
+                    var saved = new ScanCoordinator.SavedCatalog(file, reader,
+                        () => permitted() && content.CanRead(clock()), bytes,
+                        () => { if (content.Expires.HasValue && clock() >= content.Expires.Value) expired(); });
                     bytes = null;
                     return saved;
                 }
@@ -667,6 +958,9 @@ namespace ADAnalyzer.Assessment
                 var result = new string[fields - 2];
                 for (int i = 0; i < result.Length; i++)
                     result[i] = reader.ReadString();
+                // Older authenticated intents have no retirement authority.
+                if (kind == "Intent" && bytes.Position < bytes.Length)
+                    result = result.Concat(new[] { reader.ReadString() }).ToArray();
                 if (bytes.Position != bytes.Length)
                     throw new InvalidDataException("Unexpected report receipt data.");
                 return result;
@@ -680,11 +974,29 @@ namespace ADAnalyzer.Assessment
             private readonly string hash;
             internal readonly string[] Issued;
             internal string Selection { get { return Issued[0]; } }
+            internal readonly DateTimeOffset? Expires;
+            private readonly DateTimeOffset completed;
+
+            internal bool CanRead(DateTimeOffset now)
+            {
+                return !Expires.HasValue ||
+                    (now.Offset == TimeSpan.Zero && now >= completed && now < Expires.Value);
+            }
 
             internal Content(string selection) : this(new[] { selection }) { }
 
             internal Content(string[] issued)
             {
+                if (issued.Length == 6)
+                {
+                    int days;
+                    completed = DateTimeOffset.ParseExact(issued[4], "o", CultureInfo.InvariantCulture);
+                    if (completed.Offset != TimeSpan.Zero || !Int32.TryParse(issued[5], NumberStyles.None,
+                        CultureInfo.InvariantCulture, out days) || days <= 0)
+                        throw new InvalidDataException("Invalid report expiry.");
+                    Expires = completed.AddDays(days);
+                    issued = issued.Take(5).ToArray();
+                }
                 Issued = issued;
                 string selection = issued[0];
                 long length;

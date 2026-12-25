@@ -822,6 +822,8 @@ Keep the request ID. `Save=Published` confirms creation. The report contains the
 
 The broker enforces a host budget and a configurable profile budget for saved report bytes. Both must have space. A failed save leaves earlier reports in place. The controlled host also bounds each in-memory recording at 16 MiB or the lower configured capture limit. These limits do not reserve free disk space for Windows or recovery. A cancelled scan with no issued decisions has no report to publish.
 
+The broker keeps a settled report for 30 days from completion unless the host set another whole-day period for that profile when saving. A later change applies to new reports. At expiry the broker stops disclosure. It checks for expired reports in the active profile at startup, hourly and when an expired reader closes. Activity or a held file can delay removal. An unresolved save or missing settlement proof stays protected. Reconcile the original request while its terminal journal receipt is available.
+
 ### Read a shared report
 
 In a fresh Windows shell, use the registered profile and the exact request ID from the saved scan. Replace the example ID with yours.

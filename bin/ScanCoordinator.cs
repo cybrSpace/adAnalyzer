@@ -1001,7 +1001,10 @@ namespace ADAnalyzer.Assessment
 
                         if (profileHistory != null)
                             profileHistory.VerifyRegistration(sharedRoute, operatorRevision);
-                        server = Task.WhenAll(listeners.Select(listener => Task.Run(() => ServeAsync(listener))));
+                        var tasks = listeners.Select(listener => Task.Run(() => ServeAsync(listener)));
+                        if (reportStore != null)
+                            tasks = tasks.Concat(new[] { Task.Run(new Func<Task>(MaintainReports)) });
+                        server = Task.WhenAll(tasks);
                     }
                     catch
                     {
@@ -1012,6 +1015,7 @@ namespace ADAnalyzer.Assessment
                     }
                 }
             }
+            SweepExpiredReports();
         }
 
         // Only the trusted broker supplies approved occurrences. The existing pipe cannot submit a due time.
@@ -1381,6 +1385,7 @@ namespace ADAnalyzer.Assessment
                     lock (controls)
                         turnover = Task.Run(new Action(() =>
                         {
+                            MaintainReportStore(true);
                             journal.PrepareIssue();
                             lock (controls)
                                 summaries.Advance();
@@ -1858,6 +1863,8 @@ namespace ADAnalyzer.Assessment
                 var progress = work.Checkpoint == null ? null : work.Checkpoint.LastCommittedProgress;
                 work.Dispose();
                 journal.Complete(CoordinatorProgress.Observe(snapshot, true));
+                if (selected != null && selected.SaveOutcome == "Published")
+                    ConfirmReportSettlement(selected);
 
                 lock (gate)
                 lock (controls)
@@ -1998,6 +2005,7 @@ namespace ADAnalyzer.Assessment
                 route.Dispose();
             if (listener != null)
                 listener.Dispose();
+            reportWake.Dispose();
             stopping.Dispose();
             if (fault != null)
                 throw new IOException("The coordinator listener ended unexpectedly.", fault);
