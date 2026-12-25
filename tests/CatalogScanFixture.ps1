@@ -1386,16 +1386,48 @@ foreach ($rule in $templates) {
         $profile.DomainPolicy.InventoryVersion = 1
         $fields = 'configuredCiphers|configuredProtocols|observedCiphers|observedProtocols|selectedVariant'
         $limitedFields = 'configuredCiphers|observedCiphers|observedProtocols|selectedVariant'
-        foreach ($arm in 'base','base/overlap','extraContext','selector','configured','missing','expired','between','between/overlap') {
-            $mode = $arm.Split('/')[0]
-            $overlap = $arm -cne $mode
+        # Independent field oracle, in the eleven check positions above. Vary one grant or fact at a time.
+        $byCheck = 'observedProtocols','configuredProtocols','observedProtocols','observedProtocols',
+            'observedProtocols','observedProtocols','observedProtocols','observedCiphers','configuredCiphers',
+            'observedCiphers','observedCiphers'
+        $positions = [ordered]@{ observedProtocols = 7; configuredProtocols = 1; observedCiphers = 3; configuredCiphers = 3 }
+        $external = 'playbook.legacy.ssl',$configured,'playbook.legacy.lm','playbook.legacy.digest'
+        $arms = @(
+            foreach ($name in 'base','base/overlap','extraContext','selector','configured','missing','expired','between','between/overlap') {
+                @{ Mode = $name.Split('/')[0]; Overlap = $name.EndsWith('/overlap') }
+            }
+            foreach ($key in 'role','observationWindow','protocol') { @{ Mode = 'alternate'; Axis = $key } }
+            foreach ($entry in $proof) {
+                @{ Mode = 'omit'; Target = $entry.CheckId }
+                foreach ($key in 'role','observationWindow','protocol') {
+                    if ($entry.Context.ContainsKey($key)) { @{ Mode = 'replace'; Target = $entry.CheckId; Axis = $key } }
+                }
+            }
+            @{ Mode = 'noPositionProof' }
+            foreach ($key in $external) { @{ Mode = 'unapproved'; Target = $key } }
+            @{ Mode = 'present' }
+            foreach ($key in $positions.Keys) {
+                @{ Mode = 'absent'; Field = $key }
+                @{ Mode = 'empty'; Field = $key }
+            }
+        )
+        if ($arms.Count -ne 61) { throw 'Endpoint control set changed.' }
+        foreach ($arm in $arms) {
+            $mode = $arm.Mode
+            $target = $arm['Target']
+            $axis = $arm['Axis']
+            $field = $arm['Field']
+            $overlap = [bool]$arm['Overlap']
+            $allPresent = $mode -cin 'present','absent','empty'
+            $blockedField = $mode -ceq 'unapproved' -and $target -ceq $configured
             $expanded = $mode -cin 'selector','configured','missing'
             $expired = $mode -cin 'expired','between'
             $inventory = @{
                 SourceId = 'fixture'; DomainId = $scope; ScopeId = $scope; Version = 1; Approved = $true
                 ApprovalId = 'synthetic'; ExpiresUtc = [datetimeoffset]::UtcNow.AddMinutes(5); Checks = @{}
             }
-            foreach ($id in 'playbook.legacy.ssl',$configured,'playbook.legacy.lm','playbook.legacy.digest') {
+            foreach ($id in $external) {
+                if ($mode -ceq 'unapproved' -and $id -ceq $target) { continue }
                 $inventory.Checks[$id] = @{ Parameters = @{ disallowedVariants = $selectors[$id].Clone() } }
             }
             if ($expanded) { $inventory.Checks[$configured].Parameters.disallowedVariants += 'TLS1.0' }
@@ -1409,6 +1441,16 @@ foreach ($rule in $templates) {
                         observedCiphers = @('DES'); configuredCiphers = @('DES') }
                 }
             })
+            foreach ($row in $rows) {
+                if ($mode -ceq 'alternate') { $row.Dimensions[$axis] = "alternate-$axis" }
+                if ($allPresent) {
+                    $row.Facts.observedProtocols = [string[]]$variants[0..6]
+                    $row.Facts.observedCiphers = [string[]]$variants[7..9]
+                    $row.Facts.configuredCiphers = [string[]]$variants[7..9]
+                    if ($mode -ceq 'absent') { $row.Facts.Remove($field) }
+                    if ($mode -ceq 'empty' -and $field -cne 'configuredProtocols') { $row.Facts[$field] = [string[]]@() }
+                }
+            }
             # Matched replies deliberately span the approval boundary.
             $replies = @{
                 'ServiceEndpoint/' = @{ Reply = 'ContinueFrom'; Source = 'test'; Rows = [hashtable[]]$rows[0..4]
@@ -1419,13 +1461,26 @@ foreach ($rule in $templates) {
             foreach ($page in $replies.Values) {
                 $page.Configured = [string[]]@('SSL3')
                 if ($mode -ceq 'configured') { $page.Configured += 'TLS1.0' }
-                if ($mode -ceq 'missing') { $page.Remove('Configured') }
+                if ($mode -ceq 'missing' -or ($mode -ceq 'absent' -and $field -ceq 'configuredProtocols')) {
+                    $page.Remove('Configured')
+                }
+                if ($mode -ceq 'empty' -and $field -ceq 'configuredProtocols') { $page.Configured = [string[]]@() }
+                if ($blockedField) { $page.Projection = $limitedFields }
             }
             if ($mode -ceq 'expired') { $replies['ServiceEndpoint/'].Projection = $limitedFields }
             if ($expired) { $replies['ServiceEndpoint/more'].Projection = $limitedFields }
             $job = New-CatalogWorkerCase $profile $bindings @{ServiceEndpoint = @('ServiceEndpoint-0')} $replies $inventory $scope $view
             $grant = $job.Proofs.Inputs.ServiceEndpoint.Grant
-            $grant.PositionContexts = $proof
+            if ($mode -cne 'noPositionProof') {
+                $grant.PositionContexts = @(foreach ($entry in $proof) {
+                    if ($mode -ceq 'omit' -and $entry.CheckId -ceq $target) { continue }
+                    $copy = $entry.Clone()
+                    $copy.Context = $entry.Context.Clone()
+                    if (($mode -ceq 'alternate' -and $copy.Context.ContainsKey($axis)) -or
+                        ($mode -ceq 'replace' -and $entry.CheckId -ceq $target)) { $copy.Context[$axis] = "alternate-$axis" }
+                    $copy
+                })
+            }
             if ($mode -ceq 'extraContext') {
                 $grant.PositionContexts += @{ SubjectId = 'ServiceEndpoint-0'; CheckId = $tls; DefinitionVersion = 1
                     Context = @{ role = 'second-role'; observationWindow = 'position-observationWindow' } }
@@ -1456,25 +1511,39 @@ foreach ($rule in $templates) {
             $hits = if ($expired) { 2 } elseif ($mode -ceq 'configured') { 5 }
                 elseif ($mode -ceq 'missing') { 3 } else { 4 }
             $clears = if ($expired) { 8 } elseif ($mode -ceq 'selector') { 11 } else { 10 }
-            $expectedReads = if ($mode -ceq 'expired') { 0 } elseif ($mode -ceq 'between') { 5 } else { 10 }
+            if ($allPresent) {
+                $affected = if ($mode -ceq 'present') { 0 } else { $positions[$field] }
+                $hits = 14 - $affected
+                $clears = if ($mode -ceq 'empty') { $affected } else { 0 }
+            }
+            if ($mode -ceq 'unapproved') {
+                if ($target -cin 'playbook.legacy.ssl',$configured) { $hits-- } else { $clears-- }
+                if ($result.BlockedChecks[$target] -cne 'InventoryCheckMissing') { throw "Wrong block for $target." }
+            }
+            $gapCount = [int]($mode -cin 'extraContext','replace')
+            $expectedReads = if ($mode -ceq 'expired' -or $blockedField) { 0 } elseif ($mode -ceq 'between') { 5 } else { 10 }
             if ($job.Pages.ConfiguredReads -ne $expectedReads -or $result.Status -cne 'Limited' -or
                 $result.PopulationCoverage -cne 'Complete' -or $result.Evidence.Population['ServiceEndpoint'].Matched -ne 1 -or
                 $result.Decisions.Count -ne 110 -or $result.PositionCoverage.Count -ne 11 -or
-                $result.BlockedChecks.Count -ne (4 * [int]$expired) -or $result.DimensionGaps.Count -ne [int]($mode -ceq 'extraContext') -or
+                $result.BlockedChecks.Count -ne (4 * [int]$expired + [int]($mode -ceq 'unapproved')) -or
+                $result.DimensionGaps.Count -ne $gapCount -or
                 $report.FindingsByObject.Count -ne 1 -or $report.FindingsByObject[0].Findings.Count -ne $hits -or
-                $report.Totals.Finding -ne $hits -or $report.Totals.ScopedNonfinding -ne $clears -or
+                $report.Totals.Finding -ne $hits -or [int]$report.Totals['ScopedNonfinding'] -ne $clears -or
                 $report.Totals.Unknown -ne (110 - $hits - $clears) -or -not $runs.Add($result.Evidence.CollectionId)) {
-                throw "Unexpected endpoint report $mode ($($result.Status), $($report.Totals.Finding), $($report.Totals.ScopedNonfinding))."
+                throw "Unexpected endpoint report $mode/$target/$axis/$field ($($result.Status), $($report.Totals.Finding), $($report.Totals['ScopedNonfinding']))."
             }
-            Assert-IssuedDetail $report ServiceEndpoint ServiceEndpoint-0 110 -Gaps ([int]($mode -ceq 'extraContext'))
+            Assert-IssuedDetail $report ServiceEndpoint ServiceEndpoint-0 110 -Gaps $gapCount
             if ($job.Order.Count -ne 3) { throw 'Endpoint detail acquired new evidence.' }
-            if ($expired) {
+            if ($expired -or $blockedField) {
+                $flags = [Reflection.BindingFlags]'NonPublic, Instance'
                 # Inspect the sealed columns before restoring only the fixture's approval date.
                 $sealed = $result.Evidence.GetType().GetField('Rows', $flags).GetValue($result.Evidence)
                 for ($i = 0; $i -lt 10; $i++) {
                     $retained = $sealed[$i].GetType().GetMethod('TryRead', $flags).Invoke($sealed[$i], [object[]]@('configuredProtocols',$null))
                     if ($retained -ne ($i -lt $expectedReads)) { throw "Unexpected retention $mode/$i." }
                 }
+            }
+            if ($expired) {
                 $null = $setter.Invoke($pin, [object[]]@($inventory.ExpiresUtc))
                 $replay = $job.Owner.Evaluate($job.Plan, $result.Evidence)
                 if (-not [object]::ReferenceEquals($replay.Evidence, $result.Evidence) -or $replay.BlockedChecks.Count -ne 4 -or
@@ -1489,26 +1558,46 @@ foreach ($rule in $templates) {
                 $id = $ids[$j]
                 $allowed = $selectors[$id].Clone()
                 if ($expanded -and $id -ceq $configured) { $allowed += 'TLS1.0' }
-                $unavailable = $expired -and $inventory.Checks.ContainsKey($id)
+                $block = if ($expired -and $inventory.Checks.ContainsKey($id)) { 'InventoryExpired' }
+                    elseif ($mode -ceq 'unapproved' -and $target -ceq $id) { 'InventoryCheckMissing' }
                 $coverage = $result.PositionCoverage[$id]
                 $missing = if ($mode -ceq 'extraContext' -and $id -ceq $tls) { 2 } else { 0 }
-                if ($coverage.Observed -ne 10 -or $coverage.Replayed) { throw "Lost or repeated variant $mode/$id." }
-                if ($unavailable) {
-                    if ($coverage.Reason -cne 'InventoryExpired' -or $null -ne $coverage.Expected -or $null -ne $coverage.Matched) {
-                        throw "Expired approval supplied coverage $mode/$id."
+                $matched = $allowed.Count
+                if ($id -ceq $target -and $mode -cin 'omit','replace') { $matched = 0 }
+                if ($id -ceq $target -and $mode -ceq 'replace') {
+                    $missing = $allowed.Count
+                    $gap = $result.DimensionGaps[0]
+                    if ($gap.CheckId -cne $id -or $gap.RuleId -cne $id -or $gap.SubjectId -cne 'ServiceEndpoint-0' -or
+                        $gap.Family -cne 'ServiceEndpoint' -or $gap.ExpectedPositions -ne $missing -or $gap.ObservedPositions -ne 0 -or
+                        $gap.MissingPositions -ne $missing -or $gap.Context.Count -ne $proof[$j].Context.Count) {
+                        throw "Wrong substituted gap $id/$axis."
                     }
-                } elseif ($coverage.Reason -cne 'PositionMismatch' -or $coverage.Expected -ne ($allowed.Count + $missing) -or
-                    $coverage.Matched -ne $allowed.Count -or $coverage.Unexpected -ne (10 - $allowed.Count)) {
-                    throw "Wrong endpoint coverage $mode/$id."
+                    foreach ($key in $proof[$j].Context.Keys) {
+                        $value = if ($key -ceq $axis) { "alternate-$axis" } else { $proof[$j].Context[$key] }
+                        if ($gap.Context[$key] -cne $value) { throw "Wrong gap axis $id/$axis/$key." }
+                    }
+                }
+                if ($coverage.Observed -ne 10 -or $coverage.Replayed) { throw "Lost or repeated variant $mode/$id." }
+                if ($block -or $mode -ceq 'noPositionProof') {
+                    $failure = if ($block) { $block } else { 'PositionCoverageUnverified' }
+                    if ($coverage.Reason -cne $failure -or $null -ne $coverage.Expected -or $null -ne $coverage.Matched -or
+                        $null -ne $coverage.Missing -or $null -ne $coverage.Unexpected) { throw "False coverage $mode/$id." }
+                } elseif ($coverage.Reason -cne 'PositionMismatch' -or $coverage.Expected -ne ($matched + $missing) -or
+                    $coverage.Matched -ne $matched -or $coverage.Missing -ne $missing -or $coverage.Unexpected -ne (10 - $matched)) {
+                    throw "Wrong endpoint coverage $mode/$id/$axis."
                 }
                 for ($i = 0; $i -lt 10; $i++) {
                     $decision = $result.Decisions[11 * $i + $j]
                     $variant = $variants[$i]
                     $expected = 'Unknown'
-                    if ($unavailable) { $reason = 'InventoryExpired' }
+                    if ($block) { $reason = $block }
                     elseif ($allowed -cnotcontains $variant) { $reason = 'UnapprovedDimension' }
-                    elseif ($mode -ceq 'missing' -and $id -ceq $configured) { $reason = 'InsufficientEvidence' }
-                    elseif ($variant -cin 'SSL3','DES' -or ($mode -ceq 'configured' -and $id -ceq $configured)) {
+                    elseif (($mode -ceq 'missing' -and $id -ceq $configured) -or
+                        ($mode -ceq 'absent' -and $field -ceq $byCheck[$j])) { $reason = 'InsufficientEvidence' }
+                    elseif ($mode -ceq 'empty' -and $field -ceq $byCheck[$j]) {
+                        $expected = 'ScopedNonfinding'; $reason = 'ConditionNotMet'
+                    }
+                    elseif ($allPresent -or $variant -cin 'SSL3','DES' -or ($mode -ceq 'configured' -and $id -ceq $configured)) {
                         $expected = 'Finding'; $reason = 'ConditionMet'
                     } else { $expected = 'ScopedNonfinding'; $reason = 'ConditionNotMet' }
                     $ref = if ($expected -cne 'Unknown') { 'obs-ServiceEndpoint-0' }
@@ -1519,13 +1608,15 @@ foreach ($rule in $templates) {
                         $decision.Outcome -cne $expected -or $decision.Reason -cne $reason -or $decision.EvidenceId -cne $ref) {
                         throw "Wrong endpoint outcome $mode/$id/$variant ($($decision.Outcome)/$($decision.Reason))."
                     }
-                    foreach ($axis in $axes.Keys) {
-                        if ($decision.Dimensions[$axis] -cne $axes[$axis]) { throw "Changed $axis for $mode/$id/$variant." }
+                    foreach ($key in $axes.Keys) {
+                        $value = if ($mode -ceq 'alternate' -and $key -ceq $axis) { "alternate-$axis" } else { $axes[$key] }
+                        if ($decision.Dimensions[$key] -cne $value) { throw "Changed $key for $mode/$id/$variant." }
                     }
                 }
             }
         }
         Write-Host "PASS CatalogWorkerEndpoints $Loader 11 checks, 96 unapproved variants, changed grant, selectors, facts and expiry"
+        Write-Host "PASS CatalogWorkerEndpointPairs $Loader 3 alternate contexts, 11 omissions, 24 substitutions, missing grant, 4 inventory removals and 9 fact controls"
     }
 
     # A short page and an empty page both have successors. A duplicate crosses pages.

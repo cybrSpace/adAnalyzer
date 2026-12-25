@@ -715,6 +715,7 @@ try {
                 "PASS CatalogWorkerDetail $case exact objects, gaps, annotations and severity without new reads"
                 "PASS CatalogWorkerRoster $case 52 families, omission, substitution, denial and matched peer"
                 "PASS CatalogWorkerEndpoints $case 11 checks, 96 unapproved variants, changed grant, selectors, facts and expiry"
+                "PASS CatalogWorkerEndpointPairs $case 3 alternate contexts, 11 omissions, 24 substitutions, missing grant, 4 inventory removals and 9 fact controls"
                 "PASS CatalogWorkerControls $case admission, denial, held proof and continuation, cancellation and recovery"
                 "PASS CatalogWorkerAuthority $case 7 authority combinations and 4 disputed-page controls"
                 "PASS CatalogWorkerLockout $case 16 users, 2 page orders, starter bounds and exact playbook, 384 decisions"
