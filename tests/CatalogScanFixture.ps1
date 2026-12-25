@@ -5934,6 +5934,117 @@ foreach ($rule in $templates) {
     if ($reads.Count -ne 2 -or $reads[0] -eq $reads[1] -or $attempts.Count) { throw 'Unexpected joint reader call.' }
     Write-Host "PASS CatalogMembershipPolicy $Loader 10 users, 20 decisions, primary edge limit and policy closure"
 
+    # Membership dependencies and assessed Group subjects share a run, not a roster.
+    & {
+        $mixed = New-LinkProfile $target.Sid
+        $mixed.Families = @('User', 'Group')
+        $mixed.Rules = @($threshold, $mixed.Rules[2], $Lookup['user.sid.history'],
+            $Lookup['group.empty'], $Lookup['group.nested'])
+        $enrollment = @{
+            User = @{ SourceId = 'dc1'; AuthorityId = 'user-inventory' }
+            Group = @{ SourceId = 'dc1'; AuthorityId = 'group-inventory' }
+        }
+        $rosters = @{
+            User = [string[]]@('primary','direct','nested','repeated','visible-and-hidden',
+                'closed','unresolved','duplicate-id','interrupted')
+            Group = [string[]]@('empty','nested-group')
+        }
+        $users = foreach ($name in $rosters.User) {
+            $graph = if ($name -ceq 'repeated') {
+                @{ PrimaryComplete = $true; PrimaryId = $target.Id; Nodes = @($target)
+                    Ranges = @((New-Range @($target.Id) 0 $false), (New-Range @($target.Id) 1)) }
+            } else { $cases[$name].Graph.Clone() }
+            # The earlier immutable-capture test deliberately removed this link.
+            if ($name -ceq 'nested') { $graph.Nodes = @($target, (New-GroupNode 2006 @($target.Id))) }
+            $proof = @{
+                Family = 'User'; SubjectId = $name; EvidenceId = "input-$name"
+                ScopeId = 'approved'; SourceId = 'dc1'; DomainId = 'domain'
+                ForestId = 'forest'; ReaderViewId = 'reader'; Eligible = $true; Visible = $true
+            }
+            $facts = @{ enabled = $true; acctType = 'personal' }
+            # History presence is independent of effective group membership.
+            if ($name -cne 'unresolved') { $facts['sidHistory.count'] = [int]($name -ceq 'closed') }
+            @{
+                Family = 'User'; SubjectId = $name; EvidenceId = "input-$name"; Qualified = $true
+                ScopeId = 'approved'; ReaderViewId = 'reader'; Facts = $facts; Membership = $proof + $graph
+            }
+        }
+        $groups = foreach ($name in $rosters.Group) {
+            $count = [int]($name -ceq 'nested-group')
+            @{
+                Family = 'Group'; SubjectId = $name; EvidenceId = "input-$name"; Qualified = $true
+                ScopeId = 'approved'; ReaderViewId = 'reader'
+                Facts = @{ 'orgUnit.L0' = 'Accounts'; 'members.count' = $count; 'memberOf.count' = $count }
+            }
+        }
+        $dependency = @{ Family = 'Group'; ScopeId = 'approved'; ReaderViewId = 'reader'
+            Role = 'Dependency'; SubjectId = $target.Id.ToString('D') }
+        $inputs = @{
+            'User/' = @{ Reply = 'ContinueFrom'; Source = 'dc1'; Rows = [hashtable[]]($users[0..3]); Next = 'more' }
+            'User/more' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]($users[4..8]) }
+            'Group/' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]($groups + $dependency) }
+        }
+        $work = New-CatalogWorkerCase $mixed $enrollment $rosters $inputs
+        $collections = [Collections.Generic.HashSet[guid]]::new()
+        foreach ($terminal in $false, $true) {
+            # Change only the last range's terminal bit on the same frozen Plan.
+            $users[8].Membership.Ranges = @(New-Range @($ordinary.Id) 0 $terminal)
+            $report = Invoke-CatalogWorkerCase $work @('User/','User/more','Group/')
+            $result = $report.Evaluation
+            $proof = $result.Evidence
+            if (-not $collections.Add($proof.CollectionId) -or $result.PopulationCoverage -cne 'Complete' -or
+                $result.Status -cne 'Limited' -or $result.Decisions.Count -ne 31 -or $result.BlockedChecks.Count -or
+                $proof.Population.Count -ne 2 -or $proof.Observed -ne 11 -or $proof.Dependencies -ne 1 -or
+                $attempts.Count -or $reads.Count -ne 2) { throw 'Mixed membership scope or read count changed.' }
+            foreach ($id in $target.Id, $middle.Id, $hidden.Id, $ordinary.Id, $missing) {
+                if ($null -ne $report.InspectObject('Group', $id.ToString('D'))) {
+                    throw 'Dependency-only group became an assessed object.'
+                }
+            }
+            $ledger = @{}
+            foreach ($item in $result.Decisions) { $ledger.Add("$($item.SubjectId)/$($item.CheckId)", $item) }
+            foreach ($family in 'User','Group') {
+                $population = $proof.Population[$family]
+                $size = $rosters[$family].Count
+                if ($population.Expected -ne $size -or $population.Observed -ne $size -or
+                    $population.Matched -ne $size -or $population.Reason -cne 'Complete') {
+                    throw "Incorrect mixed roster for $family."
+                }
+                foreach ($name in $rosters[$family]) {
+                    $expected = if ($family -ceq 'Group') {
+                        @{
+                            'group.empty' = if ($name -ceq 'empty') { 'Finding' } else { 'ScopedNonfinding' }
+                            'group.nested' = if ($name -ceq 'nested-group') { 'Finding' } else { 'ScopedNonfinding' }
+                        }
+                    } else {
+                        $gap = $name -cin 'unresolved','duplicate-id' -or ($name -ceq 'interrupted' -and !$terminal)
+                        @{
+                            'playbook.hygiene.membership.threshold' = if ($name -ceq 'nested') { 'Finding' }
+                                elseif ($gap -or $name -ceq 'visible-and-hidden') { 'Unknown' } else { 'ScopedNonfinding' }
+                            'user.personal.privileged.membership' = if ($gap) { 'Unknown' }
+                                elseif ($name -cin 'closed','interrupted') { 'ScopedNonfinding' } else { 'Finding' }
+                            'user.sid.history' = if ($name -ceq 'closed') { 'Finding' }
+                                elseif ($name -ceq 'unresolved') { 'Unknown' } else { 'ScopedNonfinding' }
+                        }
+                    }
+                    Assert-IssuedDetail $report $family $name $expected.Count
+                    foreach ($check in $expected.Keys) {
+                        $item = $ledger["$name/$check"]
+                        $reference = if ($expected[$check] -cne 'Unknown') { "input-$name" }
+                        if ($item.Family -cne $family -or $item.Outcome -cne $expected[$check] -or
+                            $item.EvidenceId -cne $reference) { throw "Incorrect mixed result for $name/$check." }
+                    }
+                }
+            }
+            # Reset only the fixture's verified call logs after settlement.
+            $entry = $null
+            while ($work.Order.TryDequeue([ref]$entry)) {}
+            while ($work.Pages.Calls.TryDequeue([ref]$entry)) {}
+            while ($work.Proofs.Calls.TryDequeue([ref]$entry)) {}
+        }
+        Write-Host "PASS CatalogWorkerGroups $Loader 9 users, 2 assessed groups, one range change and 62 decisions"
+    }
+
     $bindings = @{ User = @{ SourceId = 'dc1'; AuthorityId = 'user-inventory' } }
     $roster = @{ User = [string[]]@('at-limit','over-limit','closed-default','unattested','unresolved-group',
         'unresolved-default','unresolved-direct','unresolved-constructed','missing-group','missing-default') }

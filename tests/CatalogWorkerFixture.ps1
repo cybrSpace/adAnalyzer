@@ -240,8 +240,10 @@ function Invoke-CatalogWorkerCase($Case, [string[]]$Pages, [switch]$Overlap) {
                 ($page.RequiredFacts -join '|') -cne $projection) {
                 throw 'Worker changed page identity, scope or fields.'
             }
+            # In mixed scans only User pages may acquire the membership graph.
+            $expectsGraph = $Case.Graph -and $page.Family -ceq 'User'
             if (($null -ne $page.PolicyAuthority) -ne $Case.Policy -or
-                ($null -ne $page.MembershipAuthority) -ne $Case.Graph) { throw 'Unexpected authority.' }
+                ($null -ne $page.MembershipAuthority) -ne $expectsGraph) { throw 'Unexpected authority.' }
             foreach ($authority in $page.MembershipAuthority, $page.PolicyAuthority) {
                 if ($null -ne $authority -and ($authority.ForestId -cne 'forest' -or
                     $authority.DomainId -cne 'domain' -or $authority.SourceId -cne 'dc1')) { throw 'Worker changed joint authority.' }
