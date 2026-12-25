@@ -628,12 +628,7 @@ if ($script:attempts.Count -or ($null -ne $observer -and $observer::Drain()) -or
         try { $writer.Write($program) } finally { $writer.Dispose() }
     }
     finally { $stream.Dispose() }
-    # Both cold shells wait on private input. Only feed the second after the first exits.
-    $readers = [ordered]@{}
     foreach ($mode in 'RecordedOnly', 'ObservedRead') {
-        $readers[$mode] = Start-CoordinatorCrashChild ('-NoLogo -NoProfile -NonInteractive -File "{0}"' -f $scriptPath) -RedirectInput
-    }
-    foreach ($mode in $readers.Keys) {
         $root = if ($mode -ceq 'RecordedOnly') { $PackageRoot } else { New-RecordedReadObserver }
         $lines = @(
             [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($root))
@@ -644,7 +639,7 @@ if ($script:attempts.Count -or ($null -ne $observer -and $observer::Drain()) -or
                 [Convert]::ToBase64String($sample.Bytes)
             }
         )
-        $child = $readers[$mode]
+        $child = Start-CoordinatorCrashChild ('-NoLogo -NoProfile -NonInteractive -File "{0}"' -f $scriptPath) -RedirectInput
         $inputBytes = [Text.Encoding]::ASCII.GetBytes(($lines -join [Environment]::NewLine) + [Environment]::NewLine)
         $send = $close = 'OK'
         try {
@@ -2438,20 +2433,16 @@ function Receive-ReportSignal($Root, $Name, $Limit, $Child = $null) {
     [IO.File]::ReadAllText($path, [Text.Encoding]::ASCII)
 }
 
-function Start-ReportRecovery($Root, [switch]$Observe) {
+function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, $Request, $Capture, [switch]$Observe) {
     $fresh = Join-Path $Root 'recovery-child'
     $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -RecoverSaved -FixtureRoot "{1}" -PackageRoot "{2}"' -f
         $PSCommandPath, $fresh, $PackageRoot
-    if ($Observe) { $arguments += ' -ObserveReport' }
-    Start-CoordinatorCrashChild $arguments -RedirectInput -ReportDialogue
-}
-
-function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, $Request, $Capture, [switch]$Observe, $Prepared) {
     $config = Join-Path $assets 'ADAnalyzer.foreground'
     $oracle = Get-ExpectedReportRows $Capture
     $options = '-Profile synthetic -Report ' + $Capture.RequestId.ToString('D')
     $phases = @('denied','withdrawn','interrupted','complete')
     if ($Observe) {
+        $arguments += ' -ObserveReport'
         $phases = @('complete')
     }
     $script:pilotDrained = $false
@@ -2459,7 +2450,7 @@ function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, 
     $verified = 0
     $transfer = 'Input'
     $closed = $false
-    $child = if ($null -ne $Prepared) { $Prepared } else { Start-ReportRecovery $Root -Observe:$Observe }
+    $child = Start-CoordinatorCrashChild $arguments -RedirectInput -ReportDialogue
     try {
         # The fresh broker receives identifiers and test cutoffs, never credentials or either recorded result.
         Send-RecoveryControl $child @($Custody, $Partition, $Route, $Revision, $Request, $a.Sid.Value, $b.Sid.Value,
@@ -3086,10 +3077,7 @@ function Test-SharedSave {
     try { $initialTicket = $readTicket.Invoke($null, [object[]]@($stream, 4096, $true)) }
     finally { $stream.Dispose() }
     [IO.File]::Delete($ticketPath)
-    # Both processes are tracked for cleanup, but only one receives recovery authority at a time.
-    $primaryReader = Start-ReportRecovery $root
-    $observedReader = Start-ReportRecovery $root -Observe
-    Assert-RestartedReport $root $custody $partition $route $revision $lostRequest $savedCapture -Prepared $primaryReader
+    Assert-RestartedReport $root $custody $partition $route $revision $lostRequest $savedCapture
     $null = Get-PublicationFixtureIdentity $store $ticketName
     $stream = [IO.File]::OpenRead($ticketPath)
     try { $restoredTicket = $readTicket.Invoke($null, [object[]]@($stream, 4096, $true)) }
@@ -3098,7 +3086,7 @@ function Test-SharedSave {
         'Restart reconciliation did not recover the exact retirement authority.'
     )
     $beforeRead[$ticketName] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($ticketPath))
-    Assert-RestartedReport $root $custody $partition $route $revision $lostRequest $savedCapture -Observe -Prepared $observedReader
+    Assert-RestartedReport $root $custody $partition $route $revision $lostRequest $savedCapture -Observe
     $retention = @{
         Root = $root; Partition = $partition; Short = $lostRequest; Evaluation = $evaluation
         OtherPartition = $otherPartition; OtherRequest = $otherRequest; OtherRefusal = $otherRefusal
@@ -4919,6 +4907,40 @@ function Invoke-IssuedTurnover($Broker, [guid]$Probe, [int]$Total) {
     $head[1]
 }
 
+function Invoke-IndependentHistoryFill([string]$ProgramData, [scriptblock]$CheckSave) {
+    # Seed only the legacy journal here. It has no listener, provider or shared scan slot.
+    # A private runspace owns the legacy journal, a different ACL root and its cleanup.
+    $shell = [PowerShell]::Create()
+    try {
+        $null = $shell.AddScript('param($ProgramData, $ownerSid)
+            Set-StrictMode -Version Latest
+            $ErrorActionPreference = "Stop"').AddArgument($ProgramData).AddArgument($ownerSid)
+        foreach ($name in 'Assert-CoordinatorFixture','Assert-OrdinaryDirectory','New-CoordinatorDirectory','Assert-PhysicalReceiptCapacity') {
+            $body = (Get-Item -LiteralPath ('Function:\' + $name)).Definition
+            $null = $shell.AddStatement().AddScript("function $name {`n$body`n}")
+        }
+        $null = $shell.AddStatement().AddScript('Assert-PhysicalReceiptCapacity $ProgramData')
+        $running = $shell.BeginInvoke()
+        $failure = $null
+        try { & $CheckSave }
+        catch { $failure = $_ }
+        try {
+            $receipt = $shell.EndInvoke($running)
+            Assert-CoordinatorFixture (-not $shell.HadErrors -and $receipt.Count -eq 1 -and
+                $receipt[0] -cmatch '^Protected receipt boundary issueMs=[0-9]+ reopenMs=[0-9]+ cleanupMs=[0-9]+$') (
+                'Unexpected boundary receipt. Outputs={0}, errors={1}.' -f $receipt.Count, $shell.Streams.Error.Count
+            )
+            $receipt[0]
+        }
+        catch {
+            if ($null -eq $failure) { throw }
+            throw [AggregateException]::new('Both the Save checks and the legacy history check failed.', [Exception[]]@($failure.Exception, $_.Exception))
+        }
+        if ($null -ne $failure) { throw $failure }
+    }
+    finally { $shell.Dispose() }
+}
+
 function Assert-PhysicalReceiptCapacity([string]$ProgramData) {
     # The owning fixture has already verified the disposable Windows host and runner identity.
     $limit = 16384
@@ -4960,7 +4982,8 @@ function Assert-PhysicalReceiptCapacity([string]$ProgramData) {
     New-CoordinatorDirectory $root @() $null
     try {
         $profile = [ADAnalyzer.Assessment.CheckpointProfile]::new($root)
-        $journalType.GetMethod('Initialize', $static).Invoke($null, [object[]]@($profile))
+        # Reflection returns a null object for each void call. Only emit the boundary receipt.
+        $null = $journalType.GetMethod('Initialize', $static).Invoke($null, [object[]]@($profile))
         $journal = $constructor.Invoke([object[]]@($profile))
         # Use the real protected terminal writer to seed the old history without provider calls.
         $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -4974,12 +4997,12 @@ function Assert-PhysicalReceiptCapacity([string]$ProgramData) {
             if ($n -eq $limit) {
                 Assert-CoordinatorFixture ($count.GetValue($journal) -eq ($limit - 1) -and
                     $capacity.GetValue($journal, $null)) 'The last receipt slot was lost.'
-                $reserve.Invoke($journal, [object[]]@($request, $null))
-                $journalType.GetMethod('Complete', $instance).Invoke($journal, [object[]]@($completed))
+                $null = $reserve.Invoke($journal, [object[]]@($request, $null))
+                $null = $journalType.GetMethod('Complete', $instance).Invoke($journal, [object[]]@($completed))
             }
             else {
                 $record = $constructRecord.Invoke([object[]]@($request, $completed, $null, $false, $null))
-                $issue.Invoke($journal, [object[]]@($record))
+                $null = $issue.Invoke($journal, [object[]]@($record))
             }
         }
         $issueMs = $timer.ElapsedMilliseconds
@@ -4996,7 +5019,7 @@ function Assert-PhysicalReceiptCapacity([string]$ProgramData) {
                 $reopenMs = $timer.ElapsedMilliseconds
             }
             $full = $false
-            try { $reserve.Invoke($journal, [object[]]@($next, $null)) }
+            try { $null = $reserve.Invoke($journal, [object[]]@($next, $null)) }
             catch {
                 $cause = $_.Exception.GetBaseException()
                 $full = $cause -is [InvalidOperationException] -and
@@ -6723,7 +6746,14 @@ function Invoke-CoordinatorUserReply {
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
     $foregroundStorage = $true
     $foregroundReceipts = @()
-    Test-SharedSave
+    if ($WaitForPackageChecks) {
+        # Keep disk-heavy history fills serial. Use the separate cold Save launches for overlap.
+        Assert-CoordinatorFixture ($volume.AvailableFreeSpace -ge (4 * 16384 * 8KB)) 'Insufficient space for protected fixtures.'
+        Invoke-IndependentHistoryFill $programData { Test-SharedSave }
+        Assert-SyntheticTrace ''
+        'PASS Desktop legacy receipt and independent Save checks settled before the next broker'
+    }
+    else { Test-SharedSave }
     $storageOwned = $false
     $foregroundStorage = $false
     'PASS packaged shared Save preserved the issued answer and charge through create-only publication'
@@ -7903,8 +7933,7 @@ function Invoke-CoordinatorUserReply {
     $orphanObserved = $true
     $coordinator.Dispose()
     $coordinator = $null
-    # Keep the history fill outside all live approvals and provider barriers.
-    Assert-PhysicalReceiptCapacity $programData
+    if (-not $WaitForPackageChecks) { Assert-PhysicalReceiptCapacity $programData }
     Assert-SyntheticTrace $domainTrace
 }
 catch {
