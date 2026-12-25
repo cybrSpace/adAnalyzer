@@ -6791,6 +6791,86 @@ foreach ($rule in $templates) {
     Write-Host "PASS CatalogDomainQuota $Loader 18 cases per target, 36 scans, 40 pages, conflict refused before reads"
 } $lookup $Loader
 
+# One approved catalog of Domain objects. Each result belongs to this scope and reader.
+& {
+    param($Lookup, $Loader)
+    Set-StrictMode -Version 3.0
+    $id = 'playbook.attributes.machine.account.quota'
+    $profile = @{
+        ProfileId = 'domain-inventory'; ScopeId = 'approved'; ReaderViewId = 'reader'
+        Families = @('Domain'); Rules = @($Lookup[$id])
+    }
+    $bindings = @{ Domain = @{ SourceId = 'domain-source'; AuthorityId = 'domain-register' } }
+    $roster = @{ Domain = [string[]]@('alpha.invalid', 'beta.invalid') }
+    $first = @{
+        Family = 'Domain'; SubjectId = 'alpha.invalid'; EvidenceId = 'alpha-quota'
+        ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true; Facts = @{ machineAccountQuota = 1 }
+    }
+    $dependency = @{
+        Family = 'Domain'; SubjectId = 'beta.invalid'; Role = 'Dependency'
+        ScopeId = 'approved'; ReaderViewId = 'reader'
+    }
+    foreach ($mode in 'both', 'denied', 'dependencyOnly', 'outside') {
+        $second = @{
+            Family = 'Domain'; SubjectId = 'beta.invalid'; EvidenceId = 'beta-quota'
+            ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true; Facts = @{ machineAccountQuota = 0 }
+        }
+        $pages = @{
+            'Domain/' = @{ Reply = 'ContinueFrom'; Source = 'domain-source'; Next = 'tail'
+                Rows = [hashtable[]]@($first, $dependency) }
+            'Domain/tail' = @{ Reply = 'CompleteFrom'; Source = 'domain-source'; Rows = [hashtable[]]@($second) }
+        }
+        $end = 'Terminal'
+        switch ($mode) {
+            'both' { $reason = 'Complete' }
+            'denied' { $pages['Domain/tail'] = @{ Reply = 'Denied' }; $end = $reason = 'Denied' }
+            'dependencyOnly' { $pages['Domain/tail'].Rows = [hashtable[]]@(); $reason = 'PopulationRosterMismatch' }
+            'outside' { $second.ScopeId = 'other'; $end = $reason = 'InvalidPage' }
+        }
+        $worker = New-CatalogWorkerCase $profile $bindings $roster $pages
+        if ($mode -ceq 'both') {
+            $refused = $false
+            try {
+                $null = [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker(
+                    $profile, $worker.Pages.Callback, $worker.Proofs.Callback, @{ Forest = $bindings.Domain })
+            }
+            catch { $refused = $_.Exception.GetBaseException() -is [ArgumentException] }
+            if (-not $refused -or $worker.Order.Count) { throw 'An unselected family binding reached collection.' }
+        }
+        $report = Invoke-CatalogWorkerCase $worker @('Domain/', 'Domain/tail')
+        $result = $report.Evaluation
+        $proof = $result.Evidence.Population['Domain']
+        $both = $mode -ceq 'both'
+        $observed = 1 + [int]$both
+        $coverage = if ($both) { 'Complete' } else { 'Limited' }
+        $status = if ($end -ceq 'Terminal') { 'Complete' } else { 'Limited' }
+        if (($worker.Plan.RequiredFacts('Domain') -join '|') -cne 'machineAccountQuota' -or
+            $result.PopulationCoverage -cne $coverage -or $result.Status -cne $status -or
+            $result.Evidence.FamilyStatus['Domain'] -cne $end -or
+            $result.Evidence.Dependencies -ne 1 -or $result.Evidence.Excluded -or $result.Evidence.Observed -ne $observed -or
+            $proof.Reason -cne $reason -or $proof.Expected -ne 2 -or $proof.Observed -ne $observed -or
+            $proof.Matched -ne $observed -or $proof.Missing -ne (2 - $observed) -or $proof.Unexpected -ne 0 -or
+            $result.Decisions.Count -ne $observed -or $report.FindingsByObject.Count -ne 1) {
+            throw "Wrong Domain object coverage in $mode."
+        }
+        Assert-IssuedDetail $report Domain alpha.invalid 1
+        $finding = $report.FindingsByObject[0]
+        if ($finding.Family -cne 'Domain' -or $finding.SubjectId -cne 'alpha.invalid' -or
+            $finding.Findings.Count -ne 1 -or -not [object]::ReferenceEquals($finding.Findings[0], $result.Decisions[0]) -or
+            $result.Decisions[0].CheckId -cne $id -or $result.Decisions[0].Outcome -cne 'Finding' -or
+            $result.Decisions[0].EvidenceId -cne 'alpha-quota') { throw "Lost the scoped quota finding in $mode." }
+        if ($both) {
+            Assert-IssuedDetail $report Domain beta.invalid 1
+            if ($result.Decisions[1].Outcome -cne 'ScopedNonfinding' -or $result.Decisions[1].EvidenceId -cne 'beta-quota') {
+                throw 'The direct peer observation did not retain its own quota result.'
+            }
+        }
+        elseif ($null -ne $report.InspectObject('Domain', 'beta.invalid')) { throw "Invented Domain detail in $mode." }
+        if ($worker.Order.Count -ne 3) { throw 'Reporting reacquired Domain observations.' }
+    }
+    Write-Host "PASS CatalogDomainObjects $Loader scoped quota finding, denial, dependency-only and crossed scope"
+} $lookup $Loader
+
 # A signed duration sentinel must never validate a stored attempt count.
 & {
     param($Lookup, $Loader)

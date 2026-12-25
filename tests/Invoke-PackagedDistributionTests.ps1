@@ -703,6 +703,7 @@ try {
                 "PASS catalog policy version reservations via $case"
                 "PASS catalog scratch for a repeated policy version via $case"
                 "PASS CatalogDomainQuota $case 18 cases per target, 36 scans, 40 pages, conflict refused before reads"
+                "PASS CatalogDomainObjects $case scoped quota finding, denial, dependency-only and crossed scope"
                 "PASS CatalogStoredLockout $case 2 families, 40 settings, 80 decisions"
                 "PASS CatalogPolicyDisputes $case 2 page orders, 36 decisions, replay, candidate rank and tier default"
                 "PASS CatalogAuthority $case 20 rules, 66 oracle cases, 2 default controls"
