@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot, [switch]$ColdFixturesOnly)
+param([string]$RepositoryRoot)
 $ErrorActionPreference = 'Stop'
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -34,13 +34,6 @@ function Invoke-DirectoryTest([string]$Name, [scriptblock]$Body) {
         Write-Host $_.Exception.StackTrace
     }
 }
-# The child executes only the original independent cold cases. Core runs them inline.
-$coldBatch = $null
-if (-not $ColdFixturesOnly) {
-    . (Join-Path $PSScriptRoot 'ColdFixtureBatch.ps1')
-    $coldBatch = Start-ColdFixtureBatch $PSCommandPath $RepositoryRoot
-    $localFailure = $null
-    try {
 $script:Credential = [pscredential]::new('fixture-user', (ConvertTo-SecureString 'fixture-only' -AsPlainText -Force))
 $script:ExpectedDirectoryCredential = $script:Credential
 $script:DriveEvents = [Collections.Generic.List[object]]::new()
@@ -2691,21 +2684,6 @@ Invoke-DirectoryTest 'generic AD objects with raw objectSid retain stable group 
     Assert-DirectoryEqual 0 $membership.Unresolved.Count
 }
 
-    }
-    catch { $localFailure = $_ }
-    finally {
-        if ($null -ne $coldBatch) {
-            try { Join-ColdFixtureBatch $coldBatch 53 }
-            catch {
-                if ($null -eq $localFailure) { throw }
-                throw [AggregateException]::new('Local and cold fixtures failed.',
-                    [Exception[]]@($localFailure.Exception, $_.Exception))
-            }
-        }
-    }
-    if ($null -ne $localFailure) { throw $localFailure }
-}
-if ($null -eq $coldBatch) {
 foreach ($case in @(
         'Construction',
         'Ordered',
@@ -2889,12 +2867,6 @@ foreach ($case in $directoryCollectorCases.Keys) {
     }
 }
 
-}
-if ($ColdFixturesOnly) {
-    if ($script:Failed) { throw "$script:Failed cold fixtures failed." }
-    Write-Host "COLD_FIXTURES_FINISHED=$script:Passed"
-    return
-}
 Write-Host ("{0} directory tests passed; {1} failed" -f $script:Passed, $script:Failed)
 if ($script:Failed) {
     exit 1

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot, [switch]$ColdFixturesOnly)
+param([string]$RepositoryRoot)
 $ErrorActionPreference = 'Stop'
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -48,13 +48,6 @@ function Test-Assessment([string]$Name, [scriptblock]$Body) {
     }
 }
 
-# The child executes only the original independent cold cases. Core runs them inline.
-$coldBatch = $null
-if (-not $ColdFixturesOnly) {
-    . (Join-Path $PSScriptRoot 'ColdFixtureBatch.ps1')
-    $coldBatch = Start-ColdFixtureBatch $PSCommandPath $RepositoryRoot
-    $localFailure = $null
-    try {
 function New-AssessmentFixture([string]$Domain = 'example.invalid') {
     $dn = 'DC=' + ($Domain.Replace('.', ',DC='))
     $coverage = @{}
@@ -4166,21 +4159,6 @@ finally {
     Set-Item Function:script:Test-ADAnalyzerGpoPolicy $originalOptionalGpoPolicy
 }
 
-    }
-    catch { $localFailure = $_ }
-    finally {
-        if ($null -ne $coldBatch) {
-            try { Join-ColdFixtureBatch $coldBatch 35 }
-            catch {
-                if ($null -eq $localFailure) { throw }
-                throw [AggregateException]::new('Local and cold fixtures failed.',
-                    [Exception[]]@($localFailure.Exception, $_.Exception))
-            }
-        }
-    }
-    if ($null -ne $localFailure) { throw $localFailure }
-}
-if ($null -eq $coldBatch) {
 foreach ($case in @(
         'Construction',
         'Parity',
@@ -4432,12 +4410,6 @@ foreach ($case in $prerequisiteInspectorCases.Keys) {
     }
 }
 
-}
-if ($ColdFixturesOnly) {
-    if ($script:Failed) { throw "$script:Failed cold fixtures failed." }
-    Write-Host "COLD_FIXTURES_FINISHED=$script:Passed"
-    return
-}
 Write-Host ("{0} assessment-integration tests passed; {1} failed" -f $script:Passed, $script:Failed)
 if ($script:Failed) {
     exit 1
