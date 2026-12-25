@@ -997,6 +997,7 @@ try {
                         'PASS packaged shared Save preserved the issued answer and charge through create-only publication'
                         'PASS packaged shared Save recovered the exact original by request on two fresh listeners without dispatch'
                         'PASS packaged shared Save retained complete results and the original bytes through one-byte and full-profile quota refusals'
+                        'PASS packaged background preserved a complete scan and earlier reports when its profile quota refused Save'
                         'PASS packaged shared Save retained one charged result and receipt after client loss between report commit and journal settlement'
                         'PASS packaged report retirement preserved a published result while its terminal journal was held'
                         'PASS packaged report expiry enforced seven and thirty days across revision changes and refused further disclosure while pinned'
@@ -1010,6 +1011,11 @@ try {
                         'PASS packaged Save refused all eleven authority cuts and recovered without republishing after a discarded reply'
                         'PASS packaged Save distinguished byte-identical competition, changed custody, lease contention and host quota'
                         'PASS packaged peer reopened a Limited report without losing the exception link, underlying finding or missing subject count'
+                        'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
+                        'PASS packaged background refused missing Save, stale consent and unavailable grants without replay'
+                        'PASS packaged detached Save exited during the first page, kept its charge through the journal and reopened the exact report'
+                        'PASS packaged background lost its accepted start reply, queried the same ID once and retained peer cancellation'
+                        'PASS packaged background withheld dispatch on pipe loss before Detach and reopened the exact accepted report on a fresh broker'
                         'PASS packaged shared foreground withheld cancelled prefixes before a missing continuation and a late duplicate'
                         'PASS packaged shared foreground retained the issued conflict through peer cancellation and durable settlement'
                         'PASS packaged shared foreground checked ten independent approval mismatches before admission'
@@ -1208,7 +1214,7 @@ finally {
         # Only the coordinator fixture can validate individual Save files before removal.
         $coordinatorRoot = Join-Path $temporaryRoot 'PackagedScanCoordinatorFixture'
         if ([IO.Directory]::Exists($coordinatorRoot)) {
-            foreach ($storeName in 'saved', 'limited') {
+            foreach ($storeName in 'saved', 'limited', 'limitedB', 'background') {
                 if ([IO.Directory]::GetFileSystemEntries($coordinatorRoot, $storeName).Length) {
                     throw 'Preserving the unverified report fixture store.'
                 }

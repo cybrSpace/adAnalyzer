@@ -214,6 +214,23 @@ public static class ScanCoordinatorFixtureState
     private static extern bool CreateDirectoryW(string path, ref SecurityAttributes attributes);
 }
 
+// Replace only the Started write on one disposable broker. Its normal IOException path
+// disconnects the real client, which must resolve the already accepted ID itself.
+public sealed class InterruptedStartReply
+{
+    public int Calls;
+    public volatile string Request;
+    public Func<System.IO.Pipes.PipeStream, int, string, CancellationToken, Task> Callback { get { return Send; } }
+
+    private Task Send(System.IO.Pipes.PipeStream pipe, int kind, string text, CancellationToken stopping)
+    {
+        if (kind == 10 && pipe.IsConnected && !stopping.IsCancellationRequested)
+            Request = text;
+        Interlocked.Increment(ref Calls);
+        throw new System.IO.IOException("Interrupted synthetic start reply.");
+    }
+}
+
 // Report time is private to one broker and independent of the scheduler and approval timestamps.
 public sealed class SyntheticReportClock
 {
@@ -305,7 +322,13 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
             return default(TGrant);
         if (mode == "Replay")
             return previous;
-        bool held = (!primary && mode == "HoldCaptureB" && purpose == "Capture") ||
+        // Count only this client's launch grants. The second follows the valid detach echo.
+        if (primary && mode == "RevokeDetachA" && purpose == "Background" &&
+            Interlocked.Increment(ref Disclosures) == 2)
+            return default(TGrant);
+        bool held = (primary && mode == "HoldDetachA" && purpose == "Disclose" &&
+            Interlocked.Increment(ref Disclosures) == 2) ||
+            (!primary && mode == "HoldCaptureB" && purpose == "Capture") ||
             primary && ((mode == "HoldStatusA" && purpose == "Status") ||
             (mode == "HoldCancelA" && purpose == "Cancel") ||
             (mode == "HoldConfirmA" && purpose == "Confirm"));

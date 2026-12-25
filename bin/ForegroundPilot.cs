@@ -20,6 +20,7 @@ namespace ADAnalyzer.Assessment
         private byte[] pilotBinding;
         private int attachedClients;
         private int foregroundWaiter;
+        private Func<PipeStream, int, string, CancellationToken, Task> sendStarted = ForegroundPilot.Send;
 
         // The fixture host provisions one read-only binding beside its trusted client.
         // Rotating the registration also invalidates a restored copy of an old profile.
@@ -108,6 +109,14 @@ namespace ADAnalyzer.Assessment
                     .ConfigureAwait(false);
         }
 
+        // The worker owns the durable Save choice. The authenticated listener owns launch acceptance.
+        private sealed class BackgroundLaunch
+        {
+            internal Task<byte[]> Answer;
+            internal readonly TaskCompletionSource<bool> Selected = new TaskCompletionSource<bool>();
+            internal readonly TaskCompletionSource<bool> Accepted = new TaskCompletionSource<bool>();
+        }
+
         private sealed class ForegroundSession
         {
             internal readonly Stopwatch Clock = Stopwatch.StartNew();
@@ -115,6 +124,7 @@ namespace ADAnalyzer.Assessment
             internal Guid RequestId;
             internal bool Shared;
             internal bool Save;
+            internal BackgroundLaunch Background;
             internal CatalogPublication Publication;
             internal string SaveOutcome = "Unresolved";
             internal volatile bool Revoked;
@@ -122,10 +132,23 @@ namespace ADAnalyzer.Assessment
             internal readonly byte[] Signal = new byte[1];
             internal readonly TaskCompletionSource<Task> Watcher = new TaskCompletionSource<Task>();
 
+            internal bool PrepareReport(Func<bool> select)
+            {
+                if (Background == null)
+                    return CanDispatch(select);
+                if (Detached || !select())
+                    return false;
+                Background.Selected.SetResult(true);
+                // Gate even a catalog that would issue without making any provider calls.
+                return Background.Accepted.Task.GetAwaiter().GetResult();
+            }
+
             // Confirmation and permission checks can both overlap a disconnect.
             // Join the cancellation decision before the worker can enter cleanup.
             internal bool CanDispatch(Func<bool> approve)
             {
+                if (Background != null)
+                    return Background.Accepted.Task.GetAwaiter().GetResult() && approve();
                 var watcher = Watcher.Task.GetAwaiter().GetResult();
                 if (!Detached)
                 {
@@ -153,7 +176,7 @@ namespace ADAnalyzer.Assessment
 
             // Zero means one immediate offer, still subject to the normal confirmation timeout.
             internal bool Expired { get { return WaitSeconds > 0 && Clock.ElapsedMilliseconds >= 1000L * WaitSeconds; } }
-            internal bool Detached { get { return Withdrawal.IsCompleted; } }
+            internal bool Detached { get { return Background == null ? Withdrawal.IsCompleted : Background.Answer.IsCompleted; } }
         }
 
         private async Task ServeForeground(NamedPipeServerStream pipe, byte[] frame, string caller)
@@ -166,10 +189,13 @@ namespace ADAnalyzer.Assessment
             bool detail = (options[36] & ForegroundPilot.DetailOption) != 0;
             session.Shared = (options[36] & ForegroundPilot.SharedOption) != 0;
             session.Save = (options[36] & ForegroundPilot.SaveOption) != 0;
+            if ((options[36] & ForegroundPilot.BackgroundOption) != 0)
+                session.Background = new BackgroundLaunch();
             string threshold = PilotReport.Threshold(options[37]);
             if (route == null || route.Id != ParseGuid(frame, 2) || route.Shared != session.Shared ||
                 !route.Admits(caller) || (route.Shared && CoordinatorPipe.GetClientSid(pipe).Value != caller) ||
                 session.WaitSeconds < 0 || (options[36] & ~ForegroundPilot.KnownOptions) != 0 ||
+                (session.Background != null && (!session.Shared || !session.Save || detail || options[37] != 0)) ||
                 (session.Save && !session.Shared) || (options[37] != 0 && threshold == null))
             {
                 await ForegroundPilot.Send(pipe, 1, "Foreground request refused.", token).ConfigureAwait(false);
@@ -212,14 +238,18 @@ namespace ADAnalyzer.Assessment
                         }
                         if (route.Shared)
                         {
-                            if (!MayObserve(session, route, caller, "Disclose"))
+                            bool confirmed = session.Background == null ? MayObserve(session, route, caller, "Disclose") :
+                                await ConfirmBackground(pipe, session, route, caller, watch.Token).ConfigureAwait(false);
+                            if (!confirmed)
                             {
                                 await ForegroundPilot.Send(pipe, ForegroundPilot.Unresolved, "Start unconfirmed.", token)
                                     .ConfigureAwait(false);
                                 return;
                             }
-                            await ForegroundPilot.Send(pipe, ForegroundPilot.Started, session.RequestId.ToString("D"), token)
+                            await sendStarted(pipe, ForegroundPilot.Started, session.RequestId.ToString("D"), token)
                                 .ConfigureAwait(false);
+                            if (session.Background != null)
+                                return;
                         }
                         await ObserveForeground(pipe, session, route, caller, detail, threshold).ConfigureAwait(false);
                     }
@@ -240,7 +270,11 @@ namespace ADAnalyzer.Assessment
                         // Only this session's operation may be cancelled. WorkerEnded still owns settlement.
                         if (!route.Shared && session.Operation != null)
                             session.Operation.RequestCancellation();
+                        if (session.Background != null)
+                            session.Background.Accepted.TrySetResult(false);
                         watch.Cancel();
+                        if (session.Background != null && session.Background.Answer != null)
+                            DrainWithdrawal(session.Background.Answer);
                         if (session.Withdrawal != null)
                             DrainWithdrawal(session.Watcher.Task.Status == TaskStatus.RanToCompletion ?
                                 session.Watcher.Task.Result : session.Withdrawal);
@@ -251,6 +285,29 @@ namespace ADAnalyzer.Assessment
             {
                 Interlocked.Decrement(ref attachedClients);
             }
+        }
+
+        private async Task<bool> ConfirmBackground(NamedPipeServerStream pipe, ForegroundSession session,
+            Route route, string caller, CancellationToken token)
+        {
+            var launch = session.Background;
+            // The bounded answer read started before reservation. Failure or silence releases no work.
+            var first = await Task.WhenAny(launch.Selected.Task, launch.Answer, session.Operation.Completion)
+                .ConfigureAwait(false);
+            if (first != launch.Selected.Task || session.Operation.CancellationRequested ||
+                !MayObserve(session, route, caller, "Disclose") || launch.Answer.IsCompleted)
+                return false;
+            Guid nonce = Guid.NewGuid();
+            await ForegroundPilot.Send(pipe, ForegroundPilot.Detach,
+                session.RequestId.ToString("D") + " " + nonce.ToString("D"), token).ConfigureAwait(false);
+            var answer = await launch.Answer.ConfigureAwait(false);
+            if (new Guid(answer) != nonce || CoordinatorPipe.GetClientSid(pipe).Value != caller ||
+                !Approved(route, caller, "Background") || !MayObserve(session, route, caller, "Disclose") ||
+                closing || faulted || !CurrentEdition || session.Operation.CancellationRequested)
+                return false;
+            // After this point a lost Started reply can only be reconciled by the original ID.
+            launch.Accepted.SetResult(true);
+            return true;
         }
 
         private bool MayObserve(ForegroundSession session, Route route, string caller, string purpose)
@@ -288,6 +345,9 @@ namespace ADAnalyzer.Assessment
 
         private void WithdrawShared(ForegroundSession session, Route route, string caller)
         {
+            // A background launch either fails the preparation gate or belongs to the broker.
+            if (session.Background != null)
+                return;
             // A failed write and the pipe reader can observe the same terminal loss.
             lock (session)
             {
@@ -314,7 +374,8 @@ namespace ADAnalyzer.Assessment
             bool refused = false;
             while (!session.Expired)
             {
-                if (!Approved(selected, caller, "Offer"))
+                if (!Approved(selected, caller, "Offer") ||
+                    (session.Background != null && !Approved(selected, caller, "Background")))
                 {
                     refused = true;
                     break;
@@ -366,7 +427,10 @@ namespace ADAnalyzer.Assessment
                                         refused = true;
                                         break;
                                     }
-                                    session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
+                                    if (session.Background != null)
+                                        session.Background.Answer = CoordinatorPipe.ReadFrame(pipe, 16, token);
+                                    else
+                                        session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
                                 }
                                 if (session.Expired || session.Detached)
                                     break;
@@ -375,7 +439,7 @@ namespace ADAnalyzer.Assessment
                                 try { status = ConfirmOffer(route, id, caller, generation, deadline.Token, session); }
                                 finally
                                 {
-                                    if (route.Shared && session.Operation != null)
+                                    if (route.Shared && session.Background == null && session.Operation != null)
                                         session.Watcher.SetResult(WatchSharedWithdrawal(pipe, session, route, caller));
                                 }
                                 if (session.Operation != null)

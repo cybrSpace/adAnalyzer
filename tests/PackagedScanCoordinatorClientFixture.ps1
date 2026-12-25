@@ -6,7 +6,7 @@ param(
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer', 'ConflictPeer',
-        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
+        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -81,8 +81,8 @@ function Wait-ClientSettlement([guid]$OperationId = $Request) {
     } while ($true)
 }
 
-function Test-StaleForegroundAnswer {
-    # Keep this pipe open until the broker explicitly rejects the stale answer.
+function Test-StaleForegroundAnswer([switch]$Background, [switch]$CloseBeforeEcho) {
+    # Only the client-loss arm closes a live pipe before returning the fresh Detach challenge.
     $pipe = $client.GetType().Assembly.GetType('ADAnalyzer.Assessment.CoordinatorPipe', $true)
     $connect = New-ClientPipeDelegate $pipe 'Connect'
     $read = New-ClientPipeDelegate $pipe 'ReadFrame'
@@ -97,11 +97,12 @@ function Test-StaleForegroundAnswer {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $sha.ComputeHash($binding).CopyTo($frame, 34) }
     finally { $sha.Dispose() }
-    $frame[70] = 2
+    $frame[70] = if ($Background) { 14 } else { 2 }
     $stream = $connect.Invoke([Security.Principal.SecurityIdentifier]::new($CoordinatorSid))
     try {
         $null = $write.Invoke($stream, $frame, $token).GetAwaiter().GetResult()
-        foreach ($kind in 7, 12, 1) {
+        $kinds = if ($Background) { 7, 12, 17, 11 } else { 7, 12, 1 }
+        foreach ($kind in $kinds) {
             $header = $read.Invoke($stream, 3, $token).GetAwaiter().GetResult()
             Assert-ClientFixture ($header[0] -eq $kind) 'Unexpected shared confirmation frame.'
             $size = [int]$header[1] + 256 * $header[2]
@@ -112,16 +113,29 @@ function Test-StaleForegroundAnswer {
                 )
                 break
             }
+            if ($kind -eq 11) {
+                Assert-ClientFixture ($body -ceq 'Start unconfirmed.') 'Stale detach challenge was not refused.'
+                break
+            }
             if ($kind -eq 7) { $offer = [guid]::ParseExact($body, 'D') }
             else {
                 Assert-ClientFixture ($body.Length -eq 73 -and $body.StartsWith($offer.ToString('D') + ' ') -and
                     [guid]::ParseExact($body.Substring(37), 'D') -notin $offer,[guid]::Empty) 'Missing fresh challenge.'
             }
-            $null = $write.Invoke($stream, $offer.ToByteArray(), $token).GetAwaiter().GetResult()
+            if ($Background -and $kind -eq 12) { $ready = [guid]::ParseExact($body.Substring(37), 'D') }
+            if ($kind -eq 17) {
+                Assert-ClientFixture ([guid]::ParseExact($body.Substring(37), 'D') -ne $ready) 'The broker reused the Ready challenge.'
+                if ($CloseBeforeEcho) { break }
+            }
+            # Repeat Ready instead of answering Detach. Ordinary foreground still repeats the offer.
+            $answer = if ($Background -and $kind -ne 7) { $ready } else { $offer }
+            $null = $write.Invoke($stream, $answer.ToByteArray(), $token).GetAwaiter().GetResult()
         }
     }
     finally { $stream.Dispose() }
-    Assert-EmptyReply ($client.StatusWithCleanup($offer)) Denied
+    if ($CloseBeforeEcho) { [IO.File]::WriteAllText($phaseFile + '.closed', $offer.ToString('D')) }
+    elseif ($Background) { [IO.File]::WriteAllText($phaseFile + '.refused', $offer.ToString('D')) }
+    else { Assert-EmptyReply ($client.StatusWithCleanup($offer)) Denied }
 }
 
 function Assert-EmptyReply($Progress, [string]$Phase) {
@@ -149,13 +163,15 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
+    if ($Role -cin 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
         Assert-ClientFixture $rawDenied 'Direct operator approval must leave raw storage private.'
     }
     switch -CaseSensitive ($Role) {
+        'BackgroundStale' { Test-StaleForegroundAnswer -Background }
+        'BackgroundLoss' { Test-StaleForegroundAnswer -Background -CloseBeforeEcho }
         'SharedStarter' {
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
             Wait-ClientSignal offer

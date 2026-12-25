@@ -126,10 +126,11 @@ namespace ADAnalyzer.Assessment
         internal const string SharedKind = "ADAnalyzer.SharedForeground.2";
         internal const byte Version = 4;
         internal const int OptionsLength = 38;
-        internal const byte DetailOption = 1, SharedOption = 2, SaveOption = 4;
-        internal const byte KnownOptions = DetailOption | SharedOption | SaveOption;
+        internal const byte DetailOption = 1, SharedOption = 2, SaveOption = 4, BackgroundOption = 8;
+        internal const byte KnownOptions = DetailOption | SharedOption | SaveOption | BackgroundOption;
         internal const byte Wait = 6, Offer = 7, Progress = 8, Line = 9, Started = 10, Unresolved = 11, Ready = 12;
         internal const byte ReportVersion = 6, ReportPart = 13, ReportRow = 14, ReportDone = 15, ReportDenied = 16;
+        internal const byte Detach = 17;
         internal const int ReportLimit = 4096 - 3;
         internal const string Unavailable = "Saved report unavailable.";
 
@@ -190,6 +191,11 @@ namespace ADAnalyzer.Assessment
             bool save)
         {
             return RunClient(registration, profile, seconds, detail, failOn, true, save);
+        }
+
+        public static int StartSharedBackgroundWithSave(string registration, string profile, string seconds)
+        {
+            return RunClient(registration, profile, seconds, false, null, true, true, true);
         }
 
         private static string[] ReadRegistration(string registration, string profile, bool shared, out byte[] digest)
@@ -287,7 +293,7 @@ namespace ADAnalyzer.Assessment
         }
 
         private static int RunClient(string registration, string profile, string seconds, bool detail, string failOn,
-            bool shared, bool save)
+            bool shared, bool save, bool background = false)
         {
             if (failOn == String.Empty)
                 failOn = null;
@@ -310,6 +316,8 @@ namespace ADAnalyzer.Assessment
                 frame[frame.Length - 2] |= SharedOption;
             if (save)
                 frame[frame.Length - 2] |= SaveOption;
+            if (background)
+                frame[frame.Length - 2] |= BackgroundOption;
             frame[frame.Length - 1] = PilotReport.ThresholdCode(failOn);
 
             var owner = new SecurityIdentifier(fields[1]);
@@ -334,7 +342,8 @@ namespace ADAnalyzer.Assessment
                     throw;
             }
             Guid offered = Guid.Empty;
-            bool acknowledged = false;
+            Guid acknowledged = Guid.Empty;
+            bool detaching = false;
             bool confirmed = false;
             string saveOutcome = null;
             try
@@ -349,7 +358,8 @@ namespace ADAnalyzer.Assessment
                     {
                         byte[] header = Read(client, 3);
                         int size = header[1] + 256 * header[2];
-                        if (size < 1 || size > 4093 || header[0] > (shared ? Ready : Line))
+                        if (size < 1 || size > 4093 || (header[0] > (shared ? Ready : Line) &&
+                            !(background && header[0] == Detach)))
                             throw new InvalidDataException("Malformed foreground frame.");
                         string line = Encoding.ASCII.GetString(Read(client, size));
                         if (line.Any(c => c < ' ' || c > '~'))
@@ -358,6 +368,8 @@ namespace ADAnalyzer.Assessment
                             throw new IOException("Start not confirmed.");
                         if (header[0] <= 5)
                         {
+                            if (detaching)
+                                throw new IOException("Background start not confirmed.");
                             if (shared && ((!confirmed && header[0] != 1 && header[0] != 4) ||
                                 (confirmed && header[0] == 4)))
                                 throw new InvalidDataException("Unexpected foreground completion.");
@@ -397,25 +409,32 @@ namespace ADAnalyzer.Assessment
                             offered = id;
                             Write(client, id.ToByteArray());
                         }
-                        else if (shared && header[0] == Ready && offered != Guid.Empty && !acknowledged)
+                        else if (shared && offered != Guid.Empty && ((header[0] == Ready && acknowledged == Guid.Empty) ||
+                            (background && header[0] == Detach && acknowledged != Guid.Empty && !detaching)))
                         {
                             Guid challenge;
                             if (line.Length != 73 || !line.StartsWith(offered.ToString("D") + " ", StringComparison.Ordinal) ||
                                 !Guid.TryParseExact(line.Substring(37), "D", out challenge) ||
-                                challenge == Guid.Empty || challenge == offered)
+                                challenge == Guid.Empty || challenge == offered || challenge == acknowledged)
                                 throw new InvalidDataException("Unexpected foreground confirmation.");
                             if (cancelled.IsSet)
                                 return Withdraw();
                             Write(client, challenge.ToByteArray());
-                            acknowledged = true;
+                            if (header[0] == Detach)
+                                detaching = true;
+                            else
+                                acknowledged = challenge;
                         }
-                        else if (shared && header[0] == Started && !confirmed && acknowledged)
+                        else if (shared && header[0] == Started && !confirmed && acknowledged != Guid.Empty &&
+                            (!background || detaching))
                         {
                             if (line != offered.ToString("D"))
                                 throw new InvalidDataException("The start did not match the original offer.");
                             confirmed = true;
                             Console.WriteLine("ScanId=" + line);
                             Console.Out.Flush();
+                            if (background)
+                                return 0;
                             if (cancelled.IsSet)
                             {
                                 Write(client, new byte[] { 0 });
@@ -471,6 +490,12 @@ namespace ADAnalyzer.Assessment
                 string phase = "Unavailable";
                 try { phase = CoordinatorPipe.Send(owner, CoordinatorPipe.Command.StatusWithCleanup, Guid.Empty, offered).Phase; }
                 catch (Exception) { }
+                if (background)
+                {
+                    Console.Error.WriteLine("Background start unresolved. Original recovery status: " +
+                        phase + ". Do not resubmit.");
+                    return 1;
+                }
                 if (save && saveOutcome == null)
                     Console.Error.WriteLine("Save unconfirmed. Reconcile the original request ID.");
                 Console.Error.WriteLine((shared && !confirmed ? "Start unresolved. Original recovery status: " :

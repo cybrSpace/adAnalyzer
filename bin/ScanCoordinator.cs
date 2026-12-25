@@ -646,7 +646,7 @@ namespace ADAnalyzer.Assessment
             var request = new OperatorRequest(caller, route.Id, operatorRevision,
                 Convert.ToBase64String(route.Intent), purpose, route.ReaderSid, brokerSid);
             bool admission = purpose == "Offer" || purpose == "DiscloseOffer" ||
-                purpose == "Confirm" || purpose == "Admit" || purpose == "Dispatch";
+                purpose == "Confirm" || purpose == "Admit" || purpose == "Background" || purpose == "Dispatch";
             if (admission && !CurrentEdition)
                 return false;
             if (prior != null)
@@ -1687,7 +1687,7 @@ namespace ADAnalyzer.Assessment
                 if (session != null && session.Save)
                     prepare = () =>
                     {
-                        if (!session.CanDispatch(() => SelectReport(session, route, request)))
+                        if (!session.PrepareReport(() => SelectReport(session, route, request)))
                             throw new UnauthorizedAccessException("Report selection could not be confirmed.");
                     };
                 Action beforeExecution = null;

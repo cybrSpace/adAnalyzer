@@ -824,6 +824,18 @@ The broker enforces a host budget and a configurable profile budget for saved re
 
 The broker keeps a settled report for 30 days from completion unless the host set another whole-day period for that profile when saving. A later change applies to new reports. At expiry the broker stops disclosure. It checks for expired reports in the active profile at startup, hourly and when an expired reader closes. Activity or a held file can delay removal. An unresolved save or missing settlement proof stays protected. Reconcile the original request while its terminal journal receipt is available.
 
+#### Start a shared scan in the background
+
+On a host that approves background operation, include both `-Background` and `-Save`. Keep the terminal open until the command exits. It waits for the same host slot as a foreground scan. Use `-WaitSeconds 0` for an immediate Busy response.
+
+```text
+pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Background -Save
+```
+
+Exit 0 with a matching `ScanId` confirms launch. The broker continues after the terminal closes. Check status and cleanup by that ID before reading the report. A scan can fail or be cancelled after launch, and a successful scan can still fail to save. The broker keeps the slot until settlement.
+
+If only `RecoveryId` appears, the start is uncertain. Give that ID to the broker operator to check the original request. Do not resubmit. An approved peer can check or cancel a running scan.
+
 ### Read a shared report
 
 In a fresh Windows shell, use the registered profile and the exact request ID from the saved scan. Replace the example ID with yours.

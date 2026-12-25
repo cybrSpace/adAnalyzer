@@ -2,15 +2,20 @@
 [CmdletBinding(DefaultParameterSetName = 'Scan', PositionalBinding = $false)]
 param(
     [Alias('Profile')][string]$ProfileId,
-    [Parameter(ParameterSetName = 'Scan')][string]$WaitSeconds = '1800',
+    [Parameter(ParameterSetName = 'Scan')][Parameter(ParameterSetName = 'Background')][string]$WaitSeconds = '1800',
     [Parameter(ParameterSetName = 'Scan')][switch]$Detail,
     [Parameter(ParameterSetName = 'Scan')][string]$FailOn,
     [Alias('S')][switch]$Shared,
-    [Parameter(ParameterSetName = 'Scan')][switch]$Save,
+    [Parameter(ParameterSetName = 'Scan')][Parameter(ParameterSetName = 'Background')][switch]$Save,
+    [Parameter(ParameterSetName = 'Background')][switch]$Background,
     [Parameter(ParameterSetName = 'Report')][string]$Report
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Background -and (-not $Shared -or -not $Save)) {
+    [Console]::Error.WriteLine('Background requires -Shared and -Save.')
+    exit 1
+}
 $reading = $PSCmdlet.ParameterSetName -ceq 'Report'
 if ($reading) {
     $requestId = [guid]::Empty
@@ -56,6 +61,11 @@ try {
     Write-Verbose 'Foreground client loaded'
     if ($reading) {
         $code = [ADAnalyzer.Assessment.ForegroundPilot]::ReadSharedReport($registration, $ProfileId, $requestId)
+    }
+    elseif ($Background) {
+        $code = [ADAnalyzer.Assessment.ForegroundPilot]::StartSharedBackgroundWithSave(
+            $registration, $ProfileId, $WaitSeconds
+        )
     }
     elseif ($Save) {
         $code = [ADAnalyzer.Assessment.ForegroundPilot]::RunShared(
