@@ -15,7 +15,7 @@ namespace ADAnalyzer.Assessment
     internal static class CoordinatorPipe
     {
         internal const int RequestLength = 34;
-        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary, Edit }
+        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary, Edit, Report }
 
         internal static CoordinatorProgress Send(SecurityIdentifier owner, Command command, Guid route, Guid request)
         {

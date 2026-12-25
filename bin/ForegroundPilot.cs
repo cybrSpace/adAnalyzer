@@ -10,6 +10,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 
 namespace ADAnalyzer.Assessment
 {
@@ -57,6 +58,54 @@ namespace ADAnalyzer.Assessment
                 pilotRoute = route;
                 return binding;
             }
+        }
+
+        private async Task ServeSavedReport(NamedPipeServerStream pipe, byte[] frame, string caller)
+        {
+            var token = stopping.Token;
+            var binding = await CoordinatorPipe.ReadFrame(pipe, 32, token).ConfigureAwait(false);
+            Guid route = ParseGuid(frame, 2), request = ParseGuid(frame, 18);
+            bool complete = false;
+            try
+            {
+                if (CoordinatorPipe.GetClientSid(pipe).Value != caller || request == Guid.Empty ||
+                    sharedRoute == null || pilotRoute != sharedRoute || route != sharedRoute.Id ||
+                    !sharedRoute.Admits(caller) || !pilotBinding.SequenceEqual(binding))
+                    throw new UnauthorizedAccessException();
+
+                using (var saved = OpenSavedCatalog(route, request, caller))
+                {
+                    Action disclose = saved.RequireDisclosure;
+                    foreach (string row in PilotReport.RecordedRows(saved.Reader))
+                    {
+                        // The escaped row contains only printable ASCII, so every byte boundary is valid UTF-8.
+                        for (int start = 0; start < row.Length; start += ForegroundPilot.ReportLimit)
+                        {
+                            int length = Math.Min(row.Length - start, ForegroundPilot.ReportLimit);
+                            byte kind = start + length == row.Length ? ForegroundPilot.ReportRow : ForegroundPilot.ReportPart;
+                            await ForegroundPilot.SendReport(pipe, kind, row.Substring(start, length), disclose, token)
+                                .ConfigureAwait(false);
+                            var ack = await CoordinatorPipe.ReadFrame(pipe, 1, token).ConfigureAwait(false);
+                            if (ack[0] != 1 || CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                                throw new UnauthorizedAccessException();
+                        }
+                    }
+                    await ForegroundPilot.SendReport(pipe, ForegroundPilot.ReportDone,
+                        ForegroundPilot.Trailer(request), disclose, token).ConfigureAwait(false);
+                    complete = true;
+                }
+            }
+            catch (Exception error)
+            {
+                if (!IsJournalFailure(error) && !(error is ArgumentException) && !(error is FormatException) &&
+                    !(error is InvalidOperationException) && !(error is XmlException) && !(error is OverflowException) &&
+                    !(error is System.Security.SecurityException))
+                    throw;
+            }
+            // Neither membership nor a report's existence is a separate public answer.
+            if (!complete)
+                await ForegroundPilot.Send(pipe, ForegroundPilot.ReportDenied, ForegroundPilot.Unavailable, token)
+                    .ConfigureAwait(false);
         }
 
         private sealed class ForegroundSession
@@ -511,6 +560,23 @@ namespace ADAnalyzer.Assessment
                 escaped.Append('~').Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
             }
             return escaped == null ? value : escaped.ToString();
+        }
+
+        // Read the already validated recording in order, preserving every original index link.
+        internal static IEnumerable<string> RecordedRows(XmlReader reader)
+        {
+            while (reader.Read())
+            {
+                if (reader.NodeType == XmlNodeType.EndElement)
+                    continue;
+                if (reader.NodeType != XmlNodeType.Element)
+                    throw new InvalidDataException("Invalid report row.");
+                var row = new StringBuilder(reader.Name);
+                while (reader.MoveToNextAttribute())
+                    row.Append(' ').Append(reader.Name).Append('=').Append(Token(reader.Value));
+                reader.MoveToElement();
+                yield return row.ToString();
+            }
         }
 
         private static string Identity(string family, string subject)

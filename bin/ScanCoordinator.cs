@@ -314,6 +314,7 @@ namespace ADAnalyzer.Assessment
         internal const int RequestLength = CoordinatorPipe.RequestLength;
         internal const int OfferLength = 18;
         private int issuing;
+        private int readingReport;
         private Task turnover;
         private bool Retiring { get { return turnover != null && turnover.Status != TaskStatus.RanToCompletion; } }
         private enum ScheduleAction { Queue, Advance, Observe, Cancel }
@@ -1221,13 +1222,22 @@ namespace ADAnalyzer.Assessment
             while (!stopping.IsCancellationRequested)
             {
                 bool accepted = false;
+                bool report = false;
                 try
                 {
                     await listener.WaitForConnectionAsync(stopping.Token).ConfigureAwait(false);
                     accepted = true;
                     byte[] frame = await CoordinatorPipe.ReadFrame(listener, RequestLength, stopping.Token).ConfigureAwait(false);
                     string caller = CoordinatorPipe.GetClientSid(listener).Value;
-                    if (frame[0] == 5 && frame[1] == (byte)Command.Edit)
+                    if (frame[0] == ForegroundPilot.ReportVersion && frame[1] == (byte)Command.Report)
+                    {
+                        // Charge one listener through the binding read, storage, output and peer close.
+                        if (Interlocked.CompareExchange(ref readingReport, 1, 0) != 0)
+                            continue;
+                        report = true;
+                        await ServeSavedReport(listener, frame, caller).ConfigureAwait(false);
+                    }
+                    else if (frame[0] == 5 && frame[1] == (byte)Command.Edit)
                     {
                         var next = await CoordinatorPipe.ReadFrame(listener, 16, stopping.Token).ConfigureAwait(false);
                         byte reply = CoordinatorPipe.GetClientSid(listener).Value == caller
@@ -1278,6 +1288,8 @@ namespace ADAnalyzer.Assessment
                 }
                 finally
                 {
+                    if (report)
+                        Interlocked.Exchange(ref readingReport, 0);
                     if (!stopping.IsCancellationRequested && accepted)
                     {
                         try { listener.Disconnect(); }

@@ -822,6 +822,18 @@ Keep the request ID. `Save=Published` confirms creation. The report contains the
 
 The broker enforces a host budget and a configurable profile budget for saved report bytes. Both must have space. A failed save leaves earlier reports in place. The controlled host also bounds each in-memory recording at 16 MiB or the lower configured capture limit. These limits do not reserve free disk space for Windows or recovery. A cancelled scan with no issued decisions has no report to publish.
 
+### Read a shared report
+
+In a fresh Windows shell, use the registered profile and the exact request ID from the saved scan. Replace the example ID with yours.
+
+```text
+pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Report 12345678-1234-4321-9876-123456789abc
+```
+
+This command reads the recorded answers without starting a scan or evaluating any rule again. The broker checks the connected operator's access before disclosure and during transfer. After a profile edit it also requires approval for the original revision. Use a separate command for each read.
+
+Use the output only after exit 0 and a final `ReportTransfer=Complete` line with the same request ID. That line confirms transfer. Check the header for the original coverage, which can still be Limited. Exit 1 means the report was unavailable or the read was interrupted. Discard incomplete output and check the registration and permissions before requesting the same ID again.
+
 ### Run the owner-only foreground pilot
 
 Use a fresh Windows shell with the unpacked client and a running synthetic broker. The disposable host registers one approved catalog for one Windows account. The command cannot provision the host. It accepts no server, credentials, inventory, report destination or live directory options.

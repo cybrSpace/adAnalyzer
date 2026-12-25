@@ -193,18 +193,40 @@ namespace ADAnalyzer.Assessment
                     return Convert.ToBase64String(hash.ComputeHash(bytes, 0, length));
             }
 
+            // Only the broker holds the private principals. Bind, but do not emit, those labels.
+            private static string Authority(string operation, string broker, string issuer, string reader,
+                string intent, string audience)
+            {
+                var credentials = Utf8.GetBytes(String.Join("\0", operation, broker, issuer, reader, intent, audience, Role));
+                try { return Digest(credentials, credentials.Length); }
+                finally { Array.Clear(credentials, 0, credentials.Length); }
+            }
+
+            // ReadReport has already validated this private payload against the issued selection.
+            internal static void VerifyPublication(byte[] bytes, CatalogApproval original, string issuer,
+                Guid request, string[] issued)
+            {
+                using (var header = Reader(bytes, bytes.Length))
+                {
+                    if (issued.Length != 5 || !header.Read() || header.Name != "Catalog" ||
+                        header["Route"] != original.Route.ToString("D") || header["Request"] != request.ToString("D") ||
+                        header["Profile"] != original.ProfileId || header["Revision"] != original.Revision.ToString("D") ||
+                        header["Operation"] != issued[1] || header["Collection"] != issued[2] ||
+                        header["Evaluation"] != issued[3] || header["CompletedAt"] != issued[4] ||
+                        header["Authority"] != Authority(issued[1], original.Broker, issuer,
+                            original.Reader, original.Intent, CatalogPublication.Audience))
+                        throw Invalid();
+                }
+            }
+
             internal static RecordedReport Create(IssuedCatalog issued, int budget)
             {
                 var answer = issued.Result;
                 var plan = answer.Plan;
                 var evidence = answer.Evidence;
                 var summary = issued.Summary;
-                // Only the broker holds the private principals. Bind, but do not emit, those labels.
-                var credentials = Utf8.GetBytes(String.Join("\0", issued.OperationId.ToString("D"),
-                    issued.BrokerSid, issued.OperatorSid, issued.ReaderSid, issued.Intent, issued.Audience, Role));
-                string authority;
-                try { authority = Digest(credentials, credentials.Length); }
-                finally { Array.Clear(credentials, 0, credentials.Length); }
+                string authority = Authority(issued.OperationId.ToString("D"), issued.BrokerSid,
+                    issued.OperatorSid, issued.ReaderSid, issued.Intent, issued.Audience);
                 using (var buffer = new Buffer(budget))
                 {
                     var settings = new XmlWriterSettings { Encoding = Utf8, OmitXmlDeclaration = true,

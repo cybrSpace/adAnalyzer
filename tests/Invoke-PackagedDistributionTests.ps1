@@ -996,8 +996,13 @@ try {
                         'PASS packaged shared Save retained complete results and the original bytes through one-byte and full-profile quota refusals'
                         'PASS packaged shared Save retained one charged result and receipt after client loss between report commit and journal settlement'
                         'PASS fresh packaged broker reconciled the lost reply twice by exact request without restarting work'
+                        'PASS packaged report reopened the first exact publication for a different approved peer after broker restart'
+                        'PASS packaged report denied an excluded peer and enforced revocation before and during disclosure without dispatch'
+                        'PASS packaged report required the current and original approvals across edition turnover and refused an unrelated profile'
+                        'PASS observed broker transfer reopened one report without managed collection, reevaluation, path resolution or publication'
                         'PASS packaged Save refused all eleven authority cuts and recovered without republishing after a discarded reply'
                         'PASS packaged Save distinguished byte-identical competition, changed custody, lease contention and host quota'
+                        'PASS packaged peer reopened a Limited report without losing the exception link, underlying finding or missing subject count'
                         'PASS packaged shared foreground withheld cancelled prefixes before a missing continuation and a late duplicate'
                         'PASS packaged shared foreground retained the issued conflict through peer cancellation and durable settlement'
                         'PASS packaged shared foreground checked ten independent approval mismatches before admission'
@@ -1195,8 +1200,12 @@ finally {
         }
         # Only the coordinator fixture can validate individual Save files before removal.
         $coordinatorRoot = Join-Path $temporaryRoot 'PackagedScanCoordinatorFixture'
-        if ([IO.Directory]::Exists($coordinatorRoot) -and [IO.Directory]::GetFileSystemEntries($coordinatorRoot, 'saved').Length) {
-            throw 'Preserving the unverified report fixture store.'
+        if ([IO.Directory]::Exists($coordinatorRoot)) {
+            foreach ($storeName in 'saved', 'limited') {
+                if ([IO.Directory]::GetFileSystemEntries($coordinatorRoot, $storeName).Length) {
+                    throw 'Preserving the unverified report fixture store.'
+                }
+            }
         }
         Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction Stop
     }

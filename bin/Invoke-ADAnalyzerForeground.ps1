@@ -1,15 +1,24 @@
 # Run as a fresh -File process. The trusted synthetic host selects the binding and providers.
-[CmdletBinding(PositionalBinding = $false)]
+[CmdletBinding(DefaultParameterSetName = 'Scan', PositionalBinding = $false)]
 param(
     [Alias('Profile')][string]$ProfileId,
-    [string]$WaitSeconds = '1800',
-    [switch]$Detail,
-    [string]$FailOn,
+    [Parameter(ParameterSetName = 'Scan')][string]$WaitSeconds = '1800',
+    [Parameter(ParameterSetName = 'Scan')][switch]$Detail,
+    [Parameter(ParameterSetName = 'Scan')][string]$FailOn,
     [Alias('S')][switch]$Shared,
-    [switch]$Save
+    [Parameter(ParameterSetName = 'Scan')][switch]$Save,
+    [Parameter(ParameterSetName = 'Report')][string]$Report
 )
 
 $ErrorActionPreference = 'Stop'
+$reading = $PSCmdlet.ParameterSetName -ceq 'Report'
+if ($reading) {
+    $requestId = [guid]::Empty
+    if (-not $Shared -or -not [guid]::TryParseExact($Report, 'D', [ref]$requestId) -or $requestId -eq [guid]::Empty) {
+        [Console]::Error.WriteLine('Select -Shared and the original report request ID.')
+        exit 1
+    }
+}
 if ($Save -and -not $Shared) {
     [Console]::Error.WriteLine('Save requires -Shared.')
     exit 1
@@ -45,7 +54,10 @@ try {
     }
     $loaded = $true
     Write-Verbose 'Foreground client loaded'
-    if ($Save) {
+    if ($reading) {
+        $code = [ADAnalyzer.Assessment.ForegroundPilot]::ReadSharedReport($registration, $ProfileId, $requestId)
+    }
+    elseif ($Save) {
         $code = [ADAnalyzer.Assessment.ForegroundPilot]::RunShared(
             $registration, $ProfileId, $WaitSeconds, $Detail.IsPresent, $FailOn, $true
         )
@@ -62,6 +74,10 @@ try {
     }
 }
 catch {
+    if ($reading) {
+        [Console]::Error.WriteLine('Saved report unavailable.')
+        exit 1
+    }
     # Report only the phase and error category, never the registration or exception text.
     if ($loaded) {
         $cause = $_.Exception.GetBaseException()

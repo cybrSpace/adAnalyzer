@@ -269,7 +269,8 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
             }
             return default(TGrant);
         }
-        bool receipt = purpose == "ReceiptStatus" || purpose == "ReceiptDisclose";
+        bool receipt = purpose == "ReceiptStatus" || purpose == "ReceiptDisclose" ||
+            purpose == "ReceiptReportRead" || purpose == "ReceiptReportDisclose";
         if ((!primary && caller != SidB) || (Guid)Field(request, "RouteId") != route ||
             (!receipt && ((Guid)Field(request, "Revision") != Revision || (string)Field(request, "Intent") != intent)) ||
             (string)Field(request, "ReaderSid") != ReaderSid)
@@ -299,6 +300,10 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
                 throw new TimeoutException();
             }
         }
+
+        if (mode == "InterruptReport" && !primary && purpose == "ReportDisclose" &&
+            Interlocked.Increment(ref Disclosures) > DisclosureLimit)
+            mode = Mode = "Removed";
 
         if (mode == "InterruptDetail" && !primary)
         {

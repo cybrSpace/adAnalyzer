@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Xml;
 
 namespace ADAnalyzer.Assessment
 {
@@ -127,19 +128,80 @@ namespace ADAnalyzer.Assessment
         {
             if (request == Guid.Empty || reportStore == null || brokerSid != reportApproval.Broker || closing || faulted)
                 throw new InvalidOperationException("Select a report request on its registered broker.");
-            string caller;
-            Guid attempt;
-            var selected = CatalogPublication.RecoverChoice(reportStore, reportCustody, reportPartition, request,
-                out caller, out attempt);
-            var original = reportApproval;
-            if (selected != original.Intent &&
-                (profileHistory == null || !profileHistory.TryPrior(Convert.FromBase64String(selected), out original)))
+            var operation = RecoverReport(request, PermitRecovery);
+            if (operation == null)
                 return "Unresolved/Unverified";
-            var operation = new CatalogPublication(reportStore, reportCustody, reportPartition, original,
-                caller, request, attempt, hostBudget, profileBudget, PermitRecovery);
             string visible;
             var outcome = operation.Reconcile(true, out visible);
             return outcome + "/" + visible;
+        }
+
+        private CatalogPublication RecoverReport(Guid request, Func<CatalogPublication, string, string, bool> permit)
+        {
+            string issuer;
+            Guid attempt;
+            var selected = CatalogPublication.RecoverChoice(reportStore, reportCustody, reportPartition, request,
+                out issuer, out attempt);
+            var original = reportApproval;
+            if (selected != original.Intent &&
+                (profileHistory == null || !profileHistory.TryPrior(Convert.FromBase64String(selected), out original)))
+                return null;
+            return new CatalogPublication(reportStore, reportCustody, reportPartition, original,
+                issuer, request, attempt, hostBudget, profileBudget, permit);
+        }
+
+        // The publisher stays in the authenticated choice. Only the connected peer receives a grant.
+        private bool MayReadReport(string caller, CatalogApproval original, string purpose)
+        {
+            var prior = Object.ReferenceEquals(reportApproval, original) ? null : original;
+            return !closing && !faulted && CurrentEdition && original.Broker == brokerSid &&
+                original.ProfileId == reportApproval.ProfileId && original.Route == sharedRoute.Id &&
+                original.Reader == sharedRoute.ReaderSid && Approved(sharedRoute, caller, purpose, prior) &&
+                !closing && !faulted && CurrentEdition;
+        }
+
+        private SavedCatalog OpenSavedCatalog(Guid route, Guid request, string caller)
+        {
+            if (request == Guid.Empty || reportStore == null || route != reportApproval.Route ||
+                !MayReadReport(caller, reportApproval, "ReportLookup"))
+                throw new UnauthorizedAccessException();
+            var operation = RecoverReport(request, (selected, purpose, selection) =>
+                purpose == "ReportRead" && MayReadReport(caller, selected.Original, purpose));
+            if (operation == null)
+                throw new UnauthorizedAccessException();
+            return operation.OpenPublished(() => MayReadReport(caller, operation.Original, "ReportDisclose"));
+        }
+
+        internal sealed class SavedCatalog : IDisposable
+        {
+            private readonly FileStream pin;
+            private readonly Func<bool> permitted;
+            private readonly byte[] bytes;
+            internal readonly XmlReader Reader;
+
+            internal SavedCatalog(FileStream pin, XmlReader reader, Func<bool> permitted, byte[] bytes)
+            {
+                this.pin = pin;
+                Reader = reader;
+                this.permitted = permitted;
+                this.bytes = bytes;
+            }
+
+            internal void RequireDisclosure()
+            {
+                if (!pin.CanRead || !permitted())
+                    throw new UnauthorizedAccessException();
+            }
+
+            public void Dispose()
+            {
+                try { Reader.Dispose(); }
+                finally
+                {
+                    Array.Clear(bytes, 0, bytes.Length);
+                    pin.Dispose();
+                }
+            }
         }
     }
 
@@ -370,6 +432,54 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        // Authenticate the same receipt chain for read-only inspection and explicit recovery.
+        // An identity is usable only after the exact stage reached the prepared state.
+        private string ReadOutcome(CheckpointDirectory directory, string purpose,
+            out byte[] intent, out Content content, out string identity)
+        {
+            content = null;
+            identity = null;
+            Match(Read(directory, prefix + ".choice"), choice);
+            intent = Read(directory, prefix + ".intent");
+            byte[] failed = Read(directory, prefix + ".failed");
+            if (intent == null)
+            {
+                if (Read(directory, Outstanding) != null || Read(directory, prefix + ".owned") != null ||
+                    Read(directory, prefix + ".prepared") != null || Read(directory, prefix + ".done") != null)
+                    return "Unresolved";
+                if (failed != null)
+                {
+                    string reason = Fields(failed, "NoReport", Digest(choice), 3)[0];
+                    if (reason != "Failed" && reason != "Withheld")
+                        throw new InvalidDataException("Unexpected terminal report reason.");
+                    return reason;
+                }
+                return "NoConfirmedIntent";
+            }
+            if (failed != null)
+                return "Unresolved";
+            content = new Content(Fields(intent, "Intent", Digest(choice), 7));
+            Require(directory, purpose, content.Selection);
+            byte[] owned = Read(directory, prefix + ".owned");
+            if (owned == null)
+                return "Unresolved";
+            string owner = Fields(owned, "Owned", Digest(intent), 3)[0];
+            byte[] ready = Read(directory, prefix + ".prepared");
+            if (ready == null)
+                return "Unresolved";
+            Match(ready, Encode("Prepared", Digest(owned), destination));
+            identity = owner;
+            byte[] done = Read(directory, prefix + ".done");
+            string outcome = "Unresolved";
+            if (done != null)
+            {
+                outcome = Fields(done, "Done", Digest(ready), 3)[0];
+                if (outcome != "Published" && outcome != "Conflict")
+                    throw new InvalidDataException("Unexpected report outcome.");
+            }
+            return outcome;
+        }
+
         // Restart needs only the exact host approval, saved choice and original attempt. No source or rescan.
         // An attributable outcome and the current state of its file are deliberately separate.
         internal string Reconcile(bool releaseSettledClaim, out string visibility)
@@ -382,44 +492,12 @@ namespace ADAnalyzer.Assessment
                 {
                     if (lease == null)
                         throw new InvalidOperationException("The report store is occupied.");
-                    Match(Read(directory, prefix + ".choice"), choice);
-                    byte[] intent = Read(directory, prefix + ".intent");
-                    byte[] failed = Read(directory, prefix + ".failed");
-                    if (intent == null)
-                    {
-                        if (Read(directory, Outstanding) != null || Read(directory, prefix + ".owned") != null ||
-                            Read(directory, prefix + ".prepared") != null || Read(directory, prefix + ".done") != null)
-                            return "Unresolved";
-                        if (failed != null)
-                        {
-                            string reason = Field(failed, "NoReport", Digest(choice), 3);
-                            if (reason != "Failed" && reason != "Withheld")
-                                throw new InvalidDataException("Unexpected terminal report reason.");
-                            return reason;
-                        }
-                        return "NoConfirmedIntent";
-                    }
-                    if (failed != null)
-                        return "Unresolved";
-                    string selection = Field(intent, "Intent", Digest(choice), 7);
-                    var content = new Content(selection);
-                    Require(directory, "Reconcile", selection);
-                    byte[] owned = Read(directory, prefix + ".owned");
-                    if (owned == null)
-                        return "Unresolved";
-                    string identity = Field(owned, "Owned", Digest(intent), 3);
-                    byte[] ready = Read(directory, prefix + ".prepared");
-                    if (ready == null)
-                        return "Unresolved";
-                    Match(ready, Encode("Prepared", Digest(owned), destination));
-                    byte[] done = Read(directory, prefix + ".done");
-                    string outcome = "Unresolved";
-                    if (done != null)
-                    {
-                        outcome = Field(done, "Done", Digest(ready), 3);
-                        if (outcome != "Published" && outcome != "Conflict")
-                            throw new InvalidDataException("Unexpected report outcome.");
-                    }
+                    byte[] intent;
+                    Content content;
+                    string identity;
+                    string outcome = ReadOutcome(directory, "Reconcile", out intent, out content, out identity);
+                    if (identity == null)
+                        return outcome;
                     using (var file = CheckpointStore.OpenExisting(directory, destination))
                     {
                         if (file == null)
@@ -429,18 +507,84 @@ namespace ADAnalyzer.Assessment
                         else
                             visibility = content.Matches(file) ? "OriginalBytes" : "Changed";
                     }
-                    Require(directory, "Reconcile", selection);
-                    if (releaseSettledClaim && done != null)
+                    Require(directory, "Reconcile", content.Selection);
+                    if (releaseSettledClaim && (outcome == "Published" || outcome == "Conflict"))
                     {
                         byte[] active = Read(directory, Outstanding);
                         if (active != null && active.SequenceEqual(intent))
                         {
-                            Require(directory, "Release", selection);
+                            Require(directory, "Release", content.Selection);
                             Release(directory, intent);
                         }
                     }
                     return outcome;
                 }
+            }
+        }
+
+        // A read never releases a pending claim. Keep only the approved file pinned during disclosure.
+        internal ScanCoordinator.SavedCatalog OpenPublished(Func<bool> permitted)
+        {
+            FileStream file = null;
+            byte[] bytes = null;
+            try
+            {
+                Content content;
+                using (var directory = store.Open())
+                {
+                    Require(directory, "ReportRead", null);
+                    using (var lease = directory.TryAcquireScanLease(false))
+                    {
+                        if (lease == null)
+                            throw new InvalidOperationException("The report store is occupied.");
+                        byte[] intent;
+                        string identity;
+                        if (ReadOutcome(directory, "ReportRead", out intent, out content, out identity) != "Published")
+                            throw new InvalidDataException("A settled report is required.");
+                        var active = Read(directory, Outstanding);
+                        if (active != null && active.SequenceEqual(intent))
+                            throw new InvalidDataException("The publication requires reconciliation.");
+                        file = directory.OpenChild(destination, FileMode.Open, FileAccess.Read);
+                        if (directory.GetProtectedChildIdentity(file, destination) != identity ||
+                            file.Length != content.Length || content.Length > ScanCoordinator.RecordedReport.Maximum)
+                            throw new InvalidDataException("The report does not match its publication.");
+                    }
+                }
+
+                bytes = new byte[checked((int)content.Length)];
+                int position = 0;
+                while (position < bytes.Length)
+                {
+                    int count = file.Read(bytes, position, bytes.Length - position);
+                    if (count == 0)
+                        throw new EndOfStreamException();
+                    position += count;
+                }
+                // This private buffer belongs to the reader until disposal.
+                var reader = ScanCoordinator.RecordedReport.Open(bytes, bytes.Length, content.Selection);
+                try
+                {
+                    ScanCoordinator.RecordedReport.VerifyPublication(bytes, Original, OperatorSid, Request, content.Issued);
+                    var saved = new ScanCoordinator.SavedCatalog(file, reader, permitted, bytes);
+                    bytes = null;
+                    return saved;
+                }
+                catch
+                {
+                    reader.Dispose();
+                    throw;
+                }
+            }
+            catch
+            {
+                if (file != null)
+                    file.Dispose();
+                throw;
+            }
+            finally
+            {
+                if (bytes != null)
+                    Array.Clear(bytes, 0, bytes.Length);
             }
         }
 
@@ -512,7 +656,7 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static string Field(byte[] record, string kind, string predecessor, int fields)
+        private static string[] Fields(byte[] record, string kind, string predecessor, int fields)
         {
             using (var bytes = new MemoryStream(record, false))
             using (var reader = new BinaryReader(bytes, new UTF8Encoding(false, true)))
@@ -520,9 +664,9 @@ namespace ADAnalyzer.Assessment
                 if (reader.ReadString() != "ADAnalyzer.CatalogPublication.1" ||
                     reader.ReadString() != kind || reader.ReadString() != predecessor)
                     throw new InvalidDataException("The report receipt chain changed.");
-                string result = reader.ReadString();
-                for (int i = 3; i < fields; i++)
-                    reader.ReadString();
+                var result = new string[fields - 2];
+                for (int i = 0; i < result.Length; i++)
+                    result[i] = reader.ReadString();
                 if (bytes.Position != bytes.Length)
                     throw new InvalidDataException("Unexpected report receipt data.");
                 return result;
@@ -534,9 +678,15 @@ namespace ADAnalyzer.Assessment
             private readonly long length;
             internal long Length { get { return length; } }
             private readonly string hash;
+            internal readonly string[] Issued;
+            internal string Selection { get { return Issued[0]; } }
 
-            internal Content(string selection)
+            internal Content(string selection) : this(new[] { selection }) { }
+
+            internal Content(string[] issued)
             {
+                Issued = issued;
+                string selection = issued[0];
                 long length;
                 if (String.IsNullOrEmpty(selection) || selection.Length > 128)
                     throw new InvalidDataException("Missing report selection.");

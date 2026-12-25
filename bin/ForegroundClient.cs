@@ -129,6 +129,14 @@ namespace ADAnalyzer.Assessment
         internal const byte DetailOption = 1, SharedOption = 2, SaveOption = 4;
         internal const byte KnownOptions = DetailOption | SharedOption | SaveOption;
         internal const byte Wait = 6, Offer = 7, Progress = 8, Line = 9, Started = 10, Unresolved = 11, Ready = 12;
+        internal const byte ReportVersion = 6, ReportPart = 13, ReportRow = 14, ReportDone = 15, ReportDenied = 16;
+        internal const int ReportLimit = 4096 - 3;
+        internal const string Unavailable = "Saved report unavailable.";
+
+        internal static string Trailer(Guid request)
+        {
+            return "ReportTransfer=Complete Request=" + request.ToString("D");
+        }
 
         private static readonly string[] SaveOutcomes = { "Published", "Conflict", "Failed", "Unresolved", "Withheld" };
 
@@ -139,16 +147,33 @@ namespace ADAnalyzer.Assessment
             return "Save=" + outcome + " Request=" + request.ToString("D");
         }
 
-        internal static Task Send(PipeStream pipe, int kind, string text, CancellationToken stopping)
+        private static byte[] Encode(int kind, string text)
         {
-            if (text.Length > 4093 || text.Any(c => c < ' ' || c > '~'))
+            if (text.Length > ReportLimit || text.Any(c => c < ' ' || c > '~'))
                 throw new IOException("Invalid foreground output.");
             var frame = new byte[3 + text.Length];
             frame[0] = (byte)kind;
             frame[1] = (byte)text.Length;
             frame[2] = (byte)(text.Length >> 8);
             Encoding.ASCII.GetBytes(text, 0, text.Length, frame, 3);
-            return CoordinatorPipe.WriteFrame(pipe, frame, stopping);
+            return frame;
+        }
+
+        internal static Task Send(PipeStream pipe, int kind, string text, CancellationToken stopping)
+        {
+            return CoordinatorPipe.WriteFrame(pipe, Encode(kind, text), stopping);
+        }
+
+        internal static async Task SendReport(PipeStream pipe, int kind, string text, Action disclose,
+            CancellationToken stopping)
+        {
+            var frame = Encode(kind, text);
+            try
+            {
+                disclose();
+                await CoordinatorPipe.WriteFrame(pipe, frame, stopping).ConfigureAwait(false);
+            }
+            finally { Array.Clear(frame, 0, frame.Length); }
         }
 
         public static int Run(string registration, string profile, string seconds, bool detail, string failOn)
@@ -167,16 +192,8 @@ namespace ADAnalyzer.Assessment
             return RunClient(registration, profile, seconds, detail, failOn, true, save);
         }
 
-        private static int RunClient(string registration, string profile, string seconds, bool detail, string failOn,
-            bool shared, bool save)
+        private static string[] ReadRegistration(string registration, string profile, bool shared, out byte[] digest)
         {
-            if (failOn == String.Empty)
-                failOn = null;
-            int limit;
-            if (!Int32.TryParse(seconds, NumberStyles.None, CultureInfo.InvariantCulture, out limit) ||
-                String.IsNullOrEmpty(profile) || !PilotReport.ValidThreshold(failOn))
-                throw new ArgumentException("Select a profile, nonnegative wait and supported severity.");
-
             byte[] binding;
             using (var file = File.OpenRead(registration))
             {
@@ -195,14 +212,98 @@ namespace ADAnalyzer.Assessment
                     "The synthetic profile is not registered.");
             if (shared && new SecurityIdentifier(fields[8]).Value != fields[8])
                 throw new InvalidDataException("Invalid shared reader binding.");
+            using (var hash = SHA256.Create())
+                digest = hash.ComputeHash(binding);
+            return fields;
+        }
 
+        public static int ReadSharedReport(string registration, string profile, Guid request)
+        {
+            bool received = false, inRow = false;
+            try
+            {
+                if (request == Guid.Empty || String.IsNullOrEmpty(profile))
+                    throw new ArgumentException("Select a profile and report request ID.");
+                byte[] digest;
+                var fields = ReadRegistration(registration, profile, true, out digest);
+                var route = Guid.ParseExact(fields[2], "D");
+                if (route == Guid.Empty || Guid.ParseExact(fields[3], "D") == Guid.Empty)
+                    throw new InvalidDataException("Invalid shared registration.");
+                var frame = new byte[CoordinatorPipe.RequestLength + digest.Length];
+                frame[0] = ReportVersion;
+                frame[1] = (byte)CoordinatorPipe.Command.Report;
+                route.ToByteArray().CopyTo(frame, 2);
+                request.ToByteArray().CopyTo(frame, 18);
+                digest.CopyTo(frame, CoordinatorPipe.RequestLength);
+                string prefix = "Catalog Version=1 Route=" + route.ToString("D") + " Request=" + request.ToString("D") + " ";
+                using (var client = CoordinatorPipe.Connect(new SecurityIdentifier(fields[1])))
+                {
+                    Write(client, frame);
+                    var ack = new byte[] { 1 };
+                    while (true)
+                    {
+                        byte[] header = Read(client, 3);
+                        int size = header[1] + 256 * header[2];
+                        if (header[0] < ReportPart || header[0] > ReportDenied || size < 1 || size > ReportLimit)
+                            break;
+                        var body = Read(client, size);
+                        string text;
+                        try
+                        {
+                            if (body.Any(b => b < ' ' || b > '~'))
+                                break;
+                            text = Encoding.ASCII.GetString(body);
+                        }
+                        finally { Array.Clear(body, 0, body.Length); }
+                        if (header[0] == ReportDenied)
+                            break;
+                        if (header[0] == ReportDone)
+                        {
+                            if (!received || inRow || text != Trailer(request))
+                                break;
+                            Console.WriteLine(text);
+                            Console.Out.Flush();
+                            return 0;
+                        }
+                        if (!received && !text.StartsWith(prefix, StringComparison.Ordinal))
+                            break;
+                        received = true;
+                        inRow = header[0] == ReportPart;
+                        if (inRow)
+                            Console.Write(text);
+                        else
+                            Console.WriteLine(text);
+                        Console.Out.Flush();
+                        Write(client, ack);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // A failed or interrupted read can never start a scan or select a different report.
+            }
+            Console.Error.WriteLine(received ? "Saved report interrupted." : Unavailable);
+            return 1;
+        }
+
+        private static int RunClient(string registration, string profile, string seconds, bool detail, string failOn,
+            bool shared, bool save)
+        {
+            if (failOn == String.Empty)
+                failOn = null;
+            int limit;
+            if (!Int32.TryParse(seconds, NumberStyles.None, CultureInfo.InvariantCulture, out limit) ||
+                String.IsNullOrEmpty(profile) || !PilotReport.ValidThreshold(failOn))
+                throw new ArgumentException("Select a profile, nonnegative wait and supported severity.");
+
+            byte[] digest;
+            var fields = ReadRegistration(registration, profile, shared, out digest);
             var frame = new byte[CoordinatorPipe.RequestLength + OptionsLength];
             frame[0] = Version;
             frame[1] = (byte)CoordinatorPipe.Command.Issue;
             Guid.ParseExact(fields[2], "D").ToByteArray().CopyTo(frame, 2);
             Guid.ParseExact(fields[3], "D").ToByteArray().CopyTo(frame, 18);
-            using (var hash = SHA256.Create())
-                hash.ComputeHash(binding).CopyTo(frame, CoordinatorPipe.RequestLength);
+            digest.CopyTo(frame, CoordinatorPipe.RequestLength);
             BitConverter.GetBytes(limit).CopyTo(frame, CoordinatorPipe.RequestLength + 32);
             frame[frame.Length - 2] = detail ? DetailOption : (byte)0;
             if (shared)
