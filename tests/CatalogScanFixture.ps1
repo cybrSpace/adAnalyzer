@@ -6454,6 +6454,104 @@ foreach ($rule in $templates) {
     Write-Host "PASS CatalogWorkerControls $Loader admission, denial, held proof and continuation, cancellation and recovery"
 } $lookup $Loader
 
+# Exact quota targets belong to separate profiles. A single domain cannot satisfy both.
+& {
+    param($Lookup, $Loader)
+    Set-StrictMode -Version 3.0
+    $id = 'playbook.attributes.machine.account.quota'
+    $other = $Lookup[$id].Clone()
+    $other.configuredCheckId = 'quota.exact.one'
+    $other.parameters = @{ expectedQuota = 1 }
+    $checks = @($id, 'quota.exact.one')
+    $rules = @($Lookup[$id], $other)
+    $profiles = @(foreach ($target in 0,1) {
+        [ADAnalyzer.Assessment.DomainProfile]::Create("domain-$target", 'approved', 'reader', @($rules[$target]))
+    })
+    $bindings = @{ Domain = @{ SourceId = 'domain-source'; AuthorityId = 'independent' } }
+    $roster = @{ Domain = [string[]]@('approved') }
+    $probe = New-CatalogWorkerCase $profiles[0] $bindings $roster @{}
+    $conflict = [ADAnalyzer.Assessment.DomainProfile]::Create('contradiction', 'approved', 'reader', $rules)
+    $refused = $false
+    try {
+        $owner = [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker(
+            $conflict, $probe.Pages.Callback, $probe.Proofs.Callback, $bindings).Assessment
+        $null = $owner.Plan()
+    }
+    catch {
+        $cause = $_.Exception.GetBaseException()
+        $refused = $cause -is [ArgumentException] -and $cause.Message.Contains('Potentially overlapping roles') -and
+            $cause.Message.Contains($id) -and $cause.Message.Contains($checks[1]) -and $cause.Message.Contains('machineAccountQuota')
+    }
+    if (-not $refused -or $probe.Order.Count) { throw 'Contradictory quota settings must fail before acquisition.' }
+    $failures = [Collections.Generic.List[string]]::new()
+    $scans = 0
+    $reads = 0
+    $samples = [ordered]@{
+        zero = @(0); wideZero = @(0L); one = @(1); wideOne = @(1L); limit = @([long][int]::MaxValue)
+        missing = @($null); explicitNull = @($null); negative = @(-1L); overflow = @([long]2147483648)
+        fraction = @([decimal]0.5); text = @('0'); boolean = @($false)
+        lateReplay = @(1, 1L); lateDispute = @(0, 1L, 0)
+        replay = @(0, 0L); reverse = @(1L, 1); conflict = @(0, 1L); disputed = @(1L, 0, 1L)
+    }
+    foreach ($name in $samples.Keys) {
+        $rows = @(foreach ($value in $samples[$name]) {
+            $facts = @{}
+            if ($name -cne 'missing') { $facts.machineAccountQuota = $value }
+            @{
+                Family = 'Domain'; SubjectId = 'approved'; EvidenceId = 'domain-observation'
+                ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true; Facts = $facts
+            }
+        })
+        $pages = @{ 'Domain/' = @{
+            Reply = 'CompleteFrom'; Source = 'domain-source'; Projection = 'machineAccountQuota'; Rows = [hashtable[]]$rows
+        } }
+        $trace = @('Domain/')
+        if ($name -cin 'lateReplay','lateDispute') {
+            # A continuation must reconcile its observations against the earlier page.
+            $pages['Domain/tail'] = $pages['Domain/'].Clone()
+            $pages['Domain/tail'].Rows = [hashtable[]]$rows[1..($rows.Count - 1)]
+            $pages['Domain/'].Reply = 'ContinueFrom'
+            $pages['Domain/'].Next = 'tail'
+            $pages['Domain/'].Rows = [hashtable[]]@($rows[0])
+            $trace += 'Domain/tail'
+        }
+        $quota = if ($name -cin 'zero','wideZero','replay') { 0 }
+            elseif ($name -cin 'one','wideOne','reverse','lateReplay') { 1 }
+            elseif ($name -ceq 'limit') { [int]::MaxValue }
+            else { $null }
+        foreach ($target in 0,1) {
+            $worker = New-CatalogWorkerCase $profiles[$target] $bindings $roster $pages
+            $report = Invoke-CatalogWorkerCase $worker $trace
+            $result = $report.Evaluation
+            $scans++
+            $reads += $worker.Pages.Calls.Count
+            $wanted = if ($null -eq $quota) { 'Unknown' }
+                elseif ($quota -eq $target) { 'ScopedNonfinding' } else { 'Finding' }
+            $status = if ($wanted -ceq 'Unknown') { 'Limited' } else { 'Complete' }
+            $reason = if ($wanted -ceq 'Finding') { 'ConditionMet' }
+                elseif ($wanted -ceq 'ScopedNonfinding') { 'ConditionNotMet' }
+                elseif ($name -cin 'conflict','disputed','lateDispute') { 'ConflictingIdentity' }
+                else { 'InsufficientEvidence' }
+            if ($result.Evidence.Observed -ne 1 -or $result.Evidence.FamilyStatus['Domain'] -cne 'Terminal' -or
+                $result.Decisions.Count -ne 1 -or $result.Evidence.DuplicateObservations -ne ($rows.Count - 1)) {
+                throw "Unexpected domain quota observation count or coverage for $name target $target."
+            }
+            Assert-IssuedDetail $report Domain approved 1
+            $decision = $result.Decisions[0]
+            if ($result.Status -cne $status -or $decision.Outcome -cne $wanted -or $decision.Reason -cne $reason -or
+                $decision.RuleId -cne $id -or $decision.CheckId -cne $checks[$target] -or
+                $decision.SubjectId -cne 'approved' -or $decision.Family -cne 'Domain' -or $null -ne $decision.Policy -or
+                ($wanted -ceq 'Unknown' -and $null -ne $decision.EvidenceId) -or
+                ($wanted -cne 'Unknown' -and $decision.EvidenceId -cne 'domain-observation')) {
+                $failures.Add("$name target $target expected $wanted/$reason got $($decision.Outcome)/$($decision.Reason)")
+            }
+        }
+    }
+    if ($scans -ne 36 -or $reads -ne 40) { throw 'Incomplete quota controls.' }
+    if ($failures.Count) { throw ('Domain quota mismatches. ' + ($failures -join ', ')) }
+    Write-Host "PASS CatalogDomainQuota $Loader 18 cases per target, 36 scans, 40 pages, conflict refused before reads"
+} $lookup $Loader
+
 # A signed duration sentinel must never validate a stored attempt count.
 & {
     param($Lookup, $Loader)

@@ -1457,6 +1457,7 @@ namespace ADAnalyzer.Assessment
                 // These integer facts drive exact comparisons and duplicate detection.
                 if (value is long && (long)value >= 0 && (long)value <= Int32.MaxValue &&
                     ((Family == "Group" && key.EndsWith(".count", StringComparison.Ordinal)) ||
+                    (Family == "Domain" && key == "machineAccountQuota") ||
                     (Family == "User" && key == "days.pwdLastSet")))
                     value = (int)(long)value;
                 if ((key.StartsWith("resultant.", StringComparison.Ordinal) ||
