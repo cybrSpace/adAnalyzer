@@ -42,6 +42,7 @@ function Initialize-ADAnalyzerAssessmentTypes {
             Join-Path $PSScriptRoot 'AccountReadPair.cs'
             Join-Path $PSScriptRoot 'ScanCoordinator.cs'
             Join-Path $PSScriptRoot 'ForegroundPilot.cs'
+            Join-Path $PSScriptRoot 'ForegroundClient.cs'
             Join-Path $PSScriptRoot 'CoordinatorJournal.cs'
             Join-Path $PSScriptRoot 'CoordinatorPipe.cs'
         )

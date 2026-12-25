@@ -16,6 +16,8 @@ using System.Threading.Tasks;
 
 namespace ADAnalyzer.Assessment
 {
+    using Command = CoordinatorPipe.Command;
+
     public sealed class OperatorGrant
     {
         internal readonly OperatorRequest Request;
@@ -180,47 +182,8 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    internal enum CoordinatorPhase : byte
+    public sealed partial class CoordinatorProgress
     {
-        Unknown, Denied, Busy, Conflict, Unavailable, Preparing, Collecting,
-        Evaluating, Settling, Cancelling, Unresolved, Completed, Cancelled, Failed
-    }
-
-    public sealed class CoordinatorProgress
-    {
-        internal const int FrameLength = 7;
-        internal CoordinatorPhase State { get; private set; }
-        public string Phase { get { return State.ToString(); } }
-        public int? DirectoryReadAttempts { get; private set; }
-        public bool CancellationRequested { get; private set; }
-        public bool ResultAvailable { get; private set; }
-        // Only detailed observations of the live operation carry an independent cleanup state.
-        private enum Cleanup : byte { Unknown, NotStarted, Running, Pending, Complete }
-        private const int ReadOutstandingBit = 32;
-        // A managed page or roster read is not a directory call.
-        private const int CatalogReadBit = 64;
-        private bool catalogRead;
-        private Cleanup cleanup;
-        public bool? ReadOutstanding { get; private set; }
-        public string CleanupState { get { return cleanup == Cleanup.Unknown ? null : cleanup.ToString(); } }
-        public bool Settled
-        {
-            get
-            {
-                return State == CoordinatorPhase.Completed || State == CoordinatorPhase.Cancelled ||
-                    State == CoordinatorPhase.Failed;
-            }
-        }
-
-        internal CoordinatorProgress(CoordinatorPhase phase, int? attempts = 0,
-            bool cancelled = false, bool resultAvailable = false)
-        {
-            State = phase;
-            DirectoryReadAttempts = attempts;
-            CancellationRequested = cancelled;
-            ResultAvailable = resultAvailable;
-        }
-
         internal static CoordinatorProgress Observe(ScanProgress progress, bool terminal, bool faulted = false)
         {
             CoordinatorPhase phase;
@@ -235,72 +198,6 @@ namespace ADAnalyzer.Assessment
                     (progress.CatalogPopulationAttempts > 0 || progress.CatalogPageAttempts > 0);
             }
             return view;
-        }
-
-        internal byte[] ToFrame(bool includeCleanup = false)
-        {
-            var frame = new byte[FrameLength];
-            frame[0] = 1;
-            frame[1] = (byte)State;
-            frame[2] = (byte)((CancellationRequested ? 1 : 0) | (ResultAvailable ? 2 : 0));
-            // Old clients and persisted receipts use the original seven bytes without the extension.
-            if (includeCleanup)
-            {
-                frame[2] |= (byte)((int)cleanup << 2);
-                if (ReadOutstanding == true)
-                    frame[2] |= ReadOutstandingBit;
-                if (catalogRead)
-                    frame[2] |= CatalogReadBit;
-            }
-            Buffer.BlockCopy(BitConverter.GetBytes(DirectoryReadAttempts ?? -1), 0, frame, 3, 4);
-            return frame;
-        }
-
-        internal static CoordinatorProgress FromFrame(byte[] frame, bool includeCleanup = false)
-        {
-            if (frame.Length != FrameLength || frame[0] != 1 || frame[1] > (byte)CoordinatorPhase.Failed)
-                throw new InvalidDataException("The coordinator progress frame is invalid.");
-            var phase = (CoordinatorPhase)frame[1];
-            int attempts = BitConverter.ToInt32(frame, 3);
-            if (attempts < 0 && (attempts != -1 || phase != CoordinatorPhase.Unresolved))
-                throw new InvalidDataException("The coordinator progress attempt count is invalid.");
-            bool outstanding = (frame[2] & ReadOutstandingBit) != 0;
-            bool catalog = (frame[2] & CatalogReadBit) != 0;
-            var state = (Cleanup)((frame[2] & ~(ReadOutstandingBit | CatalogReadBit)) >> 2);
-            if (catalog && (!includeCleanup || attempts != 0 || state != Cleanup.NotStarted ||
-                (!outstanding && phase != CoordinatorPhase.Collecting) || (frame[2] & 2) != 0))
-                throw new InvalidDataException("The catalog read state is invalid.");
-            if (outstanding && (state != Cleanup.NotStarted || (!catalog && attempts < 1) || (frame[2] & 2) != 0 ||
-                (phase != CoordinatorPhase.Collecting && phase != CoordinatorPhase.Cancelling &&
-                 phase != CoordinatorPhase.Unresolved)))
-                throw new InvalidDataException("The coordinator read state is invalid.");
-            bool cancelled = (frame[2] & 1) != 0;
-            bool available = (frame[2] & 2) != 0;
-            if (state != Cleanup.Unknown)
-            {
-                if (!includeCleanup || attempts < 0 || state > Cleanup.Complete || (cancelled && available))
-                    throw new InvalidDataException("The coordinator progress frame is invalid.");
-
-                // A journal fault can hide any live phase, without changing the worker snapshot.
-                if (phase != CoordinatorPhase.Unresolved)
-                {
-                    bool cancelling = phase == CoordinatorPhase.Cancelling;
-                    bool cleaning = phase == CoordinatorPhase.Settling;
-                    if (phase < CoordinatorPhase.Preparing || phase > CoordinatorPhase.Cancelling ||
-                        (phase == CoordinatorPhase.Preparing && attempts != 0) ||
-                        (phase == CoordinatorPhase.Collecting && attempts == 0 && !catalog) ||
-                        cancelling != cancelled || state > Cleanup.Running ||
-                        (cleaning && state != Cleanup.Running) ||
-                        (!cleaning && !cancelling && state != Cleanup.NotStarted))
-                        throw new InvalidDataException("The coordinator cleanup state is invalid.");
-                }
-            }
-            return new CoordinatorProgress(phase, attempts < 0 ? (int?)null : attempts, cancelled, available)
-            {
-                cleanup = state,
-                catalogRead = catalog,
-                ReadOutstanding = state == Cleanup.Unknown ? (bool?)null : outstanding
-            };
         }
     }
 
@@ -414,8 +311,7 @@ namespace ADAnalyzer.Assessment
     // stay in the separately operated Windows coordinator process.
     public sealed partial class ScanCoordinator : IDisposable
     {
-        internal const int RequestLength = 34;
-        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary, Edit }
+        internal const int RequestLength = CoordinatorPipe.RequestLength;
         internal const int OfferLength = 18;
         private int issuing;
         private Task turnover;
@@ -2450,7 +2346,7 @@ namespace ADAnalyzer.Assessment
 
         public CoordinatorProgress Start(Guid route, Guid request)
         {
-            return Send(ScanCoordinator.Command.Start, route, request);
+            return Send(Command.Start, route, request);
         }
 
         // A lost reply is not a refusal. Reconcile the broker's protected selection before retrying.
@@ -2462,7 +2358,7 @@ namespace ADAnalyzer.Assessment
             {
                 var frame = new byte[ScanCoordinator.RequestLength + 16];
                 frame[0] = 5;
-                frame[1] = (byte)ScanCoordinator.Command.Edit;
+                frame[1] = (byte)Command.Edit;
                 route.ToByteArray().CopyTo(frame, 2);
                 expected.ToByteArray().CopyTo(frame, 18);
                 proposed.ToByteArray().CopyTo(frame, ScanCoordinator.RequestLength);
@@ -2482,7 +2378,7 @@ namespace ADAnalyzer.Assessment
             {
                 var frame = new byte[ScanCoordinator.RequestLength];
                 frame[0] = 2;
-                frame[1] = (byte)ScanCoordinator.Command.Issue;
+                frame[1] = (byte)Command.Issue;
                 Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
                 CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
                 var offer = CoordinatorPipe.ReadFrame(pipe, ScanCoordinator.OfferLength,
@@ -2497,7 +2393,7 @@ namespace ADAnalyzer.Assessment
                     return new CoordinatorProgress(phase);
 
                 recordId(id);
-                frame[1] = (byte)ScanCoordinator.Command.Confirm;
+                frame[1] = (byte)Command.Confirm;
                 Buffer.BlockCopy(id.ToByteArray(), 0, frame, 18, 16);
                 CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
                 var result = CoordinatorPipe.ReadFrame(pipe, CoordinatorProgress.FrameLength,
@@ -2508,7 +2404,7 @@ namespace ADAnalyzer.Assessment
 
         public CoordinatorProgress Status(Guid request)
         {
-            return Send(ScanCoordinator.Command.Status, Guid.Empty, request);
+            return Send(Command.Status, Guid.Empty, request);
         }
 
         // A null response supplies no answer. It does not establish that a scan never started.
@@ -2520,7 +2416,7 @@ namespace ADAnalyzer.Assessment
             {
                 var frame = new byte[ScanCoordinator.RequestLength];
                 frame[0] = CatalogSummary.Version;
-                frame[1] = (byte)ScanCoordinator.Command.Summary;
+                frame[1] = (byte)Command.Summary;
                 Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
                 Buffer.BlockCopy(request.ToByteArray(), 0, frame, 18, 16);
                 CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
@@ -2532,30 +2428,17 @@ namespace ADAnalyzer.Assessment
 
         public CoordinatorProgress StatusWithCleanup(Guid request)
         {
-            return Send(ScanCoordinator.Command.StatusWithCleanup, Guid.Empty, request);
+            return Send(Command.StatusWithCleanup, Guid.Empty, request);
+        }
+
+        private CoordinatorProgress Send(Command command, Guid route, Guid request)
+        {
+            return CoordinatorPipe.Send(owner, command, route, request);
         }
 
         public CoordinatorProgress Cancel(Guid request)
         {
-            return Send(ScanCoordinator.Command.Cancel, Guid.Empty, request);
-        }
-
-        private CoordinatorProgress Send(ScanCoordinator.Command command, Guid route, Guid request)
-        {
-            if (request == Guid.Empty || (command == ScanCoordinator.Command.Start && route == Guid.Empty))
-                throw new ArgumentException("Select the approved route and nonempty logical coordinator request.");
-            using (var pipe = CoordinatorPipe.Connect(owner))
-            {
-                var frame = new byte[ScanCoordinator.RequestLength];
-                frame[0] = 1;
-                frame[1] = (byte)command;
-                Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
-                Buffer.BlockCopy(request.ToByteArray(), 0, frame, 18, 16);
-                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
-                var result = CoordinatorPipe.ReadFrame(pipe, CoordinatorProgress.FrameLength,
-                    CancellationToken.None).GetAwaiter().GetResult();
-                return CoordinatorProgress.FromFrame(result, command == ScanCoordinator.Command.StatusWithCleanup);
-            }
+            return Send(Command.Cancel, Guid.Empty, request);
         }
     }
 }

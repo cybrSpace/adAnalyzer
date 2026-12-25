@@ -21,8 +21,28 @@ try {
     if (-not $ProfileId -or -not [IO.File]::Exists($registration)) {
         throw 'Missing foreground registration.'
     }
-    . (Join-Path $PSScriptRoot 'AssessmentHost.ps1')
-    Initialize-ADAnalyzerAssessmentTypes
+    # Only a fresh, single-use shell can load the client without the rest of the broker.
+    $arguments = [Environment]::GetCommandLineArgs()
+    $file = [Array]::IndexOf($arguments, '-File')
+    if ($file -gt 0 -and $file + 1 -lt $arguments.Length -and
+        $arguments -contains '-NoProfile' -and $arguments -notcontains '-NoExit' -and
+        [IO.Path]::GetFullPath($arguments[$file + 1]) -eq $PSCommandPath) {
+        $client = @{
+            LiteralPath = @(
+                Join-Path $PSScriptRoot 'CoordinatorPipe.cs'
+                Join-Path $PSScriptRoot 'ForegroundClient.cs'
+            )
+            ErrorAction = 'Stop'
+        }
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            $client.ReferencedAssemblies = @('System.dll', 'System.Core.dll')
+        }
+        Microsoft.PowerShell.Utility\Add-Type @client
+    }
+    else {
+        . (Join-Path $PSScriptRoot 'AssessmentHost.ps1')
+        Initialize-ADAnalyzerAssessmentTypes
+    }
     $loaded = $true
     Write-Verbose 'Foreground client loaded'
     if ($Save) {
