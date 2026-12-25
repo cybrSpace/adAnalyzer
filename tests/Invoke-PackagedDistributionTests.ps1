@@ -234,6 +234,48 @@ function Test-ManagedInstallerPackage {
     }
 }
 
+# A fresh Desktop shell under each disposable identity is expensive. Keep the
+# coordinator's clients ordered, but let independent package cases run while it owns the broker.
+function Start-PackagedCoordinator {
+    param([string]$Executable, [string]$ScriptPath, [string]$Distribution, [string]$Root, [string]$Inputs, [string]$Cache)
+
+    $work = Join-Path $Root 'PackagedScanCoordinatorFixture'
+    $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -PackageRoot "{1}" -FixtureRoot "{2}" -HostedIdentityFixture -InstallerInputs "{3}"' -f
+        $ScriptPath, $Distribution, $work, $Inputs
+    $start = [Diagnostics.ProcessStartInfo]::new($Executable, $arguments)
+    $start.UseShellExecute = $false
+    $start.WorkingDirectory = $cache
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    foreach ($name in 'TEMP','TMP','TMPDIR') { $start.EnvironmentVariables[$name] = $cache }
+    $start.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $cache 'analysis'
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        [pscustomobject]@{
+            Process = $child
+            Lines = $child.StandardOutput.ReadToEndAsync()
+            Errors = $child.StandardError.ReadToEndAsync()
+        }
+    }
+    catch {
+        $child.WaitForExit()
+        $child.Dispose()
+        throw
+    }
+}
+
+function Receive-PackagedCoordinator($Child) {
+    $Child.Process.WaitForExit()
+    $lines = $Child.Lines.GetAwaiter().GetResult()
+    $errors = $Child.Errors.GetAwaiter().GetResult()
+    if ($errors.Length) { [Console]::Error.Write($errors) }
+    if ($Child.Process.ExitCode -ne 0 -or $errors.Length) {
+        Write-Host $lines
+        throw ('The packaged coordinator failed. Exit ' + $Child.Process.ExitCode)
+    }
+    $lines -split '\r?\n' | Where-Object { $_.Length }
+}
+
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4E2D + ' ' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temporaryRoot)
 $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
@@ -243,6 +285,10 @@ if ($windows) {
 }
 $encoding = [Text.UTF8Encoding]::new($false)
 $packageFailure = $null
+$coordinatorChild = $null
+$brokerScratch = $null
+$receivedCoordinator = $false
+$packages = @{}
 try {
     $hashFixture = Join-Path $PSScriptRoot 'PackageHashInventoryFixture.ps1'
     & $hashFixture -Inventory ${function:Get-VerifiedPackageInventory} -OwnedRoot $temporaryRoot
@@ -256,6 +302,7 @@ try {
         $inventory = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Initial')
         [IO.File]::WriteAllText($inventoryFile, $inventory + [char]10, $encoding)
         (Get-FileHash -LiteralPath $inventoryFile -Algorithm SHA256).Hash
+        $packages[$case] = @{ Path = $package; Inventory = $inventory }
 
         if ($case -ceq 'Command' -and $windows) {
             $bundle = @($inventory.Split([char]10) | Where-Object { $_ -clike "lib/Microsoft.ActiveDirectory.Management.dll`t*" })
@@ -316,8 +363,23 @@ try {
                 -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
             $installerInputsPath = Join-Path $temporaryRoot 'installer inputs.json'
             [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
+            if ($env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop') {
+                $brokerPackage = Join-Path $temporaryRoot 'Broker distribution'
+                Expand-Archive -LiteralPath $zip -DestinationPath $brokerPackage
+                if ((Get-VerifiedPackageInventory -PackageRoot $brokerPackage) -cne $inventory) {
+                    throw 'The isolated coordinator package differs from the verified distribution.'
+                }
+                # Keep Desktop CodeDOM scratch ASCII. The package and owned fixture stay under the Unicode root.
+                $scratch = Join-Path ([IO.Path]::GetTempPath()) ('broker-' + [guid]::NewGuid().ToString('N'))
+                $brokerScratch = (New-Item -ItemType Directory -Path $scratch -ErrorAction Stop).FullName
+                $coordinatorChild = Start-PackagedCoordinator $engine (Join-Path $PSScriptRoot 'PackagedScanCoordinatorFixture.ps1') $brokerPackage $temporaryRoot $installerInputsPath $brokerScratch
+            }
         }
+    }
 
+    foreach ($case in @('Class', 'Command')) {
+        $package = $packages[$case].Path
+        $inventory = $packages[$case].Inventory
         if ($case -in $cases) {
             $output = Join-Path $temporaryRoot ($case + ' output')
             $linkedOutput = Join-Path $temporaryRoot ($case + ' linked output')
@@ -999,11 +1061,21 @@ try {
                         '-FixtureRoot'
                         $fixtureRoot
                     )
-                    if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1') {
-                        $workerArguments += @('-HostedIdentityFixture', '-InstallerInputs', $installerInputsPath)
+                    if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1' -and $null -ne $coordinatorChild) {
+                        $workerOutput = @(Receive-PackagedCoordinator $coordinatorChild)
+                        $receivedCoordinator = $true
+                        $workerExit = $coordinatorChild.Process.ExitCode
+                        if ((Get-VerifiedPackageInventory -PackageRoot $brokerPackage) -cne $inventory) {
+                            throw 'The coordinator changed the isolated package.'
+                        }
                     }
-                    $workerOutput = @(& $engine @workerArguments)
-                    $workerExit = $LASTEXITCODE
+                    else {
+                        if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1') {
+                            $workerArguments += @('-HostedIdentityFixture', '-InstallerInputs', $installerInputsPath)
+                        }
+                        $workerOutput = @(& $engine @workerArguments)
+                        $workerExit = $LASTEXITCODE
+                    }
                     $workerOutput | Write-Host
                     if ($workerExit -ne 0) {
                         throw ('The unpacked scan worker fixture did not execute successfully: ' + $fixtureName)
@@ -1077,6 +1149,9 @@ try {
         }
     }
 
+    if ($null -ne $coordinatorChild -and -not $receivedCoordinator) {
+        throw 'Missing coordinator fixture receipt.'
+    }
     if ($inventoryHashes.Count -ne 2 -or $inventoryHashes[0] -cne $inventoryHashes[1]) {
         throw 'Independent archives did not produce identical file inventories.'
     }
@@ -1094,6 +1169,20 @@ catch {
 }
 finally {
     try {
+        if ($null -ne $coordinatorChild) {
+            # Drain even if a sibling failed. Only the enclosing Windows job owns the suite deadline.
+            try {
+                if (-not $receivedCoordinator) {
+                    $coordinatorChild.Process.WaitForExit()
+                    $null = $coordinatorChild.Lines.GetAwaiter().GetResult()
+                    $null = $coordinatorChild.Errors.GetAwaiter().GetResult()
+                }
+            }
+            finally { $coordinatorChild.Process.Dispose() }
+        }
+        if ($brokerScratch) {
+            Remove-Item -LiteralPath $brokerScratch -Recurse -Force -ErrorAction Stop
+        }
         # Only the coordinator fixture can validate individual Save files before removal.
         $coordinatorRoot = Join-Path $temporaryRoot 'PackagedScanCoordinatorFixture'
         if ([IO.Directory]::Exists($coordinatorRoot) -and [IO.Directory]::GetFileSystemEntries($coordinatorRoot, 'saved').Length) {
