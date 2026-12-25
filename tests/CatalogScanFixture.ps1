@@ -6284,6 +6284,154 @@ foreach ($rule in $templates) {
     }
     if ($attempts.Count -or $reads.Count -ne 2) { throw 'Unexpected fallback on authority controls.' }
     Write-Host "PASS CatalogWorkerAuthority $Loader 7 authority combinations and 4 disputed-page controls"
+
+    # Use one closed membership graph and request-bound policy evidence for both
+    # the unmodified playbook and the editable starter generated from those rules.
+    & {
+        function New-LockoutRow($Subject, $Number, $Limit, $Minutes, $Reset, $Basis = 'Direct') {
+            $row = New-ControlRow $Subject $Basis $Number
+            $values = @{
+                'resultant.lockoutThreshold' = $Limit
+                'resultant.unlockMode' = if ($Minutes -eq 0) { 'AdministratorOnly' } else { 'Timed' }
+                'resultant.durationMinutes' = $Minutes
+            }
+            if ($null -ne $Reset) { $values['resultant.resetWindowMinutes'] = $Reset }
+            $row.Policy.Candidates[0]['Values'] = $values
+            $row
+        }
+
+        $firstPage = [hashtable[]]@(
+            New-LockoutRow proven 8300 6 30 30 Default
+            New-LockoutRow one 8301 1 30 30
+            New-LockoutRow five 8302 5 30 30
+            New-LockoutRow six 8303 6 30 30
+            New-LockoutRow seven 8304 7 30 30
+            New-LockoutRow longer 8305 6 31 31
+            New-LockoutRow manual 8306 6 0 30
+            New-LockoutRow timed-dispute 8307 6 30 30
+        )
+        $unproven = New-LockoutRow unproven 8300 6 30 30 Default
+        $unproven.Policy.DefaultProven = $false
+        $manual = New-LockoutRow manual-dispute 8307 6 0 30
+        # Manual unlock can omit minutes. Only the unlock mode disagrees here.
+        $manual.Policy.Candidates[0]['Values'].Remove('resultant.durationMinutes')
+        $newer = New-LockoutRow newer 8307 6 30 30
+        $newer.Policy.Candidates[0].Version = 2
+        $winner = New-LockoutRow tied 8311 6 30 30
+        $loser = New-LockoutRow losing 8312 7 30 30
+        $winner.Policy.Candidates = $loser.Policy.Candidates + $winner.Policy.Candidates
+        $winner.Policy.TieWinner = New-LinkId 8311
+        $unresolved = New-LockoutRow no-tie-proof 8311 6 30 30
+        $unresolved.Policy.Candidates = $winner.Policy.Candidates
+        $secondPage = [hashtable[]]@(
+            $unproven
+            New-LockoutRow short 8308 6 29 29
+            New-LockoutRow early-reset 8309 6 30 29
+            New-LockoutRow no-reset 8310 6 30 $null
+            $manual
+            $newer
+            $winner
+            $unresolved
+        )
+        $population = @{ User = [string[]]@(
+            'proven','one','five','six','seven','longer','manual','timed-dispute',
+            'unproven','short','early-reset','no-reset','manual-dispute','newer','tied','no-tie-proof'
+        ) }
+        $selected = @{
+            proven = 8300; one = 8301; five = 8302; six = 8303; seven = 8304; longer = 8305; manual = 8306
+            'timed-dispute' = 8307; 'manual-dispute' = 8307; newer = 8307; short = 8308
+            'early-reset' = 8309; 'no-reset' = 8310; tied = 8311
+        }
+        $checks = @('playbook.hygiene.membership.threshold', 'resultant.lockout.attempts',
+            'resultant.lockout.duration', 'resultant.lockout.reset',
+            'playbook.hygiene.lockout.threshold', 'playbook.hygiene.lockout.auto.unlock')
+        $rules = @($threshold, $Lookup[$checks[1]], $Lookup[$checks[2]], $Lookup[$checks[3]],
+            $Lookup[$checks[4]], $Lookup[$checks[5]])
+        $catalog = $jointProfile.Clone()
+        $catalog.Rules = $rules
+        $starter = [ADAnalyzer.Assessment.DomainProfile]::Create('starter', 'approved', 'reader', $rules)
+        $starter.DomainPolicy.DomainId = 'domain'
+        $starter.PolicyAuthority = $authority
+        $starter.MembershipAuthority = $authority
+        foreach ($profile in $catalog, $starter) {
+            $findings = @{
+                'resultant.lockout.attempts' = @('seven')
+                'resultant.lockout.duration' = @('short')
+                'resultant.lockout.reset' = @('short','early-reset')
+                'playbook.hygiene.lockout.threshold' = @('one','five','seven')
+                'playbook.hygiene.lockout.auto.unlock' = @('short','longer','manual')
+            }
+            if ($profile.ProfileId -ceq 'starter') {
+                $findings['resultant.lockout.duration'] = @('short','manual')
+                $findings['playbook.hygiene.lockout.threshold'] = @('seven')
+                $findings['playbook.hygiene.lockout.auto.unlock'] = @('short','manual')
+            }
+            foreach ($reverse in $false, $true) {
+                $pages = @{
+                    'User/' = @{ Reply = 'ContinueFrom'; Next = 'tail'; Source = 'dc1'; Rows = $firstPage }
+                    'User/tail' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = $secondPage }
+                }
+                if ($reverse) {
+                    $pages['User/'].Rows = $secondPage
+                    $pages['User/tail'].Rows = $firstPage
+                }
+                $work = New-CatalogWorkerCase $profile $bindings $population $pages
+                $report = Invoke-CatalogWorkerCase $work @('User/','User/tail')
+                $result = $report.Evaluation
+                if ($result.PopulationCoverage -cne 'Complete' -or $result.Status -cne 'Limited' -or
+                    $result.Evidence.Population['User'].Matched -ne 16 -or $result.Decisions.Count -ne 96 -or
+                    $result.BlockedChecks.Count -or $attempts.Count -or $reads.Count -ne 2) {
+                    throw 'Lockout evaluation changed coverage, blocked checks or attempted another read.'
+                }
+                $ledger = @{}
+                foreach ($item in $result.Decisions) { $ledger.Add("$($item.SubjectId)/$($item.CheckId)", $item) }
+                foreach ($name in $population.User) {
+                    Assert-IssuedDetail $report User $name 6
+                    foreach ($check in $checks) {
+                        $item = $ledger["$name/$check"]
+                        $policy = $check -cne $checks[0]
+                        $unlock = $check -cin $checks[2], $checks[5]
+                        $outcome = 'ScopedNonfinding'
+                        $reason = 'ConditionNotMet'
+                        if ($policy -and $name -cin 'unproven','no-tie-proof') {
+                            $outcome = 'Unknown'
+                            $reason = 'PolicyUnverified'
+                        }
+                        elseif (($unlock -and $name -cin 'timed-dispute','manual-dispute') -or
+                            ($check -ceq $checks[3] -and $name -ceq 'no-reset')) {
+                            $outcome = 'Unknown'
+                            $reason = 'InsufficientEvidence'
+                        }
+                        elseif ($policy -and $findings[$check] -ccontains $name) {
+                            $outcome = 'Finding'
+                            $reason = 'ConditionMet'
+                        }
+                        $evidence = if ($outcome -cne 'Unknown') { "input-$name" }
+                        if ($item.RuleId -cne $check -or $item.CheckId -cne $check -or $item.SubjectId -cne $name -or
+                            $item.Family -cne 'User' -or $item.Outcome -cne $outcome -or
+                            $item.Reason -cne $reason -or $item.EvidenceId -cne $evidence) {
+                            throw "Wrong lockout decision $($profile.ProfileId)/$name/$check ($($item.Outcome)/$($item.Reason))."
+                        }
+                        if (!$policy -or !$selected.ContainsKey($name)) {
+                            if ($null -ne $item.Policy) { throw "Unexpected policy for $name/$check." }
+                            continue
+                        }
+                        $basis = if ($name -ceq 'proven') { 'Default' } else { 'Direct' }
+                        $version = if ($name -ceq 'newer') { 2 } else { 1 }
+                        $reference = $item.Policy
+                        if ($null -eq $reference -or $reference.PolicyId -ne (New-LinkId $selected[$name]) -or
+                            $reference.Basis -cne $basis -or $reference.Version -ne $version -or
+                            $reference.CollectionId -ne $result.Evidence.CollectionId -or
+                            $reference.ObservedThrough -lt $reference.ObservedFrom) {
+                            throw "Wrong lockout policy reference for $name/$check."
+                        }
+                    }
+                }
+            }
+        }
+        Write-Host "PASS CatalogWorkerLockout $Loader 16 users, 2 page orders, starter bounds and exact playbook, 384 decisions"
+    }
+
     # Use a fresh pair of managed readers for each operation. Hold the issuing
     # authority and the continuation separately, after the slot was reserved.
     $twoPages = @{
