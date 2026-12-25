@@ -316,6 +316,21 @@ try {
                 throw 'The archive inventory must have one bundled directory assembly.'
             }
             $expectedSha256 = $bundle[0].Split([char]9)[1]
+            $installerInputsPath = Join-Path $temporaryRoot 'installer inputs.json'
+            # The signed broker reads installer inputs only after package-checks-finished.
+            # Earlier cases own a separate verified copy, working directory and cache.
+            if ($env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop') {
+                $brokerPackage = Join-Path $temporaryRoot 'Broker distribution'
+                Expand-Archive -LiteralPath $zip -DestinationPath $brokerPackage
+                if ((Get-VerifiedPackageInventory -PackageRoot $brokerPackage) -cne $inventory) {
+                    throw 'The isolated coordinator package differs from the verified distribution.'
+                }
+                # Keep Desktop CodeDOM scratch ASCII. The package and owned fixture stay under the Unicode root.
+                $scratch = Join-Path ([IO.Path]::GetTempPath()) ('broker-' + [guid]::NewGuid().ToString('N'))
+                $brokerScratch = (New-Item -ItemType Directory -Path $scratch -ErrorAction Stop).FullName
+                $coordinatorChild = Start-PackagedCoordinator $engine (Join-Path $PSScriptRoot 'PackagedScanCoordinatorFixture.ps1') $brokerPackage $temporaryRoot $installerInputsPath $brokerScratch
+                Write-Host 'PASS Desktop coordinator started from its verified package before independent loader and installer checks'
+            }
             $loaderFixture = Join-Path $PSScriptRoot 'PackageBundledLoaderFixture.ps1'
             $loaderReceipts = @{}
             foreach ($mode in 'Manifest', 'Binary') {
@@ -367,19 +382,7 @@ try {
             Write-Host 'PASS unpacked Windows bundled assembly identity via Manifest and Binary'
             $installerInputs = Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
                 -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
-            $installerInputsPath = Join-Path $temporaryRoot 'installer inputs.json'
             [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
-            if ($env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop') {
-                $brokerPackage = Join-Path $temporaryRoot 'Broker distribution'
-                Expand-Archive -LiteralPath $zip -DestinationPath $brokerPackage
-                if ((Get-VerifiedPackageInventory -PackageRoot $brokerPackage) -cne $inventory) {
-                    throw 'The isolated coordinator package differs from the verified distribution.'
-                }
-                # Keep Desktop CodeDOM scratch ASCII. The package and owned fixture stay under the Unicode root.
-                $scratch = Join-Path ([IO.Path]::GetTempPath()) ('broker-' + [guid]::NewGuid().ToString('N'))
-                $brokerScratch = (New-Item -ItemType Directory -Path $scratch -ErrorAction Stop).FullName
-                $coordinatorChild = Start-PackagedCoordinator $engine (Join-Path $PSScriptRoot 'PackagedScanCoordinatorFixture.ps1') $brokerPackage $temporaryRoot $installerInputsPath $brokerScratch
-            }
         }
     }
 
