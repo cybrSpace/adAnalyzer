@@ -1132,6 +1132,172 @@ foreach ($rule in $templates) {
     Write-Host "PASS catalog 52 independent family rosters and inventory gaps via $Loader"
     Write-Host "PASS CatalogWorkerFamilies $Loader 7 arms, 52 independent rosters and 52 pages per arm"
 
+    & {
+        # The expected roster and check pairs are independent of the pages and of Plan.
+        # These are synthetic host grants, not native directory or feed acquisition.
+        $backupId = 'playbook.backup.identity.bound.role'
+        $rotation = 'account.managed.rotation'
+        $readers = 'account.managed.readers'
+        $sid = 'S-1-5-21-909-808-707-6051'
+        $approval = @{
+            SourceId = 'fixtures'; DomainId = 'approved'; ScopeId = 'approved'; Version = 1
+            ApprovalId = 'synthetic'; Approved = $true; ExpiresUtc = [datetimeoffset]::UtcNow.AddHours(1)
+            Checks = @{ $backupId = @{ Parameters = @{ requiredRoleSid = $sid } } }
+            ManagedAccounts = @{ 'sample-User' = @($sid) }
+        }
+        $directory = @{}
+        $pages = @{}
+        foreach ($name in $enrolled.Split(' ')) {
+            $directory[$name] = @{ ObjectId = "sample-$name"; Visible = $true }
+            $row = $pageInputs[$name].Clone()
+            if ($name -ceq 'AuditCollector') { $row.Facts = @{ verifiedRetainedSecondsInWindow = 86400 } }
+            $pages["$name/"] = @{ Reply = 'CompleteFrom'; Source = $enrollment[$name].SourceId; Rows = [hashtable[]]@($row) }
+        }
+        foreach ($total in 264,267) {
+            $configured = $total -eq 267
+            $rules = @($Templates)
+            $expected = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+            foreach ($template in $Templates) {
+                if ($template.enabled) { $expected.Add($template.configuredCheckId, $template.family) }
+            }
+            if ($configured) {
+                $rules += [ADAnalyzer.Assessment.DomainProfile]::ManagedAccountChecks(30)
+                $expected.Add($rotation, 'User')
+                $expected.Add($readers, 'User')
+                $expected.Add($backupId, 'BackupIdentity')
+                $pages['User/'].Rows[0].Facts = @{
+                    acctType = 'non-personal'; manualServiceIdentity = $false; managedServiceIdentity = $true
+                    managedRotationDays = 31; managedReaderSids = @($sid); managedReadersComplete = $true
+                }
+                $pages['BackupIdentity/'].Rows[0].Facts = @{ qualifiedMembershipSids = @($sid) }
+                $approval.Exceptions = @(@{
+                    DomainId = 'approved'; ScopeId = 'approved'; Family = 'User'; SubjectId = 'sample-User'
+                    RuleId = $rotation; CheckId = $rotation; DefinitionVersion = 1; Approved = $true
+                    ApprovalId = 'temporary'; Owner = 'fixture'; Reason = 'rotation'; ExpiresUtc = $approval.ExpiresUtc
+                })
+            }
+            $profile = [ADAnalyzer.Assessment.DomainProfile]::Create('family-proof', 'approved', 'reader', $rules)
+            $profile.Families = $pageFamilies
+            $profile.DomainPolicy.InventorySourceId = 'fixtures'
+            $profile.DomainPolicy.InventoryVersion = 1
+            if ($configured) {
+                $optIn = $profile.Rules | Where-Object id -ceq $backupId
+                $optIn.enabled = $true
+                $optIn.parameters.roleRequirementApplies = $true
+            }
+            foreach ($case in 'approved-feed','directory','expired-feed','hidden-directory') {
+                $feed = $case.EndsWith('-feed')
+                $limited = $case -cin 'expired-feed','hidden-directory'
+                $authority = if ($feed) { 'approved-feed' } else { 'independent-directory' }
+                $bindings = @{}
+                $reference = @{}
+                foreach ($name in $enrolled.Split(' ')) {
+                    $bindings[$name] = @{ SourceId = $enrollment[$name].SourceId; AuthorityId = $authority }
+                    if ($feed) { $reference[$name] = $rosters[$name].Clone() }
+                    else { $reference[$name] = [string[]]@($directory[$name].ObjectId) }
+                }
+                $work = New-CatalogWorkerCase $profile $bindings $reference $pages $approval
+                if ($case -ceq 'expired-feed') {
+                    $work.Proofs.Inputs.Group.Grant.ValidFrom = [datetimeoffset]::UtcNow.AddHours(-1)
+                    $work.Proofs.Inputs.Group.Grant.ValidUntil = [datetimeoffset]::UtcNow.AddMinutes(-2)
+                }
+                if (-not $feed) {
+                    $directory.Group.Visible = $case -cne 'hidden-directory'
+                    if (-not $directory.Group.Visible) { $work.Proofs.Inputs.Group.Reply = 'Missing' }
+                }
+                $plan = $work.Plan
+                if ($plan.ActiveChecks.Count -ne $total -or $expected.Count -ne $total -or
+                    $plan.DisabledChecks.Count -ne (268 + 2 * [int]$configured - $total) -or
+                    $plan.ActiveChecksFor('User').Count -ne (56 + 2 * [int]$configured) -or
+                    $plan.ActiveChecksFor('Group').Count -ne 6 -or $plan.ActiveChecksFor('Computer').Count -ne 7) {
+                    throw "Unexpected family selection in $case/$total."
+                }
+                $report = Invoke-CatalogWorkerCase $work @($pageFamilies | ForEach-Object { "$_/" })
+                $result = $report.Evaluation
+                $coverage = if ($limited) { 'Limited' } else { 'Complete' }
+                if ($result.PopulationCoverage -cne $coverage -or $result.Status -cne 'Limited' -or
+                    $result.Evidence.Observed -ne 52 -or $result.Evidence.Population.Count -ne 52 -or
+                    $result.Decisions.Count -ne $total -or $result.ActiveExceptions.Count -ne [int]$configured -or
+                    $result.BlockedChecks['resultant.length'] -cne 'PolicyAuthorityMissing' -or
+                    -not $runs.Add($result.Evidence.CollectionId)) { throw "Wrong scope in $case/$total." }
+                foreach ($name in $pageFamilies) {
+                    $bound = $result.Evidence.Population[$name]
+                    if ($name -ceq 'Group' -and $limited) {
+                        if ($bound.Reason -cne 'PopulationCoverageUnverified' -or $bound.Observed -ne 1 -or
+                            $null -ne $bound.Expected -or $null -ne $bound.Matched) { throw "False closure in $case." }
+                    } elseif ($bound.Reason -cne 'Complete' -or $bound.Observed -ne 1 -or
+                        $bound.Expected -ne 1 -or $bound.Matched -ne 1) { throw "Unmatched $name in $case." }
+                }
+                $issued = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+                foreach ($d in $result.Decisions) {
+                    if (-not $expected.ContainsKey($d.CheckId) -or $expected[$d.CheckId] -cne $d.Family -or $d.SubjectId -cne ('sample-' + $d.Family) -or
+                        $d.RuleId -cne $d.CheckId -or $d.DefinitionVersion -ne 1 -or
+                        ($d.Outcome -cne 'Unknown' -and $d.EvidenceId -cne ('input-' + $d.Family)) -or
+                        (($d.Outcome -ceq 'Unknown') -ne ($null -eq $d.EvidenceId))) { throw "Wrong pair in $case." }
+                    $issued.Add($d.CheckId, $d)
+                }
+                $pairs = 0
+                $outcomes = @{}
+                foreach ($d in $issued.Values) { $outcomes[$d.Outcome] = 1 + [int]$outcomes[$d.Outcome] }
+                if ($report.Totals.Count -ne $outcomes.Count) { throw "Unexpected outcome bucket in $case." }
+                foreach ($outcome in $outcomes.Keys) {
+                    if ($report.Totals[$outcome] -ne $outcomes[$outcome]) { throw "Wrong $outcome total in $case." }
+                    $pairs += $outcomes[$outcome]
+                }
+                if ($pairs -ne $total -or $issued['playbook.dc.audit.retention.window'].Outcome -cne 'ScopedNonfinding' -or
+                    $issued['resultant.length'].Outcome -cne 'Unknown') { throw 'Clean or blocked check changed.' }
+                if ($configured -and ($issued[$rotation].Outcome -cne 'Finding' -or
+                    $issued[$readers].Outcome -cne 'ScopedNonfinding' -or $issued[$backupId].Outcome -cne 'ScopedNonfinding' -or
+                    -not [object]::ReferenceEquals($result.ActiveExceptions[0].Finding, $issued[$rotation]))) {
+                    throw 'Configured checks or exception evidence changed.'
+                }
+                Assert-IssuedDetail $report AuditCollector sample-AuditCollector 1
+                Assert-IssuedDetail $report HostService sample-HostService 0
+                Assert-IssuedDetail $report User sample-User (56 + 2 * [int]$configured) -Exceptions ([int]$configured)
+                if ($work.Order.Count -ne 104) { throw 'Unexpected inventory or inspection read.' }
+            }
+        }
+        Write-Host "PASS CatalogWorkerPairs $Loader 52 families, 264 default and 267 configured pairs, two synthetic roster authorities"
+
+        # Keep this separate from both published workloads. The observed setting stays the same.
+        $setting = 'policy.lockout.threshold'
+        $base = $source[$setting]
+        $variants = @($Templates)
+        foreach ($limit in 5,0) {
+            $variant = $base.Clone()
+            $variant.configuredCheckId = "threshold-$limit"
+            $variant.parameters = @{ 'Policy.LockoutThreshold' = $limit }
+            $variants += $variant
+        }
+        $variantProfile = [ADAnalyzer.Assessment.DomainProfile]::Create('threshold-pairs', 'approved', 'reader', $variants)
+        $variantProfile.Families = $pageFamilies
+        foreach ($family in 'User', 'BackupIdentity') {
+            $pages["$family/"].Rows[0] = $pageInputs[$family].Clone()
+        }
+        $pages['StoredAccountPolicySetting/'].Rows[0].Facts = @{
+            'ext.property.name' = 'Account'; 'property.setting.name' = 'LockoutBadCount'
+            'property.setting.value' = 6; 'property.setting.valid' = $true; 'property.setting.secretPresent' = $null
+        }
+        $work = New-CatalogWorkerCase $variantProfile $enrollment $rosters $pages
+        $report = Invoke-CatalogWorkerCase $work @($pageFamilies | ForEach-Object { "$_/" })
+        $result = $report.Evaluation
+        $decisions = @($result.Decisions | Where-Object RuleId -ceq $setting)
+        if ($result.PopulationCoverage -cne 'Complete' -or $result.Status -cne 'Limited' -or
+            $work.Plan.ActiveChecks.Count -ne 265 -or $work.Plan.DisabledChecks.Count -ne 5 -or
+            $work.Plan.DisabledChecks -cnotcontains 'threshold-0' -or $result.Decisions.Count -ne 265 -or
+            $decisions.Count -ne 2 -or ($decisions.CheckId -join ',') -cne 'policy.lockout.threshold,threshold-5' -or
+            ($decisions.Outcome -join ',') -cne 'ScopedNonfinding,Finding' -or $work.Order.Count -ne 104) {
+            throw 'Suppression changed a sibling, hid a coverage gap or dispatched an extra read.'
+        }
+        foreach ($decision in $decisions) {
+            if ($decision.Family -cne 'StoredAccountPolicySetting' -or $decision.SubjectId -cne 'sample-StoredAccountPolicySetting' -or
+                $decision.EvidenceId -cne 'input-StoredAccountPolicySetting' -or $decision.DefinitionVersion -ne 1) {
+                throw 'Configured stored checks did not use the same single observation.'
+            }
+        }
+        Write-Host "PASS CatalogWorkerThresholds $Loader one observed setting, two configured outcomes, zero target suppressed"
+    }
+
 
     & {
         # Rotate three independent faults and a healthy peer through each family,
