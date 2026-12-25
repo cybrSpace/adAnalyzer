@@ -2392,6 +2392,31 @@ function Send-RecoveryControl($Child, [object[]]$Fields) {
     Assert-CoordinatorFixture ($write.Wait(10000)) 'Recovery child input stalled.'
 }
 
+# Only fixture barriers use the private per-child directory. The report still travels on the broker pipe.
+function Send-ReportSignal($Root, $Name, [string]$Value) {
+    Assert-CoordinatorFixture ($Value -cmatch '^[ -~]{1,4096}$') 'Invalid recovery signal.'
+    $path = [IO.Path]::Combine($Root, $Name)
+    $bytes = [Text.Encoding]::ASCII.GetBytes($Value)
+    $stream = [IO.File]::Open($path + '.pending', [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+    try { $stream.Write($bytes, 0, $bytes.Length) }
+    finally { $stream.Dispose() }
+    [IO.File]::Move($path + '.pending', $path)
+}
+
+function Receive-ReportSignal($Root, $Name, $Limit, $Child = $null) {
+    $path = [IO.Path]::Combine($Root, $Name)
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [IO.File]::Exists($path)) {
+        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt $Limit -and
+            ($null -eq $Child -or -not $Child.Process.HasExited)) "Missing recovery signal $Name."
+        [Threading.Thread]::Sleep(10)
+    }
+    $file = [IO.FileInfo]::new($path)
+    Assert-CoordinatorFixture ($file.Length -gt 0 -and $file.Length -le 4096 -and
+        ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'Unexpected recovery signal file.'
+    [IO.File]::ReadAllText($path, [Text.Encoding]::ASCII)
+}
+
 function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, $Request, $Capture, [switch]$Observe) {
     $fresh = Join-Path $Root 'recovery-child'
     $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -RecoverSaved -FixtureRoot "{1}" -PackageRoot "{2}"' -f
@@ -2414,54 +2439,48 @@ function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, 
         # The fresh broker receives identifiers and test cutoffs, never credentials or either recorded result.
         Send-RecoveryControl $child @($Custody, $Partition, $Route, $Revision, $Request, $a.Sid.Value, $b.Sid.Value,
             $Capture.RequestId, $oracle.Count, $oracle.PrefixCount)
-        $transfer = 'Registration'
-        Assert-CoordinatorFixture ($child.Out.Wait(90000)) 'Recovery process did not start its listener.'
-        if ($null -ne $child.Out.Result) {
-            $binding = [Convert]::FromBase64String($child.Out.Result)
-            $parts = [Text.Encoding]::UTF8.GetString($binding).Split([char]10)
-            $intent = $Capture.GetType().GetField('Intent', [Reflection.BindingFlags]'NonPublic,Instance').GetValue($Capture)
-            Assert-CoordinatorFixture ($parts.Length -eq 9 -and $parts[0] -ceq 'ADAnalyzer.SharedForeground.2' -and
-                $parts[1] -ceq $ownerSid.Value -and $parts[2] -ceq $Route.ToString('D') -and
-                $parts[3] -ceq $Revision.ToString('D') -and [guid]::ParseExact($parts[4], 'D') -ne [guid]::Empty -and
-                $parts[5] -ceq 'synthetic' -and $parts[6] -ceq 'approved' -and
-                $parts[7] -ceq $intent -and $parts[8] -ceq 'S-1-5-21-1-2-3-1190') 'Wrong recovery registration.'
-            $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
-            try { $stream.Write($binding, 0, $binding.Length) }
-            finally { $stream.Dispose() }
-            foreach ($phase in $phases) {
-                $transfer = 'Peer'
-                $child.Out = $child.Process.StandardOutput.ReadLineAsync()
-                Assert-CoordinatorFixture ($child.Out.Wait(10000)) "Recovery process stalled before $phase."
-                if ($null -eq $child.Out.Result) { break }
-                Assert-CoordinatorFixture ($child.Out.Result -ceq $phase) "Wrong recovery phase before $phase."
-                $complete = $phase -ceq 'complete'
-                $peer = Start-ForegroundPilotClient $b $pathB $options -SharedPhase $phase -FromCmd:$complete
-                $peer.Output = $peer.Process.StandardOutput.ReadToEndAsync()
-                $expected = ''
-                $diagnostic = 'Saved report unavailable.' + [Environment]::NewLine
-                if ($complete) {
-                    $expected = $oracle.Full
-                    $diagnostic = ''
-                }
-                elseif ($phase -ceq 'interrupted') {
-                    $expected = $oracle.Prefix
-                    $diagnostic = 'Saved report interrupted.' + [Environment]::NewLine
-                }
-                Assert-ForegroundExit $peer ([int](-not $complete)) $phase 15000 $diagnostic
-                $actual = $peer.Output.Result
-                if ($null -ne $peer.First.Result) { $actual = $peer.First.Result + [Environment]::NewLine + $actual }
-                Assert-CoordinatorFixture ([string]::Equals($actual, $expected, [StringComparison]::Ordinal)) (
-                    "Wrong exact saved report or disclosure boundary for $phase."
-                )
-                $transfer = 'Acknowledgement'
-                Send-RecoveryControl $child @($phase)
-                $verified++
-            }
-        }
-        $child.Out = $child.Process.StandardOutput.ReadToEndAsync()
-        $transfer = 'Close'
         $child.Process.StandardInput.Close()
         $closed = $true
+        $transfer = 'Registration'
+        $registration = Receive-ReportSignal $child.Dialogue 'registration' 90000 $child
+        $binding = [Convert]::FromBase64String($registration)
+        $parts = [Text.Encoding]::UTF8.GetString($binding).Split([char]10)
+        $intent = $Capture.GetType().GetField('Intent', [Reflection.BindingFlags]'NonPublic,Instance').GetValue($Capture)
+        Assert-CoordinatorFixture ($parts.Length -eq 9 -and $parts[0] -ceq 'ADAnalyzer.SharedForeground.2' -and
+            $parts[1] -ceq $ownerSid.Value -and $parts[2] -ceq $Route.ToString('D') -and
+            $parts[3] -ceq $Revision.ToString('D') -and [guid]::ParseExact($parts[4], 'D') -ne [guid]::Empty -and
+            $parts[5] -ceq 'synthetic' -and $parts[6] -ceq 'approved' -and
+            $parts[7] -ceq $intent -and $parts[8] -ceq 'S-1-5-21-1-2-3-1190') 'Wrong recovery registration.'
+        $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        try { $stream.Write($binding, 0, $binding.Length) }
+        finally { $stream.Dispose() }
+        foreach ($phase in $phases) {
+            $transfer = 'Peer'
+            $signal = Receive-ReportSignal $child.Dialogue "phase-$verified" 10000 $child
+            Assert-CoordinatorFixture ($signal -ceq $phase) "Wrong recovery phase before $phase."
+            $complete = $phase -ceq 'complete'
+            $peer = Start-ForegroundPilotClient $b $pathB $options -SharedPhase $phase -FromCmd:$complete
+            $peer.Output = $peer.Process.StandardOutput.ReadToEndAsync()
+            $expected = ''
+            $diagnostic = 'Saved report unavailable.' + [Environment]::NewLine
+            if ($complete) {
+                $expected = $oracle.Full
+                $diagnostic = ''
+            }
+            elseif ($phase -ceq 'interrupted') {
+                $expected = $oracle.Prefix
+                $diagnostic = 'Saved report interrupted.' + [Environment]::NewLine
+            }
+            Assert-ForegroundExit $peer ([int](-not $complete)) $phase 15000 $diagnostic
+            $actual = $peer.Output.Result
+            if ($null -ne $peer.First.Result) { $actual = $peer.First.Result + [Environment]::NewLine + $actual }
+            Assert-CoordinatorFixture ([string]::Equals($actual, $expected, [StringComparison]::Ordinal)) (
+                "Wrong exact saved report or disclosure boundary for $phase."
+            )
+            $transfer = 'Acknowledgement'
+            Send-ReportSignal $child.Dialogue "ack-$verified" $phase
+            $verified++
+        }
         $transfer = 'Receipt'
         Assert-CoordinatorFixture ($child.Process.WaitForExit(90000)) 'Report recovery process timed out.'
         Assert-CoordinatorFixture ($child.Out.Wait(5000) -and $child.Error.Wait(5000)) 'Recovery streams are still open.'
@@ -5310,7 +5329,8 @@ function Start-CoordinatorCrashChild([string]$Arguments, [switch]$RedirectInput,
     $process = [Diagnostics.Process]::Start($startup)
     $child = [pscustomobject]@{
         Process = $process
-        Out = if ($ReportDialogue) { $process.StandardOutput.ReadLineAsync() } else { $process.StandardOutput.ReadToEndAsync() }
+        Out = $process.StandardOutput.ReadToEndAsync()
+        Dialogue = if ($ReportDialogue) { $scratch } else { $null }
         Error = $process.StandardError.ReadToEndAsync()
     }
     $children.Add($child)
@@ -5633,6 +5653,12 @@ if ($RecoverSaved) {
             $target = [guid]::ParseExact($reportInput.ReadLine(), 'D')
             $rows = [int]$reportInput.ReadLine()
             $cutoff = [int]$reportInput.ReadLine()
+            $eof = $reportInput.ReadLineAsync()
+            Assert-CoordinatorFixture ($eof.Wait(10000) -and $null -eq $eof.Result) 'Missing recovery input terminator.'
+            $dialogue = [Environment]::GetEnvironmentVariable('TEMP')
+            Assert-CoordinatorFixture ($dialogue.StartsWith($temporary, [StringComparison]::OrdinalIgnoreCase) -and
+                [IO.Path]::GetFileName($dialogue) -cmatch '^read-[0-9a-f]{32}$') 'Wrong recovery signal directory.'
+            Assert-OrdinaryDirectory $dialogue
             Assert-CoordinatorFixture ($target -ne $request -and $target -ne [guid]::Empty -and
                 $cutoff -gt 0 -and $cutoff -lt $rows -and $rows -le 64) 'Unexpected report selection.'
             $recoveryPhase = 'Load'
@@ -5683,7 +5709,8 @@ if ($RecoverSaved) {
                 }
                 Assert-SyntheticTrace ''
                 $slot = $broker.GetType().GetField('readingReport', [Reflection.BindingFlags]'NonPublic,Instance')
-                $reportOutput.WriteLine([Convert]::ToBase64String($binding))
+                Send-ReportSignal $dialogue 'registration' ([Convert]::ToBase64String($binding))
+                $step = 0
                 $calls = @()
                 foreach ($phase in $phases) {
                     # Only the new reader has permission for a successful read. The issuer cannot lend theirs.
@@ -5703,9 +5730,10 @@ if ($RecoverSaved) {
                         $calls += @('B.ReportDisclose') * $count
                     }
                     $recoveryPhase = 'Peer'
-                    $reportOutput.WriteLine($phase)
-                    $ack = $reportInput.ReadLineAsync()
-                    Assert-CoordinatorFixture ($ack.Wait(120000) -and $ack.Result -ceq $phase) "Reader did not finish $phase."
+                    Send-ReportSignal $dialogue "phase-$step" $phase
+                    $ack = Receive-ReportSignal $dialogue "ack-$step" 120000
+                    Assert-CoordinatorFixture ($ack -ceq $phase) "Reader did not finish $phase."
+                    $step++
                     $recoveryPhase = 'Drain'
                     $watch = [Diagnostics.Stopwatch]::StartNew()
                     while ($slot.GetValue($broker) -ne 0 -and $watch.ElapsedMilliseconds -lt 5000) {
@@ -5725,9 +5753,6 @@ if ($RecoverSaved) {
                     Assert-SyntheticTrace ''
                 }
                 if ($ObserveReport -and $observer::Drain() -cne 'Transfer') { throw 'Unexpected cold work.' }
-                $recoveryPhase = 'End'
-                $eof = $reportInput.ReadLineAsync()
-                Assert-CoordinatorFixture ($eof.Wait(10000) -and $null -eq $eof.Result) 'Missing recovery input terminator.'
                 $recoveryPhase = 'Shutdown'
             }
             finally { $broker.Dispose() }
