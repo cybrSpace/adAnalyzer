@@ -4928,7 +4928,7 @@ function Invoke-IndependentHistoryFill([string]$ProgramData, [scriptblock]$Seed)
             $receipt = $shell.EndInvoke($running)
             Assert-CoordinatorFixture (-not $shell.HadErrors -and $receipt.Count -eq 1 -and
                 $receipt[0] -cmatch '^Protected receipt boundary issueMs=[0-9]+ reopenMs=[0-9]+ cleanupMs=[0-9]+$') (
-                'Missing or invalid independent receipt boundary result.'
+                'Unexpected boundary receipt. Outputs={0}, errors={1}.' -f $receipt.Count, $shell.Streams.Error.Count
             )
             $receipt[0]
         }
@@ -4982,7 +4982,8 @@ function Assert-PhysicalReceiptCapacity([string]$ProgramData) {
     New-CoordinatorDirectory $root @() $null
     try {
         $profile = [ADAnalyzer.Assessment.CheckpointProfile]::new($root)
-        $journalType.GetMethod('Initialize', $static).Invoke($null, [object[]]@($profile))
+        # Reflection returns a null object for each void call. Only emit the boundary receipt.
+        $null = $journalType.GetMethod('Initialize', $static).Invoke($null, [object[]]@($profile))
         $journal = $constructor.Invoke([object[]]@($profile))
         # Use the real protected terminal writer to seed the old history without provider calls.
         $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -4996,12 +4997,12 @@ function Assert-PhysicalReceiptCapacity([string]$ProgramData) {
             if ($n -eq $limit) {
                 Assert-CoordinatorFixture ($count.GetValue($journal) -eq ($limit - 1) -and
                     $capacity.GetValue($journal, $null)) 'The last receipt slot was lost.'
-                $reserve.Invoke($journal, [object[]]@($request, $null))
-                $journalType.GetMethod('Complete', $instance).Invoke($journal, [object[]]@($completed))
+                $null = $reserve.Invoke($journal, [object[]]@($request, $null))
+                $null = $journalType.GetMethod('Complete', $instance).Invoke($journal, [object[]]@($completed))
             }
             else {
                 $record = $constructRecord.Invoke([object[]]@($request, $completed, $null, $false, $null))
-                $issue.Invoke($journal, [object[]]@($record))
+                $null = $issue.Invoke($journal, [object[]]@($record))
             }
         }
         $issueMs = $timer.ElapsedMilliseconds
@@ -5018,7 +5019,7 @@ function Assert-PhysicalReceiptCapacity([string]$ProgramData) {
                 $reopenMs = $timer.ElapsedMilliseconds
             }
             $full = $false
-            try { $reserve.Invoke($journal, [object[]]@($next, $null)) }
+            try { $null = $reserve.Invoke($journal, [object[]]@($next, $null)) }
             catch {
                 $cause = $_.Exception.GetBaseException()
                 $full = $cause -is [InvalidOperationException] -and
