@@ -240,11 +240,12 @@ function Start-PackagedCoordinator {
     param([string]$Executable, [string]$ScriptPath, [string]$Distribution, [string]$Root, [string]$Inputs, [string]$Cache)
 
     $work = Join-Path $Root 'PackagedScanCoordinatorFixture'
-    $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -PackageRoot "{1}" -FixtureRoot "{2}" -HostedIdentityFixture -InstallerInputs "{3}"' -f
+    $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -PackageRoot "{1}" -FixtureRoot "{2}" -HostedIdentityFixture -InstallerInputs "{3}" -WaitForPackageChecks' -f
         $ScriptPath, $Distribution, $work, $Inputs
     $start = [Diagnostics.ProcessStartInfo]::new($Executable, $arguments)
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $cache
+    $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     foreach ($name in 'TEMP','TMP','TMPDIR') { $start.EnvironmentVariables[$name] = $cache }
@@ -258,6 +259,7 @@ function Start-PackagedCoordinator {
         }
     }
     catch {
+        $child.StandardInput.Close()
         $child.WaitForExit()
         $child.Dispose()
         throw
@@ -265,6 +267,10 @@ function Start-PackagedCoordinator {
 }
 
 function Receive-PackagedCoordinator($Child) {
+    # Only this suite can release its isolated owner-pilot phase. Failure sends EOF.
+    try { $Child.Process.StandardInput.WriteLine('package-checks-finished') }
+    catch [IO.IOException] { } # A failed child can already have closed its input. Preserve its own error.
+    finally { $Child.Process.StandardInput.Close() }
     $Child.Process.WaitForExit()
     $lines = $Child.Lines.GetAwaiter().GetResult()
     $errors = $Child.Errors.GetAwaiter().GetResult()
@@ -1065,6 +1071,9 @@ try {
                         $workerOutput = @(Receive-PackagedCoordinator $coordinatorChild)
                         $receivedCoordinator = $true
                         $workerExit = $coordinatorChild.Process.ExitCode
+                        if (@($workerOutput -ceq 'PASS isolated the owner pilot after the other packaged workers drained').Count -ne 1) {
+                            throw 'Missing or repeated owner pilot isolation receipt.'
+                        }
                         if ((Get-VerifiedPackageInventory -PackageRoot $brokerPackage) -cne $inventory) {
                             throw 'The coordinator changed the isolated package.'
                         }
@@ -1173,6 +1182,7 @@ finally {
             # Drain even if a sibling failed. Only the enclosing Windows job owns the suite deadline.
             try {
                 if (-not $receivedCoordinator) {
+                    $coordinatorChild.Process.StandardInput.Close()
                     $coordinatorChild.Process.WaitForExit()
                     $null = $coordinatorChild.Lines.GetAwaiter().GetResult()
                     $null = $coordinatorChild.Errors.GetAwaiter().GetResult()

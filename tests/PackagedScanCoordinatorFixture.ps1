@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$PackageRoot,
     [Parameter(Mandatory)][string]$FixtureRoot,
     [Parameter(Mandatory)][switch]$HostedIdentityFixture,
+    [switch]$WaitForPackageChecks,
     [switch]$RecoverSaved,
     [switch]$CrashBroker,
     [switch]$SignedBroker,
@@ -1618,9 +1619,21 @@ function Test-ForegroundPilot {
         Assert-CoordinatorFixture ($timeout.Output.Result.Contains('Busy') -and -not $busy.Output.Result.Contains('Waiting')) (
             'The bounded wait did not exercise expiry separately from immediate Busy.'
         )
-        Assert-CoordinatorFixture (-not $held.Process.HasExited -and $roster.Dispatches.Count -eq 1 -and
-            $left.Order.Count -eq 2 -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
-            'The foreground wait displaced or repeated held work.'
+        if ($held.Process.HasExited) {
+            $reason = 'no terminal diagnostic'
+            if ($held.Output.Wait(2000)) {
+                if ($held.Output.Result.Contains('Approval unavailable.')) { $reason = 'approval unavailable' }
+                elseif ($held.Output.Result.Contains('Settlement unresolved.')) { $reason = 'settlement unresolved' }
+                elseif ($held.Output.Result.Contains('Cancelled.')) { $reason = 'cancelled' }
+            }
+            throw ('Foreground holder exited during bounded wait. Exit {0}, {1}.' -f $held.Process.ExitCode, $reason)
+        }
+        Assert-CoordinatorFixture ($roster.Dispatches.Count -eq 1) 'Foreground wait changed the number of dispatches.'
+        Assert-CoordinatorFixture (($left.Order.ToArray() -join '|') -ceq 'proof/User|page/User/') (
+            'Foreground wait changed the held proof or page sequence.'
+        )
+        Assert-CoordinatorFixture ([Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+            'Foreground wait changed the active journal charge.'
         )
         # The next client must wait on the original attachment until this slot settles.
         $phase = 'cmd admission'
@@ -5938,10 +5951,6 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged shared catalog retained stalled authorization charges and preserved both operation issuers'
     'PASS packaged shared catalog rechecked peer summary disclosure without additional reads'
 
-    New-CoordinatorDirectory $storagePath @() $null
-    $storageOwned = $true
-    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
-    $foregroundStorage = $true
     $source = Join-Path $PSScriptRoot 'ForegroundClientFixture.cs'
     $foregroundHost = Join-Path $assets 'ForegroundClientFixture.exe'
     Add-Type -LiteralPath $source -ErrorAction Stop
@@ -5950,14 +5959,6 @@ function Invoke-CoordinatorUserReply {
     Assert-CoordinatorFixture ($LASTEXITCODE -eq 0 -and [IO.File]::Exists($foregroundHost)) (
         'Could not build the disposable Windows foreground client host.'
     )
-    Test-ForegroundPilot
-    $storageOwned = $false
-    $foregroundStorage = $false
-    'PASS packaged foreground contained real shell descendants and drained all client jobs and streams'
-    'PASS packaged foreground PowerShell and cmd clients preserved default, severity, detail and Limited exits'
-    'PASS packaged foreground refused wrong owner, profile and busy waits without delayed admission'
-    'PASS packaged foreground isolated owner and profile refusals with startup, authorization and shutdown timings'
-    'PASS packaged foreground terminal loss cancelled one held read and retained capacity until settlement'
     'PASS packaged broker bound the issued report to its admission and replaced it without retaining cancelled work'
     'PASS packaged capture held its charge, isolated overflow, and preserved Unknown, NotApplicable and withheld positions'
     'PASS packaged fresh recorded reader preserved Limited and Complete detail and rejected a substituted configured position'
@@ -6053,6 +6054,25 @@ function Invoke-CoordinatorUserReply {
     $storageOwned = $false
     $foregroundStorage = $false
     'PASS packaged shared registration after drain served operator 64 on a second profile and refused 65'
+
+    # Keep all three cold client launches in the held-page control clear of other package work.
+    if ($WaitForPackageChecks) {
+        Assert-CoordinatorFixture ([Console]::ReadLine() -ceq 'package-checks-finished') 'Package checks did not settle.'
+        'PASS isolated the owner pilot after the other packaged workers drained'
+    }
+    New-CoordinatorDirectory $storagePath @() $null
+    $storageOwned = $true
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    $foregroundStorage = $true
+    $foregroundReceipts = @()
+    Test-ForegroundPilot
+    $storageOwned = $false
+    $foregroundStorage = $false
+    'PASS packaged foreground contained real shell descendants and drained all client jobs and streams'
+    'PASS packaged foreground PowerShell and cmd clients preserved default, severity, detail and Limited exits'
+    'PASS packaged foreground refused wrong owner, profile and busy waits without delayed admission'
+    'PASS packaged foreground isolated owner and profile refusals with startup, authorization and shutdown timings'
+    'PASS packaged foreground terminal loss cancelled one held read and retained capacity until settlement'
 
     # Start the ordinary approval window after the durable history trials.
     $routes = @{}
