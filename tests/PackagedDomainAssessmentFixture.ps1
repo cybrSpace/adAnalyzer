@@ -3890,6 +3890,41 @@ function Read-ADAnalyzerGpoPage {
             [object]::ReferenceEquals($evaluated.GetDomainEvaluation().Collection, $recorded) -and
             $evaluated.GetDomainEvaluation().EvaluationId -ne $original.EvaluationId
         ) 'Standalone Evaluate must reuse the exact collection and issue a fresh evaluation.'
+
+        # The ordinary complete worker is already covered by the frozen-settings case.
+        if ($Loader -ceq 'Command' -and ($ObserveInputs -or $scenario -cne 'Configured')) {
+            [DomainAssessmentFixture]::Reset($scenario, 1)
+            if ($ObserveInputs) {
+                $trace = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+                [AppDomain]::CurrentDomain.SetData('ADAnalyzerFixture.Inputs', $trace)
+            }
+            $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile (New-ConfiguredDomainProfile)).Assessment
+            $workPlan = $workerAssessment.Plan()
+            Assert-ConfiguredDomainPlan $workPlan 1
+            Assert-DomainAttempts ''
+            if ($ObserveInputs) { Assert-DomainFixture $trace.IsEmpty 'Plan invoked a configured worker decision.' }
+
+            $workerOperation = $workerAssessment.Start($workPlan, $credential)
+            $workerResult = $workerAssessment.GetResult($workerOperation)
+            Assert-ConfiguredDomainResult $workerResult $splitTrace @(1, 1) $cases[$scenario]
+            Assert-CatalogWorkerReads 3
+            $progress = $workerAssessment.Status($workerOperation)
+            $issued = $workerResult.GetDomainEvaluation()
+            Assert-DomainFixture (
+                [object]::ReferenceEquals($workerResult.Plan, $workPlan) -and
+                $issued.Collection.RunId -eq $workerOperation.Id -and
+                $issued.Collection.CollectionId -ne $recorded.CollectionId -and
+                $progress.Admissions -eq 1 -and $progress.DirectoryReadAttempts -eq 3 -and $progress.Settled
+            ) "Unexpected configured worker identity, attempts or settlement for $scenario."
+            if ($ObserveInputs) {
+                Assert-DecisionInputs $trace $scenario
+                [AppDomain]::CurrentDomain.SetData('ADAnalyzerFixture.Inputs', $null)
+            }
+            $workerOperation.Dispose()
+            $workerOperation = $null
+            if ($ObserveInputs) { 'PASS actual Domain worker evaluator inputs ' + $scenario }
+            else { 'PASS packaged Domain worker isolated dependent field ' + $scenario }
+        }
     }
     if ($ObserveInputs) {
         [DomainAssessmentFixture]::Reset('MembershipComplete', 2)

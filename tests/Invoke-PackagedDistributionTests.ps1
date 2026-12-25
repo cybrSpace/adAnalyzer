@@ -808,6 +808,8 @@ try {
             if ($case -ceq 'Command') {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
                 $domainMarkers += 'PASS packaged Domain configured worker frozen settings and refused rebind'
+                $domainMarkers += 'PASS packaged Domain worker isolated dependent field ConfiguredMissing'
+                $domainMarkers += 'PASS packaged Domain worker isolated dependent field ConfiguredInvalid'
                 $domainMarkers += 'PASS packaged Domain declared worker and coordinator intent'
                 $domainMarkers += 'PASS packaged Domain catalog worker rebind'
                 $domainMarkers += 'PASS packaged Domain worker four catalog checks over two pages and exact rebind'
@@ -876,6 +878,16 @@ try {
                 throw ('Missing or repeated catalog evaluator proof via ' + $case)
             }
             Write-Host $catalogMarker
+
+            if ($case -ceq 'Command') {
+                foreach ($scenario in 'Configured', 'ConfiguredMissing', 'ConfiguredInvalid') {
+                    $marker = 'PASS actual Domain worker evaluator inputs ' + $scenario
+                    if (@($observed | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                        throw ('Missing or repeated configured worker input proof: ' + $marker)
+                    }
+                    Write-Host $marker
+                }
+            }
 
             if ($windows) {
                 $copiedFileArguments = @(
