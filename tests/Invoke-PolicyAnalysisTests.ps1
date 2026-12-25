@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot)
+param([string]$RepositoryRoot, [switch]$ColdFixturesOnly)
 $ErrorActionPreference = 'Stop'
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -30,6 +30,13 @@ function Test-Policy([string]$Name, [scriptblock]$Body) {
     }
 }
 
+# The child executes only the original independent cold cases. Core runs them inline.
+$coldBatch = $null
+if (-not $ColdFixturesOnly) {
+    . (Join-Path $PSScriptRoot 'ColdFixtureBatch.ps1')
+    $coldBatch = Start-ColdFixtureBatch $PSCommandPath $RepositoryRoot
+    $localFailure = $null
+    try {
 function New-PolicyFixture {
     [pscustomobject]@{
         SecuritySettings = @()
@@ -2159,6 +2166,21 @@ finally {
     Remove-Item -LiteralPath $taskTemp -Recurse -Force
 }
 
+    }
+    catch { $localFailure = $_ }
+    finally {
+        if ($null -ne $coldBatch) {
+            try { Join-ColdFixtureBatch $coldBatch 22 }
+            catch {
+                if ($null -eq $localFailure) { throw }
+                throw [AggregateException]::new('Local and cold fixtures failed.',
+                    [Exception[]]@($localFailure.Exception, $_.Exception))
+            }
+        }
+    }
+    if ($null -ne $localFailure) { throw $localFailure }
+}
+if ($null -eq $coldBatch) {
 $policyValueCases = [ordered]@{
     Values = 180
     Faults = 36
@@ -2284,6 +2306,12 @@ foreach ($case in $gpoParserCases.Keys) {
         $marker = 'PASS GPO policy record parser ' + $case + ' ' + $gpoParserCases[$case]
         Assert-Policy ($marker -cin @($output)) 'Fresh process did not execute every GPO parser case.'
     }
+}
+}
+if ($ColdFixturesOnly) {
+    if ($script:Failed) { throw "$script:Failed cold fixtures failed." }
+    Write-Host "COLD_FIXTURES_FINISHED=$script:Passed"
+    return
 }
 Write-Host ("{0} policy-analysis tests passed; {1} failed" -f $script:Passed, $script:Failed)
 if ($script:Failed) {

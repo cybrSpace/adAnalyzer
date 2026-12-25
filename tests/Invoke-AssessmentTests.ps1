@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot)
+param([string]$RepositoryRoot, [switch]$ColdFixturesOnly)
 $ErrorActionPreference = 'Stop'
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -48,6 +48,13 @@ function Test-Assessment([string]$Name, [scriptblock]$Body) {
     }
 }
 
+# The child executes only the original independent cold cases. Core runs them inline.
+$coldBatch = $null
+if (-not $ColdFixturesOnly) {
+    . (Join-Path $PSScriptRoot 'ColdFixtureBatch.ps1')
+    $coldBatch = Start-ColdFixtureBatch $PSCommandPath $RepositoryRoot
+    $localFailure = $null
+    try {
 function New-AssessmentFixture([string]$Domain = 'example.invalid') {
     $dn = 'DC=' + ($Domain.Replace('.', ',DC='))
     $coverage = @{}
@@ -4159,159 +4166,40 @@ finally {
     Set-Item Function:script:Test-ADAnalyzerGpoPolicy $originalOptionalGpoPolicy
 }
 
-# Only these independent cases can overlap. Keep native 5.1 processes, never shared runspaces.
-function Invoke-AssessmentDesktopBatch([object[]]$Batch) {
-    try {
-        foreach ($item in $Batch) {
-            try {
-                # Keep the suffix short for Desktop CodeDOM and the nested GPO fixtures.
-                $scratch = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
-                $item.Scratch = (New-Item -Path $scratch -ItemType Directory -ErrorAction Stop).FullName
-                $words = foreach ($word in $item.Arguments) {
-                    # Windows file names cannot contain quotes. Escape trailing backslashes before the closing quote.
-                    if ($word.Contains('"')) { throw 'Invalid fixture argument.' }
-                    '"' + ($word -replace '(\\+)$', '$1$1') + '"'
-                }
-                $start = [Diagnostics.ProcessStartInfo]::new($item.Engine, ($words -join ' '))
-                $start.UseShellExecute = $false
-                $start.WorkingDirectory = (Get-Location).ProviderPath
-                $start.RedirectStandardOutput = $true
-                $start.RedirectStandardError = $true
-                foreach ($name in 'TEMP', 'TMP', 'TMPDIR') { $start.EnvironmentVariables[$name] = $item.Scratch }
-                $start.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $item.Scratch 'analysis'
-                $item.Process = [Diagnostics.Process]::Start($start)
-                $item.Stdout = $item.Process.StandardOutput.ReadToEndAsync()
-                $item.Stderr = $item.Process.StandardError.ReadToEndAsync()
-            }
-            catch {
-                $item.Problems.Add($_.Exception.Message)
-                # A partial stream setup cannot safely wait for a child filling its undrained pipe.
-                if ($null -ne $item.Process) {
-                    try { if (-not $item.Process.HasExited) { $item.Process.Kill() } }
-                    catch { $item.Problems.Add($_.Exception.Message) }
-                }
-            }
-        }
     }
+    catch { $localFailure = $_ }
     finally {
-        # Join every started process and both readers before assertions or cleanup, also on a sibling failure.
-        $unsettled = @()
-        foreach ($item in $Batch) {
-            $settled = $null -eq $item.Process
-            if (-not $settled) {
-                try {
-                    $item.Process.WaitForExit()
-                    $settled = $item.Process.HasExited
-                    $item.ExitCode = $item.Process.ExitCode
-                }
-                catch {
-                    $item.Problems.Add($_.Exception.Message)
-                    try {
-                        if (-not $item.Process.HasExited) { $item.Process.Kill() }
-                        $item.Process.WaitForExit()
-                        $settled = $item.Process.HasExited
-                    }
-                    catch { $item.Problems.Add($_.Exception.Message) }
-                }
-                foreach ($stream in 'Stdout', 'Stderr') {
-                    if ($null -ne $item[$stream]) {
-                        try { $item[$stream] = $item[$stream].GetAwaiter().GetResult() }
-                        catch { $item.Problems.Add($_.Exception.Message) }
-                    }
-                }
-                try { $item.Process.Dispose() }
-                catch { $item.Problems.Add($_.Exception.Message) }
-            }
-            if (-not $settled) {
-                $unsettled += ('{0} {1} at {2}. {3}' -f $item.Fixture, $item.Case, $item.Scratch, ($item.Problems -join ' '))
-            }
-            elseif ($item.Scratch) {
-                try { [IO.Directory]::Delete($item.Scratch, $true) }
-                catch { $item.Problems.Add($_.Exception.Message) }
+        if ($null -ne $coldBatch) {
+            try { Join-ColdFixtureBatch $coldBatch 35 }
+            catch {
+                if ($null -eq $localFailure) { throw }
+                throw [AggregateException]::new('Local and cold fixtures failed.',
+                    [Exception[]]@($localFailure.Exception, $_.Exception))
             }
         }
-        if ($unsettled.Count) {
-            throw ('Unconfirmed process exit. Stopping before the next batch. Scratch retained for ' + ($unsettled -join ', '))
-        }
     }
+    if ($null -ne $localFailure) { throw $localFailure }
 }
-
-function Get-AssessmentFixtureCases([string]$Fixture, [string[]]$Cases, [switch]$InferRoot) {
-    $engine = (Get-Process -Id $PID).Path
-    $file = Join-Path $PSScriptRoot $Fixture
-    $batch = @()
-    for ($i = 0; $i -lt $Cases.Count; $i++) {
-        $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $file, '-Case', $Cases[$i])
-        if (-not $InferRoot) { $arguments += @('-RepositoryRoot', $RepositoryRoot) }
-        $batch += @{
-            Fixture = $Fixture
-            Case = $Cases[$i]
-            Engine = $engine
-            Arguments = $arguments
-            Process = $null
-            Stdout = $null
-            Stderr = $null
-            Scratch = $null
-            ExitCode = $null
-            Problems = [Collections.Generic.List[string]]::new()
-        }
-        # RootDse launches four more CLI processes serially. Always run this parent alone.
-        if ($batch.Count -eq 2 -or $i + 1 -eq $Cases.Count -or
-            $Cases[$i] -ceq 'RootDse' -or $Cases[$i + 1] -ceq 'RootDse') {
-            if ($PSVersionTable.PSEdition -eq 'Desktop') { Invoke-AssessmentDesktopBatch $batch }
-            # Report this batch in case order before starting the next one.
-            $batch
-            $batch = @()
-        }
-    }
-}
-
-function Receive-AssessmentFixture($Item, [switch]$StopOnStderr, [switch]$DisableNativePreference) {
-    if ($PSVersionTable.PSEdition -ne 'Desktop') {
-        # Retain the normal sequential invocation and native error records on Core.
-        $executable = $Item.Engine
-        $arguments = $Item.Arguments
-        if (-not $StopOnStderr) { $ErrorActionPreference = 'Continue' }
-        if ($DisableNativePreference) { $PSNativeCommandUseErrorActionPreference = $false }
-        $lines = @(& $executable @arguments 2>&1)
-        return [pscustomobject]@{ Lines = $lines; ExitCode = $LASTEXITCODE }
-    }
-    if ($Item.Stderr -is [string] -and $Item.Stderr.Length) {
-        [Console]::Error.WriteLine(('{0} {1} stderr' -f $Item.Fixture, $Item.Case))
-        [Console]::Error.WriteLine($Item.Stderr)
-        if ($StopOnStderr) { $Item.Problems.Add('Unexpected fixture stderr.') }
-    }
-    if ($Item.Problems.Count -or $null -eq $Item.ExitCode) {
-        throw ('Fixture exit {0}. {1}{2}{3}' -f $Item.ExitCode, ($Item.Problems -join ' '),
-            [Environment]::NewLine, $Item.Stdout)
-    }
-    # A stderr message must never satisfy a stdout sentinel.
-    $reader = [IO.StringReader]::new($Item.Stdout)
-    try { $lines = @(while ($null -ne ($line = $reader.ReadLine())) { $line }) }
-    finally { $reader.Dispose() }
-    [pscustomobject]@{ Lines = $lines; ExitCode = $Item.ExitCode }
-}
-
-$profileCases = @(
-    'Construction',
-    'Parity',
-    'Types',
-    'Merge',
-    'Files',
-    'Validation',
-    'Isolation',
-    'Serialization',
-    'Ownership',
-    'ProfileOnly',
-    'NativeValues'
-)
-Get-AssessmentFixtureCases 'ProfileClassFixture.ps1' $profileCases -InferRoot | ForEach-Object {
-    $childCase = $_
-    $case = $childCase.Case
+if ($null -eq $coldBatch) {
+foreach ($case in @(
+        'Construction',
+        'Parity',
+        'Types',
+        'Merge',
+        'Files',
+        'Validation',
+        'Isolation',
+        'Serialization',
+        'Ownership',
+        'ProfileOnly',
+        'NativeValues'
+    )) {
     Test-Assessment ('constructor profile API: ' + $case) {
-        $result = Receive-AssessmentFixture $childCase -StopOnStderr
-        $output = $result.Lines
-        if ($result.ExitCode -ne 0) {
+        $executable = (Get-Process -Id $PID).Path
+        $output = & $executable -NoLogo -NoProfile -NonInteractive -File (
+            Join-Path $PSScriptRoot 'ProfileClassFixture.ps1'
+        ) -Case $case 2>&1
+        if ($LASTEXITCODE -ne 0) {
             foreach ($line in $output) {
                 Write-Host ('Fixture output: ' + [string]$line)
             }
@@ -4334,13 +4222,12 @@ $checkFactoryCases = [ordered]@{
     Failures = 72
     Direct = 38
 }
-Get-AssessmentFixtureCases 'CheckFactoryFixture.ps1' @($checkFactoryCases.Keys) -InferRoot | ForEach-Object {
-    $childCase = $_
-    $case = $childCase.Case
+foreach ($case in $checkFactoryCases.Keys) {
     Test-Assessment ('check factory API: ' + $case) {
-        $result = Receive-AssessmentFixture $childCase -StopOnStderr
-        $output = $result.Lines
-        if ($result.ExitCode -ne 0) {
+        $executable = (Get-Process -Id $PID).Path
+        $fixture = Join-Path $PSScriptRoot 'CheckFactoryFixture.ps1'
+        $output = & $executable -NoLogo -NoProfile -NonInteractive -File $fixture -Case $case 2>&1
+        if ($LASTEXITCODE -ne 0) {
             throw ($output -join [Environment]::NewLine)
         }
         $marker = 'PASS check factory ' + $case + ' ' + $checkFactoryCases[$case]
@@ -4352,13 +4239,32 @@ $baselineImporterCases = [ordered]@{
     Contracts = 10
     Direct = 10
 }
-Get-AssessmentFixtureCases 'BaselineImporterClassFixture.ps1' @($baselineImporterCases.Keys) | ForEach-Object {
-    $childCase = $_
-    $case = $childCase.Case
+foreach ($case in $baselineImporterCases.Keys) {
     Test-Assessment ('baseline importer API: ' + $case) {
-        $result = Receive-AssessmentFixture $childCase
-        $output = $result.Lines
-        $fixtureExitCode = $result.ExitCode
+        $executable = (Get-Process -Id $PID).Path
+        $arguments = @(
+            '-NoLogo'
+            '-NoProfile'
+            '-NonInteractive'
+            '-File'
+            (Join-Path $PSScriptRoot 'BaselineImporterClassFixture.ps1')
+            '-Case'
+            $case
+            '-RepositoryRoot'
+            $RepositoryRoot
+        )
+
+        $fixtureErrorPreference = $ErrorActionPreference
+        try {
+            # Capture native stderr before checking the child exit code on 5.1.
+            $ErrorActionPreference = 'Continue'
+            $output = @(& $executable @arguments 2>&1)
+            $fixtureExitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $fixtureErrorPreference
+        }
+
         if ($fixtureExitCode -ne 0) {
             throw ("Baseline importer fixture exited with code {0}.{1}{2}" -f
                 $fixtureExitCode, [Environment]::NewLine, ($output -join [Environment]::NewLine))
@@ -4376,13 +4282,29 @@ Get-AssessmentFixtureCases 'BaselineImporterClassFixture.ps1' @($baselineImporte
             $baselineImporterCases[$case], $case)
     }
 }
-Get-AssessmentFixtureCases 'DirectoryUsersComparisonFixture.ps1' @('Native', 'Direct') | ForEach-Object {
-    $childCase = $_
-    $case = $childCase.Case
+foreach ($case in 'Native', 'Direct') {
     Test-Assessment ('scoped Users evidence comparison: ' + $case) {
-        $result = Receive-AssessmentFixture $childCase
-        $output = $result.Lines
-        $exitCode = $result.ExitCode
+        $executable = (Get-Process -Id $PID).Path
+        $arguments = @(
+            '-NoLogo'
+            '-NoProfile'
+            '-NonInteractive'
+            '-File'
+            (Join-Path $PSScriptRoot 'DirectoryUsersComparisonFixture.ps1')
+            '-Case'
+            $case
+            '-RepositoryRoot'
+            $RepositoryRoot
+        )
+        $priorPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $output = @(& $executable @arguments 2>&1)
+            $exitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $priorPreference
+        }
         if ($exitCode -ne 0) {
             throw ($output -join [Environment]::NewLine)
         }
@@ -4391,11 +4313,29 @@ Get-AssessmentFixtureCases 'DirectoryUsersComparisonFixture.ps1' @('Native', 'Di
     }
 }
 
-Get-AssessmentFixtureCases 'ScopedControllerEvidenceFixture.ps1' @('Native', 'Direct') | ForEach-Object {
-    $childCase = $_
-    $case = $childCase.Case
+foreach ($case in 'Native', 'Direct') {
     Test-Assessment ('scoped controller evidence: ' + $case) {
-        $output = Receive-AssessmentFixture $childCase -DisableNativePreference
+        $executable = (Get-Process -Id $PID).Path
+        $arguments = @(
+            '-NoLogo'
+            '-NoProfile'
+            '-NonInteractive'
+            '-File'
+            (Join-Path $PSScriptRoot 'ScopedControllerEvidenceFixture.ps1')
+            '-Case'
+            $case
+            '-RepositoryRoot'
+            $RepositoryRoot
+        )
+        $output = & {
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            $lines = @(& $executable @arguments 2>&1)
+            [pscustomobject]@{
+                ExitCode = $LASTEXITCODE
+                Lines = $lines
+            }
+        }
         if ($output.ExitCode -ne 0) {
             throw ($output.Lines -join [Environment]::NewLine)
         }
@@ -4414,13 +4354,30 @@ $assessmentCollectorCases = [ordered]@{
     HostRegistryCoverage = 1
     HostRegistryReturnCodes = 13
 }
-Get-AssessmentFixtureCases 'AssessmentCollectorClassFixture.ps1' @($assessmentCollectorCases.Keys) | ForEach-Object {
-    $childCase = $_
-    $case = $childCase.Case
+foreach ($case in $assessmentCollectorCases.Keys) {
     Test-Assessment ('assessment collector API: ' + $case) {
-        $result = Receive-AssessmentFixture $childCase
-        $output = $result.Lines
-        $fixtureExitCode = $result.ExitCode
+        $executable = (Get-Process -Id $PID).Path
+        $arguments = @(
+            '-NoLogo'
+            '-NoProfile'
+            '-NonInteractive'
+            '-File'
+            (Join-Path $PSScriptRoot 'AssessmentCollectorClassFixture.ps1')
+            '-Case'
+            $case
+            '-RepositoryRoot'
+            $RepositoryRoot
+        )
+        $fixtureErrorPreference = $ErrorActionPreference
+        try {
+            # Capture native stderr before checking the child exit code on 5.1.
+            $ErrorActionPreference = 'Continue'
+            $output = @(& $executable @arguments 2>&1)
+            $fixtureExitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $fixtureErrorPreference
+        }
         if ($fixtureExitCode -ne 0) {
             throw ("Assessment collector fixture exited with code {0}.{1}{2}" -f
                 $fixtureExitCode, [Environment]::NewLine, ($output -join [Environment]::NewLine))
@@ -4443,13 +4400,29 @@ $prerequisiteInspectorCases = [ordered]@{
     Online = 14
     RootDse = 21
 }
-Get-AssessmentFixtureCases 'PrerequisiteInspectorClassFixture.ps1' @($prerequisiteInspectorCases.Keys) | ForEach-Object {
-    $childCase = $_
-    $case = $childCase.Case
+foreach ($case in $prerequisiteInspectorCases.Keys) {
     Test-Assessment ('prerequisite inspector API: ' + $case) {
-        $result = Receive-AssessmentFixture $childCase
-        $output = $result.Lines
-        $fixtureExitCode = $result.ExitCode
+        $executable = (Get-Process -Id $PID).Path
+        $arguments = @(
+            '-NoLogo'
+            '-NoProfile'
+            '-NonInteractive'
+            '-File'
+            (Join-Path $PSScriptRoot 'PrerequisiteInspectorClassFixture.ps1')
+            '-Case'
+            $case
+            '-RepositoryRoot'
+            $RepositoryRoot
+        )
+        $fixtureErrorPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $output = @(& $executable @arguments 2>&1)
+            $fixtureExitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $fixtureErrorPreference
+        }
         if ($fixtureExitCode -ne 0) {
             throw ("Prerequisite inspector fixture exited with code {0}.{1}{2}" -f
                 $fixtureExitCode, [Environment]::NewLine, ($output -join [Environment]::NewLine))
@@ -4459,6 +4432,12 @@ Get-AssessmentFixtureCases 'PrerequisiteInspectorClassFixture.ps1' @($prerequisi
     }
 }
 
+}
+if ($ColdFixturesOnly) {
+    if ($script:Failed) { throw "$script:Failed cold fixtures failed." }
+    Write-Host "COLD_FIXTURES_FINISHED=$script:Passed"
+    return
+}
 Write-Host ("{0} assessment-integration tests passed; {1} failed" -f $script:Passed, $script:Failed)
 if ($script:Failed) {
     exit 1
