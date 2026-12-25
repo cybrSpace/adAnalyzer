@@ -4907,6 +4907,40 @@ function Invoke-IssuedTurnover($Broker, [guid]$Probe, [int]$Total) {
     $head[1]
 }
 
+function Invoke-IndependentHistoryFill([string]$ProgramData, [scriptblock]$Seed) {
+    # The second seed window has no listener, active approval or provider barrier.
+    # A private runspace owns the legacy journal, a different ACL root and its cleanup.
+    $shell = [PowerShell]::Create()
+    try {
+        $null = $shell.AddScript('param($ProgramData, $ownerSid)
+            Set-StrictMode -Version Latest
+            $ErrorActionPreference = "Stop"').AddArgument($ProgramData).AddArgument($ownerSid)
+        foreach ($name in 'Assert-CoordinatorFixture','Assert-OrdinaryDirectory','New-CoordinatorDirectory','Assert-PhysicalReceiptCapacity') {
+            $body = (Get-Item -LiteralPath ('Function:\' + $name)).Definition
+            $null = $shell.AddStatement().AddScript("function $name {`n$body`n}")
+        }
+        $null = $shell.AddStatement().AddScript('Assert-PhysicalReceiptCapacity $ProgramData')
+        $running = $shell.BeginInvoke()
+        $failure = $null
+        try { & $Seed }
+        catch { $failure = $_ }
+        try {
+            $receipt = $shell.EndInvoke($running)
+            Assert-CoordinatorFixture (-not $shell.HadErrors -and $receipt.Count -eq 1 -and
+                $receipt[0] -cmatch '^Protected receipt boundary issueMs=[0-9]+ reopenMs=[0-9]+ cleanupMs=[0-9]+$') (
+                'Missing or invalid independent receipt boundary result.'
+            )
+            $receipt[0]
+        }
+        catch {
+            if ($null -eq $failure) { throw }
+            throw [AggregateException]::new('Both independent history fixtures failed.', [Exception[]]@($failure.Exception, $_.Exception))
+        }
+        if ($null -ne $failure) { throw $failure }
+    }
+    finally { $shell.Dispose() }
+}
+
 function Assert-PhysicalReceiptCapacity([string]$ProgramData) {
     # The owning fixture has already verified the disposable Windows host and runner identity.
     $limit = 16384
@@ -6561,7 +6595,15 @@ function Invoke-CoordinatorUserReply {
     $coordinator.Dispose()
     $coordinator = $null
 
-    Add-IssuedHistory $secondBatch $firstNew $newNames 8193
+    if ($WaitForPackageChecks) {
+        Assert-CoordinatorFixture ($volume.AvailableFreeSpace -ge (4 * 16384 * 8KB)) 'Insufficient space for both protected histories.'
+        Invoke-IndependentHistoryFill $programData {
+            Add-IssuedHistory $secondBatch $firstNew $newNames 8193
+        }
+        Assert-SyntheticTrace $expectedIssuedTrace
+        'PASS isolated both protected histories before the Desktop broker restarted'
+    }
+    else { Add-IssuedHistory $secondBatch $firstNew $newNames 8193 }
     $coordinator = Start-IssuedFixtureBroker
     Assert-CoordinatorClientExit (Start-CoordinatorClient $b IssuedReopen $pathB $pathA $issuedRoute.Id $lostId $abandoned)
     $lastNew = Invoke-IssuedScan $coordinator $secondBatch $newNames
@@ -7891,8 +7933,8 @@ function Invoke-CoordinatorUserReply {
     $orphanObserved = $true
     $coordinator.Dispose()
     $coordinator = $null
-    # Keep the history fill outside all live approvals and provider barriers.
-    Assert-PhysicalReceiptCapacity $programData
+    # Desktop already completed its full history check while the issued listener was stopped.
+    if (-not $WaitForPackageChecks) { Assert-PhysicalReceiptCapacity $programData }
     Assert-SyntheticTrace $domainTrace
 }
 catch {
