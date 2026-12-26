@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$FixtureRoot,
     [Parameter(Mandatory)][ValidateSet('Class', 'Command')][string]$Loader,
     [switch]$ObserveInputs,
-    [ValidateSet('Off','Start','Resume','CutUsers','CutComputers')][string]$CheckpointChild = 'Off',
+    [ValidateSet('Off','Start','Resume','CutUsers','CutComputers','CutTail','Pause','CutRestart')][string]$CheckpointChild = 'Off',
     [string]$CheckpointRequests
 )
 
@@ -58,6 +58,10 @@ public static class DomainAssessmentFixture
 
     public static Guid MixedCollectionId { get; set; }
     public static object MixedReceipt { get; set; }
+    // One explicit handoff from the successful Split worker to the stale-response control.
+    public static object PriorTail { get; set; }
+    public static Guid PriorCollection { get; set; }
+    public static Guid PriorWorker { get; set; }
     public static bool ReturnedAfterExpiry { get; set; }
     public static uint? CapturedControl { get; set; }
     public static object GpoReceipt { get; set; }
@@ -743,11 +747,13 @@ function Assert-MixedCheckpointFiles([string]$Root, [guid]$RequestId, [bool]$Pen
 }
 
 function Invoke-MixedCheckpointChild([string]$Case, [guid]$RequestId) {
-    $cut = $CheckpointChild -cin 'CutUsers','CutComputers'
+    $cut = $CheckpointChild -cin 'CutUsers','CutComputers','CutTail','CutRestart'
     $start = $CheckpointChild -cin 'Start','CutUsers'
-    $split = -not $start -and $Case -cin 'Split','TailDenied'
+    $split = $CheckpointChild -ceq 'CutTail' -or
+        (-not $start -and $Case -cin 'Split','TailDenied','StaleTail','RepeatedTail')
     $root = Join-Path (Split-Path -Parent $temporary) ('mc-' + $Case)
     $mode = if ($start) { 'MixedCheckpointStart' } elseif ($cut) { 'MixedCheckpointComplete' } else { 'MixedCheckpoint' + $Case }
+    if ($CheckpointChild -ceq 'CutTail') { $mode = 'MixedCheckpointCutTail' }
     [DomainAssessmentFixture]::Reset($mode, 2)
     $selected = New-MixedWorkerProfile 'MixedFull'
     $owner = (New-ADAnalyzer -UseScanWorker -WorkerProfile $selected).Assessment
@@ -808,7 +814,8 @@ function Invoke-MixedCheckpointChild([string]$Case, [guid]$RequestId) {
             "CHECKPOINT~$Case~$RequestId~Refused"
             return
         }
-        if ($Case -ceq 'Stale') {
+        if ($Case -cin 'Stale','Split') {
+            [DomainAssessmentFixture]::Reset('MixedCheckpointStale', 2)
             $before = Get-MixedCheckpointDigest $root $RequestId 2
             Assert-MixedCheckpointRefusal $owner {
                 $owner.ResumeDomainCheckpoint($plan, $RequestId, $store, $credential)
@@ -817,8 +824,12 @@ function Invoke-MixedCheckpointChild([string]$Case, [guid]$RequestId) {
             Assert-DomainFixture ((Get-MixedCheckpointDigest $root $RequestId 2) -ceq $before) (
                 'A stale approval changed the committed Users checkpoint.'
             )
-            "CHECKPOINT~$Case~$RequestId~Refused"
-            return
+            if ($Case -ceq 'Stale') {
+                "CHECKPOINT~$Case~$RequestId~Refused"
+                return
+            }
+            # Approval failed before dispatch. A new explicit Resume must bind both inventories again.
+            [DomainAssessmentFixture]::Reset($mode, 2)
         }
     }
     $operation = $null
@@ -827,6 +838,11 @@ function Invoke-MixedCheckpointChild([string]$Case, [guid]$RequestId) {
         if ($start) {
             $operation = $owner.StartDomainCheckpoint($plan, $RequestId, $store, $credential)
             $trace += '|Users/'
+        }
+        elseif ($CheckpointChild -ceq 'CutRestart') {
+            $operation = $owner.ResumeDomainCheckpoint($plan, $RequestId, $store, $credential,
+                [ADAnalyzer.Assessment.DomainCheckpointRead]::RestartComputers)
+            $trace += '|Computers/'
         }
         else {
             $operation = $owner.ResumeDomainCheckpoint($plan, $RequestId, $store, $credential)
@@ -838,9 +854,10 @@ function Invoke-MixedCheckpointChild([string]$Case, [guid]$RequestId) {
                 "The worker missed its requested callback in $CheckpointChild."
             )
             Assert-DomainAttempts $trace
-            Assert-CatalogWorkerReads 4
+            $heldReads = if ($split) { 5 } else { 4 }
+            Assert-CatalogWorkerReads $heldReads
             $status = $owner.Status($operation)
-            Assert-DomainFixture ($status.DirectoryReadAttempts -eq 4 -and -not $status.Settled -and
+            Assert-DomainFixture ($status.DirectoryReadAttempts -eq $heldReads -and -not $status.Settled -and
                 -not $status.ResultAvailable) 'The held worker already settled.'
             $marker = Join-Path $temporary 'held.tmp'
             [IO.File]::WriteAllText($marker, "$CheckpointChild|$RequestId|$PID")
@@ -861,6 +878,9 @@ function Invoke-MixedCheckpointChild([string]$Case, [guid]$RequestId) {
             if ($complete) { $expected.Batches = @(2,1,1) }
             else {
                 $expected = New-MixedExpectations 'MixedDenied'
+                if ($Case -ceq 'StaleTail') { $expected.Reason = 'DirectoryPageBindingMismatch' }
+                if ($Case -ceq 'RepeatedTail') { $expected.Reason = 'PageContinuationRepeated' }
+                $expected.ComputerReason = $expected.Reason
                 $expected.Batches = @(2,1)
             }
         }
@@ -912,6 +932,159 @@ function Invoke-MixedCheckpointChild([string]$Case, [guid]$RequestId) {
     $receipt
 }
 
+function Save-MixedComputerPrefix($Owner, $Plan, [guid]$Id, $Store, [string]$Root) {
+    [DomainAssessmentFixture]::Reset('MixedCheckpointSplit', 2)
+    $step = $Owner.ResumeDomainCheckpoint($Plan, $Id, $Store, $credential,
+        [ADAnalyzer.Assessment.DomainCheckpointRead]::FirstComputerPage)
+    try {
+        $scan = $Owner.GetResult($step)
+        Assert-DomainAttempts 'Identity|Proof/User|Proof/Computer|Computers/'
+        Assert-CatalogWorkerReads 4
+        Assert-DomainCollection $scan 'Limited' 2 2 3 'Limited' 3
+        $issued = $scan.GetDomainEvaluation()
+        $progress = $Owner.Status($step)
+        $first = $issued.Checks[2].Results
+        Assert-DomainFixture ($issued.Collection.Reason -ceq 'CheckpointRestartPending' -and
+            $first.Count -eq 1 -and $first[0].ObjectGuid -eq [guid]'20000000-0000-4000-8000-000000000001' -and
+            $first[0].Enabled -eq $false -and $first[0].Reason -ceq 'PageIncomplete' -and
+            $progress.Settled -and $progress.CleanupState -ceq 'Complete' -and $progress.DirectoryReadAttempts -eq 4) (
+            'The first Computer page was lost, completed or allowed to continue.'
+        )
+        Assert-MixedCheckpointFiles $Root $Id $true 4
+        return $issued.Collection
+    }
+    finally {
+        $null = $Owner.Shutdown($step, [timespan]::FromSeconds(25))
+        if ($Owner.Status($step).Settled) { $step.Dispose() }
+    }
+}
+
+function Restore-MixedFixtureClaim($Store, [byte[]]$Claim) {
+    # Recreate a lost acknowledgement from the exact protected pre-settlement claim.
+    $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+    $directory = $Store.GetType().GetMethod('Open', $flags).Invoke($Store.PSObject.BaseObject, $null)
+    try {
+        $name = [guid]::NewGuid().ToString('N') + '.fixture'
+        $stage = $directory.GetType().GetMethod('OpenChild', $flags).Invoke($directory,
+            [object[]]@($name, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write))
+        try {
+            $stage.Write($Claim, 0, $Claim.Length)
+            $stage.Flush($true)
+            Assert-DomainFixture ($directory.GetType().GetMethod('CommitChild', $flags).Invoke(
+                $directory, [object[]]@($stage, 'active.scan'))) 'Could not recreate interrupted release.'
+        }
+        finally { $stage.Dispose() }
+    }
+    finally { ([IDisposable]$directory).Dispose() }
+}
+
+function Test-MixedReplacement($Owner, $Plan, [string]$Engine) {
+    $cases = @('Changed','Omitted','Split')
+    $requests = @(foreach ($case in $cases) {
+        $id = [guid]::NewGuid()
+        New-MixedCheckpointStore (Join-Path $temporary ('mc-' + $id.ToString('N')))
+        $id.ToString('D')
+    })
+    $launch = @('-NoLogo','-NoProfile','-NonInteractive','-File',$PSCommandPath,'-PackageRoot',$PackageRoot,
+        '-FixtureRoot',(Join-Path $temporary 'mc-pause'),'-Loader','Command','-CheckpointChild','Pause',
+        '-CheckpointRequests',($requests -join ','))
+    $output = @(& $Engine @launch)
+    $exit = $LASTEXITCODE
+    $records = @($output | Where-Object { $_ -clike 'PAUSED~*' })
+    Assert-DomainFixture ($exit -eq 0 -and $records.Count -eq $cases.Count) 'Missing a paused Computer page.'
+    for ($i = 0; $i -lt $cases.Count; $i++) {
+        $case = $cases[$i]
+        $id = [guid]$requests[$i]
+        $prior = $records[$i].Split('~')
+        Assert-DomainFixture ($prior.Count -eq 5 -and $prior[1] -ceq $id.ToString('D')) 'Wrong paused request.'
+        $root = Join-Path $temporary ('mc-' + $id.ToString('N'))
+        $store = [ADAnalyzer.Assessment.CheckpointProfile]::new($root)
+        $hashes = Get-MixedCheckpointDigest $root $id 4
+        $claim = [IO.File]::ReadAllBytes((Join-Path $root 'active.scan'))
+        $restart = [ADAnalyzer.Assessment.DomainCheckpointRead]::RestartComputers
+        [DomainAssessmentFixture]::Reset('MixedCheckpointStale', 2)
+        Assert-MixedCheckpointRefusal $Owner {
+            $Owner.ResumeDomainCheckpoint($Plan, $id, $store, $credential)
+        } 'explicit RestartComputers'
+        Assert-MixedCheckpointRefusal $Owner {
+            $Owner.ResumeDomainCheckpoint($Plan, $id, $store, $credential, $restart)
+        } 'checkpoint population approval changed' 'Identity|Proof/User|Proof/Computer'
+        Assert-MixedCheckpointFiles $root $id $true 4
+        Assert-DomainFixture ((Get-MixedCheckpointDigest $root $id 4) -ceq $hashes) 'Stale approval changed the pause.'
+
+        [DomainAssessmentFixture]::Reset(('MixedCheckpoint' + $case), 2)
+        $operation = $Owner.ResumeDomainCheckpoint($Plan, $id, $store, $credential, $restart)
+        try {
+            $result = $Owner.GetResult($operation)
+            $issued = $result.GetDomainEvaluation()
+            $batch = $issued.Collection
+            $fresh = $issued.Checks[2].Results
+            $proof = $batch.GetFamilyEvidence()[1].GetPopulation()
+            $progress = $Owner.Status($operation)
+            Assert-DomainAttempts 'Identity|Proof/User|Proof/Computer|Computers/'
+            Assert-CatalogWorkerReads 4
+            Assert-DomainFixture ($progress.Settled -and $progress.CleanupState -ceq 'Complete' -and
+                $progress.DirectoryReadAttempts -eq 4 -and $batch.RunId -eq [guid]$prior[2] -and
+                $batch.CollectionId -ne [guid]$prior[3] -and $batch.CollectionId -eq [DomainAssessmentFixture]::MixedCollectionId -and
+                $batch.Batches[0].ObservedAt.ToString('o') -ceq $prior[4] -and $batch.GetFamilyEvidence()[0].Coverage -ceq 'Complete' -and
+                $issued.Checks[0].Results.Count -eq 2 -and $issued.Checks[1].Results.Count -eq 2 -and
+                $issued.Checks[0].Results[0].Outcome -ceq 'Finding') 'Replacement lost the committed User batch or its generation.'
+            if ($case -ceq 'Changed') {
+                Assert-DomainCollection $result 'Complete' 2 2 4 'Complete' 3
+                Assert-DomainFixture ($proof.Matched -eq 2 -and $fresh.Count -eq 2 -and
+                    $fresh[0].ObjectGuid -eq [guid]'20000000-0000-4000-8000-000000000001' -and
+                    $fresh[0].Enabled -eq $true -and $fresh[0].Outcome -ceq 'NotObserved' -and
+                    $fresh[1].ObjectGuid -eq [guid]'20000000-0000-4000-8000-000000000002') (
+                    'A regrouped Computer read kept the old flag or duplicated an identity.'
+                )
+            }
+            elseif ($case -ceq 'Omitted') {
+                Assert-DomainCollection $result 'Limited' 2 2 3 'Limited' 3
+                Assert-DomainFixture ($proof.Reason -ceq 'PopulationRosterMismatch' -and $proof.Missing -eq 1 -and
+                    $fresh.Count -eq 1 -and $fresh[0].ObjectGuid -eq [guid]'20000000-0000-4000-8000-000000000002') (
+                    'The paused Computer incorrectly closed the replacement population.'
+                )
+            }
+            else {
+                Assert-DomainCollection $result 'Limited' 2 1 2 'Limited' 3
+                Assert-DomainFixture ($proof.Reason -ceq 'CheckpointCursorExpired' -and $proof.Missing -eq 2 -and
+                    $fresh.Count -eq 0) 'The released provider cursor was followed or credited.'
+            }
+            Assert-MixedCheckpointFiles $root $id $false
+        }
+        finally {
+            $null = $Owner.Shutdown($operation, [timespan]::FromSeconds(25))
+            if ($Owner.Status($operation).Settled) { $operation.Dispose() }
+        }
+        [DomainAssessmentFixture]::Reset('MixedCheckpointGuard', 2)
+        if ($case -ceq 'Changed') {
+            Restore-MixedFixtureClaim $store $claim
+            $frozen = Get-MixedCheckpointDigest $root $id 5
+            $ticketPath = Join-Path $root ($id.ToString('N') + '.retention')
+            $ticket = [IO.File]::ReadAllBytes($ticketPath)
+            try {
+                [IO.File]::WriteAllBytes($ticketPath, [byte[]]::new(0))
+                Assert-MixedCheckpointRefusal $Owner {
+                    $Owner.ResumeDomainCheckpoint($Plan, $id, $store, $credential, $restart)
+                } 'unsupported length'
+                Assert-DomainFixture ((Get-MixedCheckpointDigest $root $id 5) -ceq $frozen) (
+                    'A partial ticket released or changed the unfinished restart.'
+                )
+            }
+            finally { [IO.File]::WriteAllBytes($ticketPath, $ticket) }
+            Assert-MixedCheckpointRefusal $Owner {
+                $Owner.ResumeDomainCheckpoint($Plan, $id, $store, $credential, $restart)
+            } 'already finished'
+            Assert-MixedCheckpointFiles $root $id $false
+            Assert-DomainFixture ([Convert]::ToBase64String([IO.File]::ReadAllBytes($ticketPath)) -ceq
+                [Convert]::ToBase64String($ticket)) 'Recovering release changed the original retention ticket.'
+        }
+        Assert-MixedCheckpointRefusal $Owner {
+            $Owner.ResumeDomainCheckpoint($Plan, $id, $store, $credential, $restart)
+        } 'no active claim'
+    }
+}
+
 function Test-MixedCheckpointCut([string]$Step) {
     $id = [guid]::NewGuid()
     $prefix = $id.ToString('N')
@@ -928,7 +1101,7 @@ function Test-MixedCheckpointCut([string]$Step) {
     $plan = $owner.Plan()
     Assert-DomainAttempts ''
     $position = 1
-    if ($Step -ceq 'CutComputers') {
+    if ($Step -cin 'CutComputers','CutTail','CutRestart') {
         # Commit a real Users batch in this process. Only the new child may resume it.
         $position = 3
         $first = $owner.StartDomainCheckpoint($plan, $id, $store, $credential)
@@ -944,6 +1117,10 @@ function Test-MixedCheckpointCut([string]$Step) {
         }
     }
 
+    if ($Step -ceq 'CutRestart') {
+        $null = Save-MixedComputerPrefix $owner $plan $id $store $root
+        $position = 5
+    }
     [DomainAssessmentFixture]::Reset('MixedCheckpointGuard', 2)
     $engine = (Get-Process -Id $PID).Path
     $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -PackageRoot "{1}" -FixtureRoot "{2}" -Loader Command -CheckpointChild {3} -CheckpointRequests {4}' -f
@@ -969,6 +1146,10 @@ function Test-MixedCheckpointCut([string]$Step) {
         $store.Verify()
         Assert-MixedCheckpointFiles $root $id $true $position
         $resume = { $owner.ResumeDomainCheckpoint($plan, $id, $store, $credential) }
+        if ($Step -ceq 'CutRestart') {
+            $resume = { $owner.ResumeDomainCheckpoint($plan, $id, $store, $credential,
+                [ADAnalyzer.Assessment.DomainCheckpointRead]::RestartComputers) }
+        }
         $otherId = [guid]::NewGuid()
         $competing = { $owner.StartDomainCheckpoint($plan, $otherId, $store, $credential) }
         Assert-MixedCheckpointRefusal $owner $resume 'already handling an active scan'
@@ -1023,7 +1204,7 @@ function Test-MixedCheckpointCut([string]$Step) {
     }
 }
 
-$mixedCheckpointCases = @('Complete', 'Denied', 'Stale', 'Earlier', 'Split', 'TailDenied', 'ExpiredTail')
+$mixedCheckpointCases = @('Complete', 'Denied', 'Stale', 'Earlier', 'Split', 'StaleTail', 'RepeatedTail', 'TailDenied', 'ExpiredTail')
 
 function Test-MixedCheckpoint([string]$Ordinary) {
     # Same profile as recovery, with one uninterrupted Users batch and a denied second Computer page.
@@ -1070,7 +1251,7 @@ function Test-MixedCheckpoint([string]$Ordinary) {
                 continue
             }
             $expected = if ($step -ceq 'Resume' -and $case -cin 'Complete','Split') { $Ordinary }
-                elseif ($step -ceq 'Resume' -and $case -ceq 'TailDenied') { $denied }
+                elseif ($step -ceq 'Resume' -and $case -cin 'TailDenied','StaleTail','RepeatedTail') { $denied }
                 else { $users }
             Assert-DomainFixture ($item.Count -eq 9 -and $item[8] -ceq $expected) "MixedFull decisions changed in $step."
             if ($step -ceq 'Start') { $before[$case] = $item; continue }
@@ -1084,12 +1265,18 @@ function Test-MixedCheckpoint([string]$Ordinary) {
     'PASS packaged Domain worker checkpoint refused crossed approval intent reader and replay'
     'PASS packaged Domain worker checkpoint released settled rejection and preserved original approval bounds'
     'PASS packaged Domain worker resumed two Computer pages with uninterrupted decisions'
+    'PASS packaged Domain worker rebound pending approval and refused a prior Computer reply and a repeated cursor'
     'PASS packaged Domain worker preserved admitted Users and Computers after later denial'
     'PASS packaged Domain worker refused a continuation after approval expired'
     Test-MixedCheckpointCut 'CutUsers'
     'PASS packaged Domain worker pinned interrupted Users and refused replay'
     Test-MixedCheckpointCut 'CutComputers'
     'PASS packaged Domain worker pinned interrupted Computers and refused replay'
+    Test-MixedCheckpointCut 'CutTail'
+    'PASS packaged Domain worker retained an unresolved Computer continuation with zero replay'
+    Test-MixedReplacement $owner $plan $engine
+    Test-MixedCheckpointCut 'CutRestart'
+    'PASS packaged Domain worker replaced only paused Computers, rejected stale cursors and refused an interrupted restart'
 }
 
 function Assert-MixedWorkerResult($Scan, $Operation, $Progress, $Plan, $Expected, $Mode) {
@@ -2830,10 +3017,12 @@ function Read-MixedFixturePage($Request, [pscredential]$Credential, [switch]$Dir
     }
     elseif ($mode -ceq 'MixedFull' -or ($mode -ceq 'MixedTailDenialControl' -and -not $computer)) { $size = 2 }
     elseif ($mode.StartsWith('MixedCheckpoint', [StringComparison]::Ordinal)) {
-        $split = $mode -cin 'MixedCheckpointSplit','MixedCheckpointTailDenied','MixedCheckpointExpiredTail'
+        $split = $mode -cin 'MixedCheckpointSplit','MixedCheckpointTailDenied','MixedCheckpointExpiredTail',
+            'MixedCheckpointCutTail','MixedCheckpointStaleTail','MixedCheckpointRepeatedTail'
         if (($null -ne $cursor -and (-not $split -or $cursor -cne 'tail')) -or $mode -ceq 'MixedCheckpointStale' -or
             $computer -eq ($mode -cin 'MixedCheckpointStart', 'MixedCheckpointRefuseUsers')) { throw 'Unapproved checkpoint acquisition.' }
-        if (-not [DomainAssessmentFixture]::ReleasePage.IsSet) {
+        if (-not [DomainAssessmentFixture]::ReleasePage.IsSet -and
+            ($mode -cne 'MixedCheckpointCutTail' -or $cursor -ceq 'tail')) {
             [DomainAssessmentFixture]::PageHeld.Set()
             $null = [DomainAssessmentFixture]::ReleasePage.Wait([timespan]::FromSeconds(100))
             throw 'The mixed checkpoint callback watchdog expired or was released early.'
@@ -2850,6 +3039,21 @@ function Read-MixedFixturePage($Request, [pscredential]$Credential, [switch]$Dir
         if ($mode -cin 'MixedDenied','MixedTailDenialControl','MixedCheckpointTailDenied') {
             return $Request.RefuseDomainPage($true)
         }
+        if ($mode -ceq 'MixedCheckpointStaleTail') {
+            # Same family, cursor, authority, reader and cohort. Only the issuing request can own this page.
+            $prior = [DomainAssessmentFixture]::PriorTail
+            [DomainAssessmentFixture]::PriorTail = $null
+            if ($null -eq $prior -or -not $prior.Terminal -or
+                [DomainAssessmentFixture]::PriorCollection -eq [DomainAssessmentFixture]::MixedCollectionId -or
+                [DomainAssessmentFixture]::PriorWorker -eq [DomainAssessmentFixture]::ProviderRunspace) {
+                throw 'Missing independently issued second page.'
+            }
+            return $prior
+        }
+        if ($mode -ceq 'MixedCheckpointRepeatedTail') {
+            return $Request.CaptureDomainPage(@(), $false, $true, [datetimeoffset]::UtcNow, 'tail',
+                'domain-fixture-source', 'cohort-one')
+        }
         if ($mode -ceq 'MixedReplay') {
             $replay = $script:MixedFirstPage
             $script:MixedFirstPage = $null
@@ -2857,6 +3061,7 @@ function Read-MixedFixturePage($Request, [pscredential]$Credential, [switch]$Dir
         }
     }
     if ($mode -ceq 'MixedEmpty' -and $computer) { $limit = 0 }
+    if ($mode -ceq 'MixedCheckpointOmitted' -and $computer) { $offset = 1 }
     $end = [Math]::Min($offset + $size, $limit)
     $rows = @(
         for ($n = $offset + 1; $n -le $end; $n++) {
@@ -2868,7 +3073,7 @@ function Read-MixedFixturePage($Request, [pscredential]$Credential, [switch]$Dir
                     $guid = [guid]'10000000-0000-4000-8000-000000000001'
                 }
                 $classes = [string[]]@('top', 'person', 'organizationalPerson', 'user', 'computer')
-                $uac = if ($n -eq 1) { 0x1002 } else { 0x1000 }
+                $uac = if ($n -eq 1 -and $mode -cne 'MixedCheckpointChanged') { 0x1002 } else { 0x1000 }
                 [ADAnalyzer.Assessment.UserRecord]::new(
                     $guid, "CN=C$suffix,OU=Computers,DC=domain,DC=fixture,DC=invalid", $classes, 'Computer', $uac)
             }
@@ -2901,6 +3106,10 @@ function Read-MixedFixturePage($Request, [pscredential]$Credential, [switch]$Dir
     $at = [datetimeoffset]::UtcNow
     if ($mode.StartsWith('MixedGroups', [StringComparison]::Ordinal)) { $at = [DomainAssessmentFixture]::GroupAnchor }
     if ($computer -and $mode -ceq 'MixedCheckpointEarlier') { $at = $at.AddHours(-1) }
+    if ($computer -and $mode -ceq 'MixedCheckpointStaleTail' -and $offset -eq 0) {
+        # Keep both page instants equal so time ordering cannot reject the old reply instead.
+        $at = [DomainAssessmentFixture]::PriorTail.ObservedAt
+    }
     if ($computer -and $offset -and $mode -ceq 'MixedEarlier') { $at = $at.AddSeconds(-15) }
     $cohort = if ($computer -and $offset -and $mode -ceq 'MixedDrift') { 'cohort-two' } else { 'cohort-one' }
     if ($computer) {
@@ -2945,6 +3154,11 @@ function Read-MixedFixturePage($Request, [pscredential]$Credential, [switch]$Dir
             [Threading.Thread]::Sleep(10)
         }
         [DomainAssessmentFixture]::ReturnedAfterExpiry = $true
+    }
+    if ($mode -ceq 'MixedCheckpointSplit' -and $computer -and $cursor -ceq 'tail') {
+        [DomainAssessmentFixture]::PriorTail = $page
+        [DomainAssessmentFixture]::PriorCollection = [DomainAssessmentFixture]::MixedCollectionId
+        [DomainAssessmentFixture]::PriorWorker = [DomainAssessmentFixture]::ProviderRunspace
     }
     if ($mode -ceq 'MixedReplay' -and $computer) { $script:MixedFirstPage = $page }
     $page
@@ -3477,13 +3691,42 @@ function Read-ADAnalyzerGpoPage {
     if ($CheckpointChild -cne 'Off') {
         Assert-DomainFixture ($Loader -ceq 'Command' -and -not $ObserveInputs -and
             [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) 'Invalid checkpoint child arguments.'
-        if ($CheckpointChild -cin 'CutUsers','CutComputers') {
+        if ($CheckpointChild -ceq 'Pause') {
+            $ids = $CheckpointRequests.Split(',')
+            Assert-DomainFixture ($ids.Count -eq 3) 'Expected three independent paused requests.'
+            foreach ($item in $ids) {
+                $id = [guid]::ParseExact($item, 'D')
+                $root = Join-Path (Split-Path -Parent $temporary) ('mc-' + $id.ToString('N'))
+                [DomainAssessmentFixture]::Reset('MixedCheckpointStart', 2)
+                $owner = (New-ADAnalyzer -UseScanWorker -WorkerProfile (New-MixedWorkerProfile 'MixedFull')).Assessment
+                $plan = $owner.Plan()
+                $store = [ADAnalyzer.Assessment.CheckpointProfile]::new($root)
+                Assert-DomainAttempts ''
+                $first = $owner.StartDomainCheckpoint($plan, $id, $store, $credential)
+                try {
+                    $original = $owner.GetResult($first).GetDomainEvaluation().Collection
+                    Assert-DomainAttempts 'Identity|Proof/User|Proof/Computer|Users/'
+                    Assert-CatalogWorkerReads 4
+                }
+                finally {
+                    $null = $owner.Shutdown($first, [timespan]::FromSeconds(25))
+                    if ($owner.Status($first).Settled) { $first.Dispose() }
+                }
+                $partial = Save-MixedComputerPrefix $owner $plan $id $store $root
+                Assert-DomainFixture ($partial.CollectionId -eq $original.CollectionId -and
+                    $partial.RunId -eq $original.RunId -and
+                    $partial.Batches[0].ObservedAt.EqualsExact($original.Batches[0].ObservedAt)) 'Wrong paused generation.'
+                @('PAUSED', $id, $original.RunId, $original.CollectionId, $original.Batches[0].ObservedAt.ToString('o')) -join '~'
+            }
+            return
+        }
+        if ($CheckpointChild -cin 'CutUsers','CutComputers','CutTail','CutRestart') {
             $cutRequest = [guid]::ParseExact($CheckpointRequests, 'D')
             Invoke-MixedCheckpointChild ($cutRequest.ToString('N')) $cutRequest
             return
         }
         $ids = $CheckpointRequests.Split(',')
-        Assert-DomainFixture ($mixedCheckpointCases.Count -eq 7 -and $ids.Count -eq $mixedCheckpointCases.Count) (
+        Assert-DomainFixture ($mixedCheckpointCases.Count -eq 9 -and $ids.Count -eq $mixedCheckpointCases.Count) (
             'Invalid checkpoint request count.'
         )
         $script:MixedSummaryExample = Read-MixedReportExample 'summary'

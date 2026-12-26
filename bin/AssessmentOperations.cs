@@ -793,14 +793,22 @@ namespace ADAnalyzer.Assessment
             return RunDomainCheckpoint(plan, requestId, storage, credential, true);
         }
 
+        public ScanOperation ResumeDomainCheckpoint(Plan plan, Guid requestId, CheckpointProfile storage,
+            PSCredential credential, DomainCheckpointRead next)
+        {
+            if (next != DomainCheckpointRead.FirstComputerPage && next != DomainCheckpointRead.RestartComputers)
+                throw new ArgumentOutOfRangeException("next");
+            return RunDomainCheckpoint(plan, requestId, storage, credential, true, next);
+        }
+
         private ScanOperation RunDomainCheckpoint(Plan plan, Guid requestId, CheckpointProfile storage,
-            PSCredential credential, bool resume)
+            PSCredential credential, bool resume, DomainCheckpointRead? next = null)
         {
             var selected = RequireWorkerCredential(plan, credential, resume ? "ResumeDomainCheckpoint" : "StartDomainCheckpoint");
             CommittedUsers.RequirePlan(plan);
             if (storage == null || requestId == Guid.Empty)
                 throw new ArgumentException("Select an approved checkpoint store and request ID.");
-            var step = new DomainCheckpointStep(storage, requestId, resume);
+            var step = new DomainCheckpointStep(storage, requestId, resume, next);
             return worker.Start(plan, selected, owner, domainStep: step);
         }
 
