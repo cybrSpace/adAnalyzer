@@ -866,6 +866,7 @@ try {
                 $domainMarkers += 'PASS packaged Domain worker distinguished name boundaries and retained peer evidence'
                 $domainMarkers += 'PASS packaged Domain worker catalog allocation before dispatch'
                 $domainMarkers += 'PASS packaged Domain worker stopped at its admitted attempt budget'
+                $domainMarkers += 'PASS packaged Domain worker budget parity across six Scan and Collect comparisons'
                 $domainMarkers += 'PASS packaged Domain cancellation retained the last admitted send'
                 $domainMarkers += 'PASS packaged Domain worker preserves the approved membership target'
                 $domainMarkers += 'PASS packaged Domain automatic worker cancellation and readmission'

@@ -3572,7 +3572,13 @@ function Read-ADAnalyzerGroupPage {
     $continuation = if ($terminal) { $null } else { 'groups-next' }
     $page = $Request.CaptureGroupPage($records, $terminal, $visible, $when, $continuation)
     if ($scenario -ceq 'FamiliesBudgetDeadline' -and $next) {
-        # Delay only this valid reply. Measure elapsed time before returning it.
+        # Keep the ordinary delay. Only the managed worker case holds this continuation for Status.
+        if (-not [DomainAssessmentFixture]::ReleasePage.IsSet) {
+            [DomainAssessmentFixture]::PageHeld.Set()
+            if (-not [DomainAssessmentFixture]::ReleasePage.Wait([timespan]::FromSeconds(20))) {
+                throw 'The budget continuation was not released by the fixture.'
+            }
+        }
         $timer = [Diagnostics.Stopwatch]::StartNew()
         [Threading.Thread]::Sleep(2100)
         [DomainAssessmentFixture]::HeldResponseMilliseconds = $timer.ElapsedMilliseconds
@@ -5083,6 +5089,7 @@ function Read-ADAnalyzerGpoPage {
     }
     Assert-DomainAttempts ''
 
+    $workerBudgetCases = 0
     # Each operation has just one binding limit. The complete cases also warm both routes.
     foreach ($variant in @(
         @{
@@ -5147,6 +5154,59 @@ function Read-ADAnalyzerGpoPage {
             $original.GetBudgetUsage().RetainedBytes -eq $collected.GetBudgetUsage().RetainedBytes -and
             $original.GetBudgetUsage().PeakReservedBytes -eq $collected.GetBudgetUsage().PeakReservedBytes
         ) 'Independent collection or offline evaluation changed admitted work or reused a previous operation.'
+
+        if ($Loader -ceq 'Command' -and -not $ObserveInputs) {
+            [DomainAssessmentFixture]::Reset($variant.Scenario, 2)
+            $submitted = New-BudgetProfile $variant.Limits ([bool]$variant['Bounded'])
+            $workerAssessment = (New-ADAnalyzer -UseScanWorker -WorkerProfile $submitted).Assessment
+            $workPlan = $workerAssessment.Plan()
+            $submitted.Limits[$bound] = 1
+            Assert-DomainFixture ($workPlan.GetDomainSettings().GetLimits().$bound -eq $variant.Limits[$bound] -and
+                $workPlan.GetDomainSettings().UsesAutomaticPaging() -eq (-not $variant['Bounded'])) (
+                'The worker did not detach the same limits and paging intent.'
+            )
+            Assert-DomainAttempts ''
+            $held = $expectedReason -ceq 'DeadlineExceeded'
+            if ($held) { [DomainAssessmentFixture]::ReleasePage.Reset() }
+            $workerOperation = $workerAssessment.Start($workPlan, $credential)
+            if ($held) {
+                try {
+                    Assert-DomainFixture ([DomainAssessmentFixture]::PageHeld.Wait([timespan]::FromSeconds(20))) (
+                        'No worker continuation reached the deadline barrier.'
+                    )
+                    $pending = $workerAssessment.Status($workerOperation)
+                    Assert-DomainAttempts 'Identity|Users|Groups:initial|Groups:next'
+                    Assert-DomainFixture ($pending.Admissions -eq 1 -and $pending.DirectoryReadAttempts -eq 4 -and
+                        -not $pending.Settled -and -not $pending.ResultAvailable -and
+                        -not [DomainAssessmentFixture]::ReleasePage.IsSet) 'The held worker falsely settled.'
+                } finally { [DomainAssessmentFixture]::ReleasePage.Set() }
+            }
+            $issued = $workerAssessment.GetResult($workerOperation)
+            Assert-BudgetResult $issued $expectedReason 'WorkerParity'
+            $progress = $workerAssessment.Status($workerOperation)
+            $actual = $issued.GetDomainEvaluation().Collection
+            $usage = $actual.GetBudgetUsage()
+            Assert-CatalogWorkerReads $usage.ProviderAttempts
+            Assert-DomainFixture ($progress.Settled -and $progress.CleanupState -ceq 'Complete' -and
+                $progress.ResultAvailable -and $progress.Admissions -eq 1 -and
+                $progress.DirectoryReadAttempts -eq $usage.ProviderAttempts -and
+                [object]::ReferenceEquals($workPlan, $issued.Plan) -and $workerOperation.Id -eq $actual.RunId -and
+                $actual.RunId -ne $original.RunId -and $actual.RunId -ne $collected.RunId -and
+                $actual.CollectionId -ne $original.CollectionId -and $actual.CollectionId -ne $collected.CollectionId) (
+                'The budgeted worker reused a collection, changed identity or lost the cleanup charge.'
+            )
+            foreach ($field in 'ProviderAttempts','RetainedBytes','PeakScratchBytes','PeakReservedBytes') {
+                Assert-DomainFixture ($usage.$field -eq $original.GetBudgetUsage().$field -and
+                    $usage.$field -eq $collected.GetBudgetUsage().$field) "Budget drift for $bound/$expectedReason/$field."
+            }
+            $workerOperation.Dispose()
+            $workerOperation = $null
+            $workerBudgetCases++
+        }
+    }
+    if ($Loader -ceq 'Command' -and -not $ObserveInputs) {
+        Assert-DomainFixture ($workerBudgetCases -eq 6) 'A required budget comparison did not execute.'
+        'PASS packaged Domain worker budget parity across six Scan and Collect comparisons'
     }
     'PASS packaged Domain independent deadline, attempt and allocation limits via ' + $Loader
 
