@@ -922,6 +922,15 @@ function Test-JournalRecovery([string]$Mode) {
         }
         Assert-SyntheticTrace ''
     }
+    catch {
+        if ($child.Process.HasExited -and $child.Error.Wait(2000)) {
+            $stage = $child.Error.Result.Trim()
+            if ($stage -cmatch '^Journal/[A-Za-z]{1,24}/[0-9]{1,6}/[A-Za-z0-9]{1,80}$') {
+                [Console]::Error.WriteLine($stage)
+            }
+        }
+        throw
+    }
     finally {
         foreach ($claim in $claims) { $claim.Broker.Dispose() }
     }
@@ -6441,8 +6450,10 @@ if ($JournalFault) {
         $stage = 'Result'
         $result = $broker.GetCatalogResult($id)
         $progress = $broker.GetCatalogProgress($id)
+        # The worker snapshot keeps its outstanding-read bit internal. The peer checks the public wire view.
+        $read = $progress.GetType().GetProperty('ReadOutstanding', [Reflection.BindingFlags]'NonPublic,Instance')
         Assert-CoordinatorFixture ($progress.Phase -ceq 'Completed' -and $progress.Settled -and
-            $progress.CleanupState -ceq 'Complete' -and -not $progress.ReadOutstanding -and
+            $progress.CleanupState -ceq 'Complete' -and $read.GetValue($progress, $null) -eq $false -and
             -not $progress.CancellationRequested -and $progress.Admissions -eq 1 -and
             $progress.CatalogPageAttempts -eq 1 -and $progress.CatalogPopulationAttempts -eq 1 -and
             $progress.DirectoryReadAttempts -eq 0 -and $result.Decisions.Count -eq 1 -and
