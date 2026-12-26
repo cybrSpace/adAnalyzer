@@ -185,6 +185,7 @@ function Test-ManagedInstallerPackage {
         $selected = "PASS remapped $scope selected signed staged provider Cmdlet metadata with no provider calls"
         $wrongWitness = "PASS remapped $scope refused wrong or copied published witnesses before provider load"
         $witnessedProvider = "PASS remapped $scope attested provider metadata under the exact held published witness"
+        $selection = "PASS remapped $scope explicitly selected each generation and reopened the first with independent custody"
         $resolved = "PASS remapped $scope pinned caller and fresh resolver refused wrong implementations and released custody"
         $receipts = @($results | Where-Object { $_ -clike 'BUNDLED_AD_INSTALLER_RECEIPT=*' })
         if ($code -ne 0 -or $receipts.Count -ne 1 -or
@@ -193,6 +194,7 @@ function Test-ManagedInstallerPackage {
             @($results | Where-Object { $_ -ceq $altered }).Count -ne 1 -or
             @($results | Where-Object { $_ -ceq $selected }).Count -ne 1 -or
             @($results | Where-Object { $_ -ceq $wrongWitness }).Count -ne 1 -or
+            @($results | Where-Object { $_ -ceq $selection }).Count -ne 1 -or
             @($results | Where-Object { $_ -ceq $resolved }).Count -ne 1 -or
             @($results | Where-Object { $_ -ceq $witnessedProvider }).Count -ne 1) {
             throw "The remapped $scope installer metadata fixture did not execute all required checks."
