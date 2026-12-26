@@ -565,6 +565,19 @@ try {
                 if ($childExit -ne 0 -or $matched.Count -ne 1) {
                     throw ('The unpacked account assessment {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
                 }
+                if ($scopeCase -ceq 'PreparedDisabledEvidencePackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS cold disabled-state explicit Evaluate and Open, six single selections and version refusal'
+                        }).Count -ne 1) {
+                    throw ('The disabled-state Class reevaluation control after ' + $case + ' did not execute.')
+                }
+                if ($scopeCase -ceq 'PreparedDisabledEvidencePackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS cold separate originals, two checks for one subject and one check for two subjects'
+                        }).Count -ne 1) {
+                    throw ('The distinct cold positions after ' + $case + ' did not execute.')
+                }
+                if ($scopeCase -ceq 'PreparedDisabledEvidencePackaged') {
+                    Write-Host "PASS cold positions after $case with separately approved originals"
+                }
                 if ($scopeCase -ceq 'PasswordExpiryPackaged' -and @($childOutput | Where-Object {
                             $_ -ceq ('PASS unpacked package retained issued account result via ' + $case)
                         }).Count -ne 1) {
