@@ -970,6 +970,7 @@ try {
                         'PASS packaged checkpoint same-host admission readback after process loss'
                     )
                     'PackagedCheckpointResumeFixture.ps1' = @(
+                        'PASS packaged checkpoint retained the exact ticket set across wrap, interruption and a retired anchor'
                         'PASS packaged checkpoint sparse retention across Start and Resume'
                         'PASS packaged fixed expiry recovered committed set and evaluated it before one approved clear read'
                         'PASS packaged fixed expiry resumed only pending work after lost reply and refused precommit and stale replay'
