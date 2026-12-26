@@ -7,7 +7,7 @@ param(
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
         'JournalMissing', 'JournalReceipt',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer', 'ConflictPeer',
-        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
+        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -164,7 +164,7 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'JournalMissing', 'JournalReceipt', 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
+    if ($Role -cin 'JournalMissing', 'JournalReceipt', 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
@@ -445,6 +445,61 @@ public sealed class CoordinatorOutputFixture : StringWriter
             $terminal = Wait-ClientSettlement $Request
             Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and -not $terminal.ResultAvailable -and
                 $null -eq $client.ReadSummary($Route, $Request)) 'Peer saw a result for cancelled foreground work.'
+        }
+        'BackgroundSlot' {
+            # Load before either barrier. Use the same ordinary account, listener and approved profile throughout.
+            $registration = Join-Path $PSScriptRoot 'ADAnalyzer.foreground'
+            $refuseOffer = [Action[guid]]{ throw 'The charged slot issued another request ID.' }
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            foreach ($stage in 'page', 'commit') {
+                # Each signal follows one cold launch. The controller times the requests independently.
+                Wait-ClientSignal $stage -Deadline 145000
+                if ($stage -ceq 'page') {
+                    $id = [guid]::ParseExact([IO.File]::ReadAllText($phaseFile + '.active'), 'D')
+                    $view = $client.StatusWithCleanup($id)
+                    Assert-ClientFixture ($view.Phase -ceq 'Collecting' -and $view.ReadOutstanding -and
+                        -not $view.Settled -and -not $view.CancellationRequested -and -not $view.ResultAvailable) (
+                        'The detached page was no longer charged.'
+                    )
+                }
+                else {
+                    $view = $client.StatusWithCleanup($id)
+                    $late = $client.Cancel($id)
+                    foreach ($answer in $view, $late) {
+                        Assert-ClientFixture ($answer.Phase -ceq 'Unresolved' -and $answer.ResultAvailable -and
+                            -not $answer.Settled -and -not $answer.CancellationRequested) (
+                            'A late cancellation lost the issued answer or claimed journal settlement.'
+                        )
+                    }
+                    Assert-ClientFixture ($view.CleanupState -ceq 'Complete' -and $view.ReadOutstanding -eq $false) (
+                        'The journal barrier did not follow worker cleanup.'
+                    )
+                }
+                Assert-EmptyReply ($client.StartNew($Route, $refuseOffer)) Busy
+
+                # The full packaged foreground owner runs here. The fresh -File launch is a separate control.
+                $priorOutput = [Console]::Out
+                $text = [IO.StringWriter]::new()
+                try {
+                    [Console]::SetOut($text)
+                    $code = [ADAnalyzer.Assessment.ForegroundPilot]::RunShared($registration, 'synthetic', '0', $false, 'Review')
+                    Assert-ClientFixture ($code -eq 4 -and $text.ToString() -ceq ('Busy' + [Environment]::NewLine)) (
+                        'A foreground contender received an offer or an unexpected answer.'
+                    )
+                }
+                finally {
+                    [Console]::SetOut($priorOutput)
+                    $text.Dispose()
+                }
+                [IO.File]::WriteAllText($phaseFile + '.' + $stage + 'Checked', '')
+            }
+            Wait-ClientSignal settle
+            $terminal = Wait-ClientSettlement $id
+            $summary = $client.ReadSummary($Route, $id)
+            Assert-ClientFixture ($terminal.Phase -ceq 'Completed' -and $terminal.ResultAvailable -and
+                -not $terminal.CancellationRequested -and $summary.RequestId -eq $id -and $summary.RouteId -eq $Route) (
+                'The peer lost the original completed scan.'
+            )
         }
         'ConflictPeer' {
             $prior = $client.StatusWithCleanup($ForeignRequest)

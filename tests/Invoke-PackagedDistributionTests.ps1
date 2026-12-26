@@ -1062,6 +1062,7 @@ try {
                         'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
                         'PASS packaged background refused missing Save, stale consent and unavailable grants without replay'
                         'PASS packaged detached Save exited during the first page, kept its charge through the journal and reopened the exact report'
+                        'PASS packaged detached scan refused foreground and direct starts through held page and journal while retaining peer control'
                         'PASS packaged background lost its accepted start reply, queried the same ID once and retained peer cancellation'
                         'PASS packaged background withheld dispatch on pipe loss before Detach and reopened the exact accepted report on a fresh broker'
                         'PASS packaged shared foreground withheld cancelled prefixes before a missing continuation and a late duplicate'

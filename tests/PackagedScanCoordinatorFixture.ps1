@@ -2378,7 +2378,15 @@ function Test-CatalogPublicationFaults($Recording, $Approval, [string]$Parent) {
     finally { [Array]::Clear($bytes, 0, $bytes.Length) }
 }
 
-function Assert-SharedSaveCharge($Broker, $Job, $Client, [guid]$Request, [string]$Done, [switch]$LoseReply, $ReportClock = $null, [switch]$Background) {
+function Assert-DetachedSlot($Broker, $Peer, [string]$Stage) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Send-ControlSignal $Peer $Stage
+    Wait-ControlSignal $Peer ($Stage + 'Checked') 18000
+    Wait-ForegroundAttachments $Broker 0 0
+    Write-Host ('Detached scan {0} peer control and contention ms {1}' -f $Stage, $watch.ElapsedMilliseconds)
+}
+
+function Assert-SharedSaveCharge($Broker, $Job, $Client, [guid]$Request, [string]$Done, [switch]$LoseReply, $ReportClock = $null, [switch]$Background, $SlotClient = $null) {
     # Hold the scan journal, not the report directory, through publication.
     Assert-CoordinatorFixture ($Job.Pages.Entered.Wait(5000)) 'The Save worker missed its held first page.'
     if ($LoseReply) { Wait-SharedProgress $Client Collecting }
@@ -2411,6 +2419,15 @@ function Assert-SharedSaveCharge($Broker, $Job, $Client, [guid]$Request, [string
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
             'Save did not retain the issued result and charge through the report commit.'
         )
+        if ($Background) {
+            Assert-DetachedSlot $Broker $SlotClient 'commit'
+            Assert-CoordinatorFixture (-not $held.Delay.IsCompleted -and
+                [object]::ReferenceEquals($issued, $Broker.GetCatalogResult($Request)) -and
+                -not [IO.File]::Exists([IO.Path]::ChangeExtension($Done, '.settled')) -and
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+                'A detached scan lost its result or original reservation during the terminal write.'
+            )
+        }
         if ($null -ne $ReportClock) {
             # The publisher has committed the file but the scan's terminal journal is still held.
             $before = $ReportClock.Reads
@@ -3514,6 +3531,8 @@ function Test-SharedBackground {
             $job.Order.Count -eq 0 -and $roster.Dispatches.Count -eq 0) 'A revoked detach grant started or retried work.'
 
         $roster.Mode = 'Allow'
+        $slotClient = Start-CoordinatorClient $b BackgroundSlot $pathB $pathA $route ([guid]::NewGuid()) $revision
+        Wait-ControlSignal $slotClient ready 60000
         $now = [DateTimeOffset]::UtcNow
         foreach ($proof in $job.Proofs.Inputs.Values) {
             $proof.Grant.ValidFrom = $now.AddMinutes(-1)
@@ -3531,6 +3550,8 @@ function Test-SharedBackground {
             'A detached launcher waited for the report or claimed completion before the first page.'
         )
         $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
+        [IO.File]::WriteAllText($slotClient.PhaseFile + '.active', $id.ToString('D'))
+        Assert-DetachedSlot $broker $slotClient 'page'
         $busy = Start-ForegroundPilotClient $b $pathB ($options + ' -WaitSeconds 0') -SharedPhase 'background busy'
         $busy.Output = $busy.Process.StandardOutput.ReadToEndAsync()
         Assert-ForegroundExit $busy 4 'background busy' 10000
@@ -3541,7 +3562,11 @@ function Test-SharedBackground {
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
             'A competing zero wait obtained an ID, started or displaced the held scan.'
         )
-        $issued = Assert-SharedSaveCharge $broker $job $scan $id $done -Background
+        $issued = Assert-SharedSaveCharge $broker $job $scan $id $done -Background -SlotClient $slotClient
+        Send-ControlSignal $slotClient settle
+        Assert-CoordinatorClientExit $slotClient
+        Assert-CoordinatorFixture (@($roster.Calls.ToArray() -ceq 'B.Cancel').Count -eq 1 -and
+            ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch') 'A peer control was missing or started another scan.'
         $evaluation = Assert-CatalogCapture $broker $issued $id $job
         $capture = $broker.GetCatalogCapture($route, $revision, $id)
         $expected = Get-ExpectedReportRows $capture
@@ -3640,7 +3665,7 @@ function Test-SharedBackground {
             ($job.Order.ToArray() -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/|proof/User|proof/Computer|page/User/' -and
             $calls -cnotcontains 'Unexpected' -and @($calls -ceq 'A.Lookup').Count -eq 2 -and
             @($calls -ceq 'A.SavePublish').Count -eq 1 -and @($calls -ceq 'A.SaveReserve').Count -eq 2 -and
-            $calls -cnotcontains 'A.Cancel' -and @($calls -ceq 'B.Cancel').Count -eq 1 -and
+            $calls -cnotcontains 'A.Cancel' -and @($calls -ceq 'B.Cancel').Count -eq 2 -and
             $calls -ccontains 'B.Status' -and $calls -ccontains 'B.ReportRead' -and
             -not $job.Pages.TimedOut -and -not $job.Pages.WrongThread -and -not $job.Proofs.WrongThread) (
             'An operator lost the exact saved report, replayed the request or made an extra read.'
@@ -7393,6 +7418,7 @@ function Invoke-CoordinatorUserReply {
     $foregroundStorage = $false
     'PASS packaged background refused missing Save, stale consent and unavailable grants without replay'
     'PASS packaged detached Save exited during the first page, kept its charge through the journal and reopened the exact report'
+    'PASS packaged detached scan refused foreground and direct starts through held page and journal while retaining peer control'
     'PASS packaged background lost its accepted start reply, queried the same ID once and retained peer cancellation'
     'PASS packaged background withheld dispatch on pipe loss before Detach and reopened the exact accepted report on a fresh broker'
 
