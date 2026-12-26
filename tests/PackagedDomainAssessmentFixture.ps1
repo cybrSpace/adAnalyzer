@@ -4,8 +4,9 @@ param(
     [Parameter(Mandatory)][string]$FixtureRoot,
     [Parameter(Mandatory)][ValidateSet('Class', 'Command')][string]$Loader,
     [switch]$ObserveInputs,
-    [ValidateSet('Off','Start','Resume','CutUsers','CutComputers','CutTail','Pause','CutRestart')][string]$CheckpointChild = 'Off',
-    [string]$CheckpointRequests
+    [ValidateSet('Off','Start','Resume','CutUsers','CutComputers','CutTail','CutRestart')][string]$CheckpointChild = 'Off',
+    [string]$CheckpointRequests,
+    [string]$PauseRequests
 )
 
 $ErrorActionPreference = 'Stop'
@@ -978,20 +979,9 @@ function Restore-MixedFixtureClaim($Store, [byte[]]$Claim) {
     finally { ([IDisposable]$directory).Dispose() }
 }
 
-function Test-MixedReplacement($Owner, $Plan, [string]$Engine) {
+function Test-MixedReplacement($Owner, $Plan, [string[]]$Requests, [string[]]$Records) {
     $cases = @('Changed','Omitted','Split')
-    $requests = @(foreach ($case in $cases) {
-        $id = [guid]::NewGuid()
-        New-MixedCheckpointStore (Join-Path $temporary ('mc-' + $id.ToString('N')))
-        $id.ToString('D')
-    })
-    $launch = @('-NoLogo','-NoProfile','-NonInteractive','-File',$PSCommandPath,'-PackageRoot',$PackageRoot,
-        '-FixtureRoot',(Join-Path $temporary 'mc-pause'),'-Loader','Command','-CheckpointChild','Pause',
-        '-CheckpointRequests',($requests -join ','))
-    $output = @(& $Engine @launch)
-    $exit = $LASTEXITCODE
-    $records = @($output | Where-Object { $_ -clike 'PAUSED~*' })
-    Assert-DomainFixture ($exit -eq 0 -and $records.Count -eq $cases.Count) 'Missing a paused Computer page.'
+    Assert-DomainFixture ($Records.Count -eq $cases.Count -and $Requests.Count -eq $cases.Count) 'Missing a paused Computer page.'
     for ($i = 0; $i -lt $cases.Count; $i++) {
         $case = $cases[$i]
         $id = [guid]$requests[$i]
@@ -1238,9 +1228,21 @@ function Test-MixedCheckpoint([string]$Ordinary) {
         $arguments = @('-NoLogo','-NoProfile','-NonInteractive','-File',$PSCommandPath,
             '-PackageRoot',$PackageRoot,'-FixtureRoot',(Join-Path $temporary ('mc-' + $step)),
             '-Loader','Command','-CheckpointChild',$step,'-CheckpointRequests',($requests -join ','))
+        if ($step -ceq 'Resume') {
+            $pauseIds = @(foreach ($index in 1..3) {
+                $id = [guid]::NewGuid()
+                New-MixedCheckpointStore (Join-Path $temporary ('mc-' + $id.ToString('N')))
+                $id.ToString('D')
+            })
+            $arguments += @('-PauseRequests', ($pauseIds -join ','))
+        }
         $output = @(& $engine @arguments)
         $exit = $LASTEXITCODE
         $records = @($output | Where-Object { $_ -clike 'CHECKPOINT~*' })
+        if ($step -ceq 'Resume') {
+            $paused = @($output | Where-Object { $_ -clike 'PAUSED~*' })
+            Assert-DomainFixture ($paused.Count -eq 3) 'Missing a protected restart prefix.'
+        }
         Assert-DomainFixture ($exit -eq 0 -and $records.Count -eq $cases.Count) "Incomplete checkpoint child $step."
         for ($index = 0; $index -lt $cases.Count; $index++) {
             $case = $cases[$index]
@@ -1274,7 +1276,7 @@ function Test-MixedCheckpoint([string]$Ordinary) {
     'PASS packaged Domain worker pinned interrupted Computers and refused replay'
     Test-MixedCheckpointCut 'CutTail'
     'PASS packaged Domain worker retained an unresolved Computer continuation with zero replay'
-    Test-MixedReplacement $owner $plan $engine
+    Test-MixedReplacement $owner $plan $pauseIds $paused
     Test-MixedCheckpointCut 'CutRestart'
     'PASS packaged Domain worker replaced only paused Computers, rejected stale cursors and refused an interrupted restart'
 }
@@ -3691,8 +3693,26 @@ function Read-ADAnalyzerGpoPage {
     if ($CheckpointChild -cne 'Off') {
         Assert-DomainFixture ($Loader -ceq 'Command' -and -not $ObserveInputs -and
             [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) 'Invalid checkpoint child arguments.'
-        if ($CheckpointChild -ceq 'Pause') {
-            $ids = $CheckpointRequests.Split(',')
+        if ($CheckpointChild -cin 'CutUsers','CutComputers','CutTail','CutRestart') {
+            $cutRequest = [guid]::ParseExact($CheckpointRequests, 'D')
+            Invoke-MixedCheckpointChild ($cutRequest.ToString('N')) $cutRequest
+            return
+        }
+        $ids = $CheckpointRequests.Split(',')
+        Assert-DomainFixture ($mixedCheckpointCases.Count -eq 9 -and $ids.Count -eq $mixedCheckpointCases.Count) (
+            'Invalid checkpoint request count.'
+        )
+        $script:MixedSummaryExample = Read-MixedReportExample 'summary'
+        $script:MixedDetailExample = Read-MixedReportExample 'detail'
+        $script:MixedReportModes = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $index = 0
+        foreach ($case in $mixedCheckpointCases) {
+            Invoke-MixedCheckpointChild $case ([guid]::ParseExact($ids[$index], 'D'))
+            $index++
+        }
+        # This loader exits before the caller can restart the three independent stores.
+        if ($CheckpointChild -ceq 'Resume') {
+            $ids = $PauseRequests.Split(',')
             Assert-DomainFixture ($ids.Count -eq 3) 'Expected three independent paused requests.'
             foreach ($item in $ids) {
                 $id = [guid]::ParseExact($item, 'D')
@@ -3718,24 +3738,6 @@ function Read-ADAnalyzerGpoPage {
                     $partial.Batches[0].ObservedAt.EqualsExact($original.Batches[0].ObservedAt)) 'Wrong paused generation.'
                 @('PAUSED', $id, $original.RunId, $original.CollectionId, $original.Batches[0].ObservedAt.ToString('o')) -join '~'
             }
-            return
-        }
-        if ($CheckpointChild -cin 'CutUsers','CutComputers','CutTail','CutRestart') {
-            $cutRequest = [guid]::ParseExact($CheckpointRequests, 'D')
-            Invoke-MixedCheckpointChild ($cutRequest.ToString('N')) $cutRequest
-            return
-        }
-        $ids = $CheckpointRequests.Split(',')
-        Assert-DomainFixture ($mixedCheckpointCases.Count -eq 9 -and $ids.Count -eq $mixedCheckpointCases.Count) (
-            'Invalid checkpoint request count.'
-        )
-        $script:MixedSummaryExample = Read-MixedReportExample 'summary'
-        $script:MixedDetailExample = Read-MixedReportExample 'detail'
-        $script:MixedReportModes = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        $index = 0
-        foreach ($case in $mixedCheckpointCases) {
-            Invoke-MixedCheckpointChild $case ([guid]::ParseExact($ids[$index], 'D'))
-            $index++
         }
         return
     }
