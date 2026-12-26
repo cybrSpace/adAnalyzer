@@ -17,6 +17,8 @@ public static class ScanCoordinatorFixtureState
     private static long scheduleClockTicks;
     public static Guid Foreground { get; set; }
     public static Assembly ExpectedAssembly { get; set; }
+    public static Delegate Attest { get; set; }
+    public static Action<Assembly, string> AttestImplementation { get; set; }
     public static string ExpectedModulePath { get; set; }
     public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 

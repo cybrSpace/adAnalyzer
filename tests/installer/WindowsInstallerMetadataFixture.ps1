@@ -431,6 +431,39 @@ finally {
 }
 Write-Output "PASS remapped $Scope refused wrong or copied published witnesses before provider load"
 
+# Resolve through the package itself without invoking a provider. This exercises the
+# loader and pin in two runspaces. The managed worker has a separate fixture.
+$resolve = {
+    param([string]$Manifest)
+    $ErrorActionPreference = 'Stop'
+    if ($env:ADPS_LoadDefaultDrive -cne '0') { throw 'Unexpected drive policy.' }
+    $module = Microsoft.PowerShell.Core\Import-Module -Name $Manifest -Scope Local -PassThru -DisableNameChecking
+    try {
+        foreach ($drive in Microsoft.PowerShell.Management\Get-PSDrive) {
+            if ($drive.Name -ieq 'AD') { throw 'A local metadata check may not create an AD drive.' }
+        }
+        & $module {
+            foreach ($name in 'Get-ADRootDSE', 'Get-ADUser') {
+                $selected = @(Get-ADAnalyzerDirectoryCommand -Name $name)
+                if ($selected.Count -ne 1 -or $selected[0].Name -cne $name) {
+                    throw 'The package did not resolve exactly the selected command.'
+                }
+                $selected[0]
+            }
+        }
+    }
+    finally { Microsoft.PowerShell.Core\Remove-Module -ModuleInfo $module }
+}
+
+function Assert-ComponentRefusal($Package, [Reflection.Assembly]$Assembly, [string]$ModulePath, [type]$Cause) {
+    try { $Package.AttestImplementation($Assembly, $ModulePath) }
+    catch {
+        if ($_.Exception.GetBaseException().GetType() -eq $Cause) { return }
+        throw
+    }
+    throw 'The package accepted a mismatched or released implementation.'
+}
+
 $lease = Open-WitnessedVerificationLease $witness $expectedPin
 try {
     $provider = $inspect.Invoke($null, [object[]]@($lease, $PSHOME))
@@ -438,6 +471,47 @@ try {
         -not $provider.AssemblyIdentity.StartsWith('Microsoft.ActiveDirectory.Management,', [StringComparison]::Ordinal)) {
         throw 'The authenticated package did not expose genuine bundled provider metadata.'
     }
+    $caller = @(& $resolve $lease.ManifestPath)
+    $runspace = $metadataType.GetMethod('CreateInspectionRunspace', $internals).Invoke($null, [object[]]@($PSHOME))
+    try {
+        $runspace.Open()
+        $shell = [Management.Automation.PowerShell]::Create()
+        try {
+            $shell.Runspace = $runspace
+            $null = $shell.AddScript($resolve.ToString()).AddArgument($lease.ManifestPath)
+            $fresh = @($shell.Invoke())
+            if ($shell.HadErrors -or $caller.Count -ne 2 -or $fresh.Count -ne 2) {
+                throw 'The remapped resolver did not return both commands in each runspace.'
+            }
+            $implementation = $caller[0].ImplementingType.Assembly
+            foreach ($command in ($caller + $fresh)) {
+                if ($command -isnot [Management.Automation.CmdletInfo] -or
+                    -not [object]::ReferenceEquals($implementation, $command.ImplementingType.Assembly) -or
+                    $command.Module.Path -ine $providerFile -or $implementation.Location -ine $providerFile -or
+                    $implementation.ManifestModule.ModuleVersionId -ne $provider.ModuleVersionId) {
+                    throw 'A remapped resolver lost its approved implementation.'
+                }
+            }
+            # A matching library alone cannot make a duplicate selection valid.
+            try {
+                $lease.AttestCommands($fresh[0], $fresh[0])
+                throw 'The package accepted the same command twice.'
+            }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause.GetType() -ne [InvalidOperationException] -or
+                    $cause.Message -cne 'The package returned unexpected directory metadata.') { throw }
+            }
+            $lease.AttestCommands($caller[0], $caller[1])
+            $lease.AttestCommands($fresh[0], $fresh[1])
+        }
+        finally { $shell.Dispose() }
+    }
+    finally { $runspace.Dispose() }
+    $sibling = [IO.Path]::Combine($installRoot, $copyGeneration.ToString('N'), 'lib', 'Microsoft.ActiveDirectory.Management.dll')
+    Assert-ComponentRefusal $lease $implementation $sibling ([InvalidOperationException])
+    Assert-ComponentRefusal $lease ([Management.Automation.PowerShell].Assembly) $providerFile ([InvalidOperationException])
+    $lease.AttestImplementation($implementation, $providerFile)
     $loadedReceipt = [ordered]@{
         Scope = $Scope
         Route = 'RemappedWindowsFixture'
@@ -453,5 +527,7 @@ try {
 finally {
     $lease.Dispose()
 }
+Assert-ComponentRefusal $lease $implementation $providerFile ([ObjectDisposedException])
+Write-Output "PASS remapped $Scope pinned caller and fresh resolver refused wrong implementations and released custody"
 Write-Output "PASS remapped $Scope selected signed staged provider Cmdlet metadata with no provider calls"
 Write-Output "PASS remapped $Scope attested provider metadata under the exact held published witness"

@@ -8,7 +8,7 @@ param(
     [switch]$RecoverSaved,
     [switch]$ObserveReport,
     [switch]$CrashBroker,
-    [switch]$SignedBroker,
+    [ValidateSet('CurrentUser', 'AllUsers')][string]$SignedBroker,
     [string]$InstallerInputs,
     [string]$CrashOperator,
     [string]$CrashStore,
@@ -134,8 +134,6 @@ $requestFamilies = [guid]::Empty
 $requestScheduledFamilies = [guid]::Empty
 $requestInteractiveInventory = [guid]::Empty
 $requestScheduledInventory = [guid]::Empty
-$requestSignedNegative = [guid]::Empty
-$requestSigned = [guid]::Empty
 $originalModulePath = $env:PSModulePath
 $originalCachePath = $env:PSModuleAnalysisCachePath
 $originalDrive = $env:ADPS_LoadDefaultDrive
@@ -6130,7 +6128,7 @@ function Get-CoordinatorFixtureReceiptIds {
     $requestA, $requestB, $requestBResume, $requestDomain,
     $requestScheduled, $requestExpiredSchedule, $requestCancelledSchedule, $requestExpiredWaiter,
     $requestAfterScheduledCancellation, $requestFamilies, $requestScheduledFamilies, $requestInteractiveInventory,
-    $requestScheduledInventory, $requestSignedNegative, $requestSigned
+    $requestScheduledInventory
 }
 
 function Remove-CoordinatorFixtureStorage([guid[]]$ReceiptIds, [switch]$ObservedOrphan) {
@@ -6646,12 +6644,13 @@ if ($RecoverSaved) {
 try {
     . (Join-Path $PSScriptRoot 'installer/SignedCoordinatorFixture.ps1')
     if ($SignedBroker) {
-        $approvedInputs = Join-Path $fixtureParent 'signed inputs/approval.json'
-        Assert-CoordinatorFixture ($InstallerInputs -ceq $approvedInputs) (
+        $approvedInputs = [IO.Path]::Combine($fixtureParent, 'signed inputs', $SignedBroker + '.json')
+        Assert-CoordinatorFixture ($InstallerInputs -ceq $approvedInputs -and
+            [IO.Path]::GetFileName($FixtureRoot) -ceq $SignedBroker) (
             'The signed broker requires its exact owned fixture approval.'
         )
         Assert-OrdinaryDirectory ([IO.Path]::GetDirectoryName($approvedInputs))
-        Invoke-SignedCoordinatorBroker $FixtureRoot $approvedInputs
+        Invoke-SignedCoordinatorBroker $FixtureRoot $approvedInputs $SignedBroker
         return
     }
     if ($CrashBroker) {
@@ -8257,54 +8256,63 @@ function Invoke-CoordinatorUserReply {
     $canonical = New-CoordinatorSignedPayload $installer $signedInputRoot $overlay
     $signed = & (Join-Path $PSScriptRoot 'installer/New-FixtureInventorySignature.ps1') -CanonicalInventory $canonical
     [IO.File]::WriteAllBytes((Join-Path $signedInputRoot 'inventory.p7m'), $signed.Envelope)
-    $signedRoute = [guid]::NewGuid()
-    $requestSignedNegative = [guid]::NewGuid()
-    $requestSigned = [guid]::NewGuid()
-    $signedInputs = Join-Path $signedInputRoot 'approval.json'
-    $approval = @{
-        Bootstrap = $installer.Bootstrap
-        BootstrapSha256 = $installer.BootstrapSha256
-        ProviderSha256 = $installer.ProviderSha256
-        SignerSha256 = $signed.Signer
-        InventorySha256 = $signed.Inventory
-        Generation = [guid]::NewGuid().ToString('D')
-        Route = $signedRoute.ToString('D')
-        Operator = $b.Sid.Value
-        Negative = $requestSignedNegative.ToString('D')
-        Request = $requestSigned.ToString('D')
+    # Share only the signed payload. Each layout needs a fresh provider host and its own approvals and receipts.
+    $signedMarkers = [ordered]@{
+        CurrentUser = 'PASS signed remapped coordinator held the approved package through actual worker settlement'
+        AllUsers = 'PASS signed remapped AllUsers coordinator held the approved package through actual worker settlement'
     }
-    [IO.File]::WriteAllText($signedInputs, ($approval | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
-    $signedBrokerRoot = Join-Path $FixtureRoot 'signed broker'
-    $signedArguments = ('-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -SignedBroker ' +
-        '-PackageRoot "{1}" -FixtureRoot "{2}" -InstallerInputs "{3}"') -f
-        $PSCommandPath, $PackageRoot, $signedBrokerRoot, $signedInputs
-    $settlementObserved = $false
-    $signedChild = Start-CoordinatorCrashChild $signedArguments
-    Wait-CoordinatorWitness $signedChild (Join-Path $signedBrokerRoot 'listening') 'signed-listening' -TimeoutMilliseconds 60000
-    Assert-CoordinatorClientExit (
-        Start-CoordinatorClient $b DomainAttestationRejected $pathB $pathA $signedRoute $requestSignedNegative $requestSigned
-    )
-    Wait-CoordinatorWitness $signedChild (Join-Path $signedBrokerRoot 'positive-ready') 'signed-positive-ready'
-    try {
+    foreach ($signedLayout in $signedMarkers.Keys) {
+        $signedRoute = [guid]::NewGuid()
+        $requestSignedNegative = [guid]::NewGuid()
+        $requestSigned = [guid]::NewGuid()
+        $controlRequests.Add($requestSignedNegative)
+        $controlRequests.Add($requestSigned)
+        $signedInputs = Join-Path $signedInputRoot ($signedLayout + '.json')
+        $approval = @{
+            Layout = $signedLayout
+            Bootstrap = $installer.Bootstrap
+            BootstrapSha256 = $installer.BootstrapSha256
+            ProviderSha256 = $installer.ProviderSha256
+            SignerSha256 = $signed.Signer
+            InventorySha256 = $signed.Inventory
+            Generation = [guid]::NewGuid().ToString('D')
+            Route = $signedRoute.ToString('D')
+            Operator = $b.Sid.Value
+            Negative = $requestSignedNegative.ToString('D')
+            Request = $requestSigned.ToString('D')
+        }
+        [IO.File]::WriteAllText($signedInputs, ($approval | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+        $signedBrokerRoot = Join-Path $FixtureRoot $signedLayout
+        $signedArguments = ('-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -SignedBroker {4} ' +
+            '-PackageRoot "{1}" -FixtureRoot "{2}" -InstallerInputs "{3}"') -f
+            $PSCommandPath, $PackageRoot, $signedBrokerRoot, $signedInputs, $signedLayout
+        $settlementObserved = $false
+        $signedChild = Start-CoordinatorCrashChild $signedArguments
+        Wait-CoordinatorWitness $signedChild (Join-Path $signedBrokerRoot 'listening') 'signed-listening' -TimeoutMilliseconds 60000
         Assert-CoordinatorClientExit (
-            Start-CoordinatorClient $b DomainComplete $pathB $pathA $signedRoute $requestSigned $requestSignedNegative
+            Start-CoordinatorClient $b DomainAttestationRejected $pathB $pathA $signedRoute $requestSignedNegative $requestSigned
         )
+        Wait-CoordinatorWitness $signedChild (Join-Path $signedBrokerRoot 'positive-ready') 'signed-positive-ready'
+        try {
+            Assert-CoordinatorClientExit (
+                Start-CoordinatorClient $b DomainComplete $pathB $pathA $signedRoute $requestSigned $requestSignedNegative
+            )
+        }
+        catch {
+            throw [InvalidOperationException]::new('The signed coordinator client failed before observing replay.', $_.Exception)
+        }
+        $acknowledgement = Join-Path $signedBrokerRoot 'positive-client-observed'
+        $temporaryAcknowledgement = Join-Path $signedBrokerRoot 'positive-client-writing'
+        [IO.File]::WriteAllText($temporaryAcknowledgement, $requestSigned.ToString('D'))
+        [IO.File]::Move($temporaryAcknowledgement, $acknowledgement)
+        Assert-CoordinatorFixture ($signedChild.Process.WaitForExit(18000) -and $signedChild.Out.Wait(2000) -and
+            $signedChild.Error.Wait(2000)) 'The signed broker fixture did not settle and exit.'
+        Assert-CoordinatorFixture ($signedChild.Process.ExitCode -eq 0 -and $signedChild.Error.Result.Trim().Length -eq 0 -and
+            $signedChild.Out.Result.Trim() -ceq $signedMarkers[$signedLayout]) (
+            $signedLayout + ' signed broker did not prove startup through settlement. ' + $signedChild.Error.Result.Trim()
+        )
+        $settlementObserved = $true
     }
-    catch {
-        throw [InvalidOperationException]::new('The signed coordinator client failed before observing replay.', $_.Exception)
-    }
-    $acknowledgement = Join-Path $signedBrokerRoot 'positive-client-observed'
-    $temporaryAcknowledgement = Join-Path $signedBrokerRoot 'positive-client-writing'
-    [IO.File]::WriteAllText($temporaryAcknowledgement, $requestSigned.ToString('D'))
-    [IO.File]::Move($temporaryAcknowledgement, $acknowledgement)
-    $signedMarker = 'PASS signed remapped coordinator held the approved package through actual worker settlement'
-    Assert-CoordinatorFixture ($signedChild.Process.WaitForExit(18000) -and $signedChild.Out.Wait(2000) -and
-        $signedChild.Error.Wait(2000)) 'The signed broker fixture did not settle and exit.'
-    Assert-CoordinatorFixture ($signedChild.Process.ExitCode -eq 0 -and $signedChild.Error.Result.Trim().Length -eq 0 -and
-        $signedChild.Out.Result.Trim() -ceq $signedMarker) (
-        'The signed broker fixture did not prove startup through settlement. ' + $signedChild.Error.Result.Trim()
-    )
-    $settlementObserved = $true
 
     New-CoordinatorDirectory $crashStorePath @() $null
     $crashRoot = Join-Path $FixtureRoot 'owned broker process'
@@ -8704,4 +8712,4 @@ finally {
 'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'
 'PASS packaged Windows coordinator retained scheduled admission across abrupt broker loss without redispatch'
 'PASS packaged Windows coordinator expired the recovered waiter while retaining the orphaned scan charge'
-$signedMarker
+$signedMarkers.Values
