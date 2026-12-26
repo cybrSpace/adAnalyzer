@@ -42,6 +42,15 @@ function Assert-IssuedDetail($Report, $Family, $Subject, [int]$Count, [int]$Exce
         }
         if ($index -ne $actual.Count -or $index -ne $sizes[$name]) { throw "Wrong $name for $Family/$Subject." }
     }
+    $repeat = @($view.Decisions)
+    if ($repeat.Count -ne $Count) { throw "Changed decision count on second enumeration for $Family/$Subject." }
+    $index = 0
+    foreach ($decision in $view.Decisions) {
+        if (-not [object]::ReferenceEquals($decision, $repeat[$index++])) {
+            throw "Changed decision identity while streaming $Family/$Subject."
+        }
+    }
+    if ($index -ne $Count) { throw "Incomplete decision enumeration for $Family/$Subject." }
 }
 
 $templates = @(

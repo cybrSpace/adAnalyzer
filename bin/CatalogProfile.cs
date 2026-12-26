@@ -3428,20 +3428,32 @@ namespace ADAnalyzer.Assessment
         public IEnumerable<CatalogException> ActiveExceptions { get; private set; }
         public IEnumerable<CatalogDimensionGap> DimensionGaps { get; private set; }
 
-        internal CatalogObjectDetail(CatalogResult result, string family, string subjectId, bool inventoryOnly)
+        internal CatalogObjectDetail(CatalogResult result, string family, string subjectId, int first)
         {
             Family = family;
             SubjectId = subjectId;
-            InventoryOnly = inventoryOnly;
+            InventoryOnly = first < 0;
             CatalogCoverage population;
             result.Evidence.Population.TryGetValue(family, out population);
             FamilyPopulation = population;
 
-            // Stream the final issued positions, including replacements after late conflicts.
-            Decisions = result.Decisions.Where(d => d.Family == family && d.SubjectId == subjectId);
+            Decisions = InventoryOnly ? Enumerable.Empty<CatalogDecision>() : StreamDecisions(result.Decisions, first);
             ActiveExceptions = result.ActiveExceptions.Where(e =>
                 e.Finding.Family == family && e.Finding.SubjectId == subjectId);
             DimensionGaps = result.DimensionGaps.Where(g => g.Family == family && g.SubjectId == subjectId);
+        }
+
+        private static IEnumerable<CatalogDecision> StreamDecisions(ReadOnlyCollection<CatalogDecision> issued, int first)
+        {
+            // The issued list is frozen. Later positions for this subject need not be contiguous.
+            var selected = issued[first];
+            yield return selected;
+            for (int i = first + 1; i < issued.Count; i++)
+            {
+                var item = issued[i];
+                if (item.Family == selected.Family && item.SubjectId == selected.SubjectId)
+                    yield return item;
+            }
         }
     }
 
@@ -3471,13 +3483,17 @@ namespace ADAnalyzer.Assessment
                         return null;
                     observed = true;
                 }
-                if (!observed)
-                    return null;
+                return observed ? new CatalogObjectDetail(Evaluation, family, subjectId, -1) : null;
             }
-            else if (!Evaluation.Decisions.Any(d => d.Family == family && d.SubjectId == subjectId))
-                return null;
 
-            return new CatalogObjectDetail(Evaluation, family, subjectId, rules.Count == 0);
+            var issued = Evaluation.Decisions;
+            for (int i = 0; i < issued.Count; i++)
+            {
+                var item = issued[i];
+                if (item.Family == family && item.SubjectId == subjectId)
+                    return new CatalogObjectDetail(Evaluation, family, subjectId, i);
+            }
+            return null;
         }
 
         public ReadOnlyDictionary<string, int> CountFindingsBySeverity()
