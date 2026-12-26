@@ -1188,7 +1188,11 @@ function Test-SharedCatalog {
         Wait-ControlSignal $first refused
         Assert-RosterReads 'A.Lookup|A.Lookup|A.Lookup|A.Lookup|A.Offer'
         Send-ControlSignal $peer cancel
-        Wait-ControlSignal $peer cancelled 4500
+        try { Wait-ControlSignal $peer cancelled 4500 }
+        catch {
+            [Console]::Error.WriteLine('Shared peer control stages: ' + ($roster.Calls.ToArray() -join '|'))
+            throw
+        }
         Assert-RosterReads ('B.Lookup|B.Status|B.Disclose|B.Lookup|B.Cancel|B.Disclose|' +
             'B.Lookup|B.Status|B.Disclose|B.Offer|B.DiscloseOffer')
 

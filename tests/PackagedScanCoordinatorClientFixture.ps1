@@ -417,6 +417,13 @@ public sealed class CoordinatorOutputFixture : StringWriter
                 $summary.Findings -eq 1 -and $summary.Unknown -eq 1) 'The issued conflict was lost at settlement.'
         }
         'SharedPeer' {
+            # Prepare the callback before the controller times the four pipe operations.
+            $state = @{ Id = [guid]::Empty; Calls = 0 }
+            $remember = [Action[guid]]({
+                param([guid]$Id)
+                $state.Id = $Id
+                $state.Calls++
+            }.GetNewClosure())
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
             Wait-ClientSignal inspect
             $id = [guid]::ParseExact([IO.File]::ReadAllText($phaseFile + '.other'), 'D')
@@ -432,12 +439,6 @@ public sealed class CoordinatorOutputFixture : StringWriter
             $detail = $client.StatusWithCleanup($id)
             Assert-ClientFixture ($detail.Phase -ceq 'Cancelling' -and $detail.CancellationRequested -and
                 $detail.ReadOutstanding -and -not $detail.Settled) 'The peer lost the outstanding page after cancellation.'
-            $state = @{ Id = [guid]::Empty; Calls = 0 }
-            $remember = [Action[guid]]({
-                param([guid]$Id)
-                $state.Id = $Id
-                $state.Calls++
-            }.GetNewClosure())
             Assert-EmptyReply ($client.StartNew($Route, $remember)) Busy
             Assert-ClientFixture ($state.Calls -eq 0) 'A held page lost its charge.'
             [IO.File]::WriteAllText($phaseFile + '.cancelled', '')
