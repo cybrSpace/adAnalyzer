@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$FixtureRoot,
     [Parameter(Mandatory)][switch]$HostedIdentityFixture,
     [switch]$WaitForPackageChecks,
+    [ValidateSet('Missing','Receipt')][string]$JournalFault,
     [switch]$RecoverSaved,
     [switch]$ObserveReport,
     [switch]$CrashBroker,
@@ -836,6 +837,98 @@ function Test-RecordedCatalog($Client, [guid]$Route) {
             [Console]::Error.WriteLine('The recording fixture did not settle after its primary failure.')
         }
     }
+}
+
+function New-JournalOwner([guid]$Route, [guid]$Revision) {
+    $sample = New-OperatorCatalog
+    $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings @{ User = [string[]]@('u1') } $sample.Data
+    $job.Id = $Route
+    $roster = New-OperatorRoster $job $job
+    $roster.Revision = $Revision
+    $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($Revision, $roster.Callback)
+    try {
+        $null = $broker.RegisterCatalog($Route, $a.Sid.Value, $sample.Definition,
+            $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+        $roster.IntentA = $broker.GetApprovedIntent($Route)
+        @{ Broker = $broker; Job = $job; Roster = $roster }
+    }
+    catch { $broker.Dispose(); throw }
+}
+
+function Test-JournalRecovery([string]$Mode) {
+    $receipt = $Mode -ceq 'Receipt'
+    $route, $revision = [guid]::NewGuid(), [guid]::NewGuid()
+    $fresh = Join-Path $FixtureRoot ('journal-' + $Mode)
+    $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -JournalFault {1} -FixtureRoot "{2}" -PackageRoot "{3}"' -f
+        $PSCommandPath, $Mode, $fresh, $PackageRoot
+    $script:pilotDrained = $false
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $child = Start-CoordinatorCrashChild $arguments -RedirectInput -ReportDialogue
+    try { Send-RecoveryControl $child @($route, $revision, $a.Sid.Value, $b.Sid.Value) }
+    finally { $child.Process.StandardInput.Close() }
+    # Both cold shells load independently. No admission or held page until both are ready.
+    $peer = Start-CoordinatorClient $a ('Journal' + $Mode) $pathA $pathB $route ([guid]::NewGuid()) $revision
+    $claims = [Collections.Generic.List[object]]::new()
+    try {
+        Assert-CoordinatorFixture ((Receive-ReportSignal $child.Dialogue 'ready' 90000 $child) -ceq $Mode) 'Wrong fault owner.'
+        Wait-ControlSignal $peer ready 60000
+        foreach ($which in 0,1) {
+            $claim = New-JournalOwner $route $revision
+            $claims.Add($claim)
+            Assert-OperatorRefusal { $claim.Broker.StartListening() } 'This machine already has a coordinator storage owner.'
+        }
+        $loadMs = $timer.ElapsedMilliseconds
+        Send-ControlSignal $peer start
+        Wait-ControlSignal $peer started
+        $id = [guid]::ParseExact([IO.File]::ReadAllText($peer.PhaseFile + '.issued'), 'D')
+        $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
+        Send-ReportSignal $child.Dialogue 'request' $id.ToString('D')
+        Assert-CoordinatorFixture ((Receive-ReportSignal $child.Dialogue 'fault' 20000 $child) -ceq $id.ToString('D')) (
+            'The journal fault lost the issued ID.'
+        )
+        Send-ControlSignal $peer fault
+        Wait-ControlSignal $peer checked 25000
+        $files = @(Get-ChildItem -LiteralPath $storagePath -Filter '*.receipt' -Force)
+        Assert-CoordinatorFixture ($files.Count -eq [int]$receipt -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) 'Wrong fault boundary.'
+        if ($receipt) { $bytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($files[0].FullName)) }
+        Send-ReportSignal $child.Dialogue 'checked' $id.ToString('D')
+        Assert-CoordinatorFixture ($child.Process.WaitForExit(12000) -and $child.Out.Wait(2000) -and
+            $child.Error.Wait(2000) -and $child.Process.ExitCode -eq 0 -and $child.Error.Result.Length -eq 0 -and
+            $child.Out.Result.Trim() -ceq 'Retained') 'Fault owner did not preserve the result through process exit.'
+        $starts = @(foreach ($claim in $claims) {
+            $claim.Broker.GetType().GetMethod('StartListening').CreateDelegate([Action], $claim.Broker)
+        })
+        $winner = [ScanCoordinatorFixtureState]::RaceListeners($starts[0], $starts[1])
+        $live = $claims[$winner]
+        Send-ControlSignal $peer recovered
+        Assert-CoordinatorClientExit $peer
+        $name = Get-IssuedReceiptName $live.Broker $route $a.Sid.Value $live.Roster.IntentA $id
+        Assert-CoordinatorFixture ($null -eq $live.Broker.GetCatalogResult($id) -and
+            [IO.File]::Exists($issuedActive) -ne $receipt -and
+            [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq [int]$receipt) 'A recovered result or claim was invented.'
+        if ($receipt) {
+            Assert-CoordinatorFixture ($name -ceq $files[0].Name -and
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($files[0].FullName)) -ceq $bytes) 'The terminal receipt changed.'
+            $foregroundReceipts = @($name)
+        }
+        else {
+            Assert-CoordinatorFixture ($null -eq $name -and
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) 'The unresolved charge changed.'
+            $foregroundReceipts = @('coordinator.active')
+        }
+        foreach ($claim in $claims) {
+            Assert-CoordinatorFixture ($claim.Job.Order.Count -eq 0 -and $claim.Roster.Dispatches.Count -eq 0) 'Recovery replayed work.'
+        }
+        Assert-SyntheticTrace ''
+    }
+    finally {
+        foreach ($claim in $claims) { $claim.Broker.Dispose() }
+    }
+    # Only this disposable journal is removed, after matching the observed outstanding claim or receipt.
+    Remove-CoordinatorFixtureStorage
+    $script:pilotDrained = $true
+    Write-Host ('Journal {0} cold shells ms {1} total ms {2}' -f $Mode, $loadMs, $timer.ElapsedMilliseconds)
 }
 
 function Test-RestrictedCatalog {
@@ -6292,6 +6385,88 @@ function Wait-CoordinatorScheduledSettlement($Coordinator, $Approval) {
 $firstSubject = [guid]'01234567-89ab-4def-8080-28292a5cff00'
 $secondSubject = [guid]'fedcba98-7654-4321-9090-001122334455'
 
+if ($JournalFault) {
+    $stage = 'Input'
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        $dialogue = [Environment]::GetEnvironmentVariable('TEMP')
+        Assert-CoordinatorFixture ((Split-Path -Leaf $FixtureRoot) -ceq ('journal-' + $JournalFault) -and
+            -not $SignedBroker -and -not $CrashBroker -and -not $RecoverSaved -and
+            $PackageRoot.StartsWith($temporary, [StringComparison]::OrdinalIgnoreCase) -and
+            $dialogue.StartsWith($temporary, [StringComparison]::OrdinalIgnoreCase) -and
+            [IO.Path]::GetFileName($dialogue) -cmatch '^read-[0-9a-f]{32}$') 'Unexpected journal control.'
+        Assert-OrdinaryDirectory $dialogue
+        $inputFrame = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false,$true), $true)
+        try {
+            $route = [guid]::ParseExact($inputFrame.ReadLine(), 'D')
+            $revision = [guid]::ParseExact($inputFrame.ReadLine(), 'D')
+            $a = @{ Sid = [Security.Principal.SecurityIdentifier]::new($inputFrame.ReadLine()) }
+            $b = @{ Sid = [Security.Principal.SecurityIdentifier]::new($inputFrame.ReadLine()) }
+            $eof = $inputFrame.ReadLineAsync()
+            Assert-CoordinatorFixture ($eof.Wait(10000) -and $null -eq $eof.Result) 'Missing journal input terminator.'
+        }
+        finally { $inputFrame.Dispose() }
+        $stage = 'Load'
+        $env:ADPS_LoadDefaultDrive = '0'
+        . (Join-Path $PackageRoot 'bin/AssessmentHost.ps1')
+        Initialize-ADAnalyzerAssessmentTypes
+        . (Join-Path $PSScriptRoot 'CatalogWorkerFixture.ps1')
+        $actor = New-JournalOwner $route $revision
+        $broker = $actor.Broker
+        $pages = $actor.Job.Pages
+        $pages.HoldAt = 1
+        $pages.Entered = [Threading.ManualResetEventSlim]::new()
+        $pages.Release = [Threading.ManualResetEventSlim]::new()
+        $stage = 'Admission'
+        $broker.StartListening()
+        Send-ReportSignal $dialogue 'ready' $JournalFault
+        $id = [guid]::ParseExact((Receive-ReportSignal $dialogue 'request' 120000), 'D')
+        Assert-CoordinatorFixture ($pages.Entered.Wait(5000) -and
+            -not $broker.GetCatalogProgress($id).Settled -and $null -eq $broker.GetCatalogResult($id)) 'No held scan.'
+        $stage = 'Journal'
+        $active = Join-Path ([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) 'coordinator.active'
+        # Pre-write validation needs read access. Retirement additionally requires delete access.
+        $share = if ($JournalFault -ceq 'Receipt') { [IO.FileShare]::Read } else { [IO.FileShare]::None }
+        $hold = [IO.File]::Open($active, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+        try {
+            $faulted = $broker.GetType().GetField('faulted', [Reflection.BindingFlags]'NonPublic,Instance')
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $pages.Release.Set()
+            while (-not $faulted.GetValue($broker)) {
+                Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 10000) 'Missing journal fault.'
+                [Threading.Thread]::Sleep(10)
+            }
+        }
+        finally { $hold.Dispose() }
+        $stage = 'Result'
+        $result = $broker.GetCatalogResult($id)
+        $progress = $broker.GetCatalogProgress($id)
+        Assert-CoordinatorFixture ($progress.Phase -ceq 'Completed' -and $progress.Settled -and
+            $progress.CleanupState -ceq 'Complete' -and -not $progress.ReadOutstanding -and
+            -not $progress.CancellationRequested -and $progress.Admissions -eq 1 -and
+            $progress.CatalogPageAttempts -eq 1 -and $progress.CatalogPopulationAttempts -eq 1 -and
+            $progress.DirectoryReadAttempts -eq 0 -and $result.Decisions.Count -eq 1 -and
+            $result.Decisions[0].Outcome -ceq 'Finding' -and $result.Decisions[0].EvidenceId -ceq 'e1') (
+            'The successful worker did not retain the issued answer.'
+        )
+        Assert-OperatorRefusal { $broker.Dispose() } 'The coordinator still owns unsettled work.'
+        Send-ReportSignal $dialogue 'fault' $id.ToString('D')
+        Assert-CoordinatorFixture ((Receive-ReportSignal $dialogue 'checked' 40000) -ceq $id.ToString('D') -and
+            [object]::ReferenceEquals($result, $broker.GetCatalogResult($id)) -and -not $pages.TimedOut -and
+            ($actor.Job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/' -and
+            ($actor.Roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch') 'Invalid journal replay or result loss.'
+        Assert-SyntheticTrace ''
+        # Terminate the owner process without deciding the unsettled journal or releasing its lease in application code.
+        [Console]::Out.WriteLine('Retained')
+    }
+    catch {
+        [Console]::Error.WriteLine(('Journal/{0}/{1}/{2}' -f $stage, $_.InvocationInfo.ScriptLineNumber,
+            $_.Exception.GetBaseException().GetType().Name))
+        exit 1
+    }
+    return
+}
+
 if ($RecoverSaved) {
     $recoveryPhase = 'Input'
     $ProgressPreference = 'SilentlyContinue'
@@ -7113,6 +7288,19 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
     'PASS packaged Windows catalog retained only the exact approved receipt after restart'
     'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
+
+    foreach ($journalMode in 'Missing', 'Receipt') {
+        New-CoordinatorDirectory $storagePath @() $null
+        $storageOwned = $true
+        [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+        $foregroundStorage = $true
+        $foregroundReceipts = @()
+        Test-JournalRecovery $journalMode
+        $storageOwned = $false
+        $foregroundStorage = $false
+    }
+    'PASS packaged restricted journal retained a successful result without a terminal receipt and refused replay after owner loss'
+    'PASS packaged restricted journal recovered one committed receipt across failed retirement and two racing claimants'
 
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true

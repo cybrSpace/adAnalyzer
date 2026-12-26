@@ -5,6 +5,7 @@ param(
         'DomainAttestationRejected', 'ReceiptUnavailable', 'DomainStart', 'DomainSettling', 'DomainSettlingPeer',
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
+        'JournalMissing', 'JournalReceipt',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer', 'ConflictPeer',
         'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
@@ -163,13 +164,65 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
+    if ($Role -cin 'JournalMissing', 'JournalReceipt', 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
         Assert-ClientFixture $rawDenied 'Direct operator approval must leave raw storage private.'
     }
     switch -CaseSensitive ($Role) {
+        { $_ -cin 'JournalMissing', 'JournalReceipt' } {
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            Wait-ClientSignal start -Deadline 120000
+            $state = @{ Id = [guid]::Empty; Calls = 0 }
+            $remember = [Action[guid]]({
+                param([guid]$Id)
+                $state.Calls++
+                $state.Id = $Id
+            }.GetNewClosure())
+            $accepted = $client.StartNew($Route, $remember)
+            $id = $state.Id
+            Assert-ClientFixture ($id -ne [guid]::Empty -and $state.Calls -eq 1 -and
+                $accepted.Phase -cin 'Preparing','Collecting') 'The journal control did not start one scan.'
+            [IO.File]::WriteAllText($phaseFile + '.issued', $id.ToString('D'))
+            [IO.File]::WriteAllText($phaseFile + '.started', '')
+            Wait-ClientSignal fault
+            $view = $client.StatusWithCleanup($id)
+            $summary = $client.ReadSummary($Route, $id)
+            Assert-ClientFixture ($view.Phase -ceq 'Unresolved' -and -not $view.Settled -and
+                $view.CleanupState -ceq 'Complete' -and $view.ReadOutstanding -eq $false -and
+                $view.ResultAvailable -and -not $view.CancellationRequested -and
+                $summary.RequestId -eq $id -and $summary.RouteId -eq $Route -and
+                $summary.EvaluationStatus -ceq 'Complete' -and $summary.Decisions -eq 1 -and
+                $summary.Findings -eq 1) 'Journal uncertainty lost the successful answer or implied settlement.'
+            Assert-EmptyReply ($client.StartNew($Route, $remember)) Unavailable
+            [IO.File]::WriteAllText($phaseFile + '.checked', '')
+            Wait-ClientSignal recovered
+            $now = $client.StatusWithCleanup($id)
+            Assert-ClientFixture (-not $now.ResultAvailable -and $null -eq $now.CleanupState -and
+                $null -eq $client.ReadSummary($Route, $id)) 'Restart reconstructed a volatile answer.'
+            Assert-EmptyReply ($client.Start($Route, $id)) Denied
+            if ($Role -ceq 'JournalMissing') {
+                Assert-ClientFixture ($now.Phase -ceq 'Unresolved' -and -not $now.Settled -and
+                    $null -eq $now.DirectoryReadAttempts) 'Restart inferred a receipt for an unresolved reservation.'
+                Assert-EmptyReply ($client.StartNew($Route, $remember)) Busy
+            }
+            else {
+                Assert-ClientFixture ($now.Settled -and $now.Phase -ceq 'Completed' -and
+                    $now.DirectoryReadAttempts -eq 0) 'Recovery did not authenticate the prior terminal receipt.'
+                # Refuse a fresh offer before confirmation to prove capacity without running another scan.
+                $reject = [Action[guid]]({
+                    param([guid]$Offer)
+                    $state.Offer = $Offer
+                    throw 'declined recovery offer'
+                }.GetNewClosure())
+                $declined = $false
+                try { $null = $client.StartNew($Route, $reject) }
+                catch { $declined = $_.Exception.ToString().Contains('declined recovery offer') }
+                Assert-ClientFixture ($declined -and $state.Offer -notin $id, [guid]::Empty) 'Expected a fresh offer.'
+            }
+            Assert-ClientFixture ($state.Calls -eq 1) 'A faulted or unresolved operation received another offer.'
+        }
         'BackgroundStale' { Test-StaleForegroundAnswer -Background }
         'BackgroundLoss' { Test-StaleForegroundAnswer -Background -CloseBeforeEcho }
         'SharedStarter' {

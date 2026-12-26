@@ -134,6 +134,31 @@ public static class ScanCoordinatorFixtureState
         domainPageRelease.Set();
     }
 
+    // Run two actual listener starts outside the PowerShell thread. Keep the winner alive
+    // until the other claimant has tried to acquire the same Windows storage lease.
+    public static int RaceListeners(Action first, Action second)
+    {
+        using (var start = new Barrier(2))
+        {
+            Func<Action, Task<bool>> claim = listen => Task.Factory.StartNew(() =>
+            {
+                if (!start.SignalAndWait(5000)) throw new TimeoutException("Recovery barrier expired.");
+                try { listen(); return true; }
+                catch (InvalidOperationException error)
+                {
+                    if (error.Message != "This machine already has a coordinator storage owner.") throw;
+                    return false;
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            var left = claim(first);
+            var right = claim(second);
+            if (!Task.WaitAll(new Task[] { left, right }, 15000))
+                throw new TimeoutException("Unsettled recovery claimant.");
+            if (left.Result == right.Result) throw new InvalidOperationException("Expected one recovery owner.");
+            return left.Result ? 0 : 1;
+        }
+    }
+
     // Only the disposable journal is delayed. This thread never owns the broker gate.
     public static Task HoldJournal(object gate, ManualResetEventSlim ready, ManualResetEventSlim resume)
     {

@@ -1021,6 +1021,8 @@ try {
                         'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
                         'PASS packaged Windows catalog retained only the exact approved receipt after restart'
                         'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
+                        'PASS packaged restricted journal retained a successful result without a terminal receipt and refused replay after owner loss'
+                        'PASS packaged restricted journal recovered one committed receipt across failed retirement and two racing claimants'
                         'PASS packaged shared catalog revoked the connected initiator and allowed the authenticated peer to cancel'
                         'PASS packaged shared catalog retained stalled authorization charges and preserved both operation issuers'
                         'PASS packaged shared catalog rechecked peer summary disclosure without additional reads'
