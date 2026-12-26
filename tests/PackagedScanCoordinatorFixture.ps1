@@ -3284,7 +3284,7 @@ function Test-SharedSave {
 }
 
 # A new -Save request issues the operator audience. Ordinary capture-only recordings stay broker-only.
-function New-LimitedReportCase([DateTimeOffset]$Until) {
+function New-LimitedReportCase([DateTimeOffset]$Until, [switch]$Oversized) {
     $sample = New-SharedDetailCase
     $sample.Definition.DomainPolicy = @{ Version = 1; DomainId = 'approved'; InventorySourceId = 'independent-list'; InventoryVersion = 12 }
     $sample.Inventory = @{
@@ -3299,15 +3299,44 @@ function New-LimitedReportCase([DateTimeOffset]$Until) {
     }
     $sample.Roster.User = [string[]]@('u1','u2','u3')
     $sample.Data['User/'].Rows[1].Facts = @{}
+    if ($Oversized) {
+        # 254 peers x 40 decisions x 360 escaped ampersands exceed 16 MiB in XML alone.
+        # Put the chosen user last and give an inventory-only Computer the same ID.
+        $rule = $sample.Definition.Rules[0]
+        foreach ($number in 1..39) {
+            $copy = $rule.Clone()
+            $copy.configuredCheckId = "expiry-$number"
+            $sample.Definition.Rules += $copy
+        }
+        $selected = $sample.Data['User/'].Rows[0]
+        $rows = [Collections.Generic.List[hashtable]]::new()
+        $rows.Add($sample.Data['User/'].Rows[1])
+        foreach ($number in 1..254) {
+            $row = $selected.Clone()
+            $row.SubjectId = "peer$number" + ('&' * 240)
+            $row.EvidenceId = "ref$number" + ('&' * 120)
+            $row.Facts = @{ enabled = $true; passwordNeverExpires = $false }
+            $rows.Add($row)
+        }
+        $rows.Add($selected)
+        $sample.Data['User/'].Rows = $rows.ToArray()
+        $sample.Roster.User = [string[]]@($rows.SubjectId) + [string[]]@('u3')
+        $sample.Data['Computer/'].Rows[0].SubjectId = 'u1'
+        $sample.Roster.Computer = [string[]]@('u1')
+    }
     $sample
 }
 
-function Start-ReadmeSharedClient($Account, $Root, [string]$Options, [guid]$ReportId = [guid]::Empty) {
+function Start-ReadmeSharedClient($Account, $Root, [string]$Options, [guid]$ReportId = [guid]::Empty, [switch]$SelectedUser) {
     # Compare with the shipped example, but launch only fixture-owned arguments.
     $expected = 'pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared ' + $Options
     if ($ReportId -ne [guid]::Empty) {
         $expected += ' 12345678-1234-4321-9876-123456789abc'
         $Options += ' ' + $ReportId.ToString('D')
+        if ($SelectedUser) {
+            $expected += ' -Family User -Subject u1'
+            $Options += ' -Family User -Subject u1'
+        }
     }
     Assert-CoordinatorFixture ([IO.File]::ReadAllLines((Join-Path $PackageRoot 'README.md')) -ccontains $expected) (
         'The shared command differs from its packaged README example.'
@@ -3317,17 +3346,113 @@ function Start-ReadmeSharedClient($Account, $Root, [string]$Options, [guid]$Repo
     $client
 }
 
-function Test-LimitedSavedReport([switch]$Background, [switch]$Readme) {
+function Assert-IndexedReportFile($Store, [guid]$Partition, [guid]$Request) {
+    $key = 'report-' + $Partition.ToString('N') + '-' + $Request.ToString('N')
+    $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+    $type = [ADAnalyzer.Assessment.ScanCoordinator].Assembly.GetType('ADAnalyzer.Assessment.CatalogPublication', $true)
+    $read = $type.GetMethod('Read', [Reflection.BindingFlags]'NonPublic,Static')
+    $directory = $Store.GetType().GetMethod('Open', $flags).Invoke($Store, $null)
+    try {
+        $intent = $read.Invoke($null, [object[]]@($directory, ($key + '.intent')))
+        $fields = [IO.BinaryReader]::new([IO.MemoryStream]::new($intent, $false))
+        try {
+            Assert-CoordinatorFixture ($fields.ReadString() -ceq 'ADAnalyzer.CatalogPublication.1' -and
+                $fields.ReadString() -ceq 'Intent') 'Unexpected protected receipt version.'
+            $null = $fields.ReadString()
+            $selection = $fields.ReadString().Split(':')
+        }
+        finally { $fields.Dispose(); [Array]::Clear($intent, 0, $intent.Length) }
+        $options = [object[]]@(($key + '.catalog'), [IO.FileMode]::Open, [IO.FileAccess]::Read)
+        $file = $directory.GetType().GetMethod('OpenChild', $flags).Invoke($directory, $options)
+        try {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $digest = [Convert]::ToBase64String($sha.ComputeHash($file)) }
+            finally { $sha.Dispose() }
+            Assert-CoordinatorFixture ($selection.Length -eq 4 -and $selection[0] -ceq 'Catalog2' -and
+                $selection[1] -ceq $file.Length.ToString([Globalization.CultureInfo]::InvariantCulture) -and
+                $selection[2] -ceq $digest -and [Convert]::FromBase64String($selection[3]).Length -eq 32) (
+                'The protected selection did not bind the entire indexed file.'
+            )
+            $null = $file.Seek(-32, [IO.SeekOrigin]::End)
+            $reader = [IO.BinaryReader]::new($file, [Text.Encoding]::UTF8, $true)
+            try { $footer = $reader.ReadBytes(32) }
+            finally { $reader.Dispose() }
+            $xmlBytes = [BitConverter]::ToInt64($footer, 0)
+            Assert-CoordinatorFixture ($xmlBytes -gt 16MB -and $xmlBytes -lt $file.Length - 32 -and
+                [Text.Encoding]::ASCII.GetString($footer, 28, 4) -ceq 'IDX2') 'Missing oversized XML or in-file index.'
+        }
+        finally { $file.Dispose() }
+    }
+    finally { $directory.Dispose() }
+}
+
+function Assert-SavedObjectClient($Job, $Roster, [guid]$Request, $Issued, [guid]$Evaluation, [switch]$Oversized) {
+    $count = if ($Oversized) { 40 } else { 1 }
+    $users = if ($Oversized) { 256 } else { 2 }
+    $first = 1 + ($users - 1) * $count * [int]$Oversized.IsPresent
+    $total = $users * $count
+    $Roster.DirectMembers = [string[]]@($b.Sid.Value)
+    $client = Start-ReadmeSharedClient $b $pathB '-Profile synthetic -Report' $Request -SelectedUser
+    $header = $client.First.Result
+    Assert-CoordinatorFixture ($header -clike "Catalog Version=1 Route=$($Job.Id) Request=$Request *" -and
+        $header.Contains("Collection=$($Issued.Evidence.CollectionId) ") -and $header.Contains("Evaluation=$Evaluation ") -and
+        $header.Contains('Status=Limited Coverage=Limited ') -and $header.Contains("Decisions=$total ") -and
+        $header.Contains("Findings=$count ") -and $header.Contains("Unknown=$count ") -and
+        $header -cnotmatch 'S-1-|private-owner|private-reason|passwordNeverExpires') 'Wrong catalog or totals on object read.'
+
+    # Bound the result even if the broker accidentally sends the entire catalog.
+    $lines = [Collections.Generic.List[string]]::new()
+    do {
+        $client.Output = $client.Process.StandardOutput.ReadLineAsync()
+        Assert-CoordinatorFixture ($client.Output.Wait(10000)) 'Object transfer stalled.'
+        $line = $client.Output.Result
+        if ($null -eq $line) { break }
+        Assert-CoordinatorFixture ($lines.Count -lt 2 * $count + 5 -and $line.Length -lt 4096 -and
+            $line -cmatch '^(Family|Check|Decision|Exception|ReportTransfer=Complete) ' -and
+            $line -cnotmatch 'Subject=(?!u1 )|S-1-|private-owner|private-reason|passwordNeverExpires') (
+            'The object selection leaked a peer, unrelated record or private field.'
+        )
+        $lines.Add($line)
+    } while ($true)
+    Assert-ForegroundExit $client 0 'selected user report' 15000
+    $answers = @($lines -clike 'Decision *')
+    $waivers = @($lines -clike 'Exception *')
+    Assert-CoordinatorFixture ($answers.Count -eq $count -and $waivers.Count -eq 1 -and
+        @($lines -clike 'Family Family=User *Reason=PopulationRosterMismatch *').Count -eq 1 -and
+        @($lines -clike 'Check Family=User *').Count -eq $count -and
+        $waivers[0] -clike "Exception Index=$first Approval=fixture-waiver Expires=*OwnerDisclosure=Withheld ReasonDisclosure=Withheld" -and
+        $lines[-1] -ceq "ReportTransfer=Complete Request=$Request") 'Missing selected detail, annotation or completion.'
+    for ($i = 0; $i -lt $count; $i++) {
+        $check = if ($i) { "expiry-$i" } else { 'account.expiry.flag' }
+        Assert-CoordinatorFixture ($answers[$i] -clike "Decision Index=$($first + $i) Family=User Subject=u1 Check=$check Rule=account.expiry.flag *Outcome=Finding Reason=ConditionMet *Evidence=e1 *") (
+            'A selected position was dropped, renumbered, duplicated or substituted.'
+        )
+    }
+    if ($Oversized) {
+        $before = $Roster.Calls.Count
+        $miss = Start-ForegroundPilotClient $b $pathB "-Shared -Profile synthetic -Report $Request -Family User -Subject U1" -ObserveRequest
+        Assert-CoordinatorFixture ($miss.First.Wait(60000)) 'Indexed miss did not settle.'
+        $miss.Output = $miss.Process.StandardOutput.ReadLineAsync()
+        Assert-ForegroundExit $miss 1 'ordinal miss' 15000 ('Saved report unavailable.' + [Environment]::NewLine)
+        $calls = @($Roster.Calls.ToArray() | Select-Object -Skip $before)
+        Assert-CoordinatorFixture ($null -eq $miss.First.Result -and $null -eq $miss.Output.Result -and
+            $calls -ccontains 'B.ReportLookup' -and $calls -ccontains 'B.ReportRead' -and
+            $calls -cnotcontains 'B.ReportDisclose') 'A nonmatching selector disclosed data or missed the real broker.'
+    }
+}
+
+function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$Oversized) {
     $folder = if ($Background) { 'limitedB' } else { 'limited' }
     if ($Readme) { $folder += '-example' }
+    if ($Oversized) { $folder += '-indexed' }
     $root = Join-Path $FixtureRoot $folder
     New-CoordinatorDirectory $root @() $null
     $store = [ADAnalyzer.Assessment.CheckpointProfile]::new($root)
     $custody = [ADAnalyzer.Assessment.ScanCoordinator]::InspectReportStore($store)
     $partition = [guid]::NewGuid()
     $until = [DateTimeOffset]::UtcNow.AddDays(1)
-    $sample = New-LimitedReportCase $until
-    $approved = New-LimitedReportCase $until
+    $sample = New-LimitedReportCase $until -Oversized:$Oversized
+    $approved = New-LimitedReportCase $until -Oversized:$Oversized
     $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data $sample.Inventory
     $job.Id = [guid]::NewGuid()
     $roster = New-OperatorRoster $job $job
@@ -3349,7 +3474,9 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme) {
         $null = $broker.RegisterSharedCatalog($job.Id, [string[]]@($a.Sid.Value,$b.Sid.Value), $roster.ReaderSid,
             $profile, $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
         $roster.IntentA = $roster.IntentB = $broker.GetApprovedIntent($job.Id)
-        $broker.EnableReportStore($store, $custody, $partition, $roster.Approval, 1MB, 1MB)
+        $quota = if ($Oversized) { 32MB } else { 1MB }
+        if ($Oversized) { $broker.EnableCatalogCapture($job.Id, 16MB) }
+        $broker.EnableReportStore($store, $custody, $partition, $roster.Approval, $quota, $quota)
         $binding = $broker.EnableSharedForeground($job.Id)
         $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
         try { $stream.Write($binding, 0, $binding.Length) }
@@ -3369,19 +3496,30 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme) {
             )
         }
         else {
-            Assert-ForegroundExit $scan 2 'limited-save' 15000
+            $saveDeadline = if ($Oversized) { 60000 } else { 15000 }
+            Assert-ForegroundExit $scan 2 'limited-save' $saveDeadline
             Assert-CoordinatorFixture (($scan.Output.Result -split '\r?\n') -ccontains "Save=Published Request=$id") (
                 'The foreground Limited scan lost its Save confirmation.'
             )
         }
         $issued = $broker.GetCatalogResult($id)
         $evaluation = Assert-CatalogCapture $broker $issued $id $job
+        $positions = if ($Oversized) { 256 * 40 } else { 2 }
+        $linked = if ($Oversized) { 255 * 40 } else { 0 }
+        $capture = $broker.GetCatalogCapture($job.Id,$roster.Revision,$id)
         Assert-CoordinatorFixture ($issued.Status -ceq 'Limited' -and $issued.PopulationCoverage -ceq 'Limited' -and
-            $issued.Decisions.Count -eq 2 -and $issued.ActiveExceptions.Count -eq 1 -and
-            [object]::ReferenceEquals($issued.ActiveExceptions[0].Finding, $issued.Decisions[0]) -and
-            $null -eq $broker.GetCatalogCapture($job.Id,$roster.Revision,$id)) 'Unexpected Limited Save result.'
+            $issued.Decisions.Count -eq $positions -and $issued.ActiveExceptions.Count -eq 1 -and
+            [object]::ReferenceEquals($issued.ActiveExceptions[0].Finding, $issued.Decisions[$linked]) -and
+            $(if ($Oversized) { $capture.Status -ceq 'CaptureLimitExceeded' } else { $null -eq $capture })) (
+            'The issued answer, memory capture or separate Save outcome changed.'
+        )
 
-        if ($Readme -and -not $Background) {
+        if ($Oversized) {
+            Assert-CoordinatorFixture ($broker.ReconcileReport($id) -ceq 'Published/OriginalBytes') 'Indexed report was not settled.'
+            Assert-IndexedReportFile $store $partition $id
+            Assert-SavedObjectClient $job $roster $id $issued $evaluation -Oversized
+        }
+        elseif ($Readme -and -not $Background) {
             $lines = @($scan.Output.Result -split '\r?\n' | Where-Object { $_ -and $_ -cnotlike 'Status=*' })
             $details = @($lines -clike 'Decision *')
             Assert-CoordinatorFixture ($lines[0] -ceq "Save=Published Request=$id" -and
@@ -3391,6 +3529,16 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme) {
                 $details[1] -clike 'Decision Family=User Subject=u2 *' -and $lines -ccontains 'Exception=fixture-waiver' -and
                 $lines[-1] -ceq 'Settled' -and $scan.Output.Result -cnotmatch 'Subject=u3|private-owner|private-reason|S-1-|passwordNeverExpires' -and
                 $broker.ReconcileReport($id) -ceq 'Published/OriginalBytes') 'Unexpected foreground README output or publication.'
+            Assert-SavedObjectClient $job $roster $id $issued $evaluation
+            # The in-memory format locates positions without the on-disk directory.
+            $open = $broker.GetType().GetMethod('OpenReportSelection', [Reflection.BindingFlags]'Instance,NonPublic')
+            $miss = $false
+            try {
+                $unexpected = $open.Invoke($broker, [object[]]@($job.Id, $id, $b.Sid.Value, 'User', 'U1'))
+                $unexpected.Dispose()
+            }
+            catch { $miss = $_.Exception.GetBaseException() -is [IO.InvalidDataException] }
+            Assert-CoordinatorFixture $miss 'Small report accepted a wrong-case subject.'
         }
         else {
             $roster.DirectMembers = [string[]]@($b.Sid.Value)
@@ -7430,7 +7578,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged Save refused all eleven authority cuts and recovered without republishing after a discarded reply'
     'PASS packaged Save distinguished byte-identical competition, changed custody, lease contention and host quota'
 
-    foreach ($reportCase in @{}, @{ Background = $true }, @{ Readme = $true }, @{ Background = $true; Readme = $true }) {
+    foreach ($reportCase in @{}, @{ Background = $true }, @{ Readme = $true }, @{ Background = $true; Readme = $true }, @{ Oversized = $true }) {
         New-CoordinatorDirectory $storagePath @() $null
         $storageOwned = $true
         [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
@@ -7441,6 +7589,7 @@ function Invoke-CoordinatorUserReply {
         $foregroundStorage = $false
     }
     'PASS packaged peer reopened a Limited report without losing the exception link, underlying finding or missing subject count'
+    'PASS packaged CLI selected exact object rows and links from small and oversized indexed reports'
     'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
     'PASS packaged README shared CLI without Verbose saved Limited detail, detached and reopened by confirmed ID'
 

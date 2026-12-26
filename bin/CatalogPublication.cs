@@ -121,10 +121,16 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static void FinishReport(ForegroundSession session, RecordedReport recording)
+        private void FinishReport(ForegroundSession session, RecordedReport recording, IssuedCatalog issued)
         {
             if (session.Publication == null)
                 return;
+            // A Save owns its streamed representation. Never retain it as an in-memory capture.
+            if (recording != null && recording.Status == "CaptureLimitExceeded")
+            {
+                try { recording = RecordedReport.CreateIndexed(issued, profileBudget); }
+                catch (Exception) { recording = new RecordedReport(issued, "CaptureFailed"); }
+            }
             try
             {
                 session.SaveOutcome = recording != null && recording.Status == "Captured"
@@ -287,6 +293,11 @@ namespace ADAnalyzer.Assessment
 
         private SavedCatalog OpenSavedCatalog(Guid route, Guid request, string caller)
         {
+            return OpenReportSelection(route, request, caller, null, null);
+        }
+
+        private SavedCatalog OpenReportSelection(Guid route, Guid request, string caller, string family, string subject)
+        {
             if (request == Guid.Empty || reportStore == null || route != reportApproval.Route ||
                 !MayReadReport(caller, reportApproval, "ReportLookup"))
                 throw new UnauthorizedAccessException();
@@ -295,7 +306,7 @@ namespace ADAnalyzer.Assessment
             if (operation == null)
                 throw new UnauthorizedAccessException();
             return operation.OpenPublished(() => MayReadReport(caller, operation.Original, "ReportDisclose"),
-                reportClock, WakeReportMaintenance);
+                reportClock, WakeReportMaintenance, family, subject);
         }
 
         internal sealed class SavedCatalog : IDisposable
@@ -326,7 +337,7 @@ namespace ADAnalyzer.Assessment
                 try { Reader.Dispose(); }
                 finally
                 {
-                    Array.Clear(bytes, 0, bytes.Length);
+                    if (bytes != null) Array.Clear(bytes, 0, bytes.Length);
                     pin.Dispose();
                     afterClose();
                 }
@@ -811,7 +822,7 @@ namespace ADAnalyzer.Assessment
 
         // A read never releases a pending claim. Keep only the approved file pinned during disclosure.
         internal ScanCoordinator.SavedCatalog OpenPublished(Func<bool> permitted, Func<DateTimeOffset> clock,
-            Action expired)
+            Action expired, string family, string subject)
         {
             FileStream file = null;
             byte[] bytes = null;
@@ -835,25 +846,49 @@ namespace ADAnalyzer.Assessment
                             throw new InvalidDataException("The publication requires reconciliation.");
                         file = directory.OpenChild(destination, FileMode.Open, FileAccess.Read);
                         if (directory.GetProtectedChildIdentity(file, destination) != identity ||
-                            file.Length != content.Length || content.Length > ScanCoordinator.RecordedReport.Maximum)
+                            file.Length != content.Length || (!content.Indexed && content.Length > ScanCoordinator.RecordedReport.Maximum))
                             throw new InvalidDataException("The report does not match its publication.");
                     }
                 }
 
-                bytes = new byte[checked((int)content.Length)];
-                int position = 0;
-                while (position < bytes.Length)
+                XmlReader reader;
+                if (content.Indexed)
                 {
-                    int count = file.Read(bytes, position, bytes.Length - position);
-                    if (count == 0)
-                        throw new EndOfStreamException();
-                    position += count;
+                    // Authenticate both XML and index under the same file pin before selecting any spans.
+                    if (!content.Matches(file))
+                        throw new InvalidDataException("The report does not match its publication.");
+                    ScanCoordinator.RecordedReport.VerifyPublication(
+                        ScanCoordinator.RecordedReport.OpenIndexed(file, null, null), Original, OperatorSid, Request, content.Issued);
+                    reader = ScanCoordinator.RecordedReport.OpenIndexed(file, family, subject);
                 }
-                // This private buffer belongs to the reader until disposal.
-                var reader = ScanCoordinator.RecordedReport.Open(bytes, bytes.Length, content.Selection);
+                else
+                {
+                    bytes = new byte[checked((int)content.Length)];
+                    int position = 0;
+                    while (position < bytes.Length)
+                    {
+                        int count = file.Read(bytes, position, bytes.Length - position);
+                        if (count == 0)
+                            throw new EndOfStreamException();
+                        position += count;
+                    }
+                    // This private buffer belongs to the reader until disposal.
+                    reader = ScanCoordinator.RecordedReport.Open(bytes, bytes.Length, content.Selection);
+                }
                 try
                 {
-                    ScanCoordinator.RecordedReport.VerifyPublication(bytes, Original, OperatorSid, Request, content.Issued);
+                    if (!content.Indexed)
+                        ScanCoordinator.RecordedReport.VerifyPublication(
+                            ScanCoordinator.RecordedReport.Reader(bytes, bytes.Length), Original, OperatorSid, Request, content.Issued);
+                    if (family != null && !content.Indexed)
+                    {
+                        using (var lookup = ScanCoordinator.RecordedReport.Reader(bytes, bytes.Length))
+                        {
+                            while (lookup.Read() && (lookup["Family"] != family || lookup["Subject"] != subject)) { }
+                            if (lookup.EOF)
+                                throw new InvalidDataException("Saved report unavailable.");
+                        }
+                    }
                     var saved = new ScanCoordinator.SavedCatalog(file, reader,
                         () => permitted() && content.CanRead(clock()), bytes,
                         () => { if (content.Expires.HasValue && clock() >= content.Expires.Value) expired(); });
@@ -974,6 +1009,7 @@ namespace ADAnalyzer.Assessment
             private readonly string hash;
             internal readonly string[] Issued;
             internal string Selection { get { return Issued[0]; } }
+            internal readonly bool Indexed;
             internal readonly DateTimeOffset? Expires;
             private readonly DateTimeOffset completed;
 
@@ -1003,7 +1039,8 @@ namespace ADAnalyzer.Assessment
                 if (String.IsNullOrEmpty(selection) || selection.Length > 128)
                     throw new InvalidDataException("Missing report selection.");
                 var parts = selection.Split(':');
-                if (parts.Length != 4 || parts[0] != "Catalog1" ||
+                Indexed = parts[0] == "Catalog2";
+                if (parts.Length != 4 || (!Indexed && parts[0] != "Catalog1") ||
                     !Int64.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out length) ||
                     length < 1 || parts[1] != length.ToString(CultureInfo.InvariantCulture) ||
                     Convert.FromBase64String(parts[2]).Length != 32 || Convert.FromBase64String(parts[3]).Length != 32)

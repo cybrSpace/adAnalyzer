@@ -1063,6 +1063,7 @@ try {
                         'PASS packaged Save refused all eleven authority cuts and recovered without republishing after a discarded reply'
                         'PASS packaged Save distinguished byte-identical competition, changed custody, lease contention and host quota'
                         'PASS packaged peer reopened a Limited report without losing the exception link, underlying finding or missing subject count'
+                        'PASS packaged CLI selected exact object rows and links from small and oversized indexed reports'
                         'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
                         'PASS packaged README shared CLI without Verbose saved Limited detail, detached and reopened by confirmed ID'
                         'PASS packaged background refused missing Save, stale consent and unavailable grants without replay'

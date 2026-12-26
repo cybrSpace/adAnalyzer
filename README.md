@@ -759,7 +759,7 @@ The registered owner can use `ReadSummary(routeId, requestId)` on a matching cli
 
 The broker keeps these counts in memory within the same two request batches. They can be unavailable during turnover, after retirement or restart, or when approval is missing. A missing summary does not mean there were no findings. Recheck the original ID and never restart a scan automatically. Saved reports have their own retention policy.
 
-**Keep a report in broker memory.** On the synthetic Windows host, the trusted broker can call `EnableCatalogCapture(routeId, maximumBytes)` for one registered catalog before listening. Only allow `Capture` and `Disclose` for an authorized issuer. The broker records the completed evaluation, including Limited coverage, before releasing the scan slot. No file is written.
+**Keep a report in broker memory.** On the synthetic Windows host, the trusted broker can call `EnableCatalogCapture(routeId, maximumBytes)` for one registered catalog before listening. Only allow `Capture` and `Disclose` for an authorized issuer. The broker records the completed evaluation, including Limited coverage, before releasing the scan slot. Capture alone writes no report file.
 
 Use `GetCatalogCapture(routeId, revision, requestId)` before a later operation settles. A missing capture can mean the operation produced no final answer or another operation has replaced it. Check the scan and capture separately. Only `Captured` supplies a report. `CaptureRefused`, `CaptureLimitExceeded` and `CaptureFailed` leave the assessment outcome intact. Never repeat the scan automatically.
 
@@ -831,7 +831,9 @@ For a missing or uncertain receipt, the trusted broker can call `ReconcileReport
 
 **Broker setup.** Choose a private directory owned by the broker, separate from the journal at `ScanCoordinator.StoragePath`. Compare `InspectReportStore` with the independently approved store identity. After registering the shared route and before listening, call `EnableReportStore` with the store, approved identity, stable profile partition ID, approval and two positive byte limits. Keep the partition ID across revisions. Separate profiles need separate IDs even if their names match.
 
-The host limit counts saved catalog bytes across the store. The profile limit counts that partition's saved catalog bytes across revisions and cannot exceed the host limit. Both must have room. Reaching a limit preserves earlier reports. The broker also limits each in-memory recording to 16 MiB or the lower configured capture limit. Allow separate disk space for recovery metadata and Windows. A cancelled scan with no issued decisions has no report to publish.
+The host limit counts saved catalog bytes across the store. The profile limit counts that partition's saved catalog bytes across revisions and cannot exceed the host limit. Both must have room. Reaching a limit preserves earlier reports. Allow separate disk space for recovery metadata and Windows. A cancelled scan with no issued decisions has no report to publish.
+
+Shared Save uses the existing report format when the report fits in the capture buffer. Above 16 MiB, or a smaller configured capture limit, the broker streams XML and an object index into one protected file. The whole file, including the index, counts toward both disk limits. An in-memory capture can return `CaptureLimitExceeded` while the separate Save succeeds. This workflow is for the synthetic Windows host. Production storage requires separate qualification.
 
 Retention starts at scan completion and defaults to 30 days. The host can set a positive whole-day override with `retentionDays` on `EnableReportStore`. Changing the period affects new reports only. At expiry the broker stops disclosure. It attempts to remove expired reports from the active partition at startup, hourly and when an expired reader closes. Active scans, profile changes and held files can delay removal. Stored reports still count toward both limits. The broker preserves unresolved records and reports without verified expiry or settlement. Reconcile the original request while its terminal journal receipt is available.
 
@@ -855,7 +857,15 @@ In a fresh Windows shell, use the registered profile and the exact confirmed sca
 pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Report 12345678-1234-4321-9876-123456789abc
 ```
 
-This command reads the recorded answers without starting a scan or evaluating any rule again. The broker checks the connected operator's access before disclosure and during transfer. After a profile edit it also requires approval for the original revision. Use a separate command for each read.
+To inspect one object, supply both `-Family` and `-Subject`. Use the original identifiers with exact spelling and case. This example selects user `u1`.
+
+```text
+pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Report 12345678-1234-4321-9876-123456789abc -Family User -Subject u1
+```
+
+The header still gives totals and coverage for the whole catalog. The selected object's rows and their child rows keep their original index numbers. An unknown pair returns exit 1 without disclosing a report. For indexed reports the broker verifies the digest of the entire pinned file before selecting rows from that same file. Large reports can take time to open.
+
+Both commands read the recorded answers without starting a scan or evaluating any rule again. The broker checks the connected operator's access before disclosure and during transfer. After a profile edit it also requires approval for the original revision. Use a separate command for each read.
 
 Use the output only after exit 0 and a final `ReportTransfer=Complete` line with the same request ID. That line confirms transfer. Check the header for the original coverage, which can still be Limited. Exit 1 means the report was unavailable or the read was interrupted. Discard incomplete output and check the registration and permissions before requesting the same ID again.
 

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -127,8 +128,16 @@ namespace ADAnalyzer.Assessment
             // Stream the issuer-owned payload without publishing the mutable backing array.
             internal void WriteTo(FileStream stage)
             {
-                if (payload == null || stage == null || stage.Position != 0 || stage.Length != 0)
+                if (stage == null || stage.Position != 0 || stage.Length != 0)
                     throw new InvalidOperationException("Select an issued recording and an empty protected stage.");
+                if (indexedSource != null)
+                {
+                    Encode(indexedSource, stage, new DirectoryIndex(stage));
+                    if (stage.Length != indexedLength ||
+                        DecodedPositions(OpenIndexed(stage, null, null)) != Selection.Split(':')[3])
+                        throw Invalid();
+                    return;
+                }
                 using (Read()) { }
                 stage.Write(payload, 0, length);
             }
@@ -140,6 +149,264 @@ namespace ADAnalyzer.Assessment
                 var copy = new byte[length];
                 System.Buffer.BlockCopy(payload, 0, copy, 0, length);
                 return copy;
+            }
+
+            // The receipt binds one file. Count and hash the deterministic encoding before
+            // reserving capacity, then write it only to the broker's protected stage.
+            private readonly IssuedCatalog indexedSource;
+            private readonly long indexedLength;
+
+            private RecordedReport(IssuedCatalog issued, string selection, long size)
+                : this(issued, "Captured", null, 0, selection)
+            {
+                indexedSource = issued;
+                indexedLength = size;
+            }
+
+            internal static RecordedReport CreateIndexed(IssuedCatalog issued, long budget)
+            {
+                using (var output = new Measure(budget))
+                {
+                    var authority = Encode(issued, output, new DirectoryIndex(output));
+                    string selection = "Catalog2:" + Text(output.Length) + ":" + output.Finish() +
+                        ":" + IssuedPositions(issued, authority);
+                    return new RecordedReport(issued, selection, output.Length);
+                }
+            }
+
+            private sealed class Measure : Stream
+            {
+                private readonly SHA256 hash = SHA256.Create();
+                private readonly long budget;
+                private long written;
+                internal Measure(long budget) { this.budget = budget; }
+                public override bool CanRead { get { return false; } }
+                public override bool CanSeek { get { return false; } }
+                public override bool CanWrite { get { return true; } }
+                public override long Length { get { return written; } }
+                public override long Position { get { return written; } set { throw new NotSupportedException(); } }
+                public override void Flush() { }
+                public override int Read(byte[] b, int i, int n) { throw new NotSupportedException(); }
+                public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+                public override void SetLength(long n) { throw new NotSupportedException(); }
+
+                public override void Write(byte[] bytes, int offset, int count)
+                {
+                    if (budget - written < count)
+                        throw new LimitExceeded();
+                    hash.TransformBlock(bytes, offset, count, bytes, offset);
+                    written += count;
+                }
+
+                internal string Finish()
+                {
+                    hash.TransformFinalBlock(new byte[0], 0, 0);
+                    return Convert.ToBase64String(hash.Hash);
+                }
+
+                protected override void Dispose(bool disposing)
+                {
+                    if (disposing) hash.Dispose();
+                    base.Dispose(disposing);
+                }
+            }
+
+            private const int IndexMagic = 0x32584449; // IDX2
+            private const int FooterSize = 32;
+
+            // XML first, then each object's ordered spans, sorted offsets, then a fixed footer.
+            // A span includes all dependent rows until the next object's first row.
+            private sealed class DirectoryIndex
+            {
+                private readonly Stream output;
+                private readonly Dictionary<string, List<long>> positions =
+                    new Dictionary<string, List<long>>(StringComparer.Ordinal);
+                private string family, subject;
+                private List<long> current;
+                private long header, tail;
+
+                internal DirectoryIndex(Stream output) { this.output = output; }
+
+                internal void Mark(XmlWriter writer, string nextFamily, string nextSubject)
+                {
+                    if (header != 0 && family == nextFamily && subject == nextSubject)
+                        return;
+                    writer.Flush();
+                    long position = output.Position;
+                    if (header == 0)
+                        header = position;
+                    if (current != null)
+                        current.Add(position);
+                    family = nextFamily;
+                    subject = nextSubject;
+                    current = null;
+                    if (String.IsNullOrEmpty(family) || String.IsNullOrEmpty(subject))
+                        return;
+                    // NUL cannot occur in an XML attribute. Match the exact pair with ordinal comparison.
+                    string key = family + "\0" + subject;
+                    if (!positions.TryGetValue(key, out current))
+                        positions.Add(key, current = new List<long>(2));
+                    current.Add(position);
+                }
+
+                internal void EndRows(XmlWriter writer)
+                {
+                    writer.Flush();
+                    tail = output.Position;
+                    if (current != null)
+                        current.Add(tail);
+                    if (header == 0)
+                        header = tail;
+                }
+
+                internal void Append()
+                {
+                    long xmlLength = output.Position;
+                    var offsets = new long[positions.Count];
+                    int i = 0;
+                    using (var writer = new BinaryWriter(output, Utf8, true))
+                    {
+                        foreach (string key in positions.Keys.OrderBy(value => value, StringComparer.Ordinal))
+                        {
+                            offsets[i++] = output.Position;
+                            var bytes = Utf8.GetBytes(key);
+                            writer.Write(bytes.Length);
+                            writer.Write(bytes);
+                            var spans = positions[key];
+                            writer.Write(spans.Count / 2);
+                            foreach (long offset in spans)
+                                writer.Write(offset);
+                        }
+                        foreach (long offset in offsets)
+                            writer.Write(offset);
+                        writer.Write(xmlLength);
+                        writer.Write(header);
+                        writer.Write(tail);
+                        writer.Write(offsets.Length);
+                        writer.Write(IndexMagic);
+                    }
+                }
+            }
+
+            // One borrowed, verified file. Expose only complete XML rows and never index bytes.
+            private sealed class RowStream : Stream
+            {
+                private readonly Stream input;
+                private readonly IEnumerator<long> ranges;
+                private long remaining;
+                internal RowStream(Stream input, IEnumerable<long> ranges)
+                {
+                    this.input = input;
+                    this.ranges = ranges.GetEnumerator();
+                    Next();
+                }
+                public override bool CanRead { get { return true; } }
+                public override bool CanSeek { get { return false; } }
+                public override bool CanWrite { get { return false; } }
+                public override long Length { get { throw new NotSupportedException(); } }
+                public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+                public override void Flush() { }
+                public override void Write(byte[] b, int i, int n) { throw new NotSupportedException(); }
+                public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+                public override void SetLength(long n) { throw new NotSupportedException(); }
+
+                private bool Next()
+                {
+                    if (!ranges.MoveNext())
+                        return false;
+                    long start = ranges.Current;
+                    if (!ranges.MoveNext() || ranges.Current <= start)
+                        throw Invalid();
+                    remaining = ranges.Current - start;
+                    input.Position = start;
+                    return true;
+                }
+
+                public override int Read(byte[] bytes, int offset, int count)
+                {
+                    if (count == 0 || (remaining == 0 && !Next()))
+                        return 0;
+                    int n = input.Read(bytes, offset, (int)Math.Min(remaining, count));
+                    if (n <= 0)
+                        throw Invalid();
+                    remaining -= n;
+                    return n;
+                }
+
+                protected override void Dispose(bool disposing)
+                {
+                    if (disposing) ranges.Dispose();
+                    base.Dispose(disposing);
+                }
+            }
+
+            private static IEnumerable<long> Ranges(Stream file, string family, string subject)
+            {
+                if (file.Length <= FooterSize || (family == null) != (subject == null))
+                    throw Invalid();
+                using (var reader = new BinaryReader(file, Utf8, true))
+                {
+                    file.Position = file.Length - FooterSize;
+                    long xmlLength = reader.ReadInt64(), header = reader.ReadInt64(), tail = reader.ReadInt64();
+                    int count = reader.ReadInt32();
+                    long directory = file.Length - FooterSize - 8L * count;
+                    if (reader.ReadInt32() != IndexMagic || count < 0 || header <= 0 || tail < header ||
+                        tail >= xmlLength || xmlLength > directory)
+                        throw Invalid();
+                    if (family == null)
+                    {
+                        yield return 0;
+                        yield return xmlLength;
+                        yield break;
+                    }
+
+                    string key = family + "\0" + subject;
+                    int first = 0, last = count;
+                    while (first < last)
+                    {
+                        int mid = first + (last - first) / 2;
+                        file.Position = directory + 8L * mid;
+                        long position = reader.ReadInt64();
+                        if (position < xmlLength || position >= directory)
+                            throw Invalid();
+                        file.Position = position;
+                        int size = reader.ReadInt32();
+                        if (size < 3 || size > 3 * (128 + 256) + 1 || size > directory - file.Position)
+                            throw Invalid();
+                        int compare = String.CompareOrdinal(key, Utf8.GetString(reader.ReadBytes(size)));
+                        if (compare < 0) { last = mid; continue; }
+                        if (compare > 0) { first = mid + 1; continue; }
+
+                        int n = reader.ReadInt32();
+                        long cursor = file.Position;
+                        if (n < 1 || 16L * n > directory - cursor)
+                            throw Invalid();
+                        yield return 0;
+                        yield return header;
+                        long previous = header;
+                        for (int i = 0; i < n; i++)
+                        {
+                            file.Position = cursor + 16L * i;
+                            long start = reader.ReadInt64(), end = reader.ReadInt64();
+                            if (start < previous || end <= start || end > tail)
+                                throw Invalid();
+                            previous = end;
+                            yield return start;
+                            yield return end;
+                        }
+                        yield return tail;
+                        yield return xmlLength;
+                        yield break;
+                    }
+                    throw Invalid();
+                }
+            }
+
+            internal static XmlReader OpenIndexed(Stream input, string family, string subject)
+            {
+                var rows = new RowStream(input, Ranges(input, family, subject));
+                try { return Reader(rows, input.Length); }
+                catch { rows.Dispose(); throw; }
             }
 
             internal sealed class LimitExceeded : IOException { }
@@ -203,10 +470,10 @@ namespace ADAnalyzer.Assessment
             }
 
             // ReadReport has already validated this private payload against the issued selection.
-            internal static void VerifyPublication(byte[] bytes, CatalogApproval original, string issuer,
+            internal static void VerifyPublication(XmlReader header, CatalogApproval original, string issuer,
                 Guid request, string[] issued)
             {
-                using (var header = Reader(bytes, bytes.Length))
+                using (header)
                 {
                     if (issued.Length != 5 || !header.Read() || header.Name != "Catalog" ||
                         header["Route"] != original.Route.ToString("D") || header["Request"] != request.ToString("D") ||
@@ -221,45 +488,53 @@ namespace ADAnalyzer.Assessment
 
             internal static RecordedReport Create(IssuedCatalog issued, int budget)
             {
-                var answer = issued.Result;
-                var plan = answer.Plan;
-                var evidence = answer.Evidence;
-                var summary = issued.Summary;
-                string authority = Authority(issued.OperationId.ToString("D"), issued.BrokerSid,
-                    issued.OperatorSid, issued.ReaderSid, issued.Intent, issued.Audience);
                 using (var buffer = new Buffer(budget))
                 {
-                    var settings = new XmlWriterSettings { Encoding = Utf8, OmitXmlDeclaration = true,
-                        NewLineHandling = NewLineHandling.Entitize, WriteEndDocumentOnClose = false };
-                    using (var writer = XmlWriter.Create(buffer, settings))
-                    {
-                        writer.WriteStartElement("Catalog");
-                        Attributes(writer, new object[] {
-                            "Version", 1, "Route", summary.RouteId, "Request", summary.RequestId,
-                            "Operation", issued.OperationId, "Authority", authority,
-                            "Profile", plan.ProfileId, "Revision", issued.Revision, "Domain", plan.DomainId,
-                            "Scope", plan.ScopeId, "ReaderView", plan.ReaderViewId,
-                            "InventorySource", plan.InventorySourceId, "InventoryVersion", plan.InventoryVersion,
-                            "LifecycleVersion", plan.LifecycleVersion, "Collection", evidence.CollectionId,
-                            "CompletedAt", issued.CompletedAt, "SealedAt", evidence.SealedAt, "Evaluation", answer.EvaluationId, "EvaluatedAt", answer.EvaluatedAt,
-                            "Status", answer.Status, "Coverage", summary.PopulationCoverage, "Families", plan.Families.Count,
-                            "Checks", plan.ActiveChecks.Count, "Disabled", plan.DisabledChecks.Count,
-                            "Pages", evidence.PagesAttempted, "Excluded", evidence.Excluded,
-                            "Dependencies", evidence.Dependencies, "Repeated", evidence.DuplicateObservations,
-                            "Blocked", summary.BlockedChecks, "Gaps", summary.DimensionGaps,
-                            "Decisions", summary.Decisions, "Findings", summary.Findings, "Unknown", summary.Unknown,
-                            "Diagnostics", summary.Diagnostics, "Exceptions", summary.ActiveExceptions
-                        });
-                        WriteCoverage(writer, answer);
-                        WritePositions(writer, answer);
-                        writer.WriteEndElement();
-                    }
+                    string authority = Encode(issued, buffer, null);
                     int length = checked((int)buffer.Length);
                     var bytes = buffer.GetBuffer();
                     string selection = Prefix(bytes, length) + IssuedPositions(issued, authority);
                     using (Open(bytes, length, selection)) { }
                     return new RecordedReport(issued, "Captured", bytes, length, selection);
                 }
+            }
+
+            private static string Encode(IssuedCatalog issued, Stream output, DirectoryIndex index)
+            {
+                var answer = issued.Result;
+                var plan = answer.Plan;
+                var evidence = answer.Evidence;
+                var summary = issued.Summary;
+                string authority = Authority(issued.OperationId.ToString("D"), issued.BrokerSid,
+                    issued.OperatorSid, issued.ReaderSid, issued.Intent, issued.Audience);
+                var settings = new XmlWriterSettings { Encoding = Utf8, OmitXmlDeclaration = true,
+                    NewLineHandling = NewLineHandling.Entitize, WriteEndDocumentOnClose = false };
+                using (var writer = XmlWriter.Create(output, settings))
+                {
+                    writer.WriteStartElement("Catalog");
+                    Attributes(writer, new object[] {
+                        "Version", 1, "Route", summary.RouteId, "Request", summary.RequestId,
+                        "Operation", issued.OperationId, "Authority", authority,
+                        "Profile", plan.ProfileId, "Revision", issued.Revision, "Domain", plan.DomainId,
+                        "Scope", plan.ScopeId, "ReaderView", plan.ReaderViewId,
+                        "InventorySource", plan.InventorySourceId, "InventoryVersion", plan.InventoryVersion,
+                        "LifecycleVersion", plan.LifecycleVersion, "Collection", evidence.CollectionId,
+                        "CompletedAt", issued.CompletedAt, "SealedAt", evidence.SealedAt, "Evaluation", answer.EvaluationId, "EvaluatedAt", answer.EvaluatedAt,
+                        "Status", answer.Status, "Coverage", summary.PopulationCoverage, "Families", plan.Families.Count,
+                        "Checks", plan.ActiveChecks.Count, "Disabled", plan.DisabledChecks.Count,
+                        "Pages", evidence.PagesAttempted, "Excluded", evidence.Excluded,
+                        "Dependencies", evidence.Dependencies, "Repeated", evidence.DuplicateObservations,
+                        "Blocked", summary.BlockedChecks, "Gaps", summary.DimensionGaps,
+                        "Decisions", summary.Decisions, "Findings", summary.Findings, "Unknown", summary.Unknown,
+                        "Diagnostics", summary.Diagnostics, "Exceptions", summary.ActiveExceptions
+                    });
+                    WriteCoverage(writer, answer);
+                    WritePositions(writer, answer, index);
+                    if (index != null) index.EndRows(writer);
+                    writer.WriteEndElement();
+                }
+                if (index != null) index.Append();
+                return authority;
             }
 
             private static void WriteCoverage(XmlWriter writer, CatalogResult answer)
@@ -301,15 +576,19 @@ namespace ADAnalyzer.Assessment
                 }
             }
 
-            private static void WritePositions(XmlWriter writer, CatalogResult answer)
+            private static void WritePositions(XmlWriter writer, CatalogResult answer, DirectoryIndex index)
             {
                 int inventory = 0, gapId = 0, ordinal = 0, annotations = 0;
                 foreach (var row in answer.Inventory())
+                {
+                    if (index != null) index.Mark(writer, row.Family, row.Subject);
                     Row(writer, "Inventory", "Index", ++inventory, "Family", row.Family, "Subject", row.Subject,
                         "Position", row.Position, "Evidence", row.EvidenceId, "Reason", row.Reason);
+                }
 
                 foreach (var gap in answer.DimensionGaps)
                 {
+                    if (index != null) index.Mark(writer, gap.Family, gap.SubjectId);
                     Row(writer, "Gap", "Index", ++gapId, "Family", gap.Family, "Subject", gap.SubjectId,
                         "Check", gap.CheckId, "Rule", gap.RuleId, "Expected", gap.ExpectedPositions,
                         "Observed", gap.ObservedPositions, "Missing", gap.MissingPositions);
@@ -318,6 +597,7 @@ namespace ADAnalyzer.Assessment
                 }
                 foreach (var decision in answer.Decisions)
                 {
+                    if (index != null) index.Mark(writer, decision.Family, decision.SubjectId);
                     Row(writer, "Decision", "Index", ++ordinal, "Family", decision.Family, "Subject", decision.SubjectId,
                         "Check", decision.CheckId, "Rule", decision.RuleId, "Version", decision.DefinitionVersion,
                         "Kind", decision.Kind, "Outcome", decision.Outcome, "Reason", decision.Reason,
@@ -347,11 +627,16 @@ namespace ADAnalyzer.Assessment
                 return new InvalidDataException("The recorded catalog is invalid or incomplete.");
             }
 
-            private static XmlReader Reader(byte[] bytes, int length)
+            internal static XmlReader Reader(byte[] bytes, int length)
             {
-                return XmlReader.Create(new MemoryStream(bytes, 0, length, false), new XmlReaderSettings {
+                return Reader(new MemoryStream(bytes, 0, length, false), length);
+            }
+
+            private static XmlReader Reader(Stream input, long length)
+            {
+                return XmlReader.Create(input, new XmlReaderSettings {
                     CloseInput = true, DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null,
-                    MaxCharactersInDocument = Maximum
+                    MaxCharactersInDocument = length
                 });
             }
 
@@ -369,7 +654,7 @@ namespace ADAnalyzer.Assessment
                     throw Invalid();
                 try
                 {
-                    if (selection != prefix + DecodedPositions(bytes, length))
+                    if (selection != prefix + DecodedPositions(Reader(bytes, length)))
                         throw new InvalidDataException("The recorded catalog position sequence changed.");
                 }
                 catch (XmlException) { throw Invalid(); }
@@ -469,9 +754,9 @@ namespace ADAnalyzer.Assessment
                 }
             }
 
-            private static string DecodedPositions(byte[] bytes, int length)
+            private static string DecodedPositions(XmlReader xml)
             {
-                using (var xml = Reader(bytes, length))
+                using (xml)
                 using (var keys = new Order())
                 {
                     if (!xml.Read() || xml.Name != "Catalog" || xml["Version"] != "1")

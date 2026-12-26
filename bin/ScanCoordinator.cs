@@ -1233,7 +1233,9 @@ namespace ADAnalyzer.Assessment
                     accepted = true;
                     byte[] frame = await CoordinatorPipe.ReadFrame(listener, RequestLength, stopping.Token).ConfigureAwait(false);
                     string caller = CoordinatorPipe.GetClientSid(listener).Value;
-                    if (frame[0] == ForegroundPilot.ReportVersion && frame[1] == (byte)Command.Report)
+                    if ((frame[0] == ForegroundPilot.ReportVersion || frame[0] == ForegroundPilot.ObjectReportVersion ||
+                        frame[0] == ForegroundPilot.WholeReportVersion) &&
+                        frame[1] == (byte)Command.Report)
                     {
                         // Charge one listener through the binding read, storage, output and peer close.
                         if (Interlocked.CompareExchange(ref readingReport, 1, 0) != 0)
@@ -1855,11 +1857,12 @@ namespace ADAnalyzer.Assessment
                 // The worker still owns the slot. Recording cannot change its business result.
                 var selected = work.Saving;
                 bool capture = summary != null && recordingRoute != null && recordingRoute.Id == summary.RouteId;
-                var recording = summary != null && (capture || selected != null) ?
-                    RecordSelected(new IssuedCatalog(catalog, work.Operation, settling.Request, this, summary, selected != null),
-                        capture ? recordingRoute : sharedRoute, capture ? recordingBudget : RecordedReport.Maximum) : null;
+                var issued = summary != null && (capture || selected != null) ?
+                    new IssuedCatalog(catalog, work.Operation, settling.Request, this, summary, selected != null) : null;
+                var recording = issued == null ? null : RecordSelected(issued, capture ? recordingRoute : sharedRoute,
+                    capture ? recordingBudget : RecordedReport.Maximum);
                 if (selected != null)
-                    FinishReport(selected, recording);
+                    FinishReport(selected, recording, issued);
                 var progress = work.Checkpoint == null ? null : work.Checkpoint.LastCommittedProgress;
                 work.Dispose();
                 journal.Complete(CoordinatorProgress.Observe(snapshot, true));

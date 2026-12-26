@@ -74,10 +74,21 @@ namespace ADAnalyzer.Assessment
                     !sharedRoute.Admits(caller) || !pilotBinding.SequenceEqual(binding))
                     throw new UnauthorizedAccessException();
 
-                using (var saved = OpenSavedCatalog(route, request, caller))
+                string family = null, subject = null;
+                if (frame[0] == ForegroundPilot.ObjectReportVersion)
+                {
+                    family = await ForegroundPilot.ReadObjectSelector(pipe, 128, token).ConfigureAwait(false);
+                    subject = await ForegroundPilot.ReadObjectSelector(pipe, 256, token).ConfigureAwait(false);
+                    if (CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                        throw new UnauthorizedAccessException();
+                }
+
+                // Version 6 readers expect the first row immediately and cannot acknowledge progress.
+                using (var saved = frame[0] == ForegroundPilot.ReportVersion ? OpenSavedCatalog(route, request, caller) :
+                    await ValidateReport(pipe, route, request, caller, family, subject).ConfigureAwait(false))
                 {
                     Action disclose = saved.RequireDisclosure;
-                    foreach (string row in PilotReport.RecordedRows(saved.Reader))
+                    foreach (string row in PilotReport.SelectedRows(saved.Reader, family, subject))
                     {
                         // The escaped row contains only printable ASCII, so every byte boundary is valid UTF-8.
                         for (int start = 0; start < row.Length; start += ForegroundPilot.ReportLimit)
@@ -107,6 +118,41 @@ namespace ADAnalyzer.Assessment
             if (!complete)
                 await ForegroundPilot.Send(pipe, ForegroundPilot.ReportDenied, ForegroundPilot.Unavailable, token)
                     .ConfigureAwait(false);
+        }
+
+        // A full-file integrity check can outlast a frame. Keep the reader slot charged
+        // until the open settles, even if the peer disconnects before the first row.
+        private async Task<SavedCatalog> ValidateReport(NamedPipeServerStream pipe, Guid route,
+            Guid request, string caller, string family, string subject)
+        {
+            var token = stopping.Token;
+            var opening = Task.Run(() => OpenReportSelection(route, request, caller, family, subject));
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo interrupted = null;
+            try
+            {
+                for (int i = 0; !opening.IsCompleted; i++)
+                {
+                    if (await Task.WhenAny(opening, Task.Delay(2000, token)).ConfigureAwait(false) == opening)
+                        break;
+                    token.ThrowIfCancellationRequested();
+                    if (i >= ForegroundPilot.ValidationFrames)
+                        throw new IOException("Report verification exceeded its deadline.");
+                    await ForegroundPilot.Send(pipe, ForegroundPilot.ReportValidating, "Validating", token).ConfigureAwait(false);
+                    var ack = await CoordinatorPipe.ReadFrame(pipe, 1, token).ConfigureAwait(false);
+                    if (ack[0] != 1 || CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                        throw new UnauthorizedAccessException();
+                }
+            }
+            catch (Exception error)
+            {
+                interrupted = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error);
+            }
+            var saved = await opening.ConfigureAwait(false);
+            if (interrupted == null)
+                return saved;
+            saved.Dispose();
+            interrupted.Throw();
+            throw new InvalidOperationException();
         }
 
         // The worker owns the durable Save choice. The authenticated listener owns launch acceptance.
@@ -629,12 +675,21 @@ namespace ADAnalyzer.Assessment
         // Read the already validated recording in order, preserving every original index link.
         internal static IEnumerable<string> RecordedRows(XmlReader reader)
         {
+            return SelectedRows(reader, null, null);
+        }
+
+        internal static IEnumerable<string> SelectedRows(XmlReader reader, string family, string subject)
+        {
+            bool include = true;
             while (reader.Read())
             {
                 if (reader.NodeType == XmlNodeType.EndElement)
                     continue;
                 if (reader.NodeType != XmlNodeType.Element)
                     throw new InvalidDataException("Invalid report row.");
+                if (family != null && (reader.Name == "Inventory" || reader.Name == "Gap" || reader.Name == "Decision"))
+                    include = reader["Family"] == family && reader["Subject"] == subject;
+                if (!include) continue;
                 var row = new StringBuilder(reader.Name);
                 while (reader.MoveToNextAttribute())
                     row.Append(' ').Append(reader.Name).Append('=').Append(Token(reader.Value));

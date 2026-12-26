@@ -8,7 +8,9 @@ param(
     [Alias('S')][switch]$Shared,
     [Parameter(ParameterSetName = 'Scan')][Parameter(ParameterSetName = 'Background')][switch]$Save,
     [Parameter(ParameterSetName = 'Background')][switch]$Background,
-    [Parameter(ParameterSetName = 'Report')][string]$Report
+    [Parameter(ParameterSetName = 'Report')][string]$Report,
+    [Parameter(ParameterSetName = 'Report')][string]$Family,
+    [Parameter(ParameterSetName = 'Report')][string]$Subject
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,10 +19,15 @@ if ($Background -and (-not $Shared -or -not $Save)) {
     exit 1
 }
 $reading = $PSCmdlet.ParameterSetName -ceq 'Report'
+$objectRead = $PSBoundParameters.ContainsKey('Family') -or $PSBoundParameters.ContainsKey('Subject')
 if ($reading) {
     $requestId = [guid]::Empty
     if (-not $Shared -or -not [guid]::TryParseExact($Report, 'D', [ref]$requestId) -or $requestId -eq [guid]::Empty) {
         [Console]::Error.WriteLine('Select -Shared and the original report request ID.')
+        exit 1
+    }
+    if ($objectRead -and (-not $Family -or -not $Subject)) {
+        [Console]::Error.WriteLine('Select both -Family and -Subject for an object report.')
         exit 1
     }
 }
@@ -59,7 +66,12 @@ try {
     }
     $loaded = $true
     Write-Verbose 'Foreground client loaded'
-    if ($reading) {
+    if ($objectRead) {
+        $code = [ADAnalyzer.Assessment.ForegroundPilot]::ReadSharedObject(
+            $registration, $ProfileId, $requestId, $Family, $Subject
+        )
+    }
+    elseif ($reading) {
         $code = [ADAnalyzer.Assessment.ForegroundPilot]::ReadSharedReport($registration, $ProfileId, $requestId)
     }
     elseif ($Background) {

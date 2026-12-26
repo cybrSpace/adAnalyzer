@@ -131,6 +131,9 @@ namespace ADAnalyzer.Assessment
         internal const byte Wait = 6, Offer = 7, Progress = 8, Line = 9, Started = 10, Unresolved = 11, Ready = 12;
         internal const byte ReportVersion = 6, ReportPart = 13, ReportRow = 14, ReportDone = 15, ReportDenied = 16;
         internal const byte Detach = 17;
+        internal const byte ObjectReportVersion = 7, WholeReportVersion = 8, ReportValidating = 18;
+        internal const int ValidationFrames = 600;
+        private static readonly UTF8Encoding SelectorEncoding = new UTF8Encoding(false, true);
         internal const int ReportLimit = 4096 - 3;
         internal const string Unavailable = "Saved report unavailable.";
 
@@ -223,20 +226,66 @@ namespace ADAnalyzer.Assessment
             return fields;
         }
 
+        // The standalone client does not load CatalogInput. Keep its exact Name bounds on the wire.
+        private static string ObjectSelector(string value, int limit)
+        {
+            if (String.IsNullOrEmpty(value) || value.Length > limit || value.Trim() != value || value.Any(Char.IsControl))
+                throw new InvalidDataException("Invalid report selector.");
+            return value;
+        }
+
+        private static byte[] EncodeObjectSelector(string value, int limit)
+        {
+            int length = SelectorEncoding.GetByteCount(ObjectSelector(value, limit));
+            var frame = new byte[2 + length];
+            frame[0] = (byte)length;
+            frame[1] = (byte)(length >> 8);
+            SelectorEncoding.GetBytes(value, 0, value.Length, frame, 2);
+            return frame;
+        }
+
+        internal static async Task<string> ReadObjectSelector(PipeStream pipe, int limit, CancellationToken token)
+        {
+            byte[] size = await CoordinatorPipe.ReadFrame(pipe, 2, token).ConfigureAwait(false);
+            int length = size[0] + 256 * size[1];
+            if (length < 1 || length > 3 * limit)
+                throw new InvalidDataException("Invalid report selector length.");
+            byte[] bytes = await CoordinatorPipe.ReadFrame(pipe, length, token).ConfigureAwait(false);
+            try { return ObjectSelector(SelectorEncoding.GetString(bytes), limit); }
+            finally { Array.Clear(bytes, 0, bytes.Length); }
+        }
+
         public static int ReadSharedReport(string registration, string profile, Guid request)
         {
+            return ReadReportClient(registration, profile, request, false, null, null);
+        }
+
+        public static int ReadSharedObject(string registration, string profile, Guid request, string family, string subject)
+        {
+            return ReadReportClient(registration, profile, request, true, family, subject);
+        }
+
+        private static int ReadReportClient(string registration, string profile, Guid request, bool selected,
+            string family, string subject)
+        {
             bool received = false, inRow = false;
+            byte[] familyFrame = null, subjectFrame = null;
             try
             {
                 if (request == Guid.Empty || String.IsNullOrEmpty(profile))
                     throw new ArgumentException("Select a profile and report request ID.");
+                if (selected)
+                {
+                    familyFrame = EncodeObjectSelector(family, 128);
+                    subjectFrame = EncodeObjectSelector(subject, 256);
+                }
                 byte[] digest;
                 var fields = ReadRegistration(registration, profile, true, out digest);
                 var route = Guid.ParseExact(fields[2], "D");
                 if (route == Guid.Empty || Guid.ParseExact(fields[3], "D") == Guid.Empty)
                     throw new InvalidDataException("Invalid shared registration.");
                 var frame = new byte[CoordinatorPipe.RequestLength + digest.Length];
-                frame[0] = ReportVersion;
+                frame[0] = selected ? ObjectReportVersion : WholeReportVersion;
                 frame[1] = (byte)CoordinatorPipe.Command.Report;
                 route.ToByteArray().CopyTo(frame, 2);
                 request.ToByteArray().CopyTo(frame, 18);
@@ -245,12 +294,19 @@ namespace ADAnalyzer.Assessment
                 using (var client = CoordinatorPipe.Connect(new SecurityIdentifier(fields[1])))
                 {
                     Write(client, frame);
+                    if (selected)
+                    {
+                        Write(client, familyFrame);
+                        Write(client, subjectFrame);
+                    }
                     var ack = new byte[] { 1 };
+                    int validations = 0;
                     while (true)
                     {
                         byte[] header = Read(client, 3);
                         int size = header[1] + 256 * header[2];
-                        if (header[0] < ReportPart || header[0] > ReportDenied || size < 1 || size > ReportLimit)
+                        if (header[0] < ReportPart || (header[0] > ReportDenied && header[0] != ReportValidating) ||
+                            size < 1 || size > ReportLimit)
                             break;
                         var body = Read(client, size);
                         string text;
@@ -261,6 +317,13 @@ namespace ADAnalyzer.Assessment
                             text = Encoding.ASCII.GetString(body);
                         }
                         finally { Array.Clear(body, 0, body.Length); }
+                        if (header[0] == ReportValidating)
+                        {
+                            if (received || text != "Validating" || ++validations > ValidationFrames)
+                                break;
+                            Write(client, ack);
+                            continue;
+                        }
                         if (header[0] == ReportDenied)
                             break;
                         if (header[0] == ReportDone)
@@ -287,6 +350,11 @@ namespace ADAnalyzer.Assessment
             catch (Exception)
             {
                 // A failed or interrupted read can never start a scan or select a different report.
+            }
+            finally
+            {
+                if (familyFrame != null) Array.Clear(familyFrame, 0, familyFrame.Length);
+                if (subjectFrame != null) Array.Clear(subjectFrame, 0, subjectFrame.Length);
             }
             Console.Error.WriteLine(received ? "Saved report interrupted." : Unavailable);
             return 1;
