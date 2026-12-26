@@ -719,6 +719,7 @@ try {
                 "PASS CatalogWorkerEndpointPairs $case 3 alternate contexts, 11 omissions, 24 substitutions, missing grant, 4 inventory removals and 9 fact controls"
                 "PASS CatalogWorkerControls $case admission, denial, held proof and continuation, cancellation and recovery"
                 "PASS CatalogWorkerAuthority $case 7 authority combinations and 4 disputed-page controls"
+                "PASS CatalogWorkerPolicyLayers $case stored and effective changes isolated, 3 scans, 18 decisions"
                 "PASS CatalogWorkerLockout $case 16 users, 2 page orders, starter bounds and exact playbook, 384 decisions"
                 "PASS CatalogMembership $case 56 users and one computer, 281 decisions, dependency isolation"
                 "PASS CatalogMembershipPolicy $case 10 users, 20 decisions, primary edge limit and policy closure"

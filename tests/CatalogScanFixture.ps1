@@ -6523,6 +6523,103 @@ foreach ($rule in $templates) {
         Write-Host "PASS CatalogWorkerLockout $Loader 16 users, 2 page orders, starter bounds and exact playbook, 384 decisions"
     }
 
+    # Equal numeric settings or matching labels never establish an assignment.
+    & {
+        $effective = 'resultant.length'
+        $stored = 'policy.password.minimum.length'
+        $definition = [ADAnalyzer.Assessment.DomainProfile]::Create('policy-layers', 'approved', 'reader',
+            @($Lookup[$effective], $Lookup[$stored]))
+        $definition.DomainPolicy.DomainId = 'domain'
+        $definition.PolicyAuthority = $authority
+        $definition.MembershipAuthority = $authority
+        $bindings = @{
+            User = @{ SourceId = 'dc1'; AuthorityId = 'accounts' }
+            StoredAccountPolicySetting = @{ SourceId = 'copy'; AuthorityId = 'settings'; PositionChecks = @($stored) }
+        }
+        $roster = @{
+            User = [string[]]@('strong','varied','hidden','proven','unproven')
+            StoredAccountPolicySetting = [string[]]@('stored')
+        }
+        $label = (New-LinkId 8401).ToString('D')
+        $runs = [Collections.Generic.HashSet[guid]]::new()
+        foreach ($arm in 'baseline','stored-only','effective-only') {
+            $users = [hashtable[]]@(foreach ($i in 0..4) {
+                $name = $roster.User[$i]
+                $basis = if ($i -ge 3) { 'Default' } else { 'Constructed' }
+                $row = New-ControlRow $name $basis (8400 + [Math]::Min($i, 3))
+                $row.Facts = @{ acctType = 'personal'; 'resultant.minimumLengthCharacters' = 24 }
+                $row.Policy.Visible = $name -cne 'hidden'
+                $row.Policy.DefaultProven = $name -ceq 'proven'
+                $length = if ($name -ceq 'strong' -or ($name -ceq 'varied' -and $arm -ceq 'effective-only')) { 15 } else { 12 }
+                $row.Policy.Candidates[0]['Values'] = @{ 'resultant.minimumLengthCharacters' = $length }
+                $row
+            })
+            $setting = @{
+                Family = 'StoredAccountPolicySetting'; SubjectId = 'stored'; EvidenceId = 'input-stored'
+                ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true
+                Dimensions = @{ policyIdentity = $label; settingPosition = 'length' }
+                Facts = @{
+                    'ext.property.name' = 'Account'; 'property.setting.name' = 'MinimumPasswordLength'
+                    'property.setting.valid' = $true; 'property.setting.secretPresent' = $null
+                    'property.setting.value' = if ($arm -ceq 'stored-only') { 15 } else { 12 }
+                }
+            }
+            $pages = @{
+                'User/' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = $users }
+                'StoredAccountPolicySetting/' = @{ Reply = 'CompleteFrom'; Source = 'copy'; Rows = [hashtable[]]@($setting) }
+            }
+            $job = New-CatalogWorkerCase $definition $bindings $roster $pages
+            $job.Proofs.Inputs.StoredAccountPolicySetting.Grant.PositionContexts = @(@{
+                SubjectId = 'stored'; CheckId = $stored; DefinitionVersion = 1
+                Context = @{ policyIdentity = (New-LinkId 8401).ToString('D'); settingPosition = 'length' }
+            })
+            $report = Invoke-CatalogWorkerCase $job @('User/','StoredAccountPolicySetting/')
+            $result = $report.Evaluation
+            $positions = $result.PositionCoverage[$stored]
+            if (!$runs.Add($result.Evidence.CollectionId) -or $result.PopulationCoverage -cne 'Complete' -or
+                $result.Status -cne 'Limited' -or $result.BlockedChecks.Count -or $result.Decisions.Count -ne 6 -or
+                $positions.Reason -cne 'Complete' -or $positions.Expected -ne 1 -or $positions.Matched -ne 1) {
+                throw "Wrong policy context, roster or decision coverage for $arm."
+            }
+
+            $expected = @{
+                strong = 'ScopedNonfinding'; varied = 'Finding'; hidden = 'Unknown'
+                proven = 'Finding'; unproven = 'Unknown'; stored = 'Finding'
+            }
+            if ($arm -ceq 'stored-only') { $expected.stored = 'ScopedNonfinding' }
+            if ($arm -ceq 'effective-only') { $expected.varied = 'ScopedNonfinding' }
+            $policyIds = @{ strong = 8400; varied = 8401; proven = 8403 }
+            foreach ($name in $expected.Keys) {
+                $family = if ($name -ceq 'stored') { 'StoredAccountPolicySetting' } else { 'User' }
+                $check = if ($name -ceq 'stored') { $stored } else { $effective }
+                Assert-IssuedDetail $report $family $name 1
+                $item = @($report.InspectObject($family, $name).Decisions)[0]
+                $reason = if ($expected[$name] -ceq 'Unknown') { 'PolicyUnverified' }
+                    elseif ($expected[$name] -ceq 'Finding') { 'ConditionMet' } else { 'ConditionNotMet' }
+                $evidence = if ($expected[$name] -cne 'Unknown') { "input-$name" }
+                if ($item.CheckId -cne $check -or $item.RuleId -cne $check -or $item.Outcome -cne $expected[$name] -or
+                    $item.Reason -cne $reason -or $item.EvidenceId -cne $evidence) {
+                    throw "Wrong policy decision for $arm/$name ($($item.Outcome)/$($item.Reason))."
+                }
+                if ($name -ceq 'stored') {
+                    if ($item.Dimensions.Count -ne 2 -or $item.Dimensions['policyIdentity'] -cne $label -or
+                        $item.Dimensions['settingPosition'] -cne 'length') { throw 'Lost stored setting context.' }
+                } elseif ($item.Dimensions.Count) { throw "Leaked stored setting context into $arm/$name." }
+                if (!$policyIds.ContainsKey($name)) {
+                    if ($null -ne $item.Policy) { throw "Unexpected assignment for $arm/$name." }
+                    continue
+                }
+                $basis = if ($name -ceq 'proven') { 'Default' } else { 'Constructed' }
+                $ref = $item.Policy
+                if ($null -eq $ref -or $ref.Basis -cne $basis -or $ref.PolicyId -ne (New-LinkId $policyIds[$name]) -or
+                    $ref.Version -ne 1 -or $ref.CollectionId -ne $result.Evidence.CollectionId -or
+                    $ref.ObservedFrom -gt $ref.ObservedThrough) { throw "Wrong effective reference for $arm/$name." }
+            }
+            if ($job.Order.Count -ne 4 -or $attempts.Count -or $reads.Count -ne 2) { throw 'Unexpected policy reread.' }
+        }
+        Write-Host "PASS CatalogWorkerPolicyLayers $Loader stored and effective changes isolated, 3 scans, 18 decisions"
+    }
+
     # Use a fresh pair of managed readers for each operation. Hold the issuing
     # authority and the continuation separately, after the slot was reserved.
     $twoPages = @{
