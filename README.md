@@ -1065,6 +1065,22 @@ $comparison
 
 Here `$reference` and `$candidate` are the two admitted evidence records, and `$approvedProfile` is the independently approved typed profile. It requires a newer candidate and comparable subject, source, rule, and evidence. `Limited` signals insufficient facts or coverage. `Incomparable` signals a conflict or a mismatch such as a non-newer observation, a different rule, or an incompatible subject or source. The password-expiry comparison can report changes to the enabled and password-expiry flags. The named disabled-state comparison uses the issued enabled flag, reports `EnabledChanged`, and leaves `PasswordNeverExpiresChanged` unset.
 
+On Windows you can instead compare two exact approved local account files in a fresh Class session. Obtain both paths, byte lengths, digests, IDs, versions and observation times independently of the files you are about to read. Each input must be an ordinary file on a fixed local drive, at most 64 KiB. The caller must also supply the approved profile and decision context. The comparison accepts no credentials.
+
+```powershell
+. ./bin/ADAnalyzer.ps1
+Initialize-ADAnalyzerAssessmentTypes
+$original = [ADAnalyzer.Assessment.LocalAccountOriginal]::new(
+    $referencePath, $referenceLength, $referenceSha256, $referenceId, $referenceVersion, $referenceTime)
+$later = [ADAnalyzer.Assessment.LocalAccountOriginal]::new(
+    $candidatePath, $candidateLength, $candidateSha256, $candidateId, $candidateVersion, $candidateTime)
+$comparer = [ADAnalyzer.Assessment.LocalAccountComparer]::new()
+$comparer.Compare($original, $later, $approvedProfile, $approvedRuleVersion, $approvedSubjectGuid,
+    $bothReaderViewsQualified, $bothTerminalCoveragesQualified)
+```
+
+Each comparer admits one pair at a time. Invalid or inaccessible inputs raise an error without returning either record. The comparer closes both files before returning a decision. It uses recorded facts only and performs no fresh scan or rule evaluation.
+
 The older `Compare-ADAnalyzerAssessment` workflow compares general assessment snapshots by their recorded identities and scope. A missing row does not establish remediation. `Complete` describes assessment completion, while individual findings describe observed compliance.
 
 ### Save an approved local artifact

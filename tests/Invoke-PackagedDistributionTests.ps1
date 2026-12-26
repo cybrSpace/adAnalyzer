@@ -575,6 +575,11 @@ try {
                         }).Count -ne 1) {
                     throw ('The direct approved original selection via ' + $case + ' did not execute.')
                 }
+                if ($windows -and $scopeCase -ceq 'PreparedEvidencePackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq ('PASS unpacked ' + $case + ' prepared originals compared cold via Class with separate attempt observer')
+                        }).Count -ne 1) {
+                    throw ('The cold paired comparison via ' + $case + ' did not execute.')
+                }
                 if ($scopeCase -ceq 'PasswordExpiryDirect') {
                     $diagnostics = @($childOutput | Where-Object {
                             $_ -ceq 'PASS unpacked package account provider diagnostic categories 2'

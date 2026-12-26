@@ -393,7 +393,7 @@ if ($Case -ceq 'PairedOriginPackaged') {
 
 if ($Case -ceq 'PreparedEvidencePackaged') {
     . (Join-Path $PSScriptRoot 'PreparedAccountEvidenceFixture.ps1')
-    Invoke-PreparedAccountEvidenceFixture -RepositoryRoot $RepositoryRoot -Fixture $script:AssessmentFixtureState
+    Invoke-PreparedAccountEvidenceFixture -RepositoryRoot $RepositoryRoot -Fixture $script:AssessmentFixtureState -Loader $Loader
     return
 }
 
