@@ -6366,7 +6366,8 @@ function Wait-CoordinatorWitness($Child, [string]$Path, [string]$Barrier, [int]$
     foreach ($name in @(
             'ordinary-root', 'ordinary-manifest', 'ordinary-listening',
             'scheduled-root', 'scheduled-manifest', 'scheduled-listening', 'scheduled-trigger', 'scheduled-admitted', 'scheduled-page',
-            'signed-root', 'signed-published', 'signed-metadata', 'signed-listening', 'signed-negative-receipt'
+            'signed-root', 'signed-staging', 'signed-publishing', 'signed-published', 'signed-metadata',
+            'signed-listening', 'signed-negative-receipt'
         )) {
         if ([IO.File]::Exists([IO.Path]::Combine($root, 'broker-phase-' + $name))) {
             $phase = $name
@@ -8288,7 +8289,7 @@ function Invoke-CoordinatorUserReply {
             $PSCommandPath, $PackageRoot, $signedBrokerRoot, $signedInputs, $signedLayout
         $settlementObserved = $false
         $signedChild = Start-CoordinatorCrashChild $signedArguments
-        Wait-CoordinatorWitness $signedChild (Join-Path $signedBrokerRoot 'listening') 'signed-listening' -TimeoutMilliseconds 60000
+        Wait-CoordinatorWitness $signedChild (Join-Path $signedBrokerRoot 'listening') ('signed-listening-' + $signedLayout) -TimeoutMilliseconds 60000
         Assert-CoordinatorClientExit (
             Start-CoordinatorClient $b DomainAttestationRejected $pathB $pathA $signedRoute $requestSignedNegative $requestSigned
         )

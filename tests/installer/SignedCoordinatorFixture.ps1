@@ -150,12 +150,12 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath, [str
     New-CoordinatorDirectory $Root @() $null
     Add-CoordinatorFixturePhase $Root 'signed-root'
     if ($Layout -ceq 'AllUsers') {
-        $parent = Join-Path $Root 'pf'
+        $parent = [IO.Path]::Combine($Root, 'pf')
         New-CoordinatorProgramFilesParent $parent
-        $dir = Join-Path $parent 'ADAnalyzer'
+        $dir = [IO.Path]::Combine($parent, 'ADAnalyzer')
     }
     else {
-        $dir = Join-Path $Root 'approved'
+        $dir = [IO.Path]::Combine($Root, 'approved')
         New-CoordinatorDirectory $dir @() $null
     }
     $env:ADPS_LoadDefaultDrive = '0'
@@ -179,11 +179,14 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath, [str
     $generation = [guid]$inputs.Generation
     $archive = [IO.File]::OpenRead((Join-Path $inputRoot 'payload.zip'))
     try {
+        # Reflection requires a CLR string. Join-Path output can still carry a PSObject wrapper.
+        Add-CoordinatorFixturePhase $Root 'signed-staging'
         $stage = $installerType.GetMethod('StageInApprovedRoot', $static).Invoke(
             $null, [object[]]@($dir, $inventory, $archive, $generation, $inputs.ProviderSha256)
         )
         try {
             $witness = $stage.Witness
+            Add-CoordinatorFixturePhase $Root 'signed-publishing'
             $installed = $stage.Publish()
         }
         finally {
