@@ -4493,13 +4493,25 @@ function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charg
     $bounded = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -WaitSeconds 1' -SharedPhase 'r7 finite wait'
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $bounded.Decision = $bounded.Process.StandardOutput.ReadLineAsync()
-    Assert-CoordinatorFixture ($bounded.First.Result -ceq 'Waiting' -and $bounded.Decision.Wait(5000) -and
-        $bounded.Decision.Result -ceq 'Busy') 'The finite wait failed to expire against the held r7 scan.'
-    Write-Host ("Shared foreground r7 waitingToBusyMs={0}" -f $watch.ElapsedMilliseconds)
+    # Keep arbitrary response text (including any issued ID) out of failure logs.
+    if ($bounded.First.Result -cne 'Waiting') {
+        throw ('Expected Waiting before expiry. Initial Busy={0}, roster calls={1}.' -f
+            ($bounded.First.Result -ceq 'Busy'), ($Roster.Calls.Count - $before))
+    }
+    if (-not $bounded.Decision.Wait(5000)) {
+        throw ('No r7 decision after Waiting. Elapsed ms={0}, roster calls={1}.' -f
+            $watch.ElapsedMilliseconds, ($Roster.Calls.Count - $before))
+    }
+    if ($bounded.Decision.Result -cne 'Busy') {
+        throw ('Expected Busy after Waiting. End of stream={0}, roster calls={1}.' -f
+            ($null -eq $bounded.Decision.Result), ($Roster.Calls.Count - $before))
+    }
+    $busyMs = $watch.ElapsedMilliseconds
     $bounded.Output = $bounded.Process.StandardOutput.ReadToEndAsync()
     $remaining = 5000 - $watch.ElapsedMilliseconds
     Assert-CoordinatorFixture ($remaining -gt 0) 'The r7 Busy response missed its separate exit watchdog.'
     Assert-ForegroundExit $bounded 4 'r7 finite wait' $remaining
+    Write-Host ("Shared foreground r7 waitingToBusyMs={0}" -f $busyMs)
     Wait-ForegroundAttachments $Broker 1 0
     $offers = @($Roster.Calls.ToArray() | Select-Object -Skip $before | Where-Object { $_ -clike 'B.*' })
     # If the waiting client wakes after expiry there must be no further offer. Observe a
