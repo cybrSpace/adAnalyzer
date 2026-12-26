@@ -14,6 +14,27 @@ namespace ADAnalyzer.Assessment
 {
     internal static class CoordinatorPipe
     {
+        internal const int RequestLength = 34;
+        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary, Edit, Report }
+
+        internal static CoordinatorProgress Send(SecurityIdentifier owner, Command command, Guid route, Guid request)
+        {
+            if (request == Guid.Empty || (command == Command.Start && route == Guid.Empty))
+                throw new ArgumentException("Select the approved route and nonempty logical coordinator request.");
+            using (var pipe = CoordinatorPipe.Connect(owner))
+            {
+                var frame = new byte[RequestLength];
+                frame[0] = 1;
+                frame[1] = (byte)command;
+                Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
+                Buffer.BlockCopy(request.ToByteArray(), 0, frame, 18, 16);
+                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
+                var result = CoordinatorPipe.ReadFrame(pipe, CoordinatorProgress.FrameLength,
+                    CancellationToken.None).GetAwaiter().GetResult();
+                return CoordinatorProgress.FromFrame(result, command == Command.StatusWithCleanup);
+            }
+        }
+
         internal const string Name = "ADAnalyzer.ScanCoordinator.v1";
 
         private const int FrameLimit = 4096;

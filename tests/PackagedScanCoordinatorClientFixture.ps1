@@ -5,8 +5,9 @@ param(
         'DomainAttestationRejected', 'ReceiptUnavailable', 'DomainStart', 'DomainSettling', 'DomainSettlingPeer',
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
-        'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer',
-        'SharedStarter', 'SharedPeer', 'ForegroundPeer',
+        'JournalMissing', 'JournalReceipt',
+        'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer', 'ConflictPeer',
+        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -81,6 +82,63 @@ function Wait-ClientSettlement([guid]$OperationId = $Request) {
     } while ($true)
 }
 
+function Test-StaleForegroundAnswer([switch]$Background, [switch]$CloseBeforeEcho) {
+    # Only the client-loss arm closes a live pipe before returning the fresh Detach challenge.
+    $pipe = $client.GetType().Assembly.GetType('ADAnalyzer.Assessment.CoordinatorPipe', $true)
+    $connect = New-ClientPipeDelegate $pipe 'Connect'
+    $read = New-ClientPipeDelegate $pipe 'ReadFrame'
+    $write = New-ClientPipeDelegate $pipe 'WriteFrame'
+    $token = [Threading.CancellationToken]::None
+    $frame = [byte[]]::new(72)
+    $frame[0] = 4
+    $frame[1] = 5
+    $Route.ToByteArray().CopyTo($frame, 2)
+    $Request.ToByteArray().CopyTo($frame, 18)
+    $binding = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'ADAnalyzer.foreground'))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $sha.ComputeHash($binding).CopyTo($frame, 34) }
+    finally { $sha.Dispose() }
+    $frame[70] = if ($Background) { 14 } else { 2 }
+    $stream = $connect.Invoke([Security.Principal.SecurityIdentifier]::new($CoordinatorSid))
+    try {
+        $null = $write.Invoke($stream, $frame, $token).GetAwaiter().GetResult()
+        $kinds = if ($Background) { 7, 12, 17, 11 } else { 7, 12, 1 }
+        foreach ($kind in $kinds) {
+            $header = $read.Invoke($stream, 3, $token).GetAwaiter().GetResult()
+            Assert-ClientFixture ($header[0] -eq $kind) 'Unexpected shared confirmation frame.'
+            $size = [int]$header[1] + 256 * $header[2]
+            $body = [Text.Encoding]::ASCII.GetString($read.Invoke($stream, $size, $token).GetAwaiter().GetResult())
+            if ($kind -eq 1) {
+                Assert-ClientFixture ($body -ceq 'Profile or approval unavailable. Check the selection and run again.') (
+                    'A stale response was not explicitly refused.'
+                )
+                break
+            }
+            if ($kind -eq 11) {
+                Assert-ClientFixture ($body -ceq 'Start unconfirmed.') 'Stale detach challenge was not refused.'
+                break
+            }
+            if ($kind -eq 7) { $offer = [guid]::ParseExact($body, 'D') }
+            else {
+                Assert-ClientFixture ($body.Length -eq 73 -and $body.StartsWith($offer.ToString('D') + ' ') -and
+                    [guid]::ParseExact($body.Substring(37), 'D') -notin $offer,[guid]::Empty) 'Missing fresh challenge.'
+            }
+            if ($Background -and $kind -eq 12) { $ready = [guid]::ParseExact($body.Substring(37), 'D') }
+            if ($kind -eq 17) {
+                Assert-ClientFixture ([guid]::ParseExact($body.Substring(37), 'D') -ne $ready) 'The broker reused the Ready challenge.'
+                if ($CloseBeforeEcho) { break }
+            }
+            # Repeat Ready instead of answering Detach. Ordinary foreground still repeats the offer.
+            $answer = if ($Background -and $kind -ne 7) { $ready } else { $offer }
+            $null = $write.Invoke($stream, $answer.ToByteArray(), $token).GetAwaiter().GetResult()
+        }
+    }
+    finally { $stream.Dispose() }
+    if ($CloseBeforeEcho) { [IO.File]::WriteAllText($phaseFile + '.closed', $offer.ToString('D')) }
+    elseif ($Background) { [IO.File]::WriteAllText($phaseFile + '.refused', $offer.ToString('D')) }
+    else { Assert-EmptyReply ($client.StatusWithCleanup($offer)) Denied }
+}
+
 function Assert-EmptyReply($Progress, [string]$Phase) {
     Assert-ClientFixture ($Progress.Phase -ceq $Phase -and $null -eq $Progress.CleanupState -and $null -eq $Progress.ReadOutstanding -and
         $Progress.DirectoryReadAttempts -eq 0 -and
@@ -89,10 +147,10 @@ function Assert-EmptyReply($Progress, [string]$Phase) {
     )
 }
 
-function Wait-ClientSignal([string]$Name, [string]$SignalRoot = $phaseFile) {
+function Wait-ClientSignal([string]$Name, [string]$SignalRoot = $phaseFile, [int]$Deadline = 55000) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while (-not [IO.File]::Exists($SignalRoot + '.' + $Name)) {
-        Assert-ClientFixture ($timer.ElapsedMilliseconds -lt 55000) ('Missing controller signal ' + $Name + '.')
+        Assert-ClientFixture ($timer.ElapsedMilliseconds -lt $Deadline) ('Missing controller signal ' + $Name + '.')
         Start-Sleep -Milliseconds 10
     }
 }
@@ -106,13 +164,67 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer') {
+    if ($Role -cin 'JournalMissing', 'JournalReceipt', 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
         Assert-ClientFixture $rawDenied 'Direct operator approval must leave raw storage private.'
     }
     switch -CaseSensitive ($Role) {
+        { $_ -cin 'JournalMissing', 'JournalReceipt' } {
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            Wait-ClientSignal start -Deadline 120000
+            $state = @{ Id = [guid]::Empty; Calls = 0 }
+            $remember = [Action[guid]]({
+                param([guid]$Id)
+                $state.Calls++
+                $state.Id = $Id
+            }.GetNewClosure())
+            $accepted = $client.StartNew($Route, $remember)
+            $id = $state.Id
+            Assert-ClientFixture ($id -ne [guid]::Empty -and $state.Calls -eq 1 -and
+                $accepted.Phase -cin 'Preparing','Collecting') 'The journal control did not start one scan.'
+            [IO.File]::WriteAllText($phaseFile + '.issued', $id.ToString('D'))
+            [IO.File]::WriteAllText($phaseFile + '.started', '')
+            Wait-ClientSignal fault
+            $view = $client.StatusWithCleanup($id)
+            $summary = $client.ReadSummary($Route, $id)
+            Assert-ClientFixture ($view.Phase -ceq 'Unresolved' -and -not $view.Settled -and
+                $view.CleanupState -ceq 'Complete' -and $view.ReadOutstanding -eq $false -and
+                $view.ResultAvailable -and -not $view.CancellationRequested -and
+                $summary.RequestId -eq $id -and $summary.RouteId -eq $Route -and
+                $summary.EvaluationStatus -ceq 'Complete' -and $summary.Decisions -eq 1 -and
+                $summary.Findings -eq 1) 'Journal uncertainty lost the successful answer or implied settlement.'
+            Assert-EmptyReply ($client.StartNew($Route, $remember)) Unavailable
+            [IO.File]::WriteAllText($phaseFile + '.checked', '')
+            Wait-ClientSignal recovered
+            $now = $client.StatusWithCleanup($id)
+            Assert-ClientFixture (-not $now.ResultAvailable -and $null -eq $now.CleanupState -and
+                $null -eq $client.ReadSummary($Route, $id)) 'Restart reconstructed a volatile answer.'
+            Assert-EmptyReply ($client.Start($Route, $id)) Denied
+            if ($Role -ceq 'JournalMissing') {
+                Assert-ClientFixture ($now.Phase -ceq 'Unresolved' -and -not $now.Settled -and
+                    $null -eq $now.DirectoryReadAttempts) 'Restart inferred a receipt for an unresolved reservation.'
+                Assert-EmptyReply ($client.StartNew($Route, $remember)) Busy
+            }
+            else {
+                Assert-ClientFixture ($now.Settled -and $now.Phase -ceq 'Completed' -and
+                    $now.DirectoryReadAttempts -eq 0) 'Recovery did not authenticate the prior terminal receipt.'
+                # Refuse a fresh offer before confirmation to prove capacity without running another scan.
+                $reject = [Action[guid]]({
+                    param([guid]$Offer)
+                    $state.Offer = $Offer
+                    throw 'declined recovery offer'
+                }.GetNewClosure())
+                $declined = $false
+                try { $null = $client.StartNew($Route, $reject) }
+                catch { $declined = $_.Exception.ToString().Contains('declined recovery offer') }
+                Assert-ClientFixture ($declined -and $state.Offer -notin $id, [guid]::Empty) 'Expected a fresh offer.'
+            }
+            Assert-ClientFixture ($state.Calls -eq 1) 'A faulted or unresolved operation received another offer.'
+        }
+        'BackgroundStale' { Test-StaleForegroundAnswer -Background }
+        'BackgroundLoss' { Test-StaleForegroundAnswer -Background -CloseBeforeEcho }
         'SharedStarter' {
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
             Wait-ClientSignal offer
@@ -174,7 +286,154 @@ try {
                 [IO.File]::WriteAllText($phaseFile + '.denied' + $stage, '')
             }
         }
-        'ForegroundPeer' {
+        'RefreshedMember' {
+            Assert-EmptyReply ($client.StatusWithCleanup($Request)) Denied
+            Assert-EmptyReply ($client.Cancel($Request)) Denied
+            Assert-EmptyReply ($client.Status($ForeignRequest)) Denied
+            Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $Request)) 'Unrelated registration exposed a result.'
+            $state = @{ Calls = 0; Id = [guid]::Empty }
+            $remember = [Action[guid]]({ param([guid]$Id) $state.Id = $Id; $state.Calls++ }.GetNewClosure())
+            $null = $client.StartNew($Route, $remember)
+            Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -ne [guid]::Empty -and $state.Id -ne $Request) (
+                'The refreshed member did not receive a new operation.'
+            )
+            [IO.File]::WriteAllText($phaseFile + '.issued', $state.Id.ToString('D'))
+            $result = Wait-ClientSettlement $state.Id
+            Assert-ClientFixture ($result.Phase -ceq 'Completed') 'The refreshed operation did not complete.'
+        }
+        'PriorReceipt' {
+            foreach ($view in $client.Status($Request), $client.StatusWithCleanup($Request)) {
+                Assert-ClientFixture ($view.Phase -ceq 'Completed' -and $view.Settled -and
+                    $view.DirectoryReadAttempts -eq 0 -and -not $view.CancellationRequested -and
+                    -not $view.ResultAvailable -and $null -eq $view.CleanupState -and $null -eq $view.ReadOutstanding) (
+                    'The old receipt lost its terminal status or exposed live data.'
+                )
+            }
+            Assert-EmptyReply ($client.Cancel($Request)) Denied
+            Assert-EmptyReply ($client.Start($Route, $Request)) Denied
+            Assert-EmptyReply ($client.Status($ForeignRequest)) Denied
+            Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $Request)) 'A retired edition supplied a summary.'
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            foreach ($stage in 'WrongEdition', 'Status', 'ReceiptStatus', 'Disclose', 'ReceiptDisclose', 'Removed') {
+                Wait-ClientSignal $stage
+                Assert-EmptyReply ($client.StatusWithCleanup($Request)) Denied
+                if ($stage -ceq 'Removed') { Assert-EmptyReply ($client.Status($ForeignRequest)) Denied }
+                [IO.File]::WriteAllText($phaseFile + '.done' + $stage, '')
+            }
+        }
+        { $_ -cin 'ProfileEditor', 'ProfileContender' } {
+            # Both ordinary accounts select the same transition from the same predecessor.
+            if ($Role -ceq 'ProfileEditor') {
+                $pipe = $client.GetType().Assembly.GetType('ADAnalyzer.Assessment.CoordinatorPipe', $true)
+                $owner = [Security.Principal.SecurityIdentifier]::new($CoordinatorSid)
+                $connect = New-ClientPipeDelegate $pipe 'Connect'
+                $write = New-ClientPipeDelegate $pipe 'WriteFrame'
+                $header = [byte[]]::new(34)
+                $header[0] = 5
+                $header[1] = 8
+                $Route.ToByteArray().CopyTo($header, 2)
+                $Request.ToByteArray().CopyTo($header, 18)
+                $stream = $connect.Invoke($owner)
+                try {
+                    # Disconnect before the broker has received a proposed edition.
+                    $null = $write.Invoke($stream, $header, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+                }
+                finally { $stream.Dispose() }
+                $denied = $client.SelectProfileRevision($Route, $Request, $ForeignRequest)
+                Assert-ClientFixture ($denied -ceq 'Refused') 'Revocation before edit publication was ignored.'
+            }
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            if ($Role -ceq 'ProfileContender') {
+                Wait-ClientSignal challenge $phaseFile 90000
+                Test-StaleForegroundAnswer
+                [IO.File]::WriteAllText($phaseFile + '.refused', '')
+            }
+            # Four additional cold shell starts and their drains precede the original r7 edit race.
+            # Only the fixture's editor watchdog spans them. No command wait or approval budget changes.
+            Wait-ClientSignal race $phaseFile (240000 + 4 * (60000 + 10000 + 10000 + 2000 + 2000 + 5000))
+            $outcome = $client.SelectProfileRevision($Route, $Request, $ForeignRequest)
+            Assert-ClientFixture ($outcome -cin 'Selected','Refused') 'The profile race was unresolved.'
+            [IO.File]::WriteAllText($phaseFile + '.outcome', $outcome)
+            [IO.File]::WriteAllText($phaseFile + '.done', '')
+            if ($Role -ceq 'ProfileEditor') {
+                Wait-ClientSignal restore
+                $restored = [guid]::ParseExact([IO.File]::ReadAllText($phaseFile + '.revision'), 'D')
+                $ForeignRequest.ToByteArray().CopyTo($header, 18)
+                $stream = $connect.Invoke($owner)
+                try {
+                    $null = $write.Invoke($stream, $header, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+                    $null = $write.Invoke($stream, $restored.ToByteArray(), [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+                    # Keep the pipe open through publication, then lose the response without reading it.
+                    Wait-ClientSignal published
+                }
+                finally { $stream.Dispose() }
+            }
+        }
+        'ForegroundRecovery' {
+            # A separate process gets only the retained offer, never a new Start.
+            $view = $client.StatusWithCleanup($Request)
+            if ($view.Phase -cne 'Denied') {
+                [Console]::Error.WriteLine(('Recovery phase {0}, settled {1}, result available {2}.' -f
+                    $view.Phase, $view.Settled, $view.ResultAvailable))
+            }
+            Assert-EmptyReply $view Denied
+            [IO.File]::WriteAllText($phaseFile + '.checked', '')
+        }
+        'HeldOutput' {
+            # Stop in the packaged client's actual write, not in a relay copying a buffered pipe.
+            Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+
+public sealed class CoordinatorOutputFixture : StringWriter
+{
+    public Action<string> BeforeWrite;
+    public override void WriteLine(string line)
+    {
+        BeforeWrite(line);
+        base.WriteLine(line);
+    }
+}
+'@
+            $sink = [CoordinatorOutputFixture]::new()
+            $sink.BeforeWrite = [Action[string]]{
+                param([string]$Line)
+                if ($Line.StartsWith('ScanId=', [StringComparison]::Ordinal)) {
+                    [IO.File]::WriteAllText($phaseFile + '.id', $Line.Substring(7))
+                }
+                if ($Line -ceq 'Status=Collecting') {
+                    [IO.File]::WriteAllText($phaseFile + '.holding', '')
+                    Wait-ClientSignal drain
+                    [IO.File]::WriteAllText($phaseFile + '.released', '')
+                }
+                if ($Line -ceq 'Status=Cancelling') {
+                    [IO.File]::WriteAllText($phaseFile + '.cancelling', '')
+                }
+            }
+            $prior = [Console]::Out
+            try {
+                [Console]::SetOut($sink)
+                $code = [ADAnalyzer.Assessment.ForegroundPilot]::RunShared(
+                    (Join-Path $PSScriptRoot 'ADAnalyzer.foreground'), 'synthetic', '0', $false, $null)
+            }
+            finally {
+                [Console]::SetOut($prior)
+                $sink.Dispose()
+            }
+            $confirmed = [IO.File]::ReadAllText($phaseFile + '.id')
+            $lines = @($sink.ToString() -split '\r?\n' | Where-Object { $_ -and $_ -cnotmatch '^Status=[A-Za-z]+$' })
+            Assert-ClientFixture ($code -eq 5 -and $lines.Count -eq 3 -and
+                $lines[0] -ceq ('RecoveryId=' + $confirmed) -and $lines[1] -ceq ('ScanId=' + $confirmed) -and
+                $lines[2] -ceq 'Cancelled. No decisions issued. All selected families remain unassessed.') (
+                'A blocked output consumer lost the exact confirmation or the cancelled outcome.'
+            )
+        }
+        { $_ -cin 'ForegroundPeer', 'OutputPeer' } {
+            if ($Role -ceq 'OutputPeer') {
+                [IO.File]::WriteAllText($phaseFile + '.ready', '')
+                Wait-ClientSignal inspect
+                $Request = [guid]::ParseExact([IO.File]::ReadAllText($phaseFile + '.other'), 'D')
+            }
             $view = $client.StatusWithCleanup($Request)
             Assert-ClientFixture ($view.Phase -ceq 'Collecting' -and $view.ReadOutstanding -and
                 -not $view.CancellationRequested -and -not $view.Settled) 'Revocation cancelled or lost the shared scan.'
@@ -187,7 +446,92 @@ try {
             Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and -not $terminal.ResultAvailable -and
                 $null -eq $client.ReadSummary($Route, $Request)) 'Peer saw a result for cancelled foreground work.'
         }
+        'BackgroundSlot' {
+            # Load before either barrier. Use the same ordinary account, listener and approved profile throughout.
+            $registration = Join-Path $PSScriptRoot 'ADAnalyzer.foreground'
+            $refuseOffer = [Action[guid]]{ throw 'The charged slot issued another request ID.' }
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            foreach ($stage in 'page', 'commit') {
+                # Each signal follows one cold launch. The controller times the requests independently.
+                Wait-ClientSignal $stage -Deadline 145000
+                if ($stage -ceq 'page') {
+                    $id = [guid]::ParseExact([IO.File]::ReadAllText($phaseFile + '.active'), 'D')
+                    $view = $client.StatusWithCleanup($id)
+                    Assert-ClientFixture ($view.Phase -ceq 'Collecting' -and $view.ReadOutstanding -and
+                        -not $view.Settled -and -not $view.CancellationRequested -and -not $view.ResultAvailable) (
+                        'The detached page was no longer charged.'
+                    )
+                }
+                else {
+                    $view = $client.StatusWithCleanup($id)
+                    $late = $client.Cancel($id)
+                    foreach ($answer in $view, $late) {
+                        Assert-ClientFixture ($answer.Phase -ceq 'Unresolved' -and $answer.ResultAvailable -and
+                            -not $answer.Settled -and -not $answer.CancellationRequested) (
+                            'A late cancellation lost the issued answer or claimed journal settlement.'
+                        )
+                    }
+                    Assert-ClientFixture ($view.CleanupState -ceq 'Complete' -and $view.ReadOutstanding -eq $false) (
+                        'The journal barrier did not follow worker cleanup.'
+                    )
+                }
+                Assert-EmptyReply ($client.StartNew($Route, $refuseOffer)) Busy
+
+                # The full packaged foreground owner runs here. The fresh -File launch is a separate control.
+                $priorOutput = [Console]::Out
+                $text = [IO.StringWriter]::new()
+                try {
+                    [Console]::SetOut($text)
+                    $code = [ADAnalyzer.Assessment.ForegroundPilot]::RunShared($registration, 'synthetic', '0', $false, 'Review')
+                    Assert-ClientFixture ($code -eq 4 -and $text.ToString() -ceq ('Busy' + [Environment]::NewLine)) (
+                        'A foreground contender received an offer or an unexpected answer.'
+                    )
+                }
+                finally {
+                    [Console]::SetOut($priorOutput)
+                    $text.Dispose()
+                }
+                [IO.File]::WriteAllText($phaseFile + '.' + $stage + 'Checked', '')
+            }
+            Wait-ClientSignal settle
+            $terminal = Wait-ClientSettlement $id
+            $summary = $client.ReadSummary($Route, $id)
+            Assert-ClientFixture ($terminal.Phase -ceq 'Completed' -and $terminal.ResultAvailable -and
+                -not $terminal.CancellationRequested -and $summary.RequestId -eq $id -and $summary.RouteId -eq $Route) (
+                'The peer lost the original completed scan.'
+            )
+        }
+        'ConflictPeer' {
+            $prior = $client.StatusWithCleanup($ForeignRequest)
+            Assert-ClientFixture ($prior.Settled -and $prior.Phase -ceq 'Cancelled' -and
+                -not $prior.ResultAvailable -and $null -eq $client.ReadSummary($Route, $ForeignRequest)) (
+                'A cancelled prefix supplied a terminal result.'
+            )
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            Wait-ClientSignal issued
+            $view = $client.Cancel($Request)
+            Assert-ClientFixture ($view.Phase -ceq 'Unresolved' -and -not $view.Settled -and
+                -not $view.CancellationRequested -and $view.ResultAvailable) (
+                'A late cancellation changed the issued result or claimed durable settlement.'
+            )
+            [IO.File]::WriteAllText($phaseFile + '.checked', '')
+            Wait-ClientSignal settle
+            $terminal = Wait-ClientSettlement $Request
+            $summary = $client.ReadSummary($Route, $Request)
+            Assert-ClientFixture ($terminal.Phase -ceq 'Completed' -and $terminal.ResultAvailable -and
+                -not $terminal.CancellationRequested -and $null -ne $summary -and $summary.RequestId -eq $Request -and
+                $summary.RouteId -eq $Route -and $summary.PopulationCoverage -ceq 'Limited' -and
+                $summary.EvaluationStatus -ceq 'Limited' -and $summary.Decisions -eq 2 -and
+                $summary.Findings -eq 1 -and $summary.Unknown -eq 1) 'The issued conflict was lost at settlement.'
+        }
         'SharedPeer' {
+            # Prepare the callback before the controller times the four pipe operations.
+            $state = @{ Id = [guid]::Empty; Calls = 0 }
+            $remember = [Action[guid]]({
+                param([guid]$Id)
+                $state.Id = $Id
+                $state.Calls++
+            }.GetNewClosure())
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
             Wait-ClientSignal inspect
             $id = [guid]::ParseExact([IO.File]::ReadAllText($phaseFile + '.other'), 'D')
@@ -203,12 +547,6 @@ try {
             $detail = $client.StatusWithCleanup($id)
             Assert-ClientFixture ($detail.Phase -ceq 'Cancelling' -and $detail.CancellationRequested -and
                 $detail.ReadOutstanding -and -not $detail.Settled) 'The peer lost the outstanding page after cancellation.'
-            $state = @{ Id = [guid]::Empty; Calls = 0 }
-            $remember = [Action[guid]]({
-                param([guid]$Id)
-                $state.Id = $Id
-                $state.Calls++
-            }.GetNewClosure())
             Assert-EmptyReply ($client.StartNew($Route, $remember)) Busy
             Assert-ClientFixture ($state.Calls -eq 0) 'A held page lost its charge.'
             [IO.File]::WriteAllText($phaseFile + '.cancelled', '')
@@ -287,6 +625,9 @@ try {
             [IO.File]::WriteAllText($phaseFile + '.checked', '')
             if ($Role -ceq 'CatalogSuccess') {
                 Wait-ClientSignal pending
+                Assert-EmptyReply ($client.StartNew($Route, $remember)) Busy
+                Assert-ClientFixture ($state.Calls -eq 1) 'A second request was admitted during report capture.'
+                [IO.File]::WriteAllText($phaseFile + '.busyCapture', '')
                 $wait = [Diagnostics.Stopwatch]::StartNew()
                 do {
                     $early = $client.ReadSummary($Route, $id)
@@ -362,6 +703,34 @@ try {
             $status = $client.StatusWithCleanup($Request)
             Assert-ClientFixture ($status.Phase -ceq 'Completed' -and $status.DirectoryReadAttempts -eq 0 -and
                 $status.Settled -and -not $status.ResultAvailable) 'A retained receipt invented a live result.'
+            # Reuse this warm authenticated client only after the original receipt checks finish.
+            [IO.File]::WriteAllText($phaseFile + '.retained', '')
+            $state = @{ Id = [guid]::Empty; Calls = 0 }
+            $remember = [Action[guid]]({ param([guid]$Id) $state.Id = $Id; $state.Calls++ }.GetNewClosure())
+            foreach ($phase in 'recordComplete','recordGaps','recordCancelled') {
+                Wait-ClientSignal $phase
+                $prior = $state.Id
+                $state.Calls = 0
+                $null = $client.StartNew($ForeignRequest, $remember)
+                Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -notin @([guid]::Empty, $prior, $Request)) (
+                    'The recording client did not receive one new request.'
+                )
+                [IO.File]::WriteAllText($phaseFile + '.' + $phase + 'Id', $state.Id.ToString('D'))
+                $cancel = $phase -ceq 'recordCancelled'
+                if ($cancel) {
+                    Wait-ClientSignal cancelRecording
+                    $detail = $client.Cancel($state.Id)
+                    Assert-ClientFixture ($detail.CancellationRequested -and -not $detail.Settled) (
+                        'Cancellation settled before the held page returned.'
+                    )
+                    [IO.File]::WriteAllText($phaseFile + '.cancellationSeen', '')
+                }
+                $terminal = Wait-ClientSettlement $state.Id
+                $expected = if ($cancel) { 'Cancelled' } else { 'Completed' }
+                Assert-ClientFixture ($terminal.Phase -ceq $expected -and $terminal.ResultAvailable -ne $cancel -and
+                    $terminal.CancellationRequested -eq $cancel) 'Missing final recording settlement.'
+                [IO.File]::WriteAllText($phaseFile + '.' + $phase + 'Done', '')
+            }
         }
         'RestrictedOwner' {
             $state = @{

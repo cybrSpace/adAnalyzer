@@ -1,5 +1,12 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$RepositoryRoot)
+param(
+    [Parameter(Mandatory)][string]$RepositoryRoot,
+    [string]$PairRoot,
+    [string]$SetDigest, [int]$SetLength,
+    [string]$ClearDigest, [int]$ClearLength,
+    [string]$GapDigest, [int]$GapLength,
+    [ValidateSet('Class','Observer')][string]$PairMode
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -55,6 +62,11 @@ try {
         -not ('ADAnalyzer.Assessment.SavedAccountEvidence' -as [type])) (
         'The fixture could not admit two inputs through the fresh packaged Class loader.'
     )
+
+    if ($PairRoot) {
+        . (Join-Path $PSScriptRoot 'ComparePreparedAccountPairFixture.ps1')
+        return
+    }
 
     $subject = [guid]'11111111-1111-4111-8111-111111111111'
     $earlier = [datetimeoffset]'2030-01-02T10:00:04.0000000+00:00'

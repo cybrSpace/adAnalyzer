@@ -234,6 +234,54 @@ function Test-ManagedInstallerPackage {
     }
 }
 
+# A fresh Desktop shell under each disposable identity is expensive. Keep the
+# coordinator's clients ordered, but let independent package cases run while it owns the broker.
+function Start-PackagedCoordinator {
+    param([string]$Executable, [string]$ScriptPath, [string]$Distribution, [string]$Root, [string]$Inputs, [string]$Cache)
+
+    $work = Join-Path $Root 'PackagedScanCoordinatorFixture'
+    $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -PackageRoot "{1}" -FixtureRoot "{2}" -HostedIdentityFixture -InstallerInputs "{3}" -WaitForPackageChecks' -f
+        $ScriptPath, $Distribution, $work, $Inputs
+    $start = [Diagnostics.ProcessStartInfo]::new($Executable, $arguments)
+    $start.UseShellExecute = $false
+    $start.WorkingDirectory = $cache
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    foreach ($name in 'TEMP','TMP','TMPDIR') { $start.EnvironmentVariables[$name] = $cache }
+    $start.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $cache 'analysis'
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        [pscustomobject]@{
+            Process = $child
+            Lines = $child.StandardOutput.ReadToEndAsync()
+            Errors = $child.StandardError.ReadToEndAsync()
+        }
+    }
+    catch {
+        $child.StandardInput.Close()
+        $child.WaitForExit()
+        $child.Dispose()
+        throw
+    }
+}
+
+function Receive-PackagedCoordinator($Child) {
+    # Only this suite can release its isolated owner-pilot phase. Failure sends EOF.
+    try { $Child.Process.StandardInput.WriteLine('package-checks-finished') }
+    catch [IO.IOException] { } # A failed child can already have closed its input. Preserve its own error.
+    finally { $Child.Process.StandardInput.Close() }
+    $Child.Process.WaitForExit()
+    $lines = $Child.Lines.GetAwaiter().GetResult()
+    $errors = $Child.Errors.GetAwaiter().GetResult()
+    if ($errors.Length) { [Console]::Error.Write($errors) }
+    if ($Child.Process.ExitCode -ne 0 -or $errors.Length) {
+        Write-Host $lines
+        throw ('The packaged coordinator failed. Exit ' + $Child.Process.ExitCode)
+    }
+    $lines -split '\r?\n' | Where-Object { $_.Length }
+}
+
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4E2D + ' ' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temporaryRoot)
 $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
@@ -243,6 +291,10 @@ if ($windows) {
 }
 $encoding = [Text.UTF8Encoding]::new($false)
 $packageFailure = $null
+$coordinatorChild = $null
+$brokerScratch = $null
+$receivedCoordinator = $false
+$packages = @{}
 try {
     $hashFixture = Join-Path $PSScriptRoot 'PackageHashInventoryFixture.ps1'
     & $hashFixture -Inventory ${function:Get-VerifiedPackageInventory} -OwnedRoot $temporaryRoot
@@ -256,6 +308,7 @@ try {
         $inventory = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Initial')
         [IO.File]::WriteAllText($inventoryFile, $inventory + [char]10, $encoding)
         (Get-FileHash -LiteralPath $inventoryFile -Algorithm SHA256).Hash
+        $packages[$case] = @{ Path = $package; Inventory = $inventory }
 
         if ($case -ceq 'Command' -and $windows) {
             $bundle = @($inventory.Split([char]10) | Where-Object { $_ -clike "lib/Microsoft.ActiveDirectory.Management.dll`t*" })
@@ -263,6 +316,21 @@ try {
                 throw 'The archive inventory must have one bundled directory assembly.'
             }
             $expectedSha256 = $bundle[0].Split([char]9)[1]
+            $installerInputsPath = Join-Path $temporaryRoot 'installer inputs.json'
+            # The signed broker reads installer inputs only after package-checks-finished.
+            # Earlier cases own a separate verified copy, working directory and cache.
+            if ($env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop') {
+                $brokerPackage = Join-Path $temporaryRoot 'Broker distribution'
+                Expand-Archive -LiteralPath $zip -DestinationPath $brokerPackage
+                if ((Get-VerifiedPackageInventory -PackageRoot $brokerPackage) -cne $inventory) {
+                    throw 'The isolated coordinator package differs from the verified distribution.'
+                }
+                # Keep Desktop CodeDOM scratch ASCII. The package and owned fixture stay under the Unicode root.
+                $scratch = Join-Path ([IO.Path]::GetTempPath()) ('broker-' + [guid]::NewGuid().ToString('N'))
+                $brokerScratch = (New-Item -ItemType Directory -Path $scratch -ErrorAction Stop).FullName
+                $coordinatorChild = Start-PackagedCoordinator $engine (Join-Path $PSScriptRoot 'PackagedScanCoordinatorFixture.ps1') $brokerPackage $temporaryRoot $installerInputsPath $brokerScratch
+                Write-Host 'PASS Desktop coordinator started from its verified package before independent loader and installer checks'
+            }
             $loaderFixture = Join-Path $PSScriptRoot 'PackageBundledLoaderFixture.ps1'
             $loaderReceipts = @{}
             foreach ($mode in 'Manifest', 'Binary') {
@@ -314,10 +382,13 @@ try {
             Write-Host 'PASS unpacked Windows bundled assembly identity via Manifest and Binary'
             $installerInputs = Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
                 -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
-            $installerInputsPath = Join-Path $temporaryRoot 'installer inputs.json'
             [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
         }
+    }
 
+    foreach ($case in @('Class', 'Command')) {
+        $package = $packages[$case].Path
+        $inventory = $packages[$case].Inventory
         if ($case -in $cases) {
             $output = Join-Path $temporaryRoot ($case + ' output')
             $linkedOutput = Join-Path $temporaryRoot ($case + ' linked output')
@@ -494,6 +565,19 @@ try {
                 if ($childExit -ne 0 -or $matched.Count -ne 1) {
                     throw ('The unpacked account assessment {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
                 }
+                if ($scopeCase -ceq 'PreparedDisabledEvidencePackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS cold disabled-state explicit Evaluate and Open, six single selections and version refusal'
+                        }).Count -ne 1) {
+                    throw ('The disabled-state Class reevaluation control after ' + $case + ' did not execute.')
+                }
+                if ($scopeCase -ceq 'PreparedDisabledEvidencePackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq 'PASS cold separate originals, two checks for one subject and one check for two subjects'
+                        }).Count -ne 1) {
+                    throw ('The distinct cold positions after ' + $case + ' did not execute.')
+                }
+                if ($scopeCase -ceq 'PreparedDisabledEvidencePackaged') {
+                    Write-Host "PASS cold positions after $case with separately approved originals"
+                }
                 if ($scopeCase -ceq 'PasswordExpiryPackaged' -and @($childOutput | Where-Object {
                             $_ -ceq ('PASS unpacked package retained issued account result via ' + $case)
                         }).Count -ne 1) {
@@ -503,6 +587,11 @@ try {
                             $_ -ceq 'PASS direct approved Limited original selection and scoped linkage'
                         }).Count -ne 1) {
                     throw ('The direct approved original selection via ' + $case + ' did not execute.')
+                }
+                if ($windows -and $scopeCase -ceq 'PreparedEvidencePackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq ('PASS unpacked ' + $case + ' prepared originals compared cold via Class with separate attempt observer')
+                        }).Count -ne 1) {
+                    throw ('The cold paired comparison via ' + $case + ' did not execute.')
                 }
                 if ($scopeCase -ceq 'PasswordExpiryDirect') {
                     $diagnostics = @($childOutput | Where-Object {
@@ -618,6 +707,7 @@ try {
                 "PASS user expiry and invalid service flags via $case"
                 "PASS domain inventory admission and check isolation via $case"
                 "PASS separate domain profiles and effective assignments via $case"
+                "PASS domain typed overrides and role limits before acquisition via $case"
                 "PASS domain role selection and pre-read conflict detection via $case"
                 "PASS catalog role paths via $case, GUID and SID disputes, 2 page orders, 24 evaluations, exact and rejected page limits"
                 "PASS domain lifecycle and managed identity evidence via $case"
@@ -630,17 +720,25 @@ try {
                 "PASS CatalogPolicy $case 62 subjects, 248 decisions, 3 pages, no per-user lookups"
                 "PASS catalog policy version reservations via $case"
                 "PASS catalog scratch for a repeated policy version via $case"
+                "PASS CatalogDomainQuota $case 18 cases per target, 36 scans, 40 pages, conflict refused before reads"
+                "PASS CatalogDomainObjects $case scoped quota finding, denial, dependency-only and crossed scope"
                 "PASS CatalogStoredLockout $case 2 families, 40 settings, 80 decisions"
                 "PASS CatalogPolicyDisputes $case 2 page orders, 36 decisions, replay, candidate rank and tier default"
                 "PASS CatalogAuthority $case 20 rules, 66 oracle cases, 2 default controls"
                 "PASS CatalogGroupIdentity $case 2 page orders, 54 decisions, alias and path isolation"
+                "PASS CatalogWorkerGroups $case 9 users, 2 assessed groups, one range change and 62 decisions"
                 "PASS CatalogWorkerJoint $case 74 decisions, independent roster and disputed aliases"
                 "PASS CatalogWorkerFamilies $case 7 arms, 52 independent rosters and 52 pages per arm"
+                "PASS CatalogWorkerPairs $case 52 families, 264 default and 267 configured pairs, two synthetic roster authorities"
+                "PASS CatalogWorkerThresholds $case one observed setting, two configured outcomes, zero target suppressed"
                 "PASS CatalogWorkerDetail $case exact objects, gaps, annotations and severity without new reads"
                 "PASS CatalogWorkerRoster $case 52 families, omission, substitution, denial and matched peer"
                 "PASS CatalogWorkerEndpoints $case 11 checks, 96 unapproved variants, changed grant, selectors, facts and expiry"
+                "PASS CatalogWorkerEndpointPairs $case 3 alternate contexts, 11 omissions, 24 substitutions, missing grant, 4 inventory removals and 9 fact controls"
                 "PASS CatalogWorkerControls $case admission, denial, held proof and continuation, cancellation and recovery"
                 "PASS CatalogWorkerAuthority $case 7 authority combinations and 4 disputed-page controls"
+                "PASS CatalogWorkerPolicyLayers $case stored and effective changes isolated, 3 scans, 18 decisions"
+                "PASS CatalogWorkerLockout $case 16 users, 2 page orders, starter bounds and exact playbook, 384 decisions"
                 "PASS CatalogMembership $case 56 users and one computer, 281 decisions, dependency isolation"
                 "PASS CatalogMembershipPolicy $case 10 users, 20 decisions, primary edge limit and policy closure"
                 "PASS CatalogCombined $case direct and default, 8 then 9 then 13 conclusive, Scan and split"
@@ -672,6 +770,7 @@ try {
                 "PASS catalog page budgets and cancellation via $case"
                 "PASS catalog paged profile $case 8 then 9 conclusive, 13 after discovery"
                 "PASS CatalogPages $case 52 families, 264 active checks, split collection and rejected page controls"
+                "PASS catalog audit delivery via $case 18 cases, Scan and split evaluation"
                 "PASS CatalogResultantProof $case 11 definitions, 9 example decisions, 13 isolated omissions"
                 "PASS CatalogControls $case 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
             )) {
@@ -734,6 +833,8 @@ try {
             if ($case -ceq 'Command') {
                 $domainMarkers += 'PASS packaged Domain detached worker intent and refused changed rebind'
                 $domainMarkers += 'PASS packaged Domain configured worker frozen settings and refused rebind'
+                $domainMarkers += 'PASS packaged Domain worker isolated dependent field ConfiguredMissing'
+                $domainMarkers += 'PASS packaged Domain worker isolated dependent field ConfiguredInvalid'
                 $domainMarkers += 'PASS packaged Domain declared worker and coordinator intent'
                 $domainMarkers += 'PASS packaged Domain catalog worker rebind'
                 $domainMarkers += 'PASS packaged Domain worker four catalog checks over two pages and exact rebind'
@@ -753,15 +854,19 @@ try {
                     $domainMarkers += 'PASS packaged Domain worker checkpoint refused crossed approval intent reader and replay'
                     $domainMarkers += 'PASS packaged Domain worker checkpoint released settled rejection and preserved original approval bounds'
                     $domainMarkers += 'PASS packaged Domain worker resumed two Computer pages with uninterrupted decisions'
+                    $domainMarkers += 'PASS packaged Domain worker rebound pending approval and refused a prior Computer reply and a repeated cursor'
                     $domainMarkers += 'PASS packaged Domain worker preserved admitted Users and Computers after later denial'
                     $domainMarkers += 'PASS packaged Domain worker refused a continuation after approval expired'
                     $domainMarkers += 'PASS packaged Domain worker pinned interrupted Users and refused replay'
                     $domainMarkers += 'PASS packaged Domain worker pinned interrupted Computers and refused replay'
+                    $domainMarkers += 'PASS packaged Domain worker retained an unresolved Computer continuation with zero replay'
+                    $domainMarkers += 'PASS packaged Domain worker replaced only paused Computers, rejected stale cursors and refused an interrupted restart'
                 }
                 $domainMarkers += 'PASS packaged Domain worker incremental object streams'
                 $domainMarkers += 'PASS packaged Domain worker distinguished name boundaries and retained peer evidence'
                 $domainMarkers += 'PASS packaged Domain worker catalog allocation before dispatch'
                 $domainMarkers += 'PASS packaged Domain worker stopped at its admitted attempt budget'
+                $domainMarkers += 'PASS packaged Domain worker budget parity across six Scan and Collect comparisons'
                 $domainMarkers += 'PASS packaged Domain cancellation retained the last admitted send'
                 $domainMarkers += 'PASS packaged Domain worker preserves the approved membership target'
                 $domainMarkers += 'PASS packaged Domain automatic worker cancellation and readmission'
@@ -803,6 +908,16 @@ try {
             }
             Write-Host $catalogMarker
 
+            if ($case -ceq 'Command') {
+                foreach ($scenario in 'Configured', 'ConfiguredMissing', 'ConfiguredInvalid') {
+                    $marker = 'PASS actual Domain worker evaluator inputs ' + $scenario
+                    if (@($observed | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                        throw ('Missing or repeated configured worker input proof: ' + $marker)
+                    }
+                    Write-Host $marker
+                }
+            }
+
             if ($windows) {
                 $copiedFileArguments = @(
                     '-NoLogo'
@@ -824,6 +939,7 @@ try {
                     'COPIED-PREFERENCE-OWNED-READ'
                     'COPIED-PREFERENCE-FRESH-APPROVAL'
                     'COPIED-PREFERENCE-RECORDED-MARKER'
+                    'COPIED-PREFERENCE-BOUND-VERSIONS'
                     'COPIED-PREFERENCE-REFUSALS'
                 )
                 if ($copiedFileExit -ne 0) {
@@ -834,6 +950,7 @@ try {
                         throw ('Missing or repeated copied preference proof via {0}: {1}' -f $case, $marker)
                     }
                 }
+                Write-Host "PASS copied local input versions and scope via $case"
             }
 
             if ($case -ceq 'Command' -and $windows) {
@@ -854,6 +971,7 @@ try {
                         'PASS packaged checkpoint same-host admission readback after process loss'
                     )
                     'PackagedCheckpointResumeFixture.ps1' = @(
+                        'PASS packaged checkpoint retained the exact ticket set across wrap, interruption and a retired anchor'
                         'PASS packaged checkpoint sparse retention across Start and Resume'
                         'PASS packaged fixed expiry recovered committed set and evaluated it before one approved clear read'
                         'PASS packaged fixed expiry resumed only pending work after lost reply and refused precommit and stale replay'
@@ -881,6 +999,7 @@ try {
                         'PASS packaged pair refused while the scan worker owns capacity'
                         'PASS packaged worker self-dependent wait and disposal refusal'
                         'PASS packaged worker usable result while cleanup owns capacity'
+                        'PASS packaged worker settled while its foreground observer reentered Status and waited for the issued result'
                         'PASS packaged worker independent scoped decisions and known population gaps'
                         'PASS unpacked packaged scan worker lifetime and synthetic raw request parity'
                     )
@@ -907,6 +1026,8 @@ try {
                         'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
                         'PASS packaged Windows catalog retained only the exact approved receipt after restart'
                         'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
+                        'PASS packaged restricted journal retained a successful result without a terminal receipt and refused replay after owner loss'
+                        'PASS packaged restricted journal recovered one committed receipt across failed retirement and two racing claimants'
                         'PASS packaged shared catalog revoked the connected initiator and allowed the authenticated peer to cancel'
                         'PASS packaged shared catalog retained stalled authorization charges and preserved both operation issuers'
                         'PASS packaged shared catalog rechecked peer summary disclosure without additional reads'
@@ -916,6 +1037,37 @@ try {
                         'PASS packaged foreground refused wrong owner, profile and busy waits without delayed admission'
                         'PASS packaged foreground isolated owner and profile refusals with startup, authorization and shutdown timings'
                         'PASS packaged foreground terminal loss cancelled one held read and retained capacity until settlement'
+                        'PASS packaged broker bound the issued report to its admission and replaced it without retaining cancelled work'
+                        'PASS packaged capture held its charge, isolated overflow, and preserved Unknown, NotApplicable and withheld positions'
+                        'PASS packaged fresh recorded reader preserved Limited and Complete detail and rejected a substituted configured position'
+                        'PASS supplemental cold catalog probes observed each accepted and refused read without managed reacquisition or evaluation'
+                        'PASS packaged recorded one missing audit position and preserved the exact approved exception link'
+                        'PASS packaged shared Save preserved the issued answer and charge through create-only publication'
+                        'PASS packaged shared Save recovered the exact original by request on two fresh listeners without dispatch'
+                        'PASS packaged shared Save retained complete results and the original bytes through one-byte and full-profile quota refusals'
+                        'PASS packaged background preserved a complete scan and earlier reports when its profile quota refused Save'
+                        'PASS packaged shared Save retained one charged result and receipt after client loss between report commit and journal settlement'
+                        'PASS packaged report retirement preserved a published result while its terminal journal was held'
+                        'PASS packaged report expiry enforced seven and thirty days across revision changes and refused further disclosure while pinned'
+                        'PASS packaged broker startup removed only the due settled report in its approved partition and preserved quota refusals'
+                        'PASS packaged same-label report partition retained its exact report and quota refusal through original expiry'
+                        'PASS fresh packaged broker reconciled the lost reply twice by exact request without restarting work'
+                        'PASS packaged report reopened the first exact publication for a different approved peer after broker restart'
+                        'PASS packaged report denied an excluded peer and enforced revocation before and during disclosure without dispatch'
+                        'PASS packaged report required the current and original approvals across edition turnover and refused an unrelated profile'
+                        'PASS observed broker transfer reopened one report without managed collection, reevaluation, path resolution or publication'
+                        'PASS packaged Save refused all eleven authority cuts and recovered without republishing after a discarded reply'
+                        'PASS packaged Save distinguished byte-identical competition, changed custody, lease contention and host quota'
+                        'PASS packaged peer reopened a Limited report without losing the exception link, underlying finding or missing subject count'
+                        'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
+                        'PASS packaged background refused missing Save, stale consent and unavailable grants without replay'
+                        'PASS packaged detached Save exited during the first page, kept its charge through the journal and reopened the exact report'
+                        'PASS packaged detached scan refused foreground and direct starts through held page and journal while retaining peer control'
+                        'PASS packaged background lost its accepted start reply, queried the same ID once and retained peer cancellation'
+                        'PASS packaged background withheld dispatch on pipe loss before Detach and reopened the exact accepted report on a fresh broker'
+                        'PASS packaged shared foreground withheld cancelled prefixes before a missing continuation and a late duplicate'
+                        'PASS packaged shared foreground retained the issued conflict through peer cancellation and durable settlement'
+                        'PASS packaged shared foreground checked ten independent approval mismatches before admission'
                         'PASS packaged shared foreground distinguished a withdrawn recovery ID from a confirmed PowerShell scan'
                         'PASS packaged shared foreground refused a waiting cmd approval revision change before a second dispatch'
                         'PASS packaged shared foreground revoked the attachment, allowed peer cancellation and settled cmd detail under the original issuers'
@@ -929,6 +1081,17 @@ try {
                         'PASS packaged shared foreground refused a restored profile at slot release without a delayed start'
                         'PASS packaged shared foreground Ctrl+C withdrew a waiting peer before confirmation without disturbing the holder'
                         'PASS packaged shared foreground Ctrl+C cancelled one held page and exited after settlement'
+                        'PASS packaged shared detail stopped on one and two Ctrl+C signals and preserved the issued result'
+                        'PASS packaged shared detail preserved the authorized prefix and issuer on a closed pipe sink'
+                        'PASS packaged shared foreground kept peer status and cancellation live through held client output'
+                        'PASS packaged shared profile edits serialized two operators, refused a stale waiter and reopened the restored revision'
+                        'PASS packaged shared status required both current and original approval for an earlier terminal receipt'
+                        'PASS packaged shared foreground checked the 1800 default and exact session expiry boundaries'
+                        'PASS packaged shared foreground lost the confirming cmd tree and checked its recovery ID without a reservation'
+                        'PASS packaged shared foreground refused a stale confirmation on a connected client before reservation'
+                        'PASS packaged shared foreground kept one r7 waiter through contention and refused delayed starts after Busy and terminal loss'
+                        'PASS packaged shared foreground released the restored r9 slot to one bounded PowerShell waiter'
+                        'PASS packaged shared registration after drain served operator 64 on a second profile and refused 65'
                         'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
                         'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
@@ -971,11 +1134,24 @@ try {
                         '-FixtureRoot'
                         $fixtureRoot
                     )
-                    if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1') {
-                        $workerArguments += @('-HostedIdentityFixture', '-InstallerInputs', $installerInputsPath)
+                    if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1' -and $null -ne $coordinatorChild) {
+                        $workerOutput = @(Receive-PackagedCoordinator $coordinatorChild)
+                        $receivedCoordinator = $true
+                        $workerExit = $coordinatorChild.Process.ExitCode
+                        if (@($workerOutput -ceq 'PASS isolated the owner pilot after the other packaged workers drained').Count -ne 1) {
+                            throw 'Missing or repeated owner pilot isolation receipt.'
+                        }
+                        if ((Get-VerifiedPackageInventory -PackageRoot $brokerPackage) -cne $inventory) {
+                            throw 'The coordinator changed the isolated package.'
+                        }
                     }
-                    $workerOutput = @(& $engine @workerArguments)
-                    $workerExit = $LASTEXITCODE
+                    else {
+                        if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1') {
+                            $workerArguments += @('-HostedIdentityFixture', '-InstallerInputs', $installerInputsPath)
+                        }
+                        $workerOutput = @(& $engine @workerArguments)
+                        $workerExit = $LASTEXITCODE
+                    }
                     $workerOutput | Write-Host
                     if ($workerExit -ne 0) {
                         throw ('The unpacked scan worker fixture did not execute successfully: ' + $fixtureName)
@@ -1049,6 +1225,9 @@ try {
         }
     }
 
+    if ($null -ne $coordinatorChild -and -not $receivedCoordinator) {
+        throw 'Missing coordinator fixture receipt.'
+    }
     if ($inventoryHashes.Count -ne 2 -or $inventoryHashes[0] -cne $inventoryHashes[1]) {
         throw 'Independent archives did not produce identical file inventories.'
     }
@@ -1065,7 +1244,33 @@ catch {
     throw
 }
 finally {
-    try { Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction Stop }
+    try {
+        if ($null -ne $coordinatorChild) {
+            # Drain even if a sibling failed. Only the enclosing Windows job owns the suite deadline.
+            try {
+                if (-not $receivedCoordinator) {
+                    $coordinatorChild.Process.StandardInput.Close()
+                    $coordinatorChild.Process.WaitForExit()
+                    $null = $coordinatorChild.Lines.GetAwaiter().GetResult()
+                    $null = $coordinatorChild.Errors.GetAwaiter().GetResult()
+                }
+            }
+            finally { $coordinatorChild.Process.Dispose() }
+        }
+        if ($brokerScratch) {
+            Remove-Item -LiteralPath $brokerScratch -Recurse -Force -ErrorAction Stop
+        }
+        # Only the coordinator fixture can validate individual Save files before removal.
+        $coordinatorRoot = Join-Path $temporaryRoot 'PackagedScanCoordinatorFixture'
+        if ([IO.Directory]::Exists($coordinatorRoot)) {
+            foreach ($storeName in 'saved', 'limited', 'limitedB', 'background') {
+                if ([IO.Directory]::GetFileSystemEntries($coordinatorRoot, $storeName).Length) {
+                    throw 'Preserving the unverified report fixture store.'
+                }
+            }
+        }
+        Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction Stop
+    }
     catch {
         if ($null -eq $packageFailure) { throw }
         [Console]::Error.WriteLine('Package cleanup also failed: ' + $_.Exception.GetType().Name)

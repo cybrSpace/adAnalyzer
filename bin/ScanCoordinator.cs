@@ -16,6 +16,8 @@ using System.Threading.Tasks;
 
 namespace ADAnalyzer.Assessment
 {
+    using Command = CoordinatorPipe.Command;
+
     public sealed class OperatorGrant
     {
         internal readonly OperatorRequest Request;
@@ -28,6 +30,7 @@ namespace ADAnalyzer.Assessment
 
     public sealed class OperatorRequest
     {
+        internal readonly string BrokerSid;
         public string CallerSid { get; private set; }
         public string ReaderSid { get; private set; }
         public Guid RouteId { get; private set; }
@@ -46,10 +49,12 @@ namespace ADAnalyzer.Assessment
             StartedAt = DateTimeOffset.UtcNow;
         }
 
-        internal OperatorRequest(string caller, Guid route, Guid revision, string intent, string purpose, string readerSid)
+        internal OperatorRequest(string caller, Guid route, Guid revision, string intent, string purpose,
+            string readerSid, string brokerSid)
             : this(caller, route, revision, intent, purpose)
         {
             ReaderSid = readerSid;
+            BrokerSid = brokerSid;
         }
 
         // The trusted host supplies a fresh complete direct roster and independent profile approval.
@@ -71,6 +76,55 @@ namespace ADAnalyzer.Assessment
                     listed = true;
             }
             return listed ? new OperatorGrant(this) : null;
+        }
+    }
+
+    // Construct from the host's approved inputs, independently of the listening registration.
+    public sealed class CatalogApproval
+    {
+        private readonly string brokerSid, readerSid, intent;
+        private readonly Guid route, revision;
+        internal string ProfileId { get; private set; }
+        internal Guid Revision { get { return revision; } }
+        internal Guid Route { get { return route; } }
+        internal string Broker { get { return brokerSid; } }
+        internal string Reader { get { return readerSid; } }
+        internal string Intent { get { return intent; } }
+
+        public CatalogApproval(string brokerSid, Guid route, Guid revision, string readerSid,
+            object definition, object bindings)
+        {
+            if (String.IsNullOrWhiteSpace(brokerSid) || String.IsNullOrWhiteSpace(readerSid) ||
+                route == Guid.Empty || revision == Guid.Empty)
+                throw new ArgumentException("Supply the approved broker, route, revision and reader.");
+            this.brokerSid = brokerSid;
+            this.readerSid = readerSid;
+            this.route = route;
+            this.revision = revision;
+            intent = ScanCoordinator.SharedIntent(revision, readerSid, definition, bindings);
+        }
+
+        // Only validated, independently supplied editions may enter the edit history.
+        public static CatalogApproval Prepare(string brokerSid, Guid route, Guid revision, string readerSid,
+            object definition, Func<CatalogPageRequest, CatalogPage> pages,
+            Func<CatalogPopulationRequest, CatalogPopulation> populations, object bindings)
+        {
+            bool inventory;
+            var inputs = ScanCoordinator.CopyCatalogInputs(definition, bindings, out inventory);
+            var profile = inventory ? DomainProfile.WithInventory(inputs[0], inputs[2]) : inputs[0];
+            var plan = CatalogAnalyzer.CreateManagedWorker(profile, pages, populations, inputs[1]).Assessment.Plan();
+            return new CatalogApproval(brokerSid, route, revision, readerSid, profile, inputs[1])
+            {
+                ProfileId = plan.ProfileId
+            };
+        }
+
+        public OperatorGrant Bind(OperatorRequest request, string groupSid, string[] directMembers,
+            bool complete, DateTimeOffset observedAt)
+        {
+            if (request == null || request.BrokerSid != brokerSid || request.ReaderSid != readerSid)
+                return null;
+            return request.Bind(groupSid, route, revision, intent, directMembers, complete, observedAt);
         }
     }
 
@@ -128,47 +182,8 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    internal enum CoordinatorPhase : byte
+    public sealed partial class CoordinatorProgress
     {
-        Unknown, Denied, Busy, Conflict, Unavailable, Preparing, Collecting,
-        Evaluating, Settling, Cancelling, Unresolved, Completed, Cancelled, Failed
-    }
-
-    public sealed class CoordinatorProgress
-    {
-        internal const int FrameLength = 7;
-        internal CoordinatorPhase State { get; private set; }
-        public string Phase { get { return State.ToString(); } }
-        public int? DirectoryReadAttempts { get; private set; }
-        public bool CancellationRequested { get; private set; }
-        public bool ResultAvailable { get; private set; }
-        // Only detailed observations of the live operation carry an independent cleanup state.
-        private enum Cleanup : byte { Unknown, NotStarted, Running, Pending, Complete }
-        private const int ReadOutstandingBit = 32;
-        // A managed page or roster read is not a directory call.
-        private const int CatalogReadBit = 64;
-        private bool catalogRead;
-        private Cleanup cleanup;
-        public bool? ReadOutstanding { get; private set; }
-        public string CleanupState { get { return cleanup == Cleanup.Unknown ? null : cleanup.ToString(); } }
-        public bool Settled
-        {
-            get
-            {
-                return State == CoordinatorPhase.Completed || State == CoordinatorPhase.Cancelled ||
-                    State == CoordinatorPhase.Failed;
-            }
-        }
-
-        internal CoordinatorProgress(CoordinatorPhase phase, int? attempts = 0,
-            bool cancelled = false, bool resultAvailable = false)
-        {
-            State = phase;
-            DirectoryReadAttempts = attempts;
-            CancellationRequested = cancelled;
-            ResultAvailable = resultAvailable;
-        }
-
         internal static CoordinatorProgress Observe(ScanProgress progress, bool terminal, bool faulted = false)
         {
             CoordinatorPhase phase;
@@ -183,72 +198,6 @@ namespace ADAnalyzer.Assessment
                     (progress.CatalogPopulationAttempts > 0 || progress.CatalogPageAttempts > 0);
             }
             return view;
-        }
-
-        internal byte[] ToFrame(bool includeCleanup = false)
-        {
-            var frame = new byte[FrameLength];
-            frame[0] = 1;
-            frame[1] = (byte)State;
-            frame[2] = (byte)((CancellationRequested ? 1 : 0) | (ResultAvailable ? 2 : 0));
-            // Old clients and persisted receipts use the original seven bytes without the extension.
-            if (includeCleanup)
-            {
-                frame[2] |= (byte)((int)cleanup << 2);
-                if (ReadOutstanding == true)
-                    frame[2] |= ReadOutstandingBit;
-                if (catalogRead)
-                    frame[2] |= CatalogReadBit;
-            }
-            Buffer.BlockCopy(BitConverter.GetBytes(DirectoryReadAttempts ?? -1), 0, frame, 3, 4);
-            return frame;
-        }
-
-        internal static CoordinatorProgress FromFrame(byte[] frame, bool includeCleanup = false)
-        {
-            if (frame.Length != FrameLength || frame[0] != 1 || frame[1] > (byte)CoordinatorPhase.Failed)
-                throw new InvalidDataException("The coordinator progress frame is invalid.");
-            var phase = (CoordinatorPhase)frame[1];
-            int attempts = BitConverter.ToInt32(frame, 3);
-            if (attempts < 0 && (attempts != -1 || phase != CoordinatorPhase.Unresolved))
-                throw new InvalidDataException("The coordinator progress attempt count is invalid.");
-            bool outstanding = (frame[2] & ReadOutstandingBit) != 0;
-            bool catalog = (frame[2] & CatalogReadBit) != 0;
-            var state = (Cleanup)((frame[2] & ~(ReadOutstandingBit | CatalogReadBit)) >> 2);
-            if (catalog && (!includeCleanup || attempts != 0 || state != Cleanup.NotStarted ||
-                (!outstanding && phase != CoordinatorPhase.Collecting) || (frame[2] & 2) != 0))
-                throw new InvalidDataException("The catalog read state is invalid.");
-            if (outstanding && (state != Cleanup.NotStarted || (!catalog && attempts < 1) || (frame[2] & 2) != 0 ||
-                (phase != CoordinatorPhase.Collecting && phase != CoordinatorPhase.Cancelling &&
-                 phase != CoordinatorPhase.Unresolved)))
-                throw new InvalidDataException("The coordinator read state is invalid.");
-            bool cancelled = (frame[2] & 1) != 0;
-            bool available = (frame[2] & 2) != 0;
-            if (state != Cleanup.Unknown)
-            {
-                if (!includeCleanup || attempts < 0 || state > Cleanup.Complete || (cancelled && available))
-                    throw new InvalidDataException("The coordinator progress frame is invalid.");
-
-                // A journal fault can hide any live phase, without changing the worker snapshot.
-                if (phase != CoordinatorPhase.Unresolved)
-                {
-                    bool cancelling = phase == CoordinatorPhase.Cancelling;
-                    bool cleaning = phase == CoordinatorPhase.Settling;
-                    if (phase < CoordinatorPhase.Preparing || phase > CoordinatorPhase.Cancelling ||
-                        (phase == CoordinatorPhase.Preparing && attempts != 0) ||
-                        (phase == CoordinatorPhase.Collecting && attempts == 0 && !catalog) ||
-                        cancelling != cancelled || state > Cleanup.Running ||
-                        (cleaning && state != Cleanup.Running) ||
-                        (!cleaning && !cancelling && state != Cleanup.NotStarted))
-                        throw new InvalidDataException("The coordinator cleanup state is invalid.");
-                }
-            }
-            return new CoordinatorProgress(phase, attempts < 0 ? (int?)null : attempts, cancelled, available)
-            {
-                cleanup = state,
-                catalogRead = catalog,
-                ReadOutstanding = state == Cleanup.Unknown ? (bool?)null : outstanding
-            };
         }
     }
 
@@ -362,10 +311,10 @@ namespace ADAnalyzer.Assessment
     // stay in the separately operated Windows coordinator process.
     public sealed partial class ScanCoordinator : IDisposable
     {
-        internal const int RequestLength = 34;
-        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary }
+        internal const int RequestLength = CoordinatorPipe.RequestLength;
         internal const int OfferLength = 18;
         private int issuing;
+        private int readingReport;
         private Task turnover;
         private bool Retiring { get { return turnover != null && turnover.Status != TaskStatus.RanToCompletion; } }
         private enum ScheduleAction { Queue, Advance, Observe, Cancel }
@@ -414,6 +363,7 @@ namespace ADAnalyzer.Assessment
         private Route sharedRoute;
         private SharedApprovals approvals;
         private readonly Func<OperatorRequest, OperatorGrant> operatorReader;
+        private string brokerSid;
 
         private ScanCoordinator(Guid revision, Func<OperatorRequest, OperatorGrant> reader) : this()
         {
@@ -436,6 +386,243 @@ namespace ADAnalyzer.Assessment
             return new ScanCoordinator(revision, read);
         }
 
+        private ProfileHistory profileHistory;
+
+        public static void InitializeProfileEdits(CheckpointProfile store, CatalogApproval original)
+        {
+            ProfileHistory.Initialize(store, original);
+        }
+
+        // Reconcile an interrupted reply before registering a new listener.
+        public static Guid ReadSelectedProfileRevision(CheckpointProfile store, CatalogApproval[] editions)
+        {
+            return new ProfileHistory(store, editions).Selected;
+        }
+
+        // The host supplies the approved sequence. Clients can select the next edition only.
+        public void EnableProfileEdits(CheckpointProfile store, CatalogApproval[] editions)
+        {
+            lock (gate)
+            {
+                if (server != null || closing || sharedRoute == null || profileHistory != null)
+                    throw new InvalidOperationException("Configure the shared profile before listening.");
+                var history = new ProfileHistory(store, editions);
+                history.RequireRegistration(sharedRoute, operatorRevision);
+                profileHistory = history;
+            }
+        }
+
+        public Guid SelectedProfileRevision
+        {
+            get { return profileHistory == null ? operatorRevision : profileHistory.Selected; }
+        }
+
+        private bool CurrentEdition
+        {
+            get { return profileHistory == null || profileHistory.Selected == operatorRevision; }
+        }
+
+        private bool ApproveEdit(string caller, CatalogApproval selected, string purpose)
+        {
+            var request = new OperatorRequest(caller, selected.Route, selected.Revision,
+                selected.Intent, purpose, selected.Reader, brokerSid);
+            return approvals.Check(() => ReadApproval(request));
+        }
+
+        private byte SelectRevision(string caller, Guid route, Guid expected, Guid proposed)
+        {
+            var history = profileHistory;
+            if (history == null || route != sharedRoute.Id || !sharedRoute.Admits(caller) ||
+                !Monitor.TryEnter(history))
+                return 0;
+            try
+            {
+                CatalogApproval current, next;
+                if (!history.TrySelect(expected, proposed, out current, out next) ||
+                    !ApproveEdit(caller, current, "EditCurrent") || !ApproveEdit(caller, next, "EditNext"))
+                    return 0;
+
+                // Order retirement against reservation. Storage never runs under a scan lock
+                // or in a membership callback that could outlive the permission deadline.
+                if (!Monitor.TryEnter(gate, TimeSpan.FromMilliseconds(250)))
+                    return 0;
+                try
+                {
+                    if (closing || faulted)
+                        return 0;
+                    history.Suspend();
+                }
+                finally { Monitor.Exit(gate); }
+                try
+                {
+                    history.Commit(current, next, caller);
+                    return 1;
+                }
+                catch (Exception error)
+                {
+                    if (!IsJournalFailure(error) && !(error is InvalidOperationException) &&
+                        !(error is ArgumentException))
+                        throw;
+                    // Only reopening the protected history can resolve an uncertain write.
+                    return 2;
+                }
+            }
+            finally { Monitor.Exit(history); }
+        }
+
+        private sealed class ProfileHistory
+        {
+            private const string Anchor = "profile.origin";
+            private readonly CheckpointProfile store;
+            private readonly CatalogApproval[] editions;
+            private readonly Dictionary<string, CatalogApproval> prior =
+                new Dictionary<string, CatalogApproval>(StringComparer.Ordinal);
+            private readonly string storeId;
+            private volatile int index;
+
+            internal Guid Selected
+            {
+                get
+                {
+                    int current = index;
+                    return current < 0 ? Guid.Empty : editions[current].Revision;
+                }
+            }
+
+            internal static void Initialize(CheckpointProfile store, CatalogApproval original)
+            {
+                if (store == null || original == null || original.ProfileId == null)
+                    throw new ArgumentException("Supply a validated initial profile and private directory.");
+                using (var directory = store.Open())
+                {
+                    if (directory.OwnerSid != original.Broker || Directory.EnumerateFileSystemEntries(directory.Root).Any())
+                        throw new InvalidOperationException("Use a fresh broker-owned profile directory.");
+                    CheckpointStore.EnsureProtected(directory, Anchor, Binding(directory, original), 1024);
+                }
+            }
+
+            internal ProfileHistory(CheckpointProfile store, CatalogApproval[] approvals)
+            {
+                if (store == null || approvals == null || approvals.Length == 0)
+                    throw new ArgumentException("Supply the approved profile history.");
+                this.store = store;
+                editions = (CatalogApproval[])approvals.Clone();
+                using (var directory = store.Open())
+                {
+                    storeId = directory.StoreId;
+                    var first = editions[0];
+                    var seen = new HashSet<Guid>();
+                    foreach (var entry in editions)
+                        if (entry == null || entry.ProfileId == null || entry.ProfileId != first.ProfileId ||
+                            entry.Broker != directory.OwnerSid || entry.Route != first.Route ||
+                            entry.Reader != first.Reader || !seen.Add(entry.Revision))
+                            throw new InvalidDataException("The approved profile history does not match this route.");
+                    index = ReadSelection(directory);
+                    // Only authenticated predecessors of this registration can explain old receipts.
+                    for (int i = 0; i < index; i++)
+                        prior.Add(editions[i].Intent, editions[i]);
+                }
+            }
+
+            internal bool TryPrior(byte[] intent, out CatalogApproval approval)
+            {
+                return prior.TryGetValue(Convert.ToBase64String(intent), out approval);
+            }
+
+            private int ReadSelection(CheckpointDirectory directory)
+            {
+                var anchor = CheckpointStore.ReadProtected(directory, Anchor, 1024);
+                if (anchor == null || !anchor.SequenceEqual(Binding(directory, editions[0])))
+                    throw new InvalidDataException("The original profile approval is unavailable.");
+                int selected = 0;
+                for (int i = 0; i < editions.Length; i++)
+                {
+                    byte[] bytes = CheckpointStore.ReadProtected(directory, Name(editions[i]), 1024);
+                    if (bytes == null)
+                        continue;
+                    if (i != selected || i + 1 >= editions.Length ||
+                        !Matches(bytes, directory, editions[i], editions[i + 1]))
+                        throw new InvalidDataException("The profile change history is incomplete or inconsistent.");
+                    selected = i + 1;
+                }
+                return selected;
+            }
+
+            internal void RequireRegistration(Route route, Guid revision)
+            {
+                var entry = editions[index];
+                if (entry.Revision != revision || entry.Route != route.Id || entry.Reader != route.ReaderSid ||
+                    entry.ProfileId != route.PilotPlan.ProfileId || entry.Intent != Convert.ToBase64String(route.Intent))
+                    throw new InvalidDataException("Register the exact selected profile and revision.");
+            }
+
+            internal void VerifyRegistration(Route route, Guid revision)
+            {
+                // A different listener could have published an edit after this host was configured.
+                var latest = new ProfileHistory(store, editions);
+                latest.RequireRegistration(route, revision);
+                if (latest.storeId != storeId)
+                    throw new InvalidDataException("The profile directory changed before startup.");
+            }
+
+            internal bool TrySelect(Guid expected, Guid proposed, out CatalogApproval current, out CatalogApproval next)
+            {
+                int i = index;
+                current = next = null;
+                if (i < 0 || i + 1 >= editions.Length || editions[i].Revision != expected ||
+                    editions[i + 1].Revision != proposed)
+                    return false;
+                current = editions[i];
+                next = editions[i + 1];
+                return true;
+            }
+
+            internal void Suspend() { index = -1; }
+
+            internal void Commit(CatalogApproval current, CatalogApproval next, string caller)
+            {
+                using (var directory = store.Open())
+                {
+                    if (directory.StoreId != storeId || directory.OwnerSid != current.Broker ||
+                        editions[ReadSelection(directory)] != current)
+                        throw new InvalidDataException("The profile directory or selected revision changed.");
+                    var change = Change(directory, current, next, caller, DateTimeOffset.UtcNow.UtcTicks);
+                    CheckpointStore.EnsureProtected(directory, Name(current), change, 1024);
+                    index = Array.IndexOf(editions, next);
+                }
+            }
+
+            private static string Name(CatalogApproval entry)
+            {
+                return "profile-" + entry.Revision.ToString("N") + ".next";
+            }
+
+            private static byte[] Binding(CheckpointDirectory directory, CatalogApproval entry)
+            {
+                return CheckpointStore.HashCustody(directory).Concat(entry.Route.ToByteArray())
+                    .Concat(entry.Revision.ToByteArray()).Concat(Convert.FromBase64String(entry.Intent)).ToArray();
+            }
+
+            private static byte[] Change(CheckpointDirectory directory, CatalogApproval previous,
+                CatalogApproval current, string editor, long ticks)
+            {
+                return Binding(directory, previous).Concat(Binding(directory, current))
+                    .Concat(BitConverter.GetBytes(ticks)).Concat(Encoding.ASCII.GetBytes(editor)).ToArray();
+            }
+
+            private static bool Matches(byte[] bytes, CheckpointDirectory directory,
+                CatalogApproval previous, CatalogApproval current)
+            {
+                var binding = Binding(directory, previous).Concat(Binding(directory, current)).ToArray();
+                if (bytes.Length <= binding.Length + 8 || !bytes.Take(binding.Length).SequenceEqual(binding))
+                    return false;
+                long ticks = BitConverter.ToInt64(bytes, binding.Length);
+                var editor = Encoding.ASCII.GetString(bytes, binding.Length + 8, bytes.Length - binding.Length - 8);
+                return ticks > 0 && ticks <= DateTimeOffset.MaxValue.UtcTicks &&
+                    new SecurityIdentifier(editor).Value == editor;
+            }
+        }
+
         public string GetApprovedIntent(Guid routeId)
         {
             lock (gate)
@@ -448,7 +635,7 @@ namespace ADAnalyzer.Assessment
         }
 
         // Only the server calls this reader. Never run it while holding the journal or active-control lock.
-        private bool Approved(Route route, string caller, string purpose)
+        private bool Approved(Route route, string caller, string purpose, CatalogApproval prior = null)
         {
             if (!route.Admits(caller))
                 return false;
@@ -457,8 +644,20 @@ namespace ADAnalyzer.Assessment
             if (resolvingOperator.Value)
                 return false;
             var request = new OperatorRequest(caller, route.Id, operatorRevision,
-                Convert.ToBase64String(route.Intent), purpose, route.ReaderSid);
-            return route.Shared ? approvals.Check(() => ReadApproval(request)) : ReadApproval(request);
+                Convert.ToBase64String(route.Intent), purpose, route.ReaderSid, brokerSid);
+            bool admission = purpose == "Offer" || purpose == "DiscloseOffer" ||
+                purpose == "Confirm" || purpose == "Admit" || purpose == "Background" || purpose == "Dispatch";
+            if (admission && !CurrentEdition)
+                return false;
+            if (prior != null)
+            {
+                // Both grants share the ordinary permission deadline and reader slot.
+                return route.Shared && CurrentEdition && approvals.Check(() => ReadApproval(request),
+                    () => ReadApproval(new OperatorRequest(caller, prior.Route, prior.Revision, prior.Intent,
+                        "Receipt" + purpose, prior.Reader, brokerSid)));
+            }
+            bool allowed = route.Shared ? approvals.Check(() => ReadApproval(request)) : ReadApproval(request);
+            return allowed && (!admission || CurrentEdition);
         }
 
         private bool ReadApproval(OperatorRequest request)
@@ -493,7 +692,7 @@ namespace ADAnalyzer.Assessment
             private readonly List<Task> readers = new List<Task>();
             private int outstanding;
 
-            internal bool Check(Func<bool> read)
+            internal bool Check(Func<bool> read, Func<bool> second = null)
             {
                 var elapsed = Stopwatch.StartNew();
                 var answer = new TaskCompletionSource<bool>();
@@ -508,7 +707,11 @@ namespace ADAnalyzer.Assessment
                     work.Add(() =>
                     {
                         bool allowed = false;
-                        try { allowed = elapsed.ElapsedMilliseconds < Budget && read(); }
+                        try
+                        {
+                            allowed = elapsed.ElapsedMilliseconds < Budget && read() &&
+                                (second == null || (elapsed.ElapsedMilliseconds < Budget && second()));
+                        }
                         finally
                         {
                             lock (readers)
@@ -622,15 +825,35 @@ namespace ADAnalyzer.Assessment
             if (operatorReader == null)
                 throw new InvalidOperationException("Catalog scans require a restricted coordinator.");
 
+            bool inventory;
+            var inputs = CopyCatalogInputs(definition, bindings, out inventory);
+            intent = CatalogIntent(inputs, inventory, readerSid);
+            var profile = inventory ? DomainProfile.WithInventory(inputs[0], inputs[2]) : inputs[0];
+            return CatalogAnalyzer.CreateManagedWorker(profile, pages, populations, inputs[1]).Assessment;
+        }
+
+        internal static object[] CopyCatalogInputs(object definition, object bindings, out bool inventory)
+        {
             var wrapper = definition as PSObject;
             var supplied = (wrapper == null ? definition : wrapper.ImmediateBaseObject) as DomainProfile.Inputs;
-            var inputs = DomainProfile.CopyInputs(new object[] {
+            inventory = supplied != null;
+            return DomainProfile.CopyInputs(new object[] {
                 supplied == null ? definition : supplied.Definition, bindings,
                 supplied == null ? null : supplied.Inventory
             });
-            intent = CatalogIntent(inputs, supplied != null, readerSid);
-            var profile = supplied == null ? inputs[0] : DomainProfile.WithInventory(inputs[0], inputs[2]);
-            return CatalogAnalyzer.CreateManagedWorker(profile, pages, populations, inputs[1]).Assessment;
+        }
+
+        internal static string SharedIntent(Guid revision, string readerSid, object definition, object bindings)
+        {
+            bool inventory;
+            var inputs = CopyCatalogInputs(definition, bindings, out inventory);
+            return Convert.ToBase64String(WithRevision(revision, CatalogIntent(inputs, inventory, readerSid)));
+        }
+
+        private static byte[] WithRevision(Guid revision, byte[] intent)
+        {
+            using (var hash = SHA256.Create())
+                return hash.ComputeHash(revision.ToByteArray().Concat(intent).ToArray());
         }
 
         private static byte[] CatalogIntent(object[] inputs, bool inventory, string readerSid)
@@ -765,6 +988,7 @@ namespace ADAnalyzer.Assessment
                 {
                     if (identity.User == null || routes.Values.Any(route => route.Admits(identity.User.Value)))
                         throw new UnauthorizedAccessException("The coordinator must be run by a separate Windows account.");
+                    brokerSid = identity.User.Value;
                     journal = new CoordinatorJournal(storage, operatorReader != null);
                     try
                     {
@@ -775,7 +999,12 @@ namespace ADAnalyzer.Assessment
                         for (int i = 0; i < count; i++)
                             listeners.Add(CoordinatorPipe.CreateServer(identity.User, operators, i == 0, count));
 
-                        server = Task.WhenAll(listeners.Select(listener => Task.Run(() => ServeAsync(listener))));
+                        if (profileHistory != null)
+                            profileHistory.VerifyRegistration(sharedRoute, operatorRevision);
+                        var tasks = listeners.Select(listener => Task.Run(() => ServeAsync(listener)));
+                        if (reportStore != null)
+                            tasks = tasks.Concat(new[] { Task.Run(new Func<Task>(MaintainReports)) });
+                        server = Task.WhenAll(tasks);
                     }
                     catch
                     {
@@ -786,6 +1015,7 @@ namespace ADAnalyzer.Assessment
                     }
                 }
             }
+            SweepExpiredReports();
         }
 
         // Only the trusted broker supplies approved occurrences. The existing pipe cannot submit a due time.
@@ -996,13 +1226,30 @@ namespace ADAnalyzer.Assessment
             while (!stopping.IsCancellationRequested)
             {
                 bool accepted = false;
+                bool report = false;
                 try
                 {
                     await listener.WaitForConnectionAsync(stopping.Token).ConfigureAwait(false);
                     accepted = true;
                     byte[] frame = await CoordinatorPipe.ReadFrame(listener, RequestLength, stopping.Token).ConfigureAwait(false);
                     string caller = CoordinatorPipe.GetClientSid(listener).Value;
-                    if (pilotRoute != null && frame[0] == ForegroundPilot.Version && frame[1] == (byte)Command.Issue)
+                    if (frame[0] == ForegroundPilot.ReportVersion && frame[1] == (byte)Command.Report)
+                    {
+                        // Charge one listener through the binding read, storage, output and peer close.
+                        if (Interlocked.CompareExchange(ref readingReport, 1, 0) != 0)
+                            continue;
+                        report = true;
+                        await ServeSavedReport(listener, frame, caller).ConfigureAwait(false);
+                    }
+                    else if (frame[0] == 5 && frame[1] == (byte)Command.Edit)
+                    {
+                        var next = await CoordinatorPipe.ReadFrame(listener, 16, stopping.Token).ConfigureAwait(false);
+                        byte reply = CoordinatorPipe.GetClientSid(listener).Value == caller
+                            ? SelectRevision(caller, ParseGuid(frame, 2), ParseGuid(frame, 18), new Guid(next))
+                            : (byte)0;
+                        await CoordinatorPipe.WriteFrame(listener, new[] { reply }, stopping.Token).ConfigureAwait(false);
+                    }
+                    else if (pilotRoute != null && frame[0] == ForegroundPilot.Version && frame[1] == (byte)Command.Issue)
                     {
                         await ServeForeground(listener, frame, caller).ConfigureAwait(false);
                     }
@@ -1045,6 +1292,8 @@ namespace ADAnalyzer.Assessment
                 }
                 finally
                 {
+                    if (report)
+                        Interlocked.Exchange(ref readingReport, 0);
                     if (!stopping.IsCancellationRequested && accepted)
                     {
                         try { listener.Disconnect(); }
@@ -1123,7 +1372,7 @@ namespace ADAnalyzer.Assessment
             {
                 if (closing || faulted)
                     return CoordinatorPhase.Unavailable;
-                if (!journal.IssuedRequests || !routes.TryGetValue(id, out route) || !route.Admits(caller))
+                if (!CurrentEdition || !journal.IssuedRequests || !routes.TryGetValue(id, out route) || !route.Admits(caller))
                     return CoordinatorPhase.Denied;
                 if (Reservation != null)
                     return CoordinatorPhase.Busy;
@@ -1136,6 +1385,7 @@ namespace ADAnalyzer.Assessment
                     lock (controls)
                         turnover = Task.Run(new Action(() =>
                         {
+                            MaintainReportStore(true);
                             journal.PrepareIssue();
                             lock (controls)
                                 summaries.Advance();
@@ -1172,7 +1422,8 @@ namespace ADAnalyzer.Assessment
                 Route current;
                 if (closing || faulted || Retiring || !journal.IssuedRequests)
                     return new CoordinatorProgress(CoordinatorPhase.Unavailable);
-                if (!routes.TryGetValue(route.Id, out current) || current != route || !route.Admits(caller))
+                if (!routes.TryGetValue(route.Id, out current) || current != route || !route.Admits(caller) ||
+                    !CurrentEdition)
                     return new CoordinatorProgress(CoordinatorPhase.Denied);
                 if (Reservation != null)
                     return new CoordinatorProgress(CoordinatorPhase.Busy);
@@ -1238,6 +1489,8 @@ namespace ADAnalyzer.Assessment
                 return denied;
             CoordinatorRecord record;
             CoordinatorProgress response = null;
+            bool completed = false;
+            Task batch = null;
             lock (controls)
             {
                 record = activeWork != null ? Reservation : null;
@@ -1262,6 +1515,8 @@ namespace ADAnalyzer.Assessment
                             return unavailable;
                         if (record == null)
                             return denied;
+                        completed = true;
+                        batch = turnover;
                         response = CompletedProgress(record);
                     }
                 }
@@ -1280,10 +1535,18 @@ namespace ADAnalyzer.Assessment
 
             Route route;
             var request = record.Request;
-            if (!routes.TryGetValue(request.Route, out route) || route.IsCheckpoint ||
-                !request.Matches(new CoordinatorRequest(id, route.Id,
-                    route.Shared ? request.OperatorSid : caller, route.Intent)) ||
-                !Approved(route, caller, cancel ? "Cancel" : "Status"))
+            if (!routes.TryGetValue(request.Route, out route) || route.IsCheckpoint)
+                return denied;
+            CatalogApproval prior = null;
+            if (!request.Matches(new CoordinatorRequest(id, route.Id,
+                route.Shared ? request.OperatorSid : caller, route.Intent)))
+            {
+                // Never consult history for a reservation, cancellation or scheduled request.
+                if (cancel || !completed || route != sharedRoute || request.Id != id || request.DueUtc.HasValue ||
+                    profileHistory == null || !profileHistory.TryPrior(request.Intent, out prior))
+                    return denied;
+            }
+            if (!Approved(route, caller, cancel ? "Cancel" : "Status", prior))
                 return denied;
 
             if (response == null)
@@ -1296,7 +1559,24 @@ namespace ADAnalyzer.Assessment
                     response = ObserveActive(cancel);
                 }
             }
-            return Approved(route, caller, "Disclose") ? response : denied;
+            if (!Approved(route, caller, "Disclose", prior))
+                return denied;
+            if (prior == null)
+                return response;
+
+            // A delayed grant cannot revive a retired batch or expose a live result.
+            if (!Monitor.TryEnter(gate))
+                return unavailable;
+            try
+            {
+                if (closing || faulted || Retiring || turnover != batch || !CurrentEdition)
+                    return unavailable;
+                return new CoordinatorProgress(response.State, response.DirectoryReadAttempts, response.CancellationRequested);
+            }
+            finally
+            {
+                Monitor.Exit(gate);
+            }
         }
 
         // A sharing violation on another receipt leaves its disposition unknown. Refuse
@@ -1403,6 +1683,13 @@ namespace ADAnalyzer.Assessment
             {
                 // Reservation and engine startup may have stalled after the confirmation.
                 // Recheck the same authenticated route in the worker, outside both coordinator locks.
+                Action prepare = null;
+                if (session != null && session.Save)
+                    prepare = () =>
+                    {
+                        if (!session.PrepareReport(() => SelectReport(session, route, request)))
+                            throw new UnauthorizedAccessException("Report selection could not be confirmed.");
+                    };
                 Action beforeExecution = null;
                 if (operatorReader != null)
                     beforeExecution = () =>
@@ -1417,17 +1704,22 @@ namespace ADAnalyzer.Assessment
                 var admitted = route.Begin(heldStore, () => RecordSlotAdmission(observeSlotAcquisition, admittedUtc =>
                 {
                     // Once reservation starts, the saved ID owns any uncertain reply.
-                    if (deadline.IsCancellationRequested || (session != null && (session.Expired || session.Detached)))
+                    if (!CurrentEdition || deadline.IsCancellationRequested ||
+                        (session != null && (session.Expired || session.Detached)))
                         throw new InvalidOperationException("The coordinator offer expired before admission.");
                     reservationAttempted = true;
                     if (generation.HasValue)
                         journal.ReserveIssued(request, generation.Value);
                     else
                         journal.Reserve(request, admittedUtc);
-                }), beforeExecution);
+                }), beforeExecution, prepare);
                 heldStore = null;
                 if (session != null)
+                {
+                    if (session.Save)
+                        admitted.Saving = session;
                     session.Attach(admitted.Operation);
+                }
                 lock (controls)
                     activeWork = admitted;
                 activeWork.Operation.Completion.ContinueWith(WorkerEnded, CancellationToken.None,
@@ -1500,6 +1792,32 @@ namespace ADAnalyzer.Assessment
                 lastResultId == record.Request.Id && (lastScan != null || lastCatalog != null || lastCheckpoint != null));
         }
 
+        // Only the opted-in capture holds this binding, and only during encoding.
+        internal sealed class IssuedCatalog
+        {
+            internal readonly CatalogResult Result;
+            internal readonly CatalogSummary Summary;
+            internal readonly Guid OperationId, Revision;
+            internal readonly DateTimeOffset CompletedAt;
+            internal readonly string OperatorSid, ReaderSid, BrokerSid, Intent, Audience;
+
+            internal IssuedCatalog(CatalogResult result, ScanOperation operation, CoordinatorRequest request,
+                ScanCoordinator broker, CatalogSummary summary, bool publish)
+            {
+                Audience = publish ? CatalogPublication.Audience : "BrokerOnly";
+                Result = result;
+                OperationId = operation.Id;
+                CompletedAt = operation.CatalogCompletedAt;
+                Summary = summary;
+                // A later profile edit cannot relabel the admitted operation.
+                Revision = broker.operatorRevision;
+                OperatorSid = request.OperatorSid;
+                ReaderSid = broker.sharedRoute == null ? null : broker.sharedRoute.ReaderSid;
+                BrokerSid = broker.brokerSid;
+                Intent = Convert.ToBase64String(request.Intent);
+            }
+        }
+
         private void WorkerEnded(Task completion)
         {
             Work work;
@@ -1534,9 +1852,19 @@ namespace ADAnalyzer.Assessment
                     lock (controls)
                         pendingSummary = summary;
                 }
+                // The worker still owns the slot. Recording cannot change its business result.
+                var selected = work.Saving;
+                bool capture = summary != null && recordingRoute != null && recordingRoute.Id == summary.RouteId;
+                var recording = summary != null && (capture || selected != null) ?
+                    RecordSelected(new IssuedCatalog(catalog, work.Operation, settling.Request, this, summary, selected != null),
+                        capture ? recordingRoute : sharedRoute, capture ? recordingBudget : RecordedReport.Maximum) : null;
+                if (selected != null)
+                    FinishReport(selected, recording);
                 var progress = work.Checkpoint == null ? null : work.Checkpoint.LastCommittedProgress;
                 work.Dispose();
                 journal.Complete(CoordinatorProgress.Observe(snapshot, true));
+                if (selected != null && selected.SaveOutcome == "Published")
+                    ConfirmReportSettlement(selected);
 
                 lock (gate)
                 lock (controls)
@@ -1549,6 +1877,7 @@ namespace ADAnalyzer.Assessment
                     lastResultId = settling.Request.Id;
                     lastScan = scan;
                     lastCatalog = catalog;
+                    lastRecording = capture ? recording : null;
                     lastCatalogProgress = work.Operation.Owner is CatalogProfile ? snapshot : null;
                     lastCheckpoint = progress;
                     activeWork = null;
@@ -1676,6 +2005,7 @@ namespace ADAnalyzer.Assessment
                 route.Dispose();
             if (listener != null)
                 listener.Dispose();
+            reportWake.Dispose();
             stopping.Dispose();
             if (fault != null)
                 throw new IOException("The coordinator listener ended unexpectedly.", fault);
@@ -1693,6 +2023,7 @@ namespace ADAnalyzer.Assessment
         private sealed class Work : IDisposable
         {
             internal readonly ScanOperation Operation;
+            internal ForegroundSession Saving;
             internal readonly CheckpointScanOperation Checkpoint;
             private readonly CheckpointDirectory heldStore;
 
@@ -1827,8 +2158,7 @@ namespace ADAnalyzer.Assessment
             {
                 // Persist the authority revision in the existing receipt digest. Restored content
                 // or a legacy owner-only receipt cannot silently become a current authorization.
-                using (var hash = SHA256.Create())
-                    Intent = hash.ComputeHash(revision.ToByteArray().Concat(Intent).ToArray());
+                Intent = WithRevision(revision, Intent);
             }
 
             private byte[] Fingerprint()
@@ -2006,10 +2336,10 @@ namespace ADAnalyzer.Assessment
                     writer.Write(value.Value.ToByteArray());
             }
 
-            internal Work Begin(CheckpointDirectory heldStore, Action beforeDispatch, Action beforeExecution)
+            internal Work Begin(CheckpointDirectory heldStore, Action beforeDispatch, Action beforeExecution, Action prepare)
             {
                 if (catalog != null)
-                    return new Work(ScanWorker.StartCatalog(catalog, false, beforeDispatch, beforeExecution));
+                    return new Work(ScanWorker.StartCatalog(catalog, false, beforeDispatch, beforeExecution, prepare));
                 if (checkpoint == null)
                     return new Work(assessment.StartScan(plan, credential, "Start", beforeDispatch, beforeExecution));
                 var operation = assessment.RunCheckpointStep(checkpoint, checkpointRequestId, storage, credential,
@@ -2036,7 +2366,26 @@ namespace ADAnalyzer.Assessment
 
         public CoordinatorProgress Start(Guid route, Guid request)
         {
-            return Send(ScanCoordinator.Command.Start, route, request);
+            return Send(Command.Start, route, request);
+        }
+
+        // A lost reply is not a refusal. Reconcile the broker's protected selection before retrying.
+        public string SelectProfileRevision(Guid route, Guid expected, Guid proposed)
+        {
+            if (route == Guid.Empty || expected == Guid.Empty || proposed == Guid.Empty || expected == proposed)
+                throw new ArgumentException("Select a route and two different profile revisions.");
+            using (var pipe = CoordinatorPipe.Connect(owner))
+            {
+                var frame = new byte[ScanCoordinator.RequestLength + 16];
+                frame[0] = 5;
+                frame[1] = (byte)Command.Edit;
+                route.ToByteArray().CopyTo(frame, 2);
+                expected.ToByteArray().CopyTo(frame, 18);
+                proposed.ToByteArray().CopyTo(frame, ScanCoordinator.RequestLength);
+                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
+                var reply = CoordinatorPipe.ReadFrame(pipe, 1, CancellationToken.None).GetAwaiter().GetResult();
+                return reply[0] == 1 ? "Selected" : reply[0] == 0 ? "Refused" : "Uncertain";
+            }
         }
 
         // Retain the ID before confirming. If the final reply is lost, query Status with
@@ -2049,7 +2398,7 @@ namespace ADAnalyzer.Assessment
             {
                 var frame = new byte[ScanCoordinator.RequestLength];
                 frame[0] = 2;
-                frame[1] = (byte)ScanCoordinator.Command.Issue;
+                frame[1] = (byte)Command.Issue;
                 Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
                 CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
                 var offer = CoordinatorPipe.ReadFrame(pipe, ScanCoordinator.OfferLength,
@@ -2064,7 +2413,7 @@ namespace ADAnalyzer.Assessment
                     return new CoordinatorProgress(phase);
 
                 recordId(id);
-                frame[1] = (byte)ScanCoordinator.Command.Confirm;
+                frame[1] = (byte)Command.Confirm;
                 Buffer.BlockCopy(id.ToByteArray(), 0, frame, 18, 16);
                 CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
                 var result = CoordinatorPipe.ReadFrame(pipe, CoordinatorProgress.FrameLength,
@@ -2075,7 +2424,7 @@ namespace ADAnalyzer.Assessment
 
         public CoordinatorProgress Status(Guid request)
         {
-            return Send(ScanCoordinator.Command.Status, Guid.Empty, request);
+            return Send(Command.Status, Guid.Empty, request);
         }
 
         // A null response supplies no answer. It does not establish that a scan never started.
@@ -2087,7 +2436,7 @@ namespace ADAnalyzer.Assessment
             {
                 var frame = new byte[ScanCoordinator.RequestLength];
                 frame[0] = CatalogSummary.Version;
-                frame[1] = (byte)ScanCoordinator.Command.Summary;
+                frame[1] = (byte)Command.Summary;
                 Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
                 Buffer.BlockCopy(request.ToByteArray(), 0, frame, 18, 16);
                 CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
@@ -2099,30 +2448,17 @@ namespace ADAnalyzer.Assessment
 
         public CoordinatorProgress StatusWithCleanup(Guid request)
         {
-            return Send(ScanCoordinator.Command.StatusWithCleanup, Guid.Empty, request);
+            return Send(Command.StatusWithCleanup, Guid.Empty, request);
+        }
+
+        private CoordinatorProgress Send(Command command, Guid route, Guid request)
+        {
+            return CoordinatorPipe.Send(owner, command, route, request);
         }
 
         public CoordinatorProgress Cancel(Guid request)
         {
-            return Send(ScanCoordinator.Command.Cancel, Guid.Empty, request);
-        }
-
-        private CoordinatorProgress Send(ScanCoordinator.Command command, Guid route, Guid request)
-        {
-            if (request == Guid.Empty || (command == ScanCoordinator.Command.Start && route == Guid.Empty))
-                throw new ArgumentException("Select the approved route and nonempty logical coordinator request.");
-            using (var pipe = CoordinatorPipe.Connect(owner))
-            {
-                var frame = new byte[ScanCoordinator.RequestLength];
-                frame[0] = 1;
-                frame[1] = (byte)command;
-                Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
-                Buffer.BlockCopy(request.ToByteArray(), 0, frame, 18, 16);
-                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
-                var result = CoordinatorPipe.ReadFrame(pipe, CoordinatorProgress.FrameLength,
-                    CancellationToken.None).GetAwaiter().GetResult();
-                return CoordinatorProgress.FromFrame(result, command == ScanCoordinator.Command.StatusWithCleanup);
-            }
+            return Send(Command.Cancel, Guid.Empty, request);
         }
     }
 }

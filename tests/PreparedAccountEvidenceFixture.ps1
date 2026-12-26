@@ -1,7 +1,8 @@
 function Invoke-PreparedAccountEvidenceFixture {
     param(
         [string]$RepositoryRoot,
-        [hashtable]$Fixture
+        [hashtable]$Fixture,
+        [string]$Loader
     )
 
     $profileData = New-AccountFixtureProfile
@@ -89,6 +90,8 @@ function Invoke-PreparedAccountEvidenceFixture {
                 'The cold content exposed recheck-only provenance, credentials, or raw account-control values.'
             )
 
+            if ($mode -ceq 'Clear') { $pairClear = $content }
+            if ($mode -ceq 'Unavailable') { $pairGap = $content }
             $displayCopy = $content.GetBytes()
             $displayCopy[0] = 0
             $again = [ADAnalyzer.Assessment.Documents]::Prepare($scan, $selected, $artifactId, $version)
@@ -128,6 +131,38 @@ function Invoke-PreparedAccountEvidenceFixture {
                 $Fixture.Trace.Count -eq 2 -and $Fixture.ResponseCount -eq 2 -and $Fixture.AmbientAttempts.Count -eq 0) (
                 'The prepared evidence did not pass the cold route, was modified, or triggered extra provider reads.'
             )
+        }
+
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+            # Earlier production original, then two independent later observations kept from the loop above.
+            Reset-AssessmentFixtureObserver
+            $Fixture.ObservedAt = $observed.AddMinutes(-1)
+            $Fixture.Response = 'Set'
+            $setScan = $operations.Evaluate($plan, $operations.Collect($plan, $Fixture.Credential))
+            $set = [ADAnalyzer.Assessment.Documents]::Prepare($setScan, $selected, $artifactId, 'v0')
+            $setBytes = $set.GetBytes()
+            $setDigest = Get-PreparedFixtureDigest $setBytes
+            Assert-AccountFixture ($setScan.Results.Count -eq 1 -and $setScan.Results[0].Reason -ceq 'PasswordNeverExpiresSet' -and
+                $setScan.Results[0].Outcome -ceq 'Finding' -and $set.Sha256 -ceq $setDigest -and
+                $Fixture.Trace.Count -eq 2 -and $Fixture.ResponseCount -eq 2 -and $Fixture.AmbientAttempts.Count -eq 0) (
+                'The original finding was not issued by the approved two-read producer.'
+            )
+            [IO.File]::WriteAllBytes((Join-Path $fixtureRoot 'Set.json'), $setBytes)
+            $pairScript = Join-Path $PSScriptRoot 'CompareAccountEvidenceFixture.ps1'
+            $pairArguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $pairScript,
+                '-RepositoryRoot', $RepositoryRoot, '-PairRoot', $fixtureRoot,
+                '-SetDigest', $setDigest, '-SetLength', $setBytes.Length,
+                '-ClearDigest', $pairClear.Sha256, '-ClearLength', $pairClear.GetBytes().Length,
+                '-GapDigest', $pairGap.Sha256, '-GapLength', $pairGap.GetBytes().Length)
+            foreach ($kind in 'Class','Observer') {
+                $pairOutput = @(& $engine @pairArguments -PairMode $kind)
+                $marker = "PASS paired original admission via $kind"
+                Assert-AccountFixture ($LASTEXITCODE -eq 0 -and @($pairOutput | Where-Object { $_ -ceq $marker }).Count -eq 1) (
+                    'The fresh comparison did not verify both admitted originals and refusals.'
+                )
+            }
+            $Fixture.ObservedAt = $observed
+            'PASS unpacked ' + $Loader + ' prepared originals compared cold via Class with separate attempt observer'
         }
 
         Reset-AssessmentFixtureObserver

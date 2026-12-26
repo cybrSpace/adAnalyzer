@@ -20,6 +20,35 @@ public static class ScanCoordinatorFixtureState
     public static string ExpectedModulePath { get; set; }
     public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 
+    // Use only a new, unattached session. Its stopped clock never belongs to a listener.
+    public static void VerifyForegroundWait(Type coordinator)
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var type = coordinator.GetNestedType("ForegroundSession", BindingFlags.NonPublic);
+        var session = Activator.CreateInstance(type, true);
+        var clock = (System.Diagnostics.Stopwatch)type.GetField("Clock", flags).GetValue(session);
+        clock.Stop();
+        var ticks = clock.GetType().GetField("_elapsed", flags) ?? clock.GetType().GetField("elapsed", flags);
+        if (ticks == null || ticks.FieldType != typeof(long))
+            throw new InvalidOperationException("No supported stopped-clock fixture on this engine.");
+        var wait = type.GetField("WaitSeconds", flags);
+        var expired = type.GetProperty("Expired", flags);
+        foreach (int seconds in new[] { 0, 1, 1800 })
+        {
+            wait.SetValue(session, seconds);
+            long limit = seconds == 0 ? 1800000L : 1000L * seconds;
+            foreach (long ms in new[] { limit - 1, limit, limit + 1 })
+            {
+                // Stopwatch reports whole milliseconds. Check the fixture input independently.
+                long raw = (long)(((decimal)ms + 0.5m) * System.Diagnostics.Stopwatch.Frequency / 1000m);
+                ticks.SetValue(clock, raw);
+                if (clock.ElapsedMilliseconds != ms ||
+                    (bool)expired.GetValue(session, null) != (seconds > 0 && ms >= limit))
+                    throw new InvalidOperationException("Incorrect foreground expiry at " + ms + " ms.");
+            }
+        }
+    }
+
     // Place the disconnect inside the grant callback, before the worker decides to send.
     public static void VerifyForegroundWithdrawal(Type coordinator)
     {
@@ -105,6 +134,31 @@ public static class ScanCoordinatorFixtureState
         domainPageRelease.Set();
     }
 
+    // Run two actual listener starts outside the PowerShell thread. Keep the winner alive
+    // until the other claimant has tried to acquire the same Windows storage lease.
+    public static int RaceListeners(Action first, Action second)
+    {
+        using (var start = new Barrier(2))
+        {
+            Func<Action, Task<bool>> claim = listen => Task.Factory.StartNew(() =>
+            {
+                if (!start.SignalAndWait(5000)) throw new TimeoutException("Recovery barrier expired.");
+                try { listen(); return true; }
+                catch (InvalidOperationException error)
+                {
+                    if (error.Message != "This machine already has a coordinator storage owner.") throw;
+                    return false;
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            var left = claim(first);
+            var right = claim(second);
+            if (!Task.WaitAll(new Task[] { left, right }, 15000))
+                throw new TimeoutException("Unsettled recovery claimant.");
+            if (left.Result == right.Result) throw new InvalidOperationException("Expected one recovery owner.");
+            return left.Result ? 0 : 1;
+        }
+    }
+
     // Only the disposable journal is delayed. This thread never owns the broker gate.
     public static Task HoldJournal(object gate, ManualResetEventSlim ready, ManualResetEventSlim resume)
     {
@@ -185,10 +239,51 @@ public static class ScanCoordinatorFixtureState
     private static extern bool CreateDirectoryW(string path, ref SecurityAttributes attributes);
 }
 
+// Replace only the Started write on one disposable broker. Its normal IOException path
+// disconnects the real client, which must resolve the already accepted ID itself.
+public sealed class InterruptedStartReply
+{
+    public int Calls;
+    public volatile string Request;
+    public Func<System.IO.Pipes.PipeStream, int, string, CancellationToken, Task> Callback { get { return Send; } }
+
+    private Task Send(System.IO.Pipes.PipeStream pipe, int kind, string text, CancellationToken stopping)
+    {
+        if (kind == 10 && pipe.IsConnected && !stopping.IsCancellationRequested)
+            Request = text;
+        Interlocked.Increment(ref Calls);
+        throw new System.IO.IOException("Interrupted synthetic start reply.");
+    }
+}
+
+// Report time is private to one broker and independent of the scheduler and approval timestamps.
+public sealed class SyntheticReportClock
+{
+    private long ticks;
+    public int Reads;
+    public Func<DateTimeOffset> Callback { get { return Read; } }
+
+    public void Set(DateTimeOffset value)
+    {
+        Interlocked.Exchange(ref ticks, value.UtcTicks);
+    }
+
+    private DateTimeOffset Read()
+    {
+        Interlocked.Increment(ref Reads);
+        return new DateTimeOffset(Interlocked.Read(ref ticks), TimeSpan.Zero);
+    }
+}
+
 // The synthetic reader never changes Windows groups. The pipe must authenticate
 // each account and ask about its exact, independently registered route.
-public sealed class CoordinatorRoster<TRequest, TGrant>
+public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApproval : class
 {
+    public TApproval Approval, ReceiptApproval;
+    public string[] DirectMembers;
+    public TApproval[] EditApprovals;
+    public TApproval[] Mismatches;
+    public int Refusals;
     public Guid Revision, RouteA, RouteB;
     public string SidA, SidB, IntentA, IntentB, ReaderSid;
     public ManualResetEventSlim Held, Release;
@@ -217,8 +312,28 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
         var primary = caller == SidA;
         var route = primary ? RouteA : RouteB;
         var intent = primary ? IntentA : IntentB;
-        if ((!primary && caller != SidB) || (Guid)Field(request, "Revision") != Revision ||
-            (Guid)Field(request, "RouteId") != route || (string)Field(request, "Intent") != intent ||
+        if (purpose == "EditCurrent" || purpose == "EditNext")
+        {
+            if ((!primary && caller != SidB) || (Guid)Field(request, "RouteId") != route ||
+                (string)Field(request, "ReaderSid") != ReaderSid || EditApprovals == null)
+                throw new InvalidOperationException("Unexpected profile editor or route.");
+            Calls.Enqueue((primary ? "A." : "B.") + purpose);
+            if (mode == "RemoveAt" + purpose || mode == "Removed")
+                return default(TGrant);
+            foreach (var approval in EditApprovals)
+            {
+                var permission = typeof(TApproval).GetMethod("Bind").Invoke(approval, new object[] {
+                    request, "S-1-5-32-544", new[] { SidA, SidB }, true, DateTimeOffset.UtcNow
+                });
+                if (permission != null)
+                    return (TGrant)permission;
+            }
+            return default(TGrant);
+        }
+        bool receipt = purpose == "ReceiptStatus" || purpose == "ReceiptDisclose" ||
+            purpose == "ReceiptReportRead" || purpose == "ReceiptReportDisclose";
+        if ((!primary && caller != SidB) || (Guid)Field(request, "RouteId") != route ||
+            (!receipt && ((Guid)Field(request, "Revision") != Revision || (string)Field(request, "Intent") != intent)) ||
             (string)Field(request, "ReaderSid") != ReaderSid)
         {
             Calls.Enqueue("Unexpected");
@@ -232,8 +347,16 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
             return default(TGrant);
         if (mode == "Replay")
             return previous;
-        bool held = primary && ((mode == "HoldStatusA" && purpose == "Status") ||
-            (mode == "HoldCancelA" && purpose == "Cancel"));
+        // Count only this client's launch grants. The second follows the valid detach echo.
+        if (primary && mode == "RevokeDetachA" && purpose == "Background" &&
+            Interlocked.Increment(ref Disclosures) == 2)
+            return default(TGrant);
+        bool held = (primary && mode == "HoldDetachA" && purpose == "Disclose" &&
+            Interlocked.Increment(ref Disclosures) == 2) ||
+            (!primary && mode == "HoldCaptureB" && purpose == "Capture") ||
+            primary && ((mode == "HoldStatusA" && purpose == "Status") ||
+            (mode == "HoldCancelA" && purpose == "Cancel") ||
+            (mode == "HoldConfirmA" && purpose == "Confirm"));
         if (held)
         {
             // A valid late response must not grant access or release a reader slot early.
@@ -245,6 +368,10 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
             }
         }
 
+        if (mode == "InterruptReport" && !primary && purpose == "ReportDisclose" &&
+            Interlocked.Increment(ref Disclosures) > DisclosureLimit)
+            mode = Mode = "Removed";
+
         if (mode == "InterruptDetail" && !primary)
         {
             // A status refresh starts its own disclosure sequence. Count the last
@@ -254,7 +381,7 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
             if (purpose == "Disclose" && Interlocked.Increment(ref Disclosures) > DisclosureLimit)
                 mode = Mode = "Removed";
         }
-        var members = new[] { SidA, SidB };
+        var members = DirectMembers ?? new[] { SidA, SidB };
         if (mode == "RemoveA")
             members = new[] { SidB };
         if (mode == "Removed" || mode == "RemoveAt" + purpose ||
@@ -279,13 +406,36 @@ public sealed class CoordinatorRoster<TRequest, TGrant>
         bool restored = mode == "RestoreAtOffer" && !primary && purpose == "DiscloseOffer";
         if (restored)
             Interlocked.Increment(ref RestoredOffers);
-        var grant = (TGrant)typeof(TRequest).GetMethod("Bind").Invoke(request, new object[] {
-            mode == "OtherGroup" ? "S-1-5-32-545" : "S-1-5-32-544",
-            mode == "OtherRoute" ? RouteB : route,
-            restored ? RestoredRevision : (mode == "OtherRevision" || changed ? RouteB : Revision),
-            restored ? RestoredIntent : (mode == "OtherIntent" ? IntentB : intent),
-            members, mode != "Partial", observed
-        });
+        var group = mode == "OtherGroup" ? "S-1-5-32-545" : "S-1-5-32-544";
+        TGrant grant;
+        if (receipt && ReceiptApproval == null)
+            return default(TGrant);
+        if (receipt || (Approval != null && !changed && !restored))
+        {
+            var bind = typeof(TApproval).GetMethod("Bind");
+            var args = new object[] { request, group, members, mode != "Partial", observed };
+            grant = (TGrant)bind.Invoke(receipt ? ReceiptApproval : Approval, args);
+            if (mode == "Independent")
+            {
+                // Use one authenticated offer and exactly the same fresh roster for each comparison.
+                if ((object)grant == null || purpose != "Offer")
+                    throw new InvalidOperationException("Expected the approved control to bind.");
+                foreach (var candidate in Mismatches)
+                {
+                    grant = (TGrant)bind.Invoke(candidate, args);
+                    if ((object)grant != null)
+                        throw new InvalidOperationException("A different approval granted the request.");
+                    Interlocked.Increment(ref Refusals);
+                }
+            }
+        }
+        else
+            grant = (TGrant)typeof(TRequest).GetMethod("Bind").Invoke(request, new object[] {
+                group, mode == "OtherRoute" ? RouteB : route,
+                restored ? RestoredRevision : (mode == "OtherRevision" || changed ? RouteB : Revision),
+                restored ? RestoredIntent : (mode == "OtherIntent" ? IntentB : intent),
+                members, mode != "Partial", observed
+            });
         if (mode == "Allow" && purpose == "Status")
             previous = grant;
         if (held)

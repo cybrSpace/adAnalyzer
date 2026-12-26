@@ -736,13 +736,29 @@ For an approved catalog route, the restricted broker can call `RegisterCatalog` 
 
 **Shared catalog controls for a trusted fixture host.** Use a separate restricted coordinator with one `RegisterSharedCatalog` route. Give it a route ID, a bounded list of eligible Windows client SIDs, a distinct approved directory reader SID, the definition, both readers and the approved bindings. The list sets pipe access only. The host must independently approve the profile revision, scope, reader and registration intent and supply a fresh complete direct roster for `S-1-5-32-544`. Keep the owner-only route if that authority is unavailable. Changing the client list requires a listener restart. Removing approval takes effect on the next authorization check.
 
+Before registration, build `CatalogApproval` from the trusted host's separately approved broker SID, route ID, revision, reader SID, profile definition and source bindings. In the `CreateRestricted` callback, select the current approval and call its `Bind` method with the issued request and a fresh direct roster. Return no grant when approval is unavailable. Use `GetApprovedIntent` only to inspect the registration. Copying that value into the approval would let a registration confirm itself.
+
+For controlled profile changes, the broker host can prepare a sequence of approved revisions with `CatalogApproval.Prepare`. Use a new revision ID even when restoring earlier content. Keep the definitions and their order available across restarts. Initialize a separate empty broker-private directory once with `InitializeProfileEdits`. Before listening, register the selected revision and call `EnableProfileEdits`. Authorize `EditCurrent` and `EditNext` independently against the corresponding approved definitions and current operator membership.
+
+An authorized client calls `SelectProfileRevision` with the route ID, expected revision and proposed next revision. A stale request is refused. After selection, let existing work settle, restart the broker on the selected revision and launch a fresh command. If the reply is lost or uncertain, read the protected history with `ReadSelectedProfileRevision` before registering the broker again. Stop if that history cannot be verified. Never retry an edit automatically.
+
 A currently approved peer can use `StatusWithCleanup`, `Cancel` and `ReadSummary` for this shared route. The original operator remains on the receipt. An expired authorization wait denies that request. Each shared lookup has a one-second limit and continues to count against the five concurrent lookups until it returns. If shutdown times out, retain the coordinator and retry disposal after the reader recovers. This controlled route uses synthetic membership evidence. It grants no access to raw storage or private Resume and does not qualify native group lookup, elevation behavior or a managed installation. The owner-only foreground pilot stays separate.
+
+The listener admits one shared registration and up to 64 distinct operator SIDs. Recheck direct membership on each request. To add an operator or switch profiles, drain active work, finish disposing the listener, then register the authorized profile and complete roster on the same host store. A 65th entry prevents registration.
+
+For a settled request from an earlier revision of the same profile, `Status` and `StatusWithCleanup` can return the terminal state while the receipt is retained. This requires current authorization and fresh `ReceiptStatus` and `ReceiptDisclose` grants bound to the original approval in the protected history. A different profile cannot read that receipt. This lookup does not restore a report, restart a scan or authorize cancellation.
 
 Use matching client and broker packages. A catalog page or population read can be outstanding while the raw directory attempt count is zero. The trusted broker can inspect the exact request with `GetCatalogProgress` and `GetCatalogResult` while it is active or the most recently settled operation. A failed cancellation notification is visible in the broker's progress. A retained receipt after restart does not restore a result.
 
 The registered owner can use `ReadSummary(routeId, requestId)` on a matching client to recover counts after a later scan replaces the full result. Check both `EvaluationStatus` and `PopulationCoverage`. All observed checks may have answers even when expected objects were missing. A summary can appear before the broker records completion. Use `StatusWithCleanup` to check settlement.
 
 The broker keeps these counts in memory within the same two request batches. They can be unavailable during turnover, after retirement or restart, or when approval is missing. A missing summary does not mean there were no findings. Recheck the original ID and never restart a scan automatically. Saved reports have their own retention policy.
+
+**Keep a report in broker memory.** On the synthetic Windows host, the trusted broker can call `EnableCatalogCapture(routeId, maximumBytes)` for one registered catalog before listening. Only allow `Capture` and `Disclose` for an authorized issuer. The broker records the completed evaluation, including Limited coverage, before releasing the scan slot. No file is written.
+
+Use `GetCatalogCapture(routeId, revision, requestId)` before a later operation settles. A missing capture can mean the operation produced no final answer or another operation has replaced it. Check the scan and capture separately. Only `Captured` supplies a report. `CaptureRefused`, `CaptureLimitExceeded` and `CaptureFailed` leave the assessment outcome intact. Never repeat the scan automatically.
+
+The broker can retain the returned report and call `Read()` to inspect the original check positions, reasons, references and gaps. Dispose the XML reader after use. Reading does not refresh facts or reevaluate rules. Keep this object inside the trusted broker. It can outlive the latest-result slot. The in-memory pilot reserves the requested buffer, up to 16 MiB per capture. Retaining earlier reports increases memory use. Broker restart loses these reports.
 
 To inspect live worker cleanup, the request owner can call `$client.StatusWithCleanup($approvedRequestId)`. Its `CleanupState` can be `NotStarted`, `Running`, `Pending` or `Complete`. Its `ReadOutstanding` flag stays true from an admitted worker read until its callback returns or throws, including while cancellation is pending. A blank value means there is no live observation. The flag describes the local callback only. It cannot confirm that a remote system has stopped. A worker with pending cleanup can still have a result. Even after cleanup completes, wait for `Settled` to confirm durable completion. A client on an older broker may receive `Denied` for this request. Never start another scan to recover a missing status.
 
@@ -786,9 +802,51 @@ With `-Shared -Detail`, match the profile revision and collection ID to the scan
 
 Keep the `RecoveryId` from the offer. Only `ScanId` confirms the start. On an unresolved reply the command checks the same ID once. Use `StatusWithCleanup` on that ID before considering another scan. If a waiting profile is no longer approved, check the revision and scope before starting a new command.
 
+Use the broker and shared client from the same package. Refresh the shared binding when upgrading. The broker now requires a fresh acknowledgment from the connected client after checking approval and before reserving the scan. A lost offer does not authorize a retry.
+
 If a shared scan is cancelled before it issues decisions, the command returns exit 5 after settlement. All selected families remain unassessed, even if a page has already arrived. With `-Detail`, each `Unassessed` line gives the family and its active check count. Zero identifies an inventory-only family. Check the current profile before starting over. Restoring a previous profile's contents under a new approval revision requires a new command.
 
-The wait, display, severity and exit options match the owner pilot. Closing an authorized terminal requests cancellation. Losing approval ends that operator's access. A currently approved peer can still monitor and cancel the exact scan. This foreground command does not save reports. The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery have separate requirements.
+Once `-Detail` starts printing report lines, Ctrl+C stops further detail and returns exit 1 at the next line boundary. An output writer reporting a closed consumer also ends display with exit 1. Neither case changes the issued result. Check the original request ID. Do not resubmit. A stalled write must return before the client can stop.
+
+The wait, display, severity and exit options match the owner pilot. Closing an authorized terminal requests cancellation. Losing approval ends that operator's access. A currently approved peer can still monitor and cancel the exact scan. The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery have separate requirements.
+
+#### Save a shared report
+
+On a synthetic Windows host where the broker has approved a private report store for this profile, add `-Save` to a shared command. Without this option the command leaves no saved report. The owner-only pilot cannot save a shared report.
+
+```powershell
+pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Detail -Save
+```
+
+Keep the request ID. `Save=Published` confirms creation. The report contains the recorded assessment, including any coverage limits. A completed scan can still return exit 1 if saving fails. If the receipt is missing or unresolved, ask the broker operator to reconcile the original request. Starting another scan creates a different request.
+
+The broker enforces a host budget and a configurable profile budget for saved report bytes. Both must have space. A failed save leaves earlier reports in place. The controlled host also bounds each in-memory recording at 16 MiB or the lower configured capture limit. These limits do not reserve free disk space for Windows or recovery. A cancelled scan with no issued decisions has no report to publish.
+
+The broker keeps a settled report for 30 days from completion unless the host set another whole-day period for that profile when saving. A later change applies to new reports. At expiry the broker stops disclosure. It checks for expired reports in the active profile at startup, hourly and when an expired reader closes. Activity or a held file can delay removal. An unresolved save or missing settlement proof stays protected. Reconcile the original request while its terminal journal receipt is available.
+
+#### Start a shared scan in the background
+
+On a host that approves background operation, include both `-Background` and `-Save`. Keep the terminal open until the command exits. It waits for the same host slot as a foreground scan. Use `-WaitSeconds 0` for an immediate Busy response.
+
+```text
+pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Background -Save
+```
+
+Exit 0 with a matching `ScanId` confirms launch. The broker continues after the terminal closes. Check status and cleanup by that ID before reading the report. A scan can fail or be cancelled after launch, and a successful scan can still fail to save. The broker keeps the slot until settlement.
+
+If only `RecoveryId` appears, the start is uncertain. Give that ID to the broker operator to check the original request. Do not resubmit. An approved peer can check or cancel a running scan.
+
+### Read a shared report
+
+In a fresh Windows shell, use the registered profile and the exact request ID from the saved scan. Replace the example ID with yours.
+
+```text
+pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Report 12345678-1234-4321-9876-123456789abc
+```
+
+This command reads the recorded answers without starting a scan or evaluating any rule again. The broker checks the connected operator's access before disclosure and during transfer. After a profile edit it also requires approval for the original revision. Use a separate command for each read.
+
+Use the output only after exit 0 and a final `ReportTransfer=Complete` line with the same request ID. That line confirms transfer. Check the header for the original coverage, which can still be Limited. Exit 1 means the report was unavailable or the read was interrupted. Discard incomplete output and check the registration and permissions before requesting the same ID again.
 
 ### Run the owner-only foreground pilot
 
@@ -919,6 +977,8 @@ Use the packaged Command worker with an approved private checkpoint directory, t
 
 Call `StartDomainCheckpoint(plan, requestId, storage, credential)` on the worker and inspect the settled result. A committed Users batch leaves Computers pending and coverage Limited. To continue in a new process, recreate the worker with the same profile, issue its Plan and call `ResumeDomainCheckpoint(plan, requestId, storage, credential)` with the original request ID and store. Both steps verify the source and both inventories. Resume requires matching rosters, reader and cohort, and overlapping approvals covering the observations. It reads only pending Computers and evaluates both families together. Each continuation requires current approval and a valid claim on the original store. An interrupted page read stays unresolved. The worker will not replay its cursor or start another request on that store. Per-attempt read totals include renewed approvals. The resumed collection also counts the retained Users page.
 
+For a deliberate stop between Computer pages, call the same Resume method with the fifth argument `[ADAnalyzer.Assessment.DomainCheckpointRead]::FirstComputerPage`. If the first Computer page is terminal, the scan finishes normally. A qualified nonterminal page returns Limited with `CheckpointRestartPending`. The checkpoint keeps that prefix for history only. After this worker settles, start a fresh session with the same identity and approved inputs. Use the fifth argument `[ADAnalyzer.Assessment.DomainCheckpointRead]::RestartComputers` to request the one permitted replacement. It rechecks the source and both inventories, reuses the approved Users evidence, and reads Computers from the beginning under a fresh collection ID. The previous Computer page cannot supply missing rows. A repeated old continuation stops acquisition. Never retry an unresolved read. Keep this version available to finish paused work because older builds cannot interpret the additional checkpoint state.
+
 Use the final coverage and reasons before relying on any finding. A denied Computers page leaves the earlier evidence available in the Limited result. An unresolved handoff prevents automatic replay. A finished checkpoint cannot be started again under the same retained request ID. This is a private recovery workflow. It does not save a report.
 
 ### Plan the separately approved directory reader
@@ -1007,6 +1067,22 @@ $comparison
 
 Here `$reference` and `$candidate` are the two admitted evidence records, and `$approvedProfile` is the independently approved typed profile. It requires a newer candidate and comparable subject, source, rule, and evidence. `Limited` signals insufficient facts or coverage. `Incomparable` signals a conflict or a mismatch such as a non-newer observation, a different rule, or an incompatible subject or source. The password-expiry comparison can report changes to the enabled and password-expiry flags. The named disabled-state comparison uses the issued enabled flag, reports `EnabledChanged`, and leaves `PasswordNeverExpiresChanged` unset.
 
+On Windows you can instead compare two exact approved local account files in a fresh Class session. Obtain both paths, byte lengths, digests, IDs, versions and observation times independently of the files you are about to read. Each input must be an ordinary file on a fixed local drive, at most 64 KiB. The caller must also supply the approved profile and decision context. The comparison accepts no credentials.
+
+```powershell
+. ./bin/ADAnalyzer.ps1
+Initialize-ADAnalyzerAssessmentTypes
+$original = [ADAnalyzer.Assessment.LocalAccountOriginal]::new(
+    $referencePath, $referenceLength, $referenceSha256, $referenceId, $referenceVersion, $referenceTime)
+$later = [ADAnalyzer.Assessment.LocalAccountOriginal]::new(
+    $candidatePath, $candidateLength, $candidateSha256, $candidateId, $candidateVersion, $candidateTime)
+$comparer = [ADAnalyzer.Assessment.LocalAccountComparer]::new()
+$comparer.Compare($original, $later, $approvedProfile, $approvedRuleVersion, $approvedSubjectGuid,
+    $bothReaderViewsQualified, $bothTerminalCoveragesQualified)
+```
+
+Each comparer admits one pair at a time. Invalid or inaccessible inputs raise an error without returning either record. The comparer closes both files before returning a decision. It uses recorded facts only and performs no fresh scan or rule evaluation.
+
 The older `Compare-ADAnalyzerAssessment` workflow compares general assessment snapshots by their recorded identities and scope. A missing row does not establish remediation. `Complete` describes assessment completion, while individual findings describe observed compliance.
 
 ### Save an approved local artifact
@@ -1072,6 +1148,23 @@ Test-ADAnalyzerGpoPolicy -CopiedPreferencePath $approvedPath -ApprovedSha256 $ap
 After loading `bin/ADAnalyzer.ps1`, use `[ADAnalyzerGpoPolicyEvaluator]::new().EvaluateApprovedCopiedFile($approvedPath, $approvedSha256)` for the same scoped decision. Use a separate owner-private folder on a fixed local NTFS volume. The folder and file must have protected permissions granting full control only to the current Windows identity. The file must be at most 1 MiB. The XML root is level 1 and no descendant node, including text or comments, may be deeper than level 64.
 
 The receipt identifies the opened file on this host. `Present` requires a nonempty `cpassword` in the approved, parsed bytes. A recorded `cpasswordPresent="true"` indicator without a raw value returns `Unknown` with a reason. `AbsentInSelectedFile` applies only to the selected copy. No credential value is returned. Directory authority, SYSVOL version, policy-tree coverage, and effective policy need separate evidence.
+
+To qualify absence against an independent record for that copy, pass `-CopyApproval $copyApproval` to the same command or supply the record as the third argument to `EvaluateApprovedCopiedFile`. Use the approved record as issued. Do not build it by inspecting the file under test.
+
+```powershell
+Test-ADAnalyzerGpoPolicy -CopiedPreferencePath $approvedPath -ApprovedSha256 $approvedSha256 -CopyApproval $copyApproval
+```
+
+The record is a hashtable with these nine fields.
+
+| Fields | Independent evidence |
+| --- | --- |
+| `Path`, `Sha256`, `PhysicalFileId`, `ReaderSid` | Exact local path, approved digest, file identity in the receipt format above, and the Windows SID approved to read this private copy. A mismatch refuses the read. |
+| `DirectoryVersion`, `CopyVersion` | Each is a single unconverted decimal UInt32 string from the corresponding approved observation. Use null when missing or duplicated. |
+| `ValidFrom`, `ValidThrough` | DateTimeOffset values delimiting the approved interval for the local read. |
+| `FullFileCoverage` | Boolean indicating whether the approved copy covers the complete selected file. |
+
+`Provenance` reports the actual local read interval, version comparison and any qualification gap. An observed value remains `Present` even when versions disagree. A version gap, read outside the approved interval or incomplete coverage makes an otherwise negative result `Unknown`. This check trusts the supplied observations for that single copy. It does not query a directory or open an additional policy file.
 
 The prerequisites command reports platform and package availability. Network checks require an explicit `-Online` request. The script's legacy `assess` and `report` modes collect. `plan` and `remediate` collect before producing a plan and can write it to an explicit output path. Neither applies an AD change. Legacy script exit `1` marks failure. Exit `2` covers a Partial result or failing or unreadable prerequisite checks. With `-FailOnFindings`, exit `3` indicates an unsuppressed Fail or Invalid finding after the earlier checks. The module function returns or throws without exiting its caller.
 

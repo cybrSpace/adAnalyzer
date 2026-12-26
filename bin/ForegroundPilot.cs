@@ -10,6 +10,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 
 namespace ADAnalyzer.Assessment
 {
@@ -19,6 +20,7 @@ namespace ADAnalyzer.Assessment
         private byte[] pilotBinding;
         private int attachedClients;
         private int foregroundWaiter;
+        private Func<PipeStream, int, string, CancellationToken, Task> sendStarted = ForegroundPilot.Send;
 
         // The fixture host provisions one read-only binding beside its trusted client.
         // Rotating the registration also invalidates a restored copy of an old profile.
@@ -59,21 +61,94 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        private async Task ServeSavedReport(NamedPipeServerStream pipe, byte[] frame, string caller)
+        {
+            var token = stopping.Token;
+            var binding = await CoordinatorPipe.ReadFrame(pipe, 32, token).ConfigureAwait(false);
+            Guid route = ParseGuid(frame, 2), request = ParseGuid(frame, 18);
+            bool complete = false;
+            try
+            {
+                if (CoordinatorPipe.GetClientSid(pipe).Value != caller || request == Guid.Empty ||
+                    sharedRoute == null || pilotRoute != sharedRoute || route != sharedRoute.Id ||
+                    !sharedRoute.Admits(caller) || !pilotBinding.SequenceEqual(binding))
+                    throw new UnauthorizedAccessException();
+
+                using (var saved = OpenSavedCatalog(route, request, caller))
+                {
+                    Action disclose = saved.RequireDisclosure;
+                    foreach (string row in PilotReport.RecordedRows(saved.Reader))
+                    {
+                        // The escaped row contains only printable ASCII, so every byte boundary is valid UTF-8.
+                        for (int start = 0; start < row.Length; start += ForegroundPilot.ReportLimit)
+                        {
+                            int length = Math.Min(row.Length - start, ForegroundPilot.ReportLimit);
+                            byte kind = start + length == row.Length ? ForegroundPilot.ReportRow : ForegroundPilot.ReportPart;
+                            await ForegroundPilot.SendReport(pipe, kind, row.Substring(start, length), disclose, token)
+                                .ConfigureAwait(false);
+                            var ack = await CoordinatorPipe.ReadFrame(pipe, 1, token).ConfigureAwait(false);
+                            if (ack[0] != 1 || CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                                throw new UnauthorizedAccessException();
+                        }
+                    }
+                    await ForegroundPilot.SendReport(pipe, ForegroundPilot.ReportDone,
+                        ForegroundPilot.Trailer(request), disclose, token).ConfigureAwait(false);
+                    complete = true;
+                }
+            }
+            catch (Exception error)
+            {
+                if (!IsJournalFailure(error) && !(error is ArgumentException) && !(error is FormatException) &&
+                    !(error is InvalidOperationException) && !(error is XmlException) && !(error is OverflowException) &&
+                    !(error is System.Security.SecurityException))
+                    throw;
+            }
+            // Neither membership nor a report's existence is a separate public answer.
+            if (!complete)
+                await ForegroundPilot.Send(pipe, ForegroundPilot.ReportDenied, ForegroundPilot.Unavailable, token)
+                    .ConfigureAwait(false);
+        }
+
+        // The worker owns the durable Save choice. The authenticated listener owns launch acceptance.
+        private sealed class BackgroundLaunch
+        {
+            internal Task<byte[]> Answer;
+            internal readonly TaskCompletionSource<bool> Selected = new TaskCompletionSource<bool>();
+            internal readonly TaskCompletionSource<bool> Accepted = new TaskCompletionSource<bool>();
+        }
+
         private sealed class ForegroundSession
         {
             internal readonly Stopwatch Clock = Stopwatch.StartNew();
             internal int WaitSeconds;
             internal Guid RequestId;
             internal bool Shared;
+            internal bool Save;
+            internal BackgroundLaunch Background;
+            internal CatalogPublication Publication;
+            internal string SaveOutcome = "Unresolved";
             internal volatile bool Revoked;
             internal bool WithdrawalClaimed;
             internal readonly byte[] Signal = new byte[1];
             internal readonly TaskCompletionSource<Task> Watcher = new TaskCompletionSource<Task>();
 
+            internal bool PrepareReport(Func<bool> select)
+            {
+                if (Background == null)
+                    return CanDispatch(select);
+                if (Detached || !select())
+                    return false;
+                Background.Selected.SetResult(true);
+                // Gate even a catalog that would issue without making any provider calls.
+                return Background.Accepted.Task.GetAwaiter().GetResult();
+            }
+
             // Confirmation and permission checks can both overlap a disconnect.
             // Join the cancellation decision before the worker can enter cleanup.
             internal bool CanDispatch(Func<bool> approve)
             {
+                if (Background != null)
+                    return Background.Accepted.Task.GetAwaiter().GetResult() && approve();
                 var watcher = Watcher.Task.GetAwaiter().GetResult();
                 if (!Detached)
                 {
@@ -101,7 +176,7 @@ namespace ADAnalyzer.Assessment
 
             // Zero means one immediate offer, still subject to the normal confirmation timeout.
             internal bool Expired { get { return WaitSeconds > 0 && Clock.ElapsedMilliseconds >= 1000L * WaitSeconds; } }
-            internal bool Detached { get { return Withdrawal.IsCompleted; } }
+            internal bool Detached { get { return Background == null ? Withdrawal.IsCompleted : Background.Answer.IsCompleted; } }
         }
 
         private async Task ServeForeground(NamedPipeServerStream pipe, byte[] frame, string caller)
@@ -111,12 +186,17 @@ namespace ADAnalyzer.Assessment
             var route = pilotRoute;
             var options = await CoordinatorPipe.ReadFrame(pipe, ForegroundPilot.OptionsLength, token).ConfigureAwait(false);
             session.WaitSeconds = BitConverter.ToInt32(options, 32);
-            bool detail = (options[36] & 1) != 0;
+            bool detail = (options[36] & ForegroundPilot.DetailOption) != 0;
             session.Shared = (options[36] & ForegroundPilot.SharedOption) != 0;
+            session.Save = (options[36] & ForegroundPilot.SaveOption) != 0;
+            if ((options[36] & ForegroundPilot.BackgroundOption) != 0)
+                session.Background = new BackgroundLaunch();
             string threshold = PilotReport.Threshold(options[37]);
             if (route == null || route.Id != ParseGuid(frame, 2) || route.Shared != session.Shared ||
                 !route.Admits(caller) || (route.Shared && CoordinatorPipe.GetClientSid(pipe).Value != caller) ||
-                session.WaitSeconds < 0 || options[36] > 3 || (options[37] != 0 && threshold == null))
+                session.WaitSeconds < 0 || (options[36] & ~ForegroundPilot.KnownOptions) != 0 ||
+                (session.Background != null && (!session.Shared || !session.Save || detail || options[37] != 0)) ||
+                (session.Save && !session.Shared) || (options[37] != 0 && threshold == null))
             {
                 await ForegroundPilot.Send(pipe, 1, "Foreground request refused.", token).ConfigureAwait(false);
                 return;
@@ -125,6 +205,12 @@ namespace ADAnalyzer.Assessment
                 !Approved(route, caller, "Offer"))
             {
                 await ForegroundPilot.Send(pipe, 1, "Check the current profile and approval before running again.", token).ConfigureAwait(false);
+                return;
+            }
+            if (session.Save && !CanSaveReport(route.Id, caller))
+            {
+                await ForegroundPilot.Send(pipe, 1, "Report saving is unavailable for this shared profile.", token)
+                    .ConfigureAwait(false);
                 return;
             }
 
@@ -152,14 +238,18 @@ namespace ADAnalyzer.Assessment
                         }
                         if (route.Shared)
                         {
-                            if (!MayObserve(session, route, caller, "Disclose"))
+                            bool confirmed = session.Background == null ? MayObserve(session, route, caller, "Disclose") :
+                                await ConfirmBackground(pipe, session, route, caller, watch.Token).ConfigureAwait(false);
+                            if (!confirmed)
                             {
                                 await ForegroundPilot.Send(pipe, ForegroundPilot.Unresolved, "Start unconfirmed.", token)
                                     .ConfigureAwait(false);
                                 return;
                             }
-                            await ForegroundPilot.Send(pipe, ForegroundPilot.Started, session.RequestId.ToString("D"), token)
+                            await sendStarted(pipe, ForegroundPilot.Started, session.RequestId.ToString("D"), token)
                                 .ConfigureAwait(false);
+                            if (session.Background != null)
+                                return;
                         }
                         await ObserveForeground(pipe, session, route, caller, detail, threshold).ConfigureAwait(false);
                     }
@@ -180,7 +270,11 @@ namespace ADAnalyzer.Assessment
                         // Only this session's operation may be cancelled. WorkerEnded still owns settlement.
                         if (!route.Shared && session.Operation != null)
                             session.Operation.RequestCancellation();
+                        if (session.Background != null)
+                            session.Background.Accepted.TrySetResult(false);
                         watch.Cancel();
+                        if (session.Background != null && session.Background.Answer != null)
+                            DrainWithdrawal(session.Background.Answer);
                         if (session.Withdrawal != null)
                             DrainWithdrawal(session.Watcher.Task.Status == TaskStatus.RanToCompletion ?
                                 session.Watcher.Task.Result : session.Withdrawal);
@@ -191,6 +285,29 @@ namespace ADAnalyzer.Assessment
             {
                 Interlocked.Decrement(ref attachedClients);
             }
+        }
+
+        private async Task<bool> ConfirmBackground(NamedPipeServerStream pipe, ForegroundSession session,
+            Route route, string caller, CancellationToken token)
+        {
+            var launch = session.Background;
+            // The bounded answer read started before reservation. Failure or silence releases no work.
+            var first = await Task.WhenAny(launch.Selected.Task, launch.Answer, session.Operation.Completion)
+                .ConfigureAwait(false);
+            if (first != launch.Selected.Task || session.Operation.CancellationRequested ||
+                !MayObserve(session, route, caller, "Disclose") || launch.Answer.IsCompleted)
+                return false;
+            Guid nonce = Guid.NewGuid();
+            await ForegroundPilot.Send(pipe, ForegroundPilot.Detach,
+                session.RequestId.ToString("D") + " " + nonce.ToString("D"), token).ConfigureAwait(false);
+            var answer = await launch.Answer.ConfigureAwait(false);
+            if (new Guid(answer) != nonce || CoordinatorPipe.GetClientSid(pipe).Value != caller ||
+                !Approved(route, caller, "Background") || !MayObserve(session, route, caller, "Disclose") ||
+                closing || faulted || !CurrentEdition || session.Operation.CancellationRequested)
+                return false;
+            // After this point a lost Started reply can only be reconciled by the original ID.
+            launch.Accepted.SetResult(true);
+            return true;
         }
 
         private bool MayObserve(ForegroundSession session, Route route, string caller, string purpose)
@@ -228,6 +345,9 @@ namespace ADAnalyzer.Assessment
 
         private void WithdrawShared(ForegroundSession session, Route route, string caller)
         {
+            // A background launch either fails the preparation gate or belongs to the broker.
+            if (session.Background != null)
+                return;
             // A failed write and the pipe reader can observe the same terminal loss.
             lock (session)
             {
@@ -254,7 +374,8 @@ namespace ADAnalyzer.Assessment
             bool refused = false;
             while (!session.Expired)
             {
-                if (!Approved(selected, caller, "Offer"))
+                if (!Approved(selected, caller, "Offer") ||
+                    (session.Background != null && !Approved(selected, caller, "Background")))
                 {
                     refused = true;
                     break;
@@ -284,12 +405,32 @@ namespace ADAnalyzer.Assessment
                                 if (ParseGuid(answer, 0) != id || CoordinatorPipe.GetClientSid(pipe).Value != caller)
                                     break;
 
-                                // EOF or a cancellation byte ends this attachment even during slow admission.
-                                session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
+                                if (!route.Shared)
+                                    session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
                                 if (!Approved(route, caller, "Confirm") || !Approved(route, caller, "Admit"))
                                 {
                                     refused = true;
                                     break;
+                                }
+                                if (route.Shared)
+                                {
+                                    // An earlier echo cannot prove the client survived the approval callbacks.
+                                    // Require a fresh response on this pipe under the original offer deadline.
+                                    if (session.Expired)
+                                        break;
+                                    Guid challenge = Guid.NewGuid();
+                                    await ForegroundPilot.Send(pipe, ForegroundPilot.Ready,
+                                        id.ToString("D") + " " + challenge.ToString("D"), deadline.Token).ConfigureAwait(false);
+                                    var echo = await CoordinatorPipe.ReadFrame(pipe, 16, deadline.Token).ConfigureAwait(false);
+                                    if (ParseGuid(echo, 0) != challenge || CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                                    {
+                                        refused = true;
+                                        break;
+                                    }
+                                    if (session.Background != null)
+                                        session.Background.Answer = CoordinatorPipe.ReadFrame(pipe, 16, token);
+                                    else
+                                        session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
                                 }
                                 if (session.Expired || session.Detached)
                                     break;
@@ -298,7 +439,7 @@ namespace ADAnalyzer.Assessment
                                 try { status = ConfirmOffer(route, id, caller, generation, deadline.Token, session); }
                                 finally
                                 {
-                                    if (route.Shared && session.Operation != null)
+                                    if (route.Shared && session.Background == null && session.Operation != null)
                                         session.Watcher.SetResult(WatchSharedWithdrawal(pipe, session, route, caller));
                                 }
                                 if (session.Operation != null)
@@ -378,6 +519,14 @@ namespace ADAnalyzer.Assessment
             // Hold the exact admitted operation across turnover. The latest-result slot can already differ.
             var issued = operation.GetAvailableCatalogResult();
             var state = operation.Snapshot();
+            // A display interruption or journal failure cannot undo a committed report.
+            if (session.Save && state.Settled)
+            {
+                if (!MayObserve(session, route, caller, "Disclose"))
+                    throw new UnauthorizedAccessException("Report access is no longer approved.");
+                await ForegroundPilot.Send(pipe, ForegroundPilot.Line,
+                    ForegroundPilot.SaveReceipt(session.SaveOutcome, session.RequestId), token).ConfigureAwait(false);
+            }
             bool unassessed = route.Shared && state.Settled && !faulted && state.Phase == "Cancelled" && issued == null;
             if (issued != null || (unassessed && detail))
             {
@@ -410,255 +559,21 @@ namespace ADAnalyzer.Assessment
                 int exit = PilotReport.ExitCode(issued, threshold);
                 if (!MayObserve(session, route, caller, "Disclose"))
                     throw new UnauthorizedAccessException("Report access is no longer approved.");
+                if (session.Save && session.SaveOutcome != "Published")
+                {
+                    await ForegroundPilot.Send(pipe, 1,
+                        "Assessment settled. Report save was not confirmed. Check the original request ID.", token)
+                        .ConfigureAwait(false);
+                    return;
+                }
                 await ForegroundPilot.Send(pipe, exit, exit == 1 ? "Cannot rank an issued severity." : "Settled", token)
                     .ConfigureAwait(false);
             }
         }
     }
 
-    public static class ForegroundPilot
+    internal static partial class PilotReport
     {
-        internal const string PilotKind = "ADAnalyzer.SyntheticForeground.1";
-        internal const string SharedKind = "ADAnalyzer.SharedForeground.1";
-        internal const byte Version = 4;
-        internal const int OptionsLength = 38;
-        internal const byte SharedOption = 2;
-        internal const byte Wait = 6, Offer = 7, Progress = 8, Line = 9, Started = 10, Unresolved = 11;
-
-        internal static Task Send(PipeStream pipe, int kind, string text, CancellationToken stopping)
-        {
-            if (text.Length > 4093 || text.Any(c => c < ' ' || c > '~'))
-                throw new IOException("Invalid foreground output.");
-            var frame = new byte[3 + text.Length];
-            frame[0] = (byte)kind;
-            frame[1] = (byte)text.Length;
-            frame[2] = (byte)(text.Length >> 8);
-            Encoding.ASCII.GetBytes(text, 0, text.Length, frame, 3);
-            return CoordinatorPipe.WriteFrame(pipe, frame, stopping);
-        }
-
-        public static int Run(string registration, string profile, string seconds, bool detail, string failOn)
-        {
-            return RunClient(registration, profile, seconds, detail, failOn, false);
-        }
-
-        public static int RunShared(string registration, string profile, string seconds, bool detail, string failOn)
-        {
-            return RunClient(registration, profile, seconds, detail, failOn, true);
-        }
-
-        private static int RunClient(string registration, string profile, string seconds, bool detail, string failOn,
-            bool shared)
-        {
-            if (failOn == String.Empty)
-                failOn = null;
-            int limit;
-            if (!Int32.TryParse(seconds, NumberStyles.None, CultureInfo.InvariantCulture, out limit) ||
-                String.IsNullOrEmpty(profile) || !PilotReport.ValidThreshold(failOn))
-                throw new ArgumentException("Select a profile, nonnegative wait and supported severity.");
-
-            byte[] binding;
-            using (var file = File.OpenRead(registration))
-            {
-                if (file.Length <= 0 || file.Length > 4096)
-                    throw new InvalidDataException("Invalid registration.");
-                binding = new byte[file.Length];
-                using (var reader = new BinaryReader(file))
-                {
-                    if (reader.Read(binding, 0, binding.Length) != binding.Length)
-                        throw new InvalidDataException("Incomplete registration.");
-                }
-            }
-            var fields = new UTF8Encoding(false, true).GetString(binding).Split('\n');
-            if (fields.Length != (shared ? 9 : 8) || fields[0] != (shared ? SharedKind : PilotKind) || fields[5] != profile)
-                throw new InvalidDataException(shared ? "The shared profile is not registered." :
-                    "The synthetic profile is not registered.");
-            if (shared && new SecurityIdentifier(fields[8]).Value != fields[8])
-                throw new InvalidDataException("Invalid shared reader binding.");
-
-            var frame = new byte[ScanCoordinator.RequestLength + OptionsLength];
-            frame[0] = Version;
-            frame[1] = (byte)ScanCoordinator.Command.Issue;
-            Guid.ParseExact(fields[2], "D").ToByteArray().CopyTo(frame, 2);
-            Guid.ParseExact(fields[3], "D").ToByteArray().CopyTo(frame, 18);
-            using (var hash = SHA256.Create())
-                hash.ComputeHash(binding).CopyTo(frame, ScanCoordinator.RequestLength);
-            BitConverter.GetBytes(limit).CopyTo(frame, ScanCoordinator.RequestLength + 32);
-            frame[frame.Length - 2] = detail ? (byte)1 : (byte)0;
-            if (shared)
-                frame[frame.Length - 2] |= SharedOption;
-            frame[frame.Length - 1] = PilotReport.ThresholdCode(failOn);
-
-            var owner = new SecurityIdentifier(fields[1]);
-            var cancelled = new ManualResetEventSlim();
-            ConsoleCancelEventHandler interrupt = (sender, args) =>
-            {
-                args.Cancel = true;
-                cancelled.Set();
-            };
-            bool listening = false;
-            try
-            {
-                Console.CancelKeyPress += interrupt;
-                listening = true;
-            }
-            catch (IOException)
-            {
-                // A redirected child may have no console. Its pipe still tracks process loss.
-                if (!Console.IsInputRedirected)
-                    throw;
-            }
-            Guid offered = Guid.Empty;
-            bool confirmed = false;
-            try
-            {
-                using (var client = CoordinatorPipe.Connect(owner))
-                {
-                    Write(client, frame);
-                    bool withdrawing = false;
-                    string previous = null;
-                    while (true)
-                    {
-                        byte[] header = Read(client, 3);
-                        int size = header[1] + 256 * header[2];
-                        if (size < 1 || size > 4093 || header[0] > (shared ? Unresolved : Line))
-                            throw new InvalidDataException("Malformed foreground frame.");
-                        string line = Encoding.ASCII.GetString(Read(client, size));
-                        if (line.Any(c => c < ' ' || c > '~'))
-                            throw new InvalidDataException("Unexpected foreground text.");
-                        if (shared && header[0] == Unresolved)
-                            throw new IOException("Start not confirmed.");
-                        if (header[0] <= 5)
-                        {
-                            if (shared && ((!confirmed && header[0] != 1 && header[0] != 4) ||
-                                (confirmed && header[0] == 4)))
-                                throw new InvalidDataException("Unexpected foreground completion.");
-                            if (header[0] == 1)
-                                Console.Error.WriteLine(line);
-                            else
-                                Console.WriteLine(line);
-                            return header[0];
-                        }
-                        if (header[0] == Wait && offered == Guid.Empty)
-                        {
-                            if (previous != line)
-                            {
-                                Console.WriteLine(line);
-                                Console.Out.Flush();
-                            }
-                            previous = line;
-                            if (cancelled.Wait(125))
-                                return Withdraw();
-                            Write(client, new byte[] { 1 });
-                        }
-                        else if (header[0] == Offer && offered == Guid.Empty)
-                        {
-                            Guid id = Guid.ParseExact(line, "D");
-                            if (id == Guid.Empty)
-                                throw new InvalidDataException("Empty request ID.");
-                            if (cancelled.IsSet)
-                                return Withdraw();
-                            // Retain the ID before sending the only confirmation on this connection.
-                            Console.WriteLine((shared ? "RecoveryId=" : "Request=") + line);
-                            Console.Out.Flush();
-                            if (cancelled.IsSet)
-                                return Withdraw();
-                            offered = id;
-                            Write(client, id.ToByteArray());
-                        }
-                        else if (shared && header[0] == Started && !confirmed && offered != Guid.Empty)
-                        {
-                            if (line != offered.ToString("D"))
-                                throw new InvalidDataException("The start did not match the original offer.");
-                            confirmed = true;
-                            Console.WriteLine("ScanId=" + line);
-                            Console.Out.Flush();
-                            if (cancelled.IsSet)
-                            {
-                                Write(client, new byte[] { 0 });
-                                withdrawing = true;
-                            }
-                        }
-                        else if (offered != Guid.Empty && (!shared || confirmed) &&
-                            (header[0] == Progress || header[0] == Line))
-                        {
-                            if (header[0] == Progress && cancelled.IsSet && !withdrawing)
-                            {
-                                Write(client, new byte[] { 0 });
-                                withdrawing = true;
-                            }
-                            if (header[0] == Line || line != previous)
-                                Console.WriteLine(header[0] == Line ? line : "Status=" + line);
-                            previous = line;
-                        }
-                        else
-                            throw new InvalidDataException("Unexpected foreground response.");
-                    }
-                }
-            }
-            catch (Exception)
-            {
-                if (offered == Guid.Empty)
-                    throw;
-                // Lost confirmation may mean the scan started. Query only that exact request.
-                string phase = "Unavailable";
-                try { phase = new ScanCoordinatorClient(fields[1]).StatusWithCleanup(offered).Phase; }
-                catch (Exception) { }
-                Console.Error.WriteLine((shared && !confirmed ? "Start unresolved. Original recovery status: " :
-                    "Foreground interrupted. Original request status: ") + phase + ". Do not resubmit.");
-                return 1;
-            }
-            finally
-            {
-                if (listening)
-                    Console.CancelKeyPress -= interrupt;
-            }
-        }
-
-        private static int Withdraw()
-        {
-            Console.WriteLine("Cancelled before confirmation.");
-            return 5;
-        }
-
-        private static void Write(PipeStream pipe, byte[] bytes)
-        {
-            CoordinatorPipe.WriteFrame(pipe, bytes, CancellationToken.None).GetAwaiter().GetResult();
-        }
-
-        private static byte[] Read(PipeStream pipe, int length)
-        {
-            return CoordinatorPipe.ReadFrame(pipe, length, CancellationToken.None).GetAwaiter().GetResult();
-        }
-    }
-
-    internal static class PilotReport
-    {
-        private static readonly string[] Ranks = { "Review", "Low", "Medium", "High", "Critical" };
-
-        private static int Rank(string label)
-        {
-            for (int i = 0; i < Ranks.Length; i++)
-                if (String.Equals(Ranks[i], label, StringComparison.OrdinalIgnoreCase))
-                    return i;
-            return -1;
-        }
-
-        internal static byte ThresholdCode(string label)
-        {
-            return (byte)(Rank(label) + 1);
-        }
-
-        internal static string Threshold(byte code)
-        {
-            return code > 0 && code <= Ranks.Length ? Ranks[code - 1] : null;
-        }
-
-        internal static bool ValidThreshold(string failOn)
-        {
-            return failOn == null || Rank(failOn) >= 0;
-        }
-
         internal static int ExitCode(CatalogResult issued, string failOn)
         {
             if (issued == null)
@@ -709,6 +624,23 @@ namespace ADAnalyzer.Assessment
                 escaped.Append('~').Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
             }
             return escaped == null ? value : escaped.ToString();
+        }
+
+        // Read the already validated recording in order, preserving every original index link.
+        internal static IEnumerable<string> RecordedRows(XmlReader reader)
+        {
+            while (reader.Read())
+            {
+                if (reader.NodeType == XmlNodeType.EndElement)
+                    continue;
+                if (reader.NodeType != XmlNodeType.Element)
+                    throw new InvalidDataException("Invalid report row.");
+                var row = new StringBuilder(reader.Name);
+                while (reader.MoveToNextAttribute())
+                    row.Append(' ').Append(reader.Name).Append('=').Append(Token(reader.Value));
+                reader.MoveToElement();
+                yield return row.ToString();
+            }
         }
 
         private static string Identity(string family, string subject)
@@ -791,23 +723,14 @@ namespace ADAnalyzer.Assessment
                 }
                 if (inventory)
                 {
-                    // One subject can have other disputed positions. A row never confirms the object.
-                    int position = 0;
-                    foreach (var row in issued.Evidence.Rows)
+                    foreach (var row in issued.Inventory())
                     {
-                        if (issued.Plan.Rules[row.Family].Count != 0)
-                            continue;
-                        position++;
-                        if (!row.Qualified || row.Conflict)
-                            yield return "InventoryRow Family=" + Token(row.Family) + " Subject=~missing Reason=" +
-                                (row.Conflict ? "ConflictingEvidence" : "UnqualifiedEvidence");
-                        else if (row.UnboundPage)
-                            yield return "InventoryRow Family=" + Token(row.Family) +
-                                " Subject=~missing Reason=PopulationCoverageUnverified";
+                        if (row.Reason != null)
+                            yield return "InventoryRow Family=" + Token(row.Family) + " Subject=~missing Reason=" + row.Reason;
                         else
                             yield return "InventoryRow " + Identity(row.Family, row.Subject) +
                                 " Evidence=" + Token(row.EvidenceId) + " Scope=PositionOnly ObjectVerdict=None" +
-                                (row.Dimensions.Count == 0 ? "" : " InventoryPosition=" + Number(position));
+                                (row.Position.HasValue ? " InventoryPosition=" + Number(row.Position.Value) : "");
                     }
                 }
             }

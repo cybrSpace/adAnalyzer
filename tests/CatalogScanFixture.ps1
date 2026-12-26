@@ -42,6 +42,15 @@ function Assert-IssuedDetail($Report, $Family, $Subject, [int]$Count, [int]$Exce
         }
         if ($index -ne $actual.Count -or $index -ne $sizes[$name]) { throw "Wrong $name for $Family/$Subject." }
     }
+    $repeat = @($view.Decisions)
+    if ($repeat.Count -ne $Count) { throw "Changed decision count on second enumeration for $Family/$Subject." }
+    $index = 0
+    foreach ($decision in $view.Decisions) {
+        if (-not [object]::ReferenceEquals($decision, $repeat[$index++])) {
+            throw "Changed decision identity while streaming $Family/$Subject."
+        }
+    }
+    if ($index -ne $Count) { throw "Incomplete decision enumeration for $Family/$Subject." }
 }
 
 $templates = @(
@@ -320,6 +329,71 @@ foreach ($rule in $templates) {
         }
         if ($attempts.Count -ne 0) { throw "$Case attempted an ambient operation." }
     }
+
+    # A collector that has not yet seen a source event cannot prove timely delivery.
+    $deliveries = [Collections.Generic.List[string]]::new()
+    function Assert-AuditDelivery([hashtable]$Facts, [string]$Outcome) {
+        $row = @{
+            Family = 'AuditEvent'; SubjectId = 'E-10'; EvidenceId = 'evidence-E-10'
+            ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true
+            Dimensions = @{ sourceEvent = 'E-10'; collector = 'approved-collector' }
+            Facts = $Facts
+        }
+        $expected = @{ 'E-10/playbook.dc.audit.delivery' = $Outcome }
+        $reason = switch ($Outcome) {
+            'Finding' { 'ConditionMet' }
+            'ScopedNonfinding' { 'ConditionNotMet' }
+            'Unknown' { 'InsufficientEvidence' }
+        }
+        $scan = $audit.Scan($intent, @($row))
+        $sealed = $audit.Collect($intent, @($row))
+        $row.Facts.Clear()
+        $split = $audit.Evaluate($intent, $sealed)
+        foreach ($issued in $scan, $split) {
+            Assert-CatalogDecisions $issued $expected "audit delivery line $($MyInvocation.ScriptLineNumber)"
+            $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($issued)
+            Assert-IssuedDetail $report 'AuditEvent' 'E-10' 1
+            $decision = $issued.Decisions[0]
+            if ($issued.PopulationCoverage -cne 'Limited' -or $report.Totals[$Outcome] -ne 1 -or
+                $report.FindingsByObject.Count -ne [int]($Outcome -ceq 'Finding') -or
+                $decision.Reason -cne $reason -or $decision.Dimensions['sourceEvent'] -cne 'E-10' -or
+                $decision.Dimensions['collector'] -cne 'approved-collector' -or
+                ($Outcome -ceq 'Unknown' -and $null -ne $decision.EvidenceId)) {
+                throw "Audit delivery evidence mismatch at line $($MyInvocation.ScriptLineNumber)."
+            }
+        }
+        $deliveries.Add($Outcome)
+    }
+
+    $delivery = $lookup['playbook.dc.audit.delivery'].Clone()
+    $delivery.parameters = $delivery.parameters.Clone()
+    if ($delivery.parameters.deliveryDeadlineSeconds -ne 300) { throw 'Unexpected audit delivery default.' }
+    $audit = [ADAnalyzer.Assessment.CatalogProfile]::new('audit', 'approved', 'reader', @('AuditEvent'), @($delivery))
+    $intent = $audit.Plan()
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = 0 } ScopedNonfinding
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = 300L } ScopedNonfinding
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = [decimal]300.5 } Finding
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = 1200 } Finding
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = 299 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = 300 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; deliveryDelaySeconds = 300 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; completeCollectorSecondsSinceSource = 1200 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = -1 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = -1 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = '1200' } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'Pending'; deliveryDelaySeconds = 301; completeCollectorSecondsSinceSource = 1200 } Unknown
+    Assert-AuditDelivery @{ deliveryDelaySeconds = 0; completeCollectorSecondsSinceSource = 60 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = $false; deliveryDelaySeconds = 0; completeCollectorSecondsSinceSource = 60 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = $null; deliveryDelaySeconds = 0; completeCollectorSecondsSinceSource = 60 } Unknown
+
+    $delivery.parameters.deliveryDeadlineSeconds = 60
+    $audit = [ADAnalyzer.Assessment.CatalogProfile]::new('audit', 'approved', 'reader', @('AuditEvent'), @($delivery))
+    $intent = $audit.Plan()
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = 60 } ScopedNonfinding
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = 61 } Finding
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = 61 } Finding
+    if ($attempts.Count -ne 0) { throw 'Audit delivery attempted an ambient operation.' }
+    Write-Host "PASS catalog audit delivery via $Loader $($deliveries.Count) cases, Scan and split evaluation"
 
     $index = @{}
     foreach ($template in $Templates) {
@@ -1132,6 +1206,172 @@ foreach ($rule in $templates) {
     Write-Host "PASS catalog 52 independent family rosters and inventory gaps via $Loader"
     Write-Host "PASS CatalogWorkerFamilies $Loader 7 arms, 52 independent rosters and 52 pages per arm"
 
+    & {
+        # The expected roster and check pairs are independent of the pages and of Plan.
+        # These are synthetic host grants, not native directory or feed acquisition.
+        $backupId = 'playbook.backup.identity.bound.role'
+        $rotation = 'account.managed.rotation'
+        $readers = 'account.managed.readers'
+        $sid = 'S-1-5-21-909-808-707-6051'
+        $approval = @{
+            SourceId = 'fixtures'; DomainId = 'approved'; ScopeId = 'approved'; Version = 1
+            ApprovalId = 'synthetic'; Approved = $true; ExpiresUtc = [datetimeoffset]::UtcNow.AddHours(1)
+            Checks = @{ $backupId = @{ Parameters = @{ requiredRoleSid = $sid } } }
+            ManagedAccounts = @{ 'sample-User' = @($sid) }
+        }
+        $directory = @{}
+        $pages = @{}
+        foreach ($name in $enrolled.Split(' ')) {
+            $directory[$name] = @{ ObjectId = "sample-$name"; Visible = $true }
+            $row = $pageInputs[$name].Clone()
+            if ($name -ceq 'AuditCollector') { $row.Facts = @{ verifiedRetainedSecondsInWindow = 86400 } }
+            $pages["$name/"] = @{ Reply = 'CompleteFrom'; Source = $enrollment[$name].SourceId; Rows = [hashtable[]]@($row) }
+        }
+        foreach ($total in 264,267) {
+            $configured = $total -eq 267
+            $rules = @($Templates)
+            $expected = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+            foreach ($template in $Templates) {
+                if ($template.enabled) { $expected.Add($template.configuredCheckId, $template.family) }
+            }
+            if ($configured) {
+                $rules += [ADAnalyzer.Assessment.DomainProfile]::ManagedAccountChecks(30)
+                $expected.Add($rotation, 'User')
+                $expected.Add($readers, 'User')
+                $expected.Add($backupId, 'BackupIdentity')
+                $pages['User/'].Rows[0].Facts = @{
+                    acctType = 'non-personal'; manualServiceIdentity = $false; managedServiceIdentity = $true
+                    managedRotationDays = 31; managedReaderSids = @($sid); managedReadersComplete = $true
+                }
+                $pages['BackupIdentity/'].Rows[0].Facts = @{ qualifiedMembershipSids = @($sid) }
+                $approval.Exceptions = @(@{
+                    DomainId = 'approved'; ScopeId = 'approved'; Family = 'User'; SubjectId = 'sample-User'
+                    RuleId = $rotation; CheckId = $rotation; DefinitionVersion = 1; Approved = $true
+                    ApprovalId = 'temporary'; Owner = 'fixture'; Reason = 'rotation'; ExpiresUtc = $approval.ExpiresUtc
+                })
+            }
+            $profile = [ADAnalyzer.Assessment.DomainProfile]::Create('family-proof', 'approved', 'reader', $rules)
+            $profile.Families = $pageFamilies
+            $profile.DomainPolicy.InventorySourceId = 'fixtures'
+            $profile.DomainPolicy.InventoryVersion = 1
+            if ($configured) {
+                $optIn = $profile.Rules | Where-Object id -ceq $backupId
+                $optIn.enabled = $true
+                $optIn.parameters.roleRequirementApplies = $true
+            }
+            foreach ($case in 'approved-feed','directory','expired-feed','hidden-directory') {
+                $feed = $case.EndsWith('-feed')
+                $limited = $case -cin 'expired-feed','hidden-directory'
+                $authority = if ($feed) { 'approved-feed' } else { 'independent-directory' }
+                $bindings = @{}
+                $reference = @{}
+                foreach ($name in $enrolled.Split(' ')) {
+                    $bindings[$name] = @{ SourceId = $enrollment[$name].SourceId; AuthorityId = $authority }
+                    if ($feed) { $reference[$name] = $rosters[$name].Clone() }
+                    else { $reference[$name] = [string[]]@($directory[$name].ObjectId) }
+                }
+                $work = New-CatalogWorkerCase $profile $bindings $reference $pages $approval
+                if ($case -ceq 'expired-feed') {
+                    $work.Proofs.Inputs.Group.Grant.ValidFrom = [datetimeoffset]::UtcNow.AddHours(-1)
+                    $work.Proofs.Inputs.Group.Grant.ValidUntil = [datetimeoffset]::UtcNow.AddMinutes(-2)
+                }
+                if (-not $feed) {
+                    $directory.Group.Visible = $case -cne 'hidden-directory'
+                    if (-not $directory.Group.Visible) { $work.Proofs.Inputs.Group.Reply = 'Missing' }
+                }
+                $plan = $work.Plan
+                if ($plan.ActiveChecks.Count -ne $total -or $expected.Count -ne $total -or
+                    $plan.DisabledChecks.Count -ne (268 + 2 * [int]$configured - $total) -or
+                    $plan.ActiveChecksFor('User').Count -ne (56 + 2 * [int]$configured) -or
+                    $plan.ActiveChecksFor('Group').Count -ne 6 -or $plan.ActiveChecksFor('Computer').Count -ne 7) {
+                    throw "Unexpected family selection in $case/$total."
+                }
+                $report = Invoke-CatalogWorkerCase $work @($pageFamilies | ForEach-Object { "$_/" })
+                $result = $report.Evaluation
+                $coverage = if ($limited) { 'Limited' } else { 'Complete' }
+                if ($result.PopulationCoverage -cne $coverage -or $result.Status -cne 'Limited' -or
+                    $result.Evidence.Observed -ne 52 -or $result.Evidence.Population.Count -ne 52 -or
+                    $result.Decisions.Count -ne $total -or $result.ActiveExceptions.Count -ne [int]$configured -or
+                    $result.BlockedChecks['resultant.length'] -cne 'PolicyAuthorityMissing' -or
+                    -not $runs.Add($result.Evidence.CollectionId)) { throw "Wrong scope in $case/$total." }
+                foreach ($name in $pageFamilies) {
+                    $bound = $result.Evidence.Population[$name]
+                    if ($name -ceq 'Group' -and $limited) {
+                        if ($bound.Reason -cne 'PopulationCoverageUnverified' -or $bound.Observed -ne 1 -or
+                            $null -ne $bound.Expected -or $null -ne $bound.Matched) { throw "False closure in $case." }
+                    } elseif ($bound.Reason -cne 'Complete' -or $bound.Observed -ne 1 -or
+                        $bound.Expected -ne 1 -or $bound.Matched -ne 1) { throw "Unmatched $name in $case." }
+                }
+                $issued = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+                foreach ($d in $result.Decisions) {
+                    if (-not $expected.ContainsKey($d.CheckId) -or $expected[$d.CheckId] -cne $d.Family -or $d.SubjectId -cne ('sample-' + $d.Family) -or
+                        $d.RuleId -cne $d.CheckId -or $d.DefinitionVersion -ne 1 -or
+                        ($d.Outcome -cne 'Unknown' -and $d.EvidenceId -cne ('input-' + $d.Family)) -or
+                        (($d.Outcome -ceq 'Unknown') -ne ($null -eq $d.EvidenceId))) { throw "Wrong pair in $case." }
+                    $issued.Add($d.CheckId, $d)
+                }
+                $pairs = 0
+                $outcomes = @{}
+                foreach ($d in $issued.Values) { $outcomes[$d.Outcome] = 1 + [int]$outcomes[$d.Outcome] }
+                if ($report.Totals.Count -ne $outcomes.Count) { throw "Unexpected outcome bucket in $case." }
+                foreach ($outcome in $outcomes.Keys) {
+                    if ($report.Totals[$outcome] -ne $outcomes[$outcome]) { throw "Wrong $outcome total in $case." }
+                    $pairs += $outcomes[$outcome]
+                }
+                if ($pairs -ne $total -or $issued['playbook.dc.audit.retention.window'].Outcome -cne 'ScopedNonfinding' -or
+                    $issued['resultant.length'].Outcome -cne 'Unknown') { throw 'Clean or blocked check changed.' }
+                if ($configured -and ($issued[$rotation].Outcome -cne 'Finding' -or
+                    $issued[$readers].Outcome -cne 'ScopedNonfinding' -or $issued[$backupId].Outcome -cne 'ScopedNonfinding' -or
+                    -not [object]::ReferenceEquals($result.ActiveExceptions[0].Finding, $issued[$rotation]))) {
+                    throw 'Configured checks or exception evidence changed.'
+                }
+                Assert-IssuedDetail $report AuditCollector sample-AuditCollector 1
+                Assert-IssuedDetail $report HostService sample-HostService 0
+                Assert-IssuedDetail $report User sample-User (56 + 2 * [int]$configured) -Exceptions ([int]$configured)
+                if ($work.Order.Count -ne 104) { throw 'Unexpected inventory or inspection read.' }
+            }
+        }
+        Write-Host "PASS CatalogWorkerPairs $Loader 52 families, 264 default and 267 configured pairs, two synthetic roster authorities"
+
+        # Keep this separate from both published workloads. The observed setting stays the same.
+        $setting = 'policy.lockout.threshold'
+        $base = $source[$setting]
+        $variants = @($Templates)
+        foreach ($limit in 5,0) {
+            $variant = $base.Clone()
+            $variant.configuredCheckId = "threshold-$limit"
+            $variant.parameters = @{ 'Policy.LockoutThreshold' = $limit }
+            $variants += $variant
+        }
+        $variantProfile = [ADAnalyzer.Assessment.DomainProfile]::Create('threshold-pairs', 'approved', 'reader', $variants)
+        $variantProfile.Families = $pageFamilies
+        foreach ($family in 'User', 'BackupIdentity') {
+            $pages["$family/"].Rows[0] = $pageInputs[$family].Clone()
+        }
+        $pages['StoredAccountPolicySetting/'].Rows[0].Facts = @{
+            'ext.property.name' = 'Account'; 'property.setting.name' = 'LockoutBadCount'
+            'property.setting.value' = 6; 'property.setting.valid' = $true; 'property.setting.secretPresent' = $null
+        }
+        $work = New-CatalogWorkerCase $variantProfile $enrollment $rosters $pages
+        $report = Invoke-CatalogWorkerCase $work @($pageFamilies | ForEach-Object { "$_/" })
+        $result = $report.Evaluation
+        $decisions = @($result.Decisions | Where-Object RuleId -ceq $setting)
+        if ($result.PopulationCoverage -cne 'Complete' -or $result.Status -cne 'Limited' -or
+            $work.Plan.ActiveChecks.Count -ne 265 -or $work.Plan.DisabledChecks.Count -ne 5 -or
+            $work.Plan.DisabledChecks -cnotcontains 'threshold-0' -or $result.Decisions.Count -ne 265 -or
+            $decisions.Count -ne 2 -or ($decisions.CheckId -join ',') -cne 'policy.lockout.threshold,threshold-5' -or
+            ($decisions.Outcome -join ',') -cne 'ScopedNonfinding,Finding' -or $work.Order.Count -ne 104) {
+            throw 'Suppression changed a sibling, hid a coverage gap or dispatched an extra read.'
+        }
+        foreach ($decision in $decisions) {
+            if ($decision.Family -cne 'StoredAccountPolicySetting' -or $decision.SubjectId -cne 'sample-StoredAccountPolicySetting' -or
+                $decision.EvidenceId -cne 'input-StoredAccountPolicySetting' -or $decision.DefinitionVersion -ne 1) {
+                throw 'Configured stored checks did not use the same single observation.'
+            }
+        }
+        Write-Host "PASS CatalogWorkerThresholds $Loader one observed setting, two configured outcomes, zero target suppressed"
+    }
+
 
     & {
         # Rotate three independent faults and a healthy peer through each family,
@@ -1220,16 +1460,48 @@ foreach ($rule in $templates) {
         $profile.DomainPolicy.InventoryVersion = 1
         $fields = 'configuredCiphers|configuredProtocols|observedCiphers|observedProtocols|selectedVariant'
         $limitedFields = 'configuredCiphers|observedCiphers|observedProtocols|selectedVariant'
-        foreach ($arm in 'base','base/overlap','extraContext','selector','configured','missing','expired','between','between/overlap') {
-            $mode = $arm.Split('/')[0]
-            $overlap = $arm -cne $mode
+        # Independent field oracle, in the eleven check positions above. Vary one grant or fact at a time.
+        $byCheck = 'observedProtocols','configuredProtocols','observedProtocols','observedProtocols',
+            'observedProtocols','observedProtocols','observedProtocols','observedCiphers','configuredCiphers',
+            'observedCiphers','observedCiphers'
+        $positions = [ordered]@{ observedProtocols = 7; configuredProtocols = 1; observedCiphers = 3; configuredCiphers = 3 }
+        $external = 'playbook.legacy.ssl',$configured,'playbook.legacy.lm','playbook.legacy.digest'
+        $arms = @(
+            foreach ($name in 'base','base/overlap','extraContext','selector','configured','missing','expired','between','between/overlap') {
+                @{ Mode = $name.Split('/')[0]; Overlap = $name.EndsWith('/overlap') }
+            }
+            foreach ($key in 'role','observationWindow','protocol') { @{ Mode = 'alternate'; Axis = $key } }
+            foreach ($entry in $proof) {
+                @{ Mode = 'omit'; Target = $entry.CheckId }
+                foreach ($key in 'role','observationWindow','protocol') {
+                    if ($entry.Context.ContainsKey($key)) { @{ Mode = 'replace'; Target = $entry.CheckId; Axis = $key } }
+                }
+            }
+            @{ Mode = 'noPositionProof' }
+            foreach ($key in $external) { @{ Mode = 'unapproved'; Target = $key } }
+            @{ Mode = 'present' }
+            foreach ($key in $positions.Keys) {
+                @{ Mode = 'absent'; Field = $key }
+                @{ Mode = 'empty'; Field = $key }
+            }
+        )
+        if ($arms.Count -ne 61) { throw 'Endpoint control set changed.' }
+        foreach ($arm in $arms) {
+            $mode = $arm.Mode
+            $target = $arm['Target']
+            $axis = $arm['Axis']
+            $field = $arm['Field']
+            $overlap = [bool]$arm['Overlap']
+            $allPresent = $mode -cin 'present','absent','empty'
+            $blockedField = $mode -ceq 'unapproved' -and $target -ceq $configured
             $expanded = $mode -cin 'selector','configured','missing'
             $expired = $mode -cin 'expired','between'
             $inventory = @{
                 SourceId = 'fixture'; DomainId = $scope; ScopeId = $scope; Version = 1; Approved = $true
                 ApprovalId = 'synthetic'; ExpiresUtc = [datetimeoffset]::UtcNow.AddMinutes(5); Checks = @{}
             }
-            foreach ($id in 'playbook.legacy.ssl',$configured,'playbook.legacy.lm','playbook.legacy.digest') {
+            foreach ($id in $external) {
+                if ($mode -ceq 'unapproved' -and $id -ceq $target) { continue }
                 $inventory.Checks[$id] = @{ Parameters = @{ disallowedVariants = $selectors[$id].Clone() } }
             }
             if ($expanded) { $inventory.Checks[$configured].Parameters.disallowedVariants += 'TLS1.0' }
@@ -1243,6 +1515,16 @@ foreach ($rule in $templates) {
                         observedCiphers = @('DES'); configuredCiphers = @('DES') }
                 }
             })
+            foreach ($row in $rows) {
+                if ($mode -ceq 'alternate') { $row.Dimensions[$axis] = "alternate-$axis" }
+                if ($allPresent) {
+                    $row.Facts.observedProtocols = [string[]]$variants[0..6]
+                    $row.Facts.observedCiphers = [string[]]$variants[7..9]
+                    $row.Facts.configuredCiphers = [string[]]$variants[7..9]
+                    if ($mode -ceq 'absent') { $row.Facts.Remove($field) }
+                    if ($mode -ceq 'empty' -and $field -cne 'configuredProtocols') { $row.Facts[$field] = [string[]]@() }
+                }
+            }
             # Matched replies deliberately span the approval boundary.
             $replies = @{
                 'ServiceEndpoint/' = @{ Reply = 'ContinueFrom'; Source = 'test'; Rows = [hashtable[]]$rows[0..4]
@@ -1253,13 +1535,26 @@ foreach ($rule in $templates) {
             foreach ($page in $replies.Values) {
                 $page.Configured = [string[]]@('SSL3')
                 if ($mode -ceq 'configured') { $page.Configured += 'TLS1.0' }
-                if ($mode -ceq 'missing') { $page.Remove('Configured') }
+                if ($mode -ceq 'missing' -or ($mode -ceq 'absent' -and $field -ceq 'configuredProtocols')) {
+                    $page.Remove('Configured')
+                }
+                if ($mode -ceq 'empty' -and $field -ceq 'configuredProtocols') { $page.Configured = [string[]]@() }
+                if ($blockedField) { $page.Projection = $limitedFields }
             }
             if ($mode -ceq 'expired') { $replies['ServiceEndpoint/'].Projection = $limitedFields }
             if ($expired) { $replies['ServiceEndpoint/more'].Projection = $limitedFields }
             $job = New-CatalogWorkerCase $profile $bindings @{ServiceEndpoint = @('ServiceEndpoint-0')} $replies $inventory $scope $view
             $grant = $job.Proofs.Inputs.ServiceEndpoint.Grant
-            $grant.PositionContexts = $proof
+            if ($mode -cne 'noPositionProof') {
+                $grant.PositionContexts = @(foreach ($entry in $proof) {
+                    if ($mode -ceq 'omit' -and $entry.CheckId -ceq $target) { continue }
+                    $copy = $entry.Clone()
+                    $copy.Context = $entry.Context.Clone()
+                    if (($mode -ceq 'alternate' -and $copy.Context.ContainsKey($axis)) -or
+                        ($mode -ceq 'replace' -and $entry.CheckId -ceq $target)) { $copy.Context[$axis] = "alternate-$axis" }
+                    $copy
+                })
+            }
             if ($mode -ceq 'extraContext') {
                 $grant.PositionContexts += @{ SubjectId = 'ServiceEndpoint-0'; CheckId = $tls; DefinitionVersion = 1
                     Context = @{ role = 'second-role'; observationWindow = 'position-observationWindow' } }
@@ -1290,25 +1585,39 @@ foreach ($rule in $templates) {
             $hits = if ($expired) { 2 } elseif ($mode -ceq 'configured') { 5 }
                 elseif ($mode -ceq 'missing') { 3 } else { 4 }
             $clears = if ($expired) { 8 } elseif ($mode -ceq 'selector') { 11 } else { 10 }
-            $expectedReads = if ($mode -ceq 'expired') { 0 } elseif ($mode -ceq 'between') { 5 } else { 10 }
+            if ($allPresent) {
+                $affected = if ($mode -ceq 'present') { 0 } else { $positions[$field] }
+                $hits = 14 - $affected
+                $clears = if ($mode -ceq 'empty') { $affected } else { 0 }
+            }
+            if ($mode -ceq 'unapproved') {
+                if ($target -cin 'playbook.legacy.ssl',$configured) { $hits-- } else { $clears-- }
+                if ($result.BlockedChecks[$target] -cne 'InventoryCheckMissing') { throw "Wrong block for $target." }
+            }
+            $gapCount = [int]($mode -cin 'extraContext','replace')
+            $expectedReads = if ($mode -ceq 'expired' -or $blockedField) { 0 } elseif ($mode -ceq 'between') { 5 } else { 10 }
             if ($job.Pages.ConfiguredReads -ne $expectedReads -or $result.Status -cne 'Limited' -or
                 $result.PopulationCoverage -cne 'Complete' -or $result.Evidence.Population['ServiceEndpoint'].Matched -ne 1 -or
                 $result.Decisions.Count -ne 110 -or $result.PositionCoverage.Count -ne 11 -or
-                $result.BlockedChecks.Count -ne (4 * [int]$expired) -or $result.DimensionGaps.Count -ne [int]($mode -ceq 'extraContext') -or
+                $result.BlockedChecks.Count -ne (4 * [int]$expired + [int]($mode -ceq 'unapproved')) -or
+                $result.DimensionGaps.Count -ne $gapCount -or
                 $report.FindingsByObject.Count -ne 1 -or $report.FindingsByObject[0].Findings.Count -ne $hits -or
-                $report.Totals.Finding -ne $hits -or $report.Totals.ScopedNonfinding -ne $clears -or
+                $report.Totals.Finding -ne $hits -or [int]$report.Totals['ScopedNonfinding'] -ne $clears -or
                 $report.Totals.Unknown -ne (110 - $hits - $clears) -or -not $runs.Add($result.Evidence.CollectionId)) {
-                throw "Unexpected endpoint report $mode ($($result.Status), $($report.Totals.Finding), $($report.Totals.ScopedNonfinding))."
+                throw "Unexpected endpoint report $mode/$target/$axis/$field ($($result.Status), $($report.Totals.Finding), $($report.Totals['ScopedNonfinding']))."
             }
-            Assert-IssuedDetail $report ServiceEndpoint ServiceEndpoint-0 110 -Gaps ([int]($mode -ceq 'extraContext'))
+            Assert-IssuedDetail $report ServiceEndpoint ServiceEndpoint-0 110 -Gaps $gapCount
             if ($job.Order.Count -ne 3) { throw 'Endpoint detail acquired new evidence.' }
-            if ($expired) {
+            if ($expired -or $blockedField) {
+                $flags = [Reflection.BindingFlags]'NonPublic, Instance'
                 # Inspect the sealed columns before restoring only the fixture's approval date.
                 $sealed = $result.Evidence.GetType().GetField('Rows', $flags).GetValue($result.Evidence)
                 for ($i = 0; $i -lt 10; $i++) {
                     $retained = $sealed[$i].GetType().GetMethod('TryRead', $flags).Invoke($sealed[$i], [object[]]@('configuredProtocols',$null))
                     if ($retained -ne ($i -lt $expectedReads)) { throw "Unexpected retention $mode/$i." }
                 }
+            }
+            if ($expired) {
                 $null = $setter.Invoke($pin, [object[]]@($inventory.ExpiresUtc))
                 $replay = $job.Owner.Evaluate($job.Plan, $result.Evidence)
                 if (-not [object]::ReferenceEquals($replay.Evidence, $result.Evidence) -or $replay.BlockedChecks.Count -ne 4 -or
@@ -1323,26 +1632,46 @@ foreach ($rule in $templates) {
                 $id = $ids[$j]
                 $allowed = $selectors[$id].Clone()
                 if ($expanded -and $id -ceq $configured) { $allowed += 'TLS1.0' }
-                $unavailable = $expired -and $inventory.Checks.ContainsKey($id)
+                $block = if ($expired -and $inventory.Checks.ContainsKey($id)) { 'InventoryExpired' }
+                    elseif ($mode -ceq 'unapproved' -and $target -ceq $id) { 'InventoryCheckMissing' }
                 $coverage = $result.PositionCoverage[$id]
                 $missing = if ($mode -ceq 'extraContext' -and $id -ceq $tls) { 2 } else { 0 }
-                if ($coverage.Observed -ne 10 -or $coverage.Replayed) { throw "Lost or repeated variant $mode/$id." }
-                if ($unavailable) {
-                    if ($coverage.Reason -cne 'InventoryExpired' -or $null -ne $coverage.Expected -or $null -ne $coverage.Matched) {
-                        throw "Expired approval supplied coverage $mode/$id."
+                $matched = $allowed.Count
+                if ($id -ceq $target -and $mode -cin 'omit','replace') { $matched = 0 }
+                if ($id -ceq $target -and $mode -ceq 'replace') {
+                    $missing = $allowed.Count
+                    $gap = $result.DimensionGaps[0]
+                    if ($gap.CheckId -cne $id -or $gap.RuleId -cne $id -or $gap.SubjectId -cne 'ServiceEndpoint-0' -or
+                        $gap.Family -cne 'ServiceEndpoint' -or $gap.ExpectedPositions -ne $missing -or $gap.ObservedPositions -ne 0 -or
+                        $gap.MissingPositions -ne $missing -or $gap.Context.Count -ne $proof[$j].Context.Count) {
+                        throw "Wrong substituted gap $id/$axis."
                     }
-                } elseif ($coverage.Reason -cne 'PositionMismatch' -or $coverage.Expected -ne ($allowed.Count + $missing) -or
-                    $coverage.Matched -ne $allowed.Count -or $coverage.Unexpected -ne (10 - $allowed.Count)) {
-                    throw "Wrong endpoint coverage $mode/$id."
+                    foreach ($key in $proof[$j].Context.Keys) {
+                        $value = if ($key -ceq $axis) { "alternate-$axis" } else { $proof[$j].Context[$key] }
+                        if ($gap.Context[$key] -cne $value) { throw "Wrong gap axis $id/$axis/$key." }
+                    }
+                }
+                if ($coverage.Observed -ne 10 -or $coverage.Replayed) { throw "Lost or repeated variant $mode/$id." }
+                if ($block -or $mode -ceq 'noPositionProof') {
+                    $failure = if ($block) { $block } else { 'PositionCoverageUnverified' }
+                    if ($coverage.Reason -cne $failure -or $null -ne $coverage.Expected -or $null -ne $coverage.Matched -or
+                        $null -ne $coverage.Missing -or $null -ne $coverage.Unexpected) { throw "False coverage $mode/$id." }
+                } elseif ($coverage.Reason -cne 'PositionMismatch' -or $coverage.Expected -ne ($matched + $missing) -or
+                    $coverage.Matched -ne $matched -or $coverage.Missing -ne $missing -or $coverage.Unexpected -ne (10 - $matched)) {
+                    throw "Wrong endpoint coverage $mode/$id/$axis."
                 }
                 for ($i = 0; $i -lt 10; $i++) {
                     $decision = $result.Decisions[11 * $i + $j]
                     $variant = $variants[$i]
                     $expected = 'Unknown'
-                    if ($unavailable) { $reason = 'InventoryExpired' }
+                    if ($block) { $reason = $block }
                     elseif ($allowed -cnotcontains $variant) { $reason = 'UnapprovedDimension' }
-                    elseif ($mode -ceq 'missing' -and $id -ceq $configured) { $reason = 'InsufficientEvidence' }
-                    elseif ($variant -cin 'SSL3','DES' -or ($mode -ceq 'configured' -and $id -ceq $configured)) {
+                    elseif (($mode -ceq 'missing' -and $id -ceq $configured) -or
+                        ($mode -ceq 'absent' -and $field -ceq $byCheck[$j])) { $reason = 'InsufficientEvidence' }
+                    elseif ($mode -ceq 'empty' -and $field -ceq $byCheck[$j]) {
+                        $expected = 'ScopedNonfinding'; $reason = 'ConditionNotMet'
+                    }
+                    elseif ($allPresent -or $variant -cin 'SSL3','DES' -or ($mode -ceq 'configured' -and $id -ceq $configured)) {
                         $expected = 'Finding'; $reason = 'ConditionMet'
                     } else { $expected = 'ScopedNonfinding'; $reason = 'ConditionNotMet' }
                     $ref = if ($expected -cne 'Unknown') { 'obs-ServiceEndpoint-0' }
@@ -1353,13 +1682,15 @@ foreach ($rule in $templates) {
                         $decision.Outcome -cne $expected -or $decision.Reason -cne $reason -or $decision.EvidenceId -cne $ref) {
                         throw "Wrong endpoint outcome $mode/$id/$variant ($($decision.Outcome)/$($decision.Reason))."
                     }
-                    foreach ($axis in $axes.Keys) {
-                        if ($decision.Dimensions[$axis] -cne $axes[$axis]) { throw "Changed $axis for $mode/$id/$variant." }
+                    foreach ($key in $axes.Keys) {
+                        $value = if ($mode -ceq 'alternate' -and $key -ceq $axis) { "alternate-$axis" } else { $axes[$key] }
+                        if ($decision.Dimensions[$key] -cne $value) { throw "Changed $key for $mode/$id/$variant." }
                     }
                 }
             }
         }
         Write-Host "PASS CatalogWorkerEndpoints $Loader 11 checks, 96 unapproved variants, changed grant, selectors, facts and expiry"
+        Write-Host "PASS CatalogWorkerEndpointPairs $Loader 3 alternate contexts, 11 omissions, 24 substitutions, missing grant, 4 inventory removals and 9 fact controls"
     }
 
     # A short page and an empty page both have successors. A duplicate crosses pages.
@@ -5768,6 +6099,117 @@ foreach ($rule in $templates) {
     if ($reads.Count -ne 2 -or $reads[0] -eq $reads[1] -or $attempts.Count) { throw 'Unexpected joint reader call.' }
     Write-Host "PASS CatalogMembershipPolicy $Loader 10 users, 20 decisions, primary edge limit and policy closure"
 
+    # Membership dependencies and assessed Group subjects share a run, not a roster.
+    & {
+        $mixed = New-LinkProfile $target.Sid
+        $mixed.Families = @('User', 'Group')
+        $mixed.Rules = @($threshold, $mixed.Rules[2], $Lookup['user.sid.history'],
+            $Lookup['group.empty'], $Lookup['group.nested'])
+        $enrollment = @{
+            User = @{ SourceId = 'dc1'; AuthorityId = 'user-inventory' }
+            Group = @{ SourceId = 'dc1'; AuthorityId = 'group-inventory' }
+        }
+        $rosters = @{
+            User = [string[]]@('primary','direct','nested','repeated','visible-and-hidden',
+                'closed','unresolved','duplicate-id','interrupted')
+            Group = [string[]]@('empty','nested-group')
+        }
+        $users = foreach ($name in $rosters.User) {
+            $graph = if ($name -ceq 'repeated') {
+                @{ PrimaryComplete = $true; PrimaryId = $target.Id; Nodes = @($target)
+                    Ranges = @((New-Range @($target.Id) 0 $false), (New-Range @($target.Id) 1)) }
+            } else { $cases[$name].Graph.Clone() }
+            # The earlier immutable-capture test deliberately removed this link.
+            if ($name -ceq 'nested') { $graph.Nodes = @($target, (New-GroupNode 2006 @($target.Id))) }
+            $proof = @{
+                Family = 'User'; SubjectId = $name; EvidenceId = "input-$name"
+                ScopeId = 'approved'; SourceId = 'dc1'; DomainId = 'domain'
+                ForestId = 'forest'; ReaderViewId = 'reader'; Eligible = $true; Visible = $true
+            }
+            $facts = @{ enabled = $true; acctType = 'personal' }
+            # History presence is independent of effective group membership.
+            if ($name -cne 'unresolved') { $facts['sidHistory.count'] = [int]($name -ceq 'closed') }
+            @{
+                Family = 'User'; SubjectId = $name; EvidenceId = "input-$name"; Qualified = $true
+                ScopeId = 'approved'; ReaderViewId = 'reader'; Facts = $facts; Membership = $proof + $graph
+            }
+        }
+        $groups = foreach ($name in $rosters.Group) {
+            $count = [int]($name -ceq 'nested-group')
+            @{
+                Family = 'Group'; SubjectId = $name; EvidenceId = "input-$name"; Qualified = $true
+                ScopeId = 'approved'; ReaderViewId = 'reader'
+                Facts = @{ 'orgUnit.L0' = 'Accounts'; 'members.count' = $count; 'memberOf.count' = $count }
+            }
+        }
+        $dependency = @{ Family = 'Group'; ScopeId = 'approved'; ReaderViewId = 'reader'
+            Role = 'Dependency'; SubjectId = $target.Id.ToString('D') }
+        $inputs = @{
+            'User/' = @{ Reply = 'ContinueFrom'; Source = 'dc1'; Rows = [hashtable[]]($users[0..3]); Next = 'more' }
+            'User/more' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]($users[4..8]) }
+            'Group/' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]($groups + $dependency) }
+        }
+        $work = New-CatalogWorkerCase $mixed $enrollment $rosters $inputs
+        $collections = [Collections.Generic.HashSet[guid]]::new()
+        foreach ($terminal in $false, $true) {
+            # Change only the last range's terminal bit on the same frozen Plan.
+            $users[8].Membership.Ranges = @(New-Range @($ordinary.Id) 0 $terminal)
+            $report = Invoke-CatalogWorkerCase $work @('User/','User/more','Group/')
+            $result = $report.Evaluation
+            $proof = $result.Evidence
+            if (-not $collections.Add($proof.CollectionId) -or $result.PopulationCoverage -cne 'Complete' -or
+                $result.Status -cne 'Limited' -or $result.Decisions.Count -ne 31 -or $result.BlockedChecks.Count -or
+                $proof.Population.Count -ne 2 -or $proof.Observed -ne 11 -or $proof.Dependencies -ne 1 -or
+                $attempts.Count -or $reads.Count -ne 2) { throw 'Mixed membership scope or read count changed.' }
+            foreach ($id in $target.Id, $middle.Id, $hidden.Id, $ordinary.Id, $missing) {
+                if ($null -ne $report.InspectObject('Group', $id.ToString('D'))) {
+                    throw 'Dependency-only group became an assessed object.'
+                }
+            }
+            $ledger = @{}
+            foreach ($item in $result.Decisions) { $ledger.Add("$($item.SubjectId)/$($item.CheckId)", $item) }
+            foreach ($family in 'User','Group') {
+                $population = $proof.Population[$family]
+                $size = $rosters[$family].Count
+                if ($population.Expected -ne $size -or $population.Observed -ne $size -or
+                    $population.Matched -ne $size -or $population.Reason -cne 'Complete') {
+                    throw "Incorrect mixed roster for $family."
+                }
+                foreach ($name in $rosters[$family]) {
+                    $expected = if ($family -ceq 'Group') {
+                        @{
+                            'group.empty' = if ($name -ceq 'empty') { 'Finding' } else { 'ScopedNonfinding' }
+                            'group.nested' = if ($name -ceq 'nested-group') { 'Finding' } else { 'ScopedNonfinding' }
+                        }
+                    } else {
+                        $gap = $name -cin 'unresolved','duplicate-id' -or ($name -ceq 'interrupted' -and !$terminal)
+                        @{
+                            'playbook.hygiene.membership.threshold' = if ($name -ceq 'nested') { 'Finding' }
+                                elseif ($gap -or $name -ceq 'visible-and-hidden') { 'Unknown' } else { 'ScopedNonfinding' }
+                            'user.personal.privileged.membership' = if ($gap) { 'Unknown' }
+                                elseif ($name -cin 'closed','interrupted') { 'ScopedNonfinding' } else { 'Finding' }
+                            'user.sid.history' = if ($name -ceq 'closed') { 'Finding' }
+                                elseif ($name -ceq 'unresolved') { 'Unknown' } else { 'ScopedNonfinding' }
+                        }
+                    }
+                    Assert-IssuedDetail $report $family $name $expected.Count
+                    foreach ($check in $expected.Keys) {
+                        $item = $ledger["$name/$check"]
+                        $reference = if ($expected[$check] -cne 'Unknown') { "input-$name" }
+                        if ($item.Family -cne $family -or $item.Outcome -cne $expected[$check] -or
+                            $item.EvidenceId -cne $reference) { throw "Incorrect mixed result for $name/$check." }
+                    }
+                }
+            }
+            # Reset only the fixture's verified call logs after settlement.
+            $entry = $null
+            while ($work.Order.TryDequeue([ref]$entry)) {}
+            while ($work.Pages.Calls.TryDequeue([ref]$entry)) {}
+            while ($work.Proofs.Calls.TryDequeue([ref]$entry)) {}
+        }
+        Write-Host "PASS CatalogWorkerGroups $Loader 9 users, 2 assessed groups, one range change and 62 decisions"
+    }
+
     $bindings = @{ User = @{ SourceId = 'dc1'; AuthorityId = 'user-inventory' } }
     $roster = @{ User = [string[]]@('at-limit','over-limit','closed-default','unattested','unresolved-group',
         'unresolved-default','unresolved-direct','unresolved-constructed','missing-group','missing-default') }
@@ -6007,6 +6449,251 @@ foreach ($rule in $templates) {
     }
     if ($attempts.Count -or $reads.Count -ne 2) { throw 'Unexpected fallback on authority controls.' }
     Write-Host "PASS CatalogWorkerAuthority $Loader 7 authority combinations and 4 disputed-page controls"
+
+    # Use one closed membership graph and request-bound policy evidence for both
+    # the unmodified playbook and the editable starter generated from those rules.
+    & {
+        function New-LockoutRow($Subject, $Number, $Limit, $Minutes, $Reset, $Basis = 'Direct') {
+            $row = New-ControlRow $Subject $Basis $Number
+            $values = @{
+                'resultant.lockoutThreshold' = $Limit
+                'resultant.unlockMode' = if ($Minutes -eq 0) { 'AdministratorOnly' } else { 'Timed' }
+                'resultant.durationMinutes' = $Minutes
+            }
+            if ($null -ne $Reset) { $values['resultant.resetWindowMinutes'] = $Reset }
+            $row.Policy.Candidates[0]['Values'] = $values
+            $row
+        }
+
+        $firstPage = [hashtable[]]@(
+            New-LockoutRow proven 8300 6 30 30 Default
+            New-LockoutRow one 8301 1 30 30
+            New-LockoutRow five 8302 5 30 30
+            New-LockoutRow six 8303 6 30 30
+            New-LockoutRow seven 8304 7 30 30
+            New-LockoutRow longer 8305 6 31 31
+            New-LockoutRow manual 8306 6 0 30
+            New-LockoutRow timed-dispute 8307 6 30 30
+        )
+        $unproven = New-LockoutRow unproven 8300 6 30 30 Default
+        $unproven.Policy.DefaultProven = $false
+        $manual = New-LockoutRow manual-dispute 8307 6 0 30
+        # Manual unlock can omit minutes. Only the unlock mode disagrees here.
+        $manual.Policy.Candidates[0]['Values'].Remove('resultant.durationMinutes')
+        $newer = New-LockoutRow newer 8307 6 30 30
+        $newer.Policy.Candidates[0].Version = 2
+        $winner = New-LockoutRow tied 8311 6 30 30
+        $loser = New-LockoutRow losing 8312 7 30 30
+        $winner.Policy.Candidates = $loser.Policy.Candidates + $winner.Policy.Candidates
+        $winner.Policy.TieWinner = New-LinkId 8311
+        $unresolved = New-LockoutRow no-tie-proof 8311 6 30 30
+        $unresolved.Policy.Candidates = $winner.Policy.Candidates
+        $secondPage = [hashtable[]]@(
+            $unproven
+            New-LockoutRow short 8308 6 29 29
+            New-LockoutRow early-reset 8309 6 30 29
+            New-LockoutRow no-reset 8310 6 30 $null
+            $manual
+            $newer
+            $winner
+            $unresolved
+        )
+        $population = @{ User = [string[]]@(
+            'proven','one','five','six','seven','longer','manual','timed-dispute',
+            'unproven','short','early-reset','no-reset','manual-dispute','newer','tied','no-tie-proof'
+        ) }
+        $selected = @{
+            proven = 8300; one = 8301; five = 8302; six = 8303; seven = 8304; longer = 8305; manual = 8306
+            'timed-dispute' = 8307; 'manual-dispute' = 8307; newer = 8307; short = 8308
+            'early-reset' = 8309; 'no-reset' = 8310; tied = 8311
+        }
+        $checks = @('playbook.hygiene.membership.threshold', 'resultant.lockout.attempts',
+            'resultant.lockout.duration', 'resultant.lockout.reset',
+            'playbook.hygiene.lockout.threshold', 'playbook.hygiene.lockout.auto.unlock')
+        $rules = @($threshold, $Lookup[$checks[1]], $Lookup[$checks[2]], $Lookup[$checks[3]],
+            $Lookup[$checks[4]], $Lookup[$checks[5]])
+        $catalog = $jointProfile.Clone()
+        $catalog.Rules = $rules
+        $starter = [ADAnalyzer.Assessment.DomainProfile]::Create('starter', 'approved', 'reader', $rules)
+        $starter.DomainPolicy.DomainId = 'domain'
+        $starter.PolicyAuthority = $authority
+        $starter.MembershipAuthority = $authority
+        foreach ($profile in $catalog, $starter) {
+            $findings = @{
+                'resultant.lockout.attempts' = @('seven')
+                'resultant.lockout.duration' = @('short')
+                'resultant.lockout.reset' = @('short','early-reset')
+                'playbook.hygiene.lockout.threshold' = @('one','five','seven')
+                'playbook.hygiene.lockout.auto.unlock' = @('short','longer','manual')
+            }
+            if ($profile.ProfileId -ceq 'starter') {
+                $findings['resultant.lockout.duration'] = @('short','manual')
+                $findings['playbook.hygiene.lockout.threshold'] = @('seven')
+                $findings['playbook.hygiene.lockout.auto.unlock'] = @('short','manual')
+            }
+            foreach ($reverse in $false, $true) {
+                $pages = @{
+                    'User/' = @{ Reply = 'ContinueFrom'; Next = 'tail'; Source = 'dc1'; Rows = $firstPage }
+                    'User/tail' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = $secondPage }
+                }
+                if ($reverse) {
+                    $pages['User/'].Rows = $secondPage
+                    $pages['User/tail'].Rows = $firstPage
+                }
+                $work = New-CatalogWorkerCase $profile $bindings $population $pages
+                $report = Invoke-CatalogWorkerCase $work @('User/','User/tail')
+                $result = $report.Evaluation
+                if ($result.PopulationCoverage -cne 'Complete' -or $result.Status -cne 'Limited' -or
+                    $result.Evidence.Population['User'].Matched -ne 16 -or $result.Decisions.Count -ne 96 -or
+                    $result.BlockedChecks.Count -or $attempts.Count -or $reads.Count -ne 2) {
+                    throw 'Lockout evaluation changed coverage, blocked checks or attempted another read.'
+                }
+                $ledger = @{}
+                foreach ($item in $result.Decisions) { $ledger.Add("$($item.SubjectId)/$($item.CheckId)", $item) }
+                foreach ($name in $population.User) {
+                    Assert-IssuedDetail $report User $name 6
+                    foreach ($check in $checks) {
+                        $item = $ledger["$name/$check"]
+                        $policy = $check -cne $checks[0]
+                        $unlock = $check -cin $checks[2], $checks[5]
+                        $outcome = 'ScopedNonfinding'
+                        $reason = 'ConditionNotMet'
+                        if ($policy -and $name -cin 'unproven','no-tie-proof') {
+                            $outcome = 'Unknown'
+                            $reason = 'PolicyUnverified'
+                        }
+                        elseif (($unlock -and $name -cin 'timed-dispute','manual-dispute') -or
+                            ($check -ceq $checks[3] -and $name -ceq 'no-reset')) {
+                            $outcome = 'Unknown'
+                            $reason = 'InsufficientEvidence'
+                        }
+                        elseif ($policy -and $findings[$check] -ccontains $name) {
+                            $outcome = 'Finding'
+                            $reason = 'ConditionMet'
+                        }
+                        $evidence = if ($outcome -cne 'Unknown') { "input-$name" }
+                        if ($item.RuleId -cne $check -or $item.CheckId -cne $check -or $item.SubjectId -cne $name -or
+                            $item.Family -cne 'User' -or $item.Outcome -cne $outcome -or
+                            $item.Reason -cne $reason -or $item.EvidenceId -cne $evidence) {
+                            throw "Wrong lockout decision $($profile.ProfileId)/$name/$check ($($item.Outcome)/$($item.Reason))."
+                        }
+                        if (!$policy -or !$selected.ContainsKey($name)) {
+                            if ($null -ne $item.Policy) { throw "Unexpected policy for $name/$check." }
+                            continue
+                        }
+                        $basis = if ($name -ceq 'proven') { 'Default' } else { 'Direct' }
+                        $version = if ($name -ceq 'newer') { 2 } else { 1 }
+                        $reference = $item.Policy
+                        if ($null -eq $reference -or $reference.PolicyId -ne (New-LinkId $selected[$name]) -or
+                            $reference.Basis -cne $basis -or $reference.Version -ne $version -or
+                            $reference.CollectionId -ne $result.Evidence.CollectionId -or
+                            $reference.ObservedThrough -lt $reference.ObservedFrom) {
+                            throw "Wrong lockout policy reference for $name/$check."
+                        }
+                    }
+                }
+            }
+        }
+        Write-Host "PASS CatalogWorkerLockout $Loader 16 users, 2 page orders, starter bounds and exact playbook, 384 decisions"
+    }
+
+    # Equal numeric settings or matching labels never establish an assignment.
+    & {
+        $effective = 'resultant.length'
+        $stored = 'policy.password.minimum.length'
+        $definition = [ADAnalyzer.Assessment.DomainProfile]::Create('policy-layers', 'approved', 'reader',
+            @($Lookup[$effective], $Lookup[$stored]))
+        $definition.DomainPolicy.DomainId = 'domain'
+        $definition.PolicyAuthority = $authority
+        $definition.MembershipAuthority = $authority
+        $bindings = @{
+            User = @{ SourceId = 'dc1'; AuthorityId = 'accounts' }
+            StoredAccountPolicySetting = @{ SourceId = 'copy'; AuthorityId = 'settings'; PositionChecks = @($stored) }
+        }
+        $roster = @{
+            User = [string[]]@('strong','varied','hidden','proven','unproven')
+            StoredAccountPolicySetting = [string[]]@('stored')
+        }
+        $label = (New-LinkId 8401).ToString('D')
+        $runs = [Collections.Generic.HashSet[guid]]::new()
+        foreach ($arm in 'baseline','stored-only','effective-only') {
+            $users = [hashtable[]]@(foreach ($i in 0..4) {
+                $name = $roster.User[$i]
+                $basis = if ($i -ge 3) { 'Default' } else { 'Constructed' }
+                $row = New-ControlRow $name $basis (8400 + [Math]::Min($i, 3))
+                $row.Facts = @{ acctType = 'personal'; 'resultant.minimumLengthCharacters' = 24 }
+                $row.Policy.Visible = $name -cne 'hidden'
+                $row.Policy.DefaultProven = $name -ceq 'proven'
+                $length = if ($name -ceq 'strong' -or ($name -ceq 'varied' -and $arm -ceq 'effective-only')) { 15 } else { 12 }
+                $row.Policy.Candidates[0]['Values'] = @{ 'resultant.minimumLengthCharacters' = $length }
+                $row
+            })
+            $setting = @{
+                Family = 'StoredAccountPolicySetting'; SubjectId = 'stored'; EvidenceId = 'input-stored'
+                ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true
+                Dimensions = @{ policyIdentity = $label; settingPosition = 'length' }
+                Facts = @{
+                    'ext.property.name' = 'Account'; 'property.setting.name' = 'MinimumPasswordLength'
+                    'property.setting.valid' = $true; 'property.setting.secretPresent' = $null
+                    'property.setting.value' = if ($arm -ceq 'stored-only') { 15 } else { 12 }
+                }
+            }
+            $pages = @{
+                'User/' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = $users }
+                'StoredAccountPolicySetting/' = @{ Reply = 'CompleteFrom'; Source = 'copy'; Rows = [hashtable[]]@($setting) }
+            }
+            $job = New-CatalogWorkerCase $definition $bindings $roster $pages
+            $job.Proofs.Inputs.StoredAccountPolicySetting.Grant.PositionContexts = @(@{
+                SubjectId = 'stored'; CheckId = $stored; DefinitionVersion = 1
+                Context = @{ policyIdentity = (New-LinkId 8401).ToString('D'); settingPosition = 'length' }
+            })
+            $report = Invoke-CatalogWorkerCase $job @('User/','StoredAccountPolicySetting/')
+            $result = $report.Evaluation
+            $positions = $result.PositionCoverage[$stored]
+            if (!$runs.Add($result.Evidence.CollectionId) -or $result.PopulationCoverage -cne 'Complete' -or
+                $result.Status -cne 'Limited' -or $result.BlockedChecks.Count -or $result.Decisions.Count -ne 6 -or
+                $positions.Reason -cne 'Complete' -or $positions.Expected -ne 1 -or $positions.Matched -ne 1) {
+                throw "Wrong policy context, roster or decision coverage for $arm."
+            }
+
+            $expected = @{
+                strong = 'ScopedNonfinding'; varied = 'Finding'; hidden = 'Unknown'
+                proven = 'Finding'; unproven = 'Unknown'; stored = 'Finding'
+            }
+            if ($arm -ceq 'stored-only') { $expected.stored = 'ScopedNonfinding' }
+            if ($arm -ceq 'effective-only') { $expected.varied = 'ScopedNonfinding' }
+            $policyIds = @{ strong = 8400; varied = 8401; proven = 8403 }
+            foreach ($name in $expected.Keys) {
+                $family = if ($name -ceq 'stored') { 'StoredAccountPolicySetting' } else { 'User' }
+                $check = if ($name -ceq 'stored') { $stored } else { $effective }
+                Assert-IssuedDetail $report $family $name 1
+                $item = @($report.InspectObject($family, $name).Decisions)[0]
+                $reason = if ($expected[$name] -ceq 'Unknown') { 'PolicyUnverified' }
+                    elseif ($expected[$name] -ceq 'Finding') { 'ConditionMet' } else { 'ConditionNotMet' }
+                $evidence = if ($expected[$name] -cne 'Unknown') { "input-$name" }
+                if ($item.CheckId -cne $check -or $item.RuleId -cne $check -or $item.Outcome -cne $expected[$name] -or
+                    $item.Reason -cne $reason -or $item.EvidenceId -cne $evidence) {
+                    throw "Wrong policy decision for $arm/$name ($($item.Outcome)/$($item.Reason))."
+                }
+                if ($name -ceq 'stored') {
+                    if ($item.Dimensions.Count -ne 2 -or $item.Dimensions['policyIdentity'] -cne $label -or
+                        $item.Dimensions['settingPosition'] -cne 'length') { throw 'Lost stored setting context.' }
+                } elseif ($item.Dimensions.Count) { throw "Leaked stored setting context into $arm/$name." }
+                if (!$policyIds.ContainsKey($name)) {
+                    if ($null -ne $item.Policy) { throw "Unexpected assignment for $arm/$name." }
+                    continue
+                }
+                $basis = if ($name -ceq 'proven') { 'Default' } else { 'Constructed' }
+                $ref = $item.Policy
+                if ($null -eq $ref -or $ref.Basis -cne $basis -or $ref.PolicyId -ne (New-LinkId $policyIds[$name]) -or
+                    $ref.Version -ne 1 -or $ref.CollectionId -ne $result.Evidence.CollectionId -or
+                    $ref.ObservedFrom -gt $ref.ObservedThrough) { throw "Wrong effective reference for $arm/$name." }
+            }
+            if ($job.Order.Count -ne 4 -or $attempts.Count -or $reads.Count -ne 2) { throw 'Unexpected policy reread.' }
+        }
+        Write-Host "PASS CatalogWorkerPolicyLayers $Loader stored and effective changes isolated, 3 scans, 18 decisions"
+    }
+
     # Use a fresh pair of managed readers for each operation. Hold the issuing
     # authority and the continuation separately, after the slot was reserved.
     $twoPages = @{
@@ -6175,6 +6862,184 @@ foreach ($rule in $templates) {
         } finally { $op.Dispose() }
     }
     Write-Host "PASS CatalogWorkerControls $Loader admission, denial, held proof and continuation, cancellation and recovery"
+} $lookup $Loader
+
+# Exact quota targets belong to separate profiles. A single domain cannot satisfy both.
+& {
+    param($Lookup, $Loader)
+    Set-StrictMode -Version 3.0
+    $id = 'playbook.attributes.machine.account.quota'
+    $other = $Lookup[$id].Clone()
+    $other.configuredCheckId = 'quota.exact.one'
+    $other.parameters = @{ expectedQuota = 1 }
+    $checks = @($id, 'quota.exact.one')
+    $rules = @($Lookup[$id], $other)
+    $profiles = @(foreach ($target in 0,1) {
+        [ADAnalyzer.Assessment.DomainProfile]::Create("domain-$target", 'approved', 'reader', @($rules[$target]))
+    })
+    $bindings = @{ Domain = @{ SourceId = 'domain-source'; AuthorityId = 'independent' } }
+    $roster = @{ Domain = [string[]]@('approved') }
+    $probe = New-CatalogWorkerCase $profiles[0] $bindings $roster @{}
+    $conflict = [ADAnalyzer.Assessment.DomainProfile]::Create('contradiction', 'approved', 'reader', $rules)
+    $refused = $false
+    try {
+        $owner = [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker(
+            $conflict, $probe.Pages.Callback, $probe.Proofs.Callback, $bindings).Assessment
+        $null = $owner.Plan()
+    }
+    catch {
+        $cause = $_.Exception.GetBaseException()
+        $refused = $cause -is [ArgumentException] -and $cause.Message.Contains('Potentially overlapping roles') -and
+            $cause.Message.Contains($id) -and $cause.Message.Contains($checks[1]) -and $cause.Message.Contains('machineAccountQuota')
+    }
+    if (-not $refused -or $probe.Order.Count) { throw 'Contradictory quota settings must fail before acquisition.' }
+    $failures = [Collections.Generic.List[string]]::new()
+    $scans = 0
+    $reads = 0
+    $samples = [ordered]@{
+        zero = @(0); wideZero = @(0L); one = @(1); wideOne = @(1L); limit = @([long][int]::MaxValue)
+        missing = @($null); explicitNull = @($null); negative = @(-1L); overflow = @([long]2147483648)
+        fraction = @([decimal]0.5); text = @('0'); boolean = @($false)
+        lateReplay = @(1, 1L); lateDispute = @(0, 1L, 0)
+        replay = @(0, 0L); reverse = @(1L, 1); conflict = @(0, 1L); disputed = @(1L, 0, 1L)
+    }
+    foreach ($name in $samples.Keys) {
+        $rows = @(foreach ($value in $samples[$name]) {
+            $facts = @{}
+            if ($name -cne 'missing') { $facts.machineAccountQuota = $value }
+            @{
+                Family = 'Domain'; SubjectId = 'approved'; EvidenceId = 'domain-observation'
+                ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true; Facts = $facts
+            }
+        })
+        $pages = @{ 'Domain/' = @{
+            Reply = 'CompleteFrom'; Source = 'domain-source'; Projection = 'machineAccountQuota'; Rows = [hashtable[]]$rows
+        } }
+        $trace = @('Domain/')
+        if ($name -cin 'lateReplay','lateDispute') {
+            # A continuation must reconcile its observations against the earlier page.
+            $pages['Domain/tail'] = $pages['Domain/'].Clone()
+            $pages['Domain/tail'].Rows = [hashtable[]]$rows[1..($rows.Count - 1)]
+            $pages['Domain/'].Reply = 'ContinueFrom'
+            $pages['Domain/'].Next = 'tail'
+            $pages['Domain/'].Rows = [hashtable[]]@($rows[0])
+            $trace += 'Domain/tail'
+        }
+        $quota = if ($name -cin 'zero','wideZero','replay') { 0 }
+            elseif ($name -cin 'one','wideOne','reverse','lateReplay') { 1 }
+            elseif ($name -ceq 'limit') { [int]::MaxValue }
+            else { $null }
+        foreach ($target in 0,1) {
+            $worker = New-CatalogWorkerCase $profiles[$target] $bindings $roster $pages
+            $report = Invoke-CatalogWorkerCase $worker $trace
+            $result = $report.Evaluation
+            $scans++
+            $reads += $worker.Pages.Calls.Count
+            $wanted = if ($null -eq $quota) { 'Unknown' }
+                elseif ($quota -eq $target) { 'ScopedNonfinding' } else { 'Finding' }
+            $status = if ($wanted -ceq 'Unknown') { 'Limited' } else { 'Complete' }
+            $reason = if ($wanted -ceq 'Finding') { 'ConditionMet' }
+                elseif ($wanted -ceq 'ScopedNonfinding') { 'ConditionNotMet' }
+                elseif ($name -cin 'conflict','disputed','lateDispute') { 'ConflictingIdentity' }
+                else { 'InsufficientEvidence' }
+            if ($result.Evidence.Observed -ne 1 -or $result.Evidence.FamilyStatus['Domain'] -cne 'Terminal' -or
+                $result.Decisions.Count -ne 1 -or $result.Evidence.DuplicateObservations -ne ($rows.Count - 1)) {
+                throw "Unexpected domain quota observation count or coverage for $name target $target."
+            }
+            Assert-IssuedDetail $report Domain approved 1
+            $decision = $result.Decisions[0]
+            if ($result.Status -cne $status -or $decision.Outcome -cne $wanted -or $decision.Reason -cne $reason -or
+                $decision.RuleId -cne $id -or $decision.CheckId -cne $checks[$target] -or
+                $decision.SubjectId -cne 'approved' -or $decision.Family -cne 'Domain' -or $null -ne $decision.Policy -or
+                ($wanted -ceq 'Unknown' -and $null -ne $decision.EvidenceId) -or
+                ($wanted -cne 'Unknown' -and $decision.EvidenceId -cne 'domain-observation')) {
+                $failures.Add("$name target $target expected $wanted/$reason got $($decision.Outcome)/$($decision.Reason)")
+            }
+        }
+    }
+    if ($scans -ne 36 -or $reads -ne 40) { throw 'Incomplete quota controls.' }
+    if ($failures.Count) { throw ('Domain quota mismatches. ' + ($failures -join ', ')) }
+    Write-Host "PASS CatalogDomainQuota $Loader 18 cases per target, 36 scans, 40 pages, conflict refused before reads"
+} $lookup $Loader
+
+# One approved catalog of Domain objects. Each result belongs to this scope and reader.
+& {
+    param($Lookup, $Loader)
+    Set-StrictMode -Version 3.0
+    $id = 'playbook.attributes.machine.account.quota'
+    $profile = @{
+        ProfileId = 'domain-inventory'; ScopeId = 'approved'; ReaderViewId = 'reader'
+        Families = @('Domain'); Rules = @($Lookup[$id])
+    }
+    $bindings = @{ Domain = @{ SourceId = 'domain-source'; AuthorityId = 'domain-register' } }
+    $roster = @{ Domain = [string[]]@('alpha.invalid', 'beta.invalid') }
+    $first = @{
+        Family = 'Domain'; SubjectId = 'alpha.invalid'; EvidenceId = 'alpha-quota'
+        ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true; Facts = @{ machineAccountQuota = 1 }
+    }
+    $dependency = @{
+        Family = 'Domain'; SubjectId = 'beta.invalid'; Role = 'Dependency'
+        ScopeId = 'approved'; ReaderViewId = 'reader'
+    }
+    foreach ($mode in 'both', 'denied', 'dependencyOnly', 'outside') {
+        $second = @{
+            Family = 'Domain'; SubjectId = 'beta.invalid'; EvidenceId = 'beta-quota'
+            ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true; Facts = @{ machineAccountQuota = 0 }
+        }
+        $pages = @{
+            'Domain/' = @{ Reply = 'ContinueFrom'; Source = 'domain-source'; Next = 'tail'
+                Rows = [hashtable[]]@($first, $dependency) }
+            'Domain/tail' = @{ Reply = 'CompleteFrom'; Source = 'domain-source'; Rows = [hashtable[]]@($second) }
+        }
+        $end = 'Terminal'
+        switch ($mode) {
+            'both' { $reason = 'Complete' }
+            'denied' { $pages['Domain/tail'] = @{ Reply = 'Denied' }; $end = $reason = 'Denied' }
+            'dependencyOnly' { $pages['Domain/tail'].Rows = [hashtable[]]@(); $reason = 'PopulationRosterMismatch' }
+            'outside' { $second.ScopeId = 'other'; $end = $reason = 'InvalidPage' }
+        }
+        $worker = New-CatalogWorkerCase $profile $bindings $roster $pages
+        if ($mode -ceq 'both') {
+            $refused = $false
+            try {
+                $null = [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker(
+                    $profile, $worker.Pages.Callback, $worker.Proofs.Callback, @{ Forest = $bindings.Domain })
+            }
+            catch { $refused = $_.Exception.GetBaseException() -is [ArgumentException] }
+            if (-not $refused -or $worker.Order.Count) { throw 'An unselected family binding reached collection.' }
+        }
+        $report = Invoke-CatalogWorkerCase $worker @('Domain/', 'Domain/tail')
+        $result = $report.Evaluation
+        $proof = $result.Evidence.Population['Domain']
+        $both = $mode -ceq 'both'
+        $observed = 1 + [int]$both
+        $coverage = if ($both) { 'Complete' } else { 'Limited' }
+        $status = if ($end -ceq 'Terminal') { 'Complete' } else { 'Limited' }
+        if (($worker.Plan.RequiredFacts('Domain') -join '|') -cne 'machineAccountQuota' -or
+            $result.PopulationCoverage -cne $coverage -or $result.Status -cne $status -or
+            $result.Evidence.FamilyStatus['Domain'] -cne $end -or
+            $result.Evidence.Dependencies -ne 1 -or $result.Evidence.Excluded -or $result.Evidence.Observed -ne $observed -or
+            $proof.Reason -cne $reason -or $proof.Expected -ne 2 -or $proof.Observed -ne $observed -or
+            $proof.Matched -ne $observed -or $proof.Missing -ne (2 - $observed) -or $proof.Unexpected -ne 0 -or
+            $result.Decisions.Count -ne $observed -or $report.FindingsByObject.Count -ne 1) {
+            throw "Wrong Domain object coverage in $mode."
+        }
+        Assert-IssuedDetail $report Domain alpha.invalid 1
+        $finding = $report.FindingsByObject[0]
+        if ($finding.Family -cne 'Domain' -or $finding.SubjectId -cne 'alpha.invalid' -or
+            $finding.Findings.Count -ne 1 -or -not [object]::ReferenceEquals($finding.Findings[0], $result.Decisions[0]) -or
+            $result.Decisions[0].CheckId -cne $id -or $result.Decisions[0].Outcome -cne 'Finding' -or
+            $result.Decisions[0].EvidenceId -cne 'alpha-quota') { throw "Lost the scoped quota finding in $mode." }
+        if ($both) {
+            Assert-IssuedDetail $report Domain beta.invalid 1
+            if ($result.Decisions[1].Outcome -cne 'ScopedNonfinding' -or $result.Decisions[1].EvidenceId -cne 'beta-quota') {
+                throw 'The direct peer observation did not retain its own quota result.'
+            }
+        }
+        elseif ($null -ne $report.InspectObject('Domain', 'beta.invalid')) { throw "Invented Domain detail in $mode." }
+        if ($worker.Order.Count -ne 3) { throw 'Reporting reacquired Domain observations.' }
+    }
+    Write-Host "PASS CatalogDomainObjects $Loader scoped quota finding, denial, dependency-only and crossed scope"
 } $lookup $Loader
 
 # A signed duration sentinel must never validate a stored attempt count.
@@ -6911,6 +7776,91 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
         }
         return $request.Complete($rows)
     }.GetNewClosure()
+    # Vary one boundary at a time. The extra check keeps every over-limit ID otherwise valid.
+    & {
+        $templates = foreach ($n in 1..129) {
+            $copy = $Lookup[$age].Clone()
+            $copy.configuredCheckId = "inactivity-$n"
+            $copy
+        }
+        $candidate = [ADAnalyzer.Assessment.DomainProfile]::Create(
+            'override-limits', 'example.invalid', 'reader', $templates)
+        $candidate.PolicyAuthority = @{ DomainId = 'example.invalid'; ForestId = 'forest'; SourceId = 'page' }
+        function Assert-RolePlan([string]$Case, [object[]]$Roles, [bool]$Allowed) {
+            $candidate.DomainPolicy.Roles = $Roles
+            $admitted = $null
+            $refused = $false
+            try { $admitted = (New-ADAnalyzer -CatalogProfile $candidate -PageSource $source).Assessment.Plan() }
+            catch {
+                $problem = $_.Exception.GetBaseException()
+                if ($Allowed -or $problem -isnot [ArgumentException] -or
+                    $problem.Message -cne 'Invalid, unsupported or unbound catalog input.') { throw }
+                $refused = $true
+            }
+            if ($reads.Count -or $attempts.Count -or ($refused -eq $Allowed) -or
+                ($Allowed -and ($null -eq $admitted -or $admitted.ActiveChecks.Count -ne 129 -or
+                    $admitted.RequiredFacts('User') -cnotcontains 'role.name'))) {
+                throw "Unexpected role admission or provider attempt for $Case."
+            }
+        }
+        $single = New-RoleDefinition 'One' @{ NamePrefix = 'R-' } 'inactivity-1' $key 30
+        Assert-RolePlan 'integer' @($single) $true
+        foreach ($limit in 'MaximumPageAttempts','MaximumRetainedBytes','CollectionDeadlineMilliseconds') {
+            foreach ($bad in '4096', ([long]4096), 1.5, $false, 0, -1) {
+                $candidate[$limit] = $bad
+                Assert-RolePlan "invalid $limit $($bad.GetType().Name) $bad" @($single) $false
+            }
+            $candidate.Remove($limit)
+        }
+        $candidate.MaximumPageAttempts = 3
+        $candidate.MaximumRetainedBytes = 16777216
+        $candidate.CollectionDeadlineMilliseconds = 10000
+        $frozen = (New-ADAnalyzer -CatalogProfile $candidate -PageSource $source).Assessment.Plan()
+        $candidate.ScopeId = 'wider.invalid'
+        $candidate.MaximumPageAttempts = 4
+        $candidate.MaximumRetainedBytes = 33554432
+        if ($reads.Count -or $attempts.Count -or $frozen.ScopeId -cne 'example.invalid' -or
+            $frozen.DomainId -cne 'example.invalid' -or $frozen.UsesAutomaticPaging() -or
+            $frozen.MaximumPageAttempts -ne 3 -or $frozen.MaximumRetainedBytes -ne 16777216) {
+            throw 'The selected scope or explicit limits changed after admission.'
+        }
+        $candidate.ScopeId = 'example.invalid'
+        $candidate.Remove('MaximumPageAttempts')
+        $candidate.Remove('MaximumRetainedBytes')
+        $candidate.Remove('CollectionDeadlineMilliseconds')
+        foreach ($value in '30', ([long]30), -1) {
+            $single.Overrides[0].Value = $value
+            Assert-RolePlan "invalid $($value.GetType().Name) $value" @($single) $false
+        }
+        $single.Overrides[0].Value = 30
+        $single.Family = 'Computer'
+        Assert-RolePlan 'wrong family' @($single) $false
+        $single.Family = 'User'
+        $single.Overrides[0].CheckId = 'unknown'
+        Assert-RolePlan 'unknown check' @($single) $false
+        $single.Overrides[0].CheckId = 'inactivity-1'
+        $candidate.PolicyAuthority.DomainId = 'other.invalid'
+        Assert-RolePlan 'wrong authority domain' @($single) $false
+        $candidate.PolicyAuthority.DomainId = 'example.invalid'
+        $roles = foreach ($n in 1..129) {
+            New-RoleDefinition "Role-$n" @{ NamePrefix = "R-$n-" } 'inactivity-1' $key 30
+        }
+        Assert-RolePlan '128 roles' $roles[0..127] $true
+        Assert-RolePlan '129 roles' $roles $false
+        $roles[1].Id = 'ROLE-1'
+        Assert-RolePlan 'duplicate role' $roles[0..1] $false
+        $roles[1].Id = 'Role-2'
+        $changes = foreach ($n in 1..129) {
+            @{ CheckId = "inactivity-$n"; Parameter = $key; Value = 30 }
+        }
+        $roles[0].Overrides = $changes
+        Assert-RolePlan '129 changes in one role' @($roles[0]) $false
+        foreach ($n in 0..3) { $roles[$n].Overrides = $changes[0..127] }
+        Assert-RolePlan '4 roles with 128 changes each' $roles[0..3] $true
+        Assert-RolePlan '513 changes across 5 roles' $roles[0..4] $false
+        Write-Host "PASS domain typed overrides and role limits before acquisition via $Loader"
+    }
+
     $factory = (New-ADAnalyzer -CatalogProfile $profile -PageSource $source).Assessment
     $direct = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($profile).Assessment
     [array]::Reverse($profile.DomainPolicy.Roles)

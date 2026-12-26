@@ -62,6 +62,7 @@ namespace ADAnalyzer.Assessment
         private bool settled;
 
         public Guid Id { get; private set; }
+        internal DateTimeOffset CatalogCompletedAt { get; private set; }
         internal object Owner { get; private set; }
         internal DomainBudget Budget { get; private set; }
         internal DomainCheckpointStep DomainStep { get; private set; }
@@ -196,7 +197,7 @@ namespace ADAnalyzer.Assessment
             finally { EndRead(); }
         }
 
-        internal WorkerCompletion ExecuteCatalog(CatalogProfile profile, bool overlap, Action beforeExecution)
+        internal WorkerCompletion ExecuteCatalog(CatalogProfile profile, bool overlap, Action beforeExecution, Action prepare)
         {
             var outcome = new WorkerCompletion();
             var previous = currentCatalog.Value;
@@ -204,6 +205,9 @@ namespace ADAnalyzer.Assessment
             try
             {
                 ScanWorker.RequireStartupPolicy();
+                // Persist explicit recording intent even when collection makes no provider calls.
+                if (prepare != null)
+                    prepare();
                 var evaluation = profile.Execute(this, catalogCancellation.Token, overlap, beforeExecution);
                 lock (gate)
                 {
@@ -401,6 +405,8 @@ namespace ADAnalyzer.Assessment
                         outcome.Error = new OperationCanceledException("The assessment scan was cancelled.");
                     }
                     phase = cancelled ? "Cancelled" : outcome.Error == null ? "Completed" : "Failed";
+                    if (phase == "Completed" && catalogResult != null)
+                        CatalogCompletedAt = DateTimeOffset.UtcNow;
                     release();
                 }
                 completion.SetResult(outcome);
@@ -602,7 +608,7 @@ namespace ADAnalyzer.Assessment
         }
 
         internal static ScanOperation StartCatalog(CatalogProfile profile, bool overlap, Action beforeDispatch = null,
-            Action beforeExecution = null)
+            Action beforeExecution = null, Action prepare = null)
         {
             RequireStartupPolicy();
             var reservation = ReserveForegroundRead();
@@ -611,7 +617,8 @@ namespace ADAnalyzer.Assessment
             {
                 source = new CancellationTokenSource();
                 var operation = new ScanOperation(profile, source);
-                Queue(operation, () => operation.ExecuteCatalog(profile, overlap, beforeExecution), reservation.Dispose, beforeDispatch);
+                Queue(operation, () => operation.ExecuteCatalog(profile, overlap, beforeExecution, prepare),
+                    reservation.Dispose, beforeDispatch);
                 return operation;
             }
             catch
