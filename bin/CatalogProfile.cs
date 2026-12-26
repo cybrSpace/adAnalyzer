@@ -990,6 +990,15 @@ namespace ADAnalyzer.Assessment
                 case "user.admincount.without.privileged.membership":
                     return (facts.TryGetValue("privilegeResolution", out value) && value as string == "Complete") ||
                         (facts.TryGetValue("privilegedGroup.count", out value) && value is int && (int)value > 0);
+                case "playbook.dc.audit.delivery":
+                    if (!facts.TryGetValue("collectorMatch", out value))
+                        return false;
+                    // A complete interval beyond the deadline can prove a miss, never timely delivery.
+                    if (value as string == "NoMatch")
+                        return match;
+                    return value as string == "Delivered" && facts.TryGetValue("deliveryDelaySeconds", out value) &&
+                        (value is int && (int)value >= 0 || value is long && (long)value >= 0 ||
+                        value is decimal && (decimal)value >= 0);
                 case "playbook.dc.ntp.measured.offset":
                     return Interval(facts, "absoluteOffsetLowerBoundMs", "absoluteOffsetUpperBoundMs", "maxAbsoluteOffsetMs", match);
                 case "playbook.hygiene.dormant.user":

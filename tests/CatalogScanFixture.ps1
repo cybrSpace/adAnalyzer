@@ -321,6 +321,71 @@ foreach ($rule in $templates) {
         if ($attempts.Count -ne 0) { throw "$Case attempted an ambient operation." }
     }
 
+    # A collector that has not yet seen a source event cannot prove timely delivery.
+    $deliveries = [Collections.Generic.List[string]]::new()
+    function Assert-AuditDelivery([hashtable]$Facts, [string]$Outcome) {
+        $row = @{
+            Family = 'AuditEvent'; SubjectId = 'E-10'; EvidenceId = 'evidence-E-10'
+            ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true
+            Dimensions = @{ sourceEvent = 'E-10'; collector = 'approved-collector' }
+            Facts = $Facts
+        }
+        $expected = @{ 'E-10/playbook.dc.audit.delivery' = $Outcome }
+        $reason = switch ($Outcome) {
+            'Finding' { 'ConditionMet' }
+            'ScopedNonfinding' { 'ConditionNotMet' }
+            'Unknown' { 'InsufficientEvidence' }
+        }
+        $scan = $audit.Scan($intent, @($row))
+        $sealed = $audit.Collect($intent, @($row))
+        $row.Facts.Clear()
+        $split = $audit.Evaluate($intent, $sealed)
+        foreach ($issued in $scan, $split) {
+            Assert-CatalogDecisions $issued $expected "audit delivery line $($MyInvocation.ScriptLineNumber)"
+            $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($issued)
+            Assert-IssuedDetail $report 'AuditEvent' 'E-10' 1
+            $decision = $issued.Decisions[0]
+            if ($issued.PopulationCoverage -cne 'Limited' -or $report.Totals[$Outcome] -ne 1 -or
+                $report.FindingsByObject.Count -ne [int]($Outcome -ceq 'Finding') -or
+                $decision.Reason -cne $reason -or $decision.Dimensions['sourceEvent'] -cne 'E-10' -or
+                $decision.Dimensions['collector'] -cne 'approved-collector' -or
+                ($Outcome -ceq 'Unknown' -and $null -ne $decision.EvidenceId)) {
+                throw "Audit delivery evidence mismatch at line $($MyInvocation.ScriptLineNumber)."
+            }
+        }
+        $deliveries.Add($Outcome)
+    }
+
+    $delivery = $lookup['playbook.dc.audit.delivery'].Clone()
+    $delivery.parameters = $delivery.parameters.Clone()
+    if ($delivery.parameters.deliveryDeadlineSeconds -ne 300) { throw 'Unexpected audit delivery default.' }
+    $audit = [ADAnalyzer.Assessment.CatalogProfile]::new('audit', 'approved', 'reader', @('AuditEvent'), @($delivery))
+    $intent = $audit.Plan()
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = 0 } ScopedNonfinding
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = 300L } ScopedNonfinding
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = [decimal]300.5 } Finding
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = 1200 } Finding
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = 299 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = 300 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; deliveryDelaySeconds = 300 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; completeCollectorSecondsSinceSource = 1200 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = -1 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = -1 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = '1200' } Unknown
+    Assert-AuditDelivery @{ collectorMatch = 'Pending'; deliveryDelaySeconds = 301; completeCollectorSecondsSinceSource = 1200 } Unknown
+    Assert-AuditDelivery @{ deliveryDelaySeconds = 0; completeCollectorSecondsSinceSource = 60 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = $false; deliveryDelaySeconds = 0; completeCollectorSecondsSinceSource = 60 } Unknown
+    Assert-AuditDelivery @{ collectorMatch = $null; deliveryDelaySeconds = 0; completeCollectorSecondsSinceSource = 60 } Unknown
+
+    $delivery.parameters.deliveryDeadlineSeconds = 60
+    $audit = [ADAnalyzer.Assessment.CatalogProfile]::new('audit', 'approved', 'reader', @('AuditEvent'), @($delivery))
+    $intent = $audit.Plan()
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = 60 } ScopedNonfinding
+    Assert-AuditDelivery @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = 61 } Finding
+    Assert-AuditDelivery @{ collectorMatch = 'NoMatch'; completeCollectorSecondsSinceSource = 61 } Finding
+    if ($attempts.Count -ne 0) { throw 'Audit delivery attempted an ambient operation.' }
+    Write-Host "PASS catalog audit delivery via $Loader $($deliveries.Count) cases, Scan and split evaluation"
+
     $index = @{}
     foreach ($template in $Templates) {
         if ($template.catalog -ceq 'ResultantPolicy') {
