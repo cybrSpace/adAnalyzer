@@ -3302,8 +3302,24 @@ function New-LimitedReportCase([DateTimeOffset]$Until) {
     $sample
 }
 
-function Test-LimitedSavedReport([switch]$Background) {
+function Start-ReadmeSharedClient($Account, $Root, [string]$Options, [guid]$ReportId = [guid]::Empty) {
+    # Compare with the shipped example, but launch only fixture-owned arguments.
+    $expected = 'pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared ' + $Options
+    if ($ReportId -ne [guid]::Empty) {
+        $expected += ' 12345678-1234-4321-9876-123456789abc'
+        $Options += ' ' + $ReportId.ToString('D')
+    }
+    Assert-CoordinatorFixture ([IO.File]::ReadAllLines((Join-Path $PackageRoot 'README.md')) -ccontains $expected) (
+        'The shared command differs from its packaged README example.'
+    )
+    $client = Start-ForegroundPilotClient $Account $Root ('-Shared ' + $Options) -ObserveRequest
+    Assert-CoordinatorFixture ($client.First.Wait(60000)) 'Shared README command produced no response.'
+    $client
+}
+
+function Test-LimitedSavedReport([switch]$Background, [switch]$Readme) {
     $folder = if ($Background) { 'limitedB' } else { 'limited' }
+    if ($Readme) { $folder += '-example' }
     $root = Join-Path $FixtureRoot $folder
     New-CoordinatorDirectory $root @() $null
     $store = [ADAnalyzer.Assessment.CheckpointProfile]::new($root)
@@ -3340,8 +3356,11 @@ function Test-LimitedSavedReport([switch]$Background) {
         finally { $stream.Dispose() }
         $broker.StartListening()
         $phase = if ($Background) { 'limited-background' } else { 'limited-save' }
-        $options = if ($Background) { '-Profile synthetic -Background -Save' } else { '-Profile synthetic -Save' }
-        $scan = Start-ForegroundPilotClient $a $pathA $options -SharedPhase $phase
+        $options = if ($Background) { '-Profile synthetic -Background -Save' }
+            elseif ($Readme) { '-Profile synthetic -Detail -Save' }
+            else { '-Profile synthetic -Save' }
+        if ($Readme) { $scan = Start-ReadmeSharedClient $a $pathA $options }
+        else { $scan = Start-ForegroundPilotClient $a $pathA $options -SharedPhase $phase }
         $id = Read-SharedStart $scan $phase
         if ($Background) {
             Assert-DetachedAdmission $broker $job $roster $scan $id $phase
@@ -3362,27 +3381,43 @@ function Test-LimitedSavedReport([switch]$Background) {
             [object]::ReferenceEquals($issued.ActiveExceptions[0].Finding, $issued.Decisions[0]) -and
             $null -eq $broker.GetCatalogCapture($job.Id,$roster.Revision,$id)) 'Unexpected Limited Save result.'
 
-        $roster.DirectMembers = [string[]]@($b.Sid.Value)
-        $peer = Start-ForegroundPilotClient $b $pathB "-Profile synthetic -Report $id" -SharedPhase 'limited-read'
-        $peer.Output = $peer.Process.StandardOutput.ReadToEndAsync()
-        Assert-ForegroundExit $peer 0 'limited-read' 15000
-        $rows = @($peer.Output.Result -split '\r?\n' | Where-Object { $_ })
-        $decisions = @($rows -clike 'Decision *')
-        $waivers = @($rows -clike 'Exception *')
-        Assert-CoordinatorFixture ($peer.First.Result -clike "Catalog Version=1 Route=$($job.Id) Request=$id *" -and
-            $peer.First.Result.Contains("Collection=$($issued.Evidence.CollectionId) ") -and
-            $peer.First.Result.Contains("Evaluation=$evaluation ") -and
-            $peer.First.Result.Contains('Status=Limited Coverage=Limited ') -and
-            @($rows -clike 'Family Family=User *Reason=PopulationRosterMismatch *Expected=3 Observed=2 Matched=2 Missing=1 *').Count -eq 1 -and
-            $decisions.Count -eq 2 -and $decisions[0] -clike 'Decision Index=1 Family=User Subject=u1 Check=account.expiry.flag *Outcome=Finding Reason=ConditionMet *Evidence=e1 *' -and
-            $decisions[1] -clike 'Decision Index=2 Family=User Subject=u2 *Outcome=Unknown *' -and
-            $decisions[1] -cnotlike '* Evidence=*' -and $waivers.Count -eq 1 -and
-            $waivers[0] -clike 'Exception Index=1 Approval=fixture-waiver Expires=*OwnerDisclosure=Withheld ReasonDisclosure=Withheld' -and
-            $rows[-1] -ceq "ReportTransfer=Complete Request=$id" -and
-            ($peer.First.Result + $peer.Output.Result) -cnotmatch 'Subject=u3|private-owner|private-reason|S-1-|passwordNeverExpires' -and
-            ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch' -and
+        if ($Readme -and -not $Background) {
+            $lines = @($scan.Output.Result -split '\r?\n' | Where-Object { $_ -and $_ -cnotlike 'Status=*' })
+            $details = @($lines -clike 'Decision *')
+            Assert-CoordinatorFixture ($lines[0] -ceq "Save=Published Request=$id" -and
+                $lines[1] -ceq 'Coverage=Limited Evaluation=Limited' -and
+                $lines -ccontains "Profile=synthetic Scope=approved Revision=$($roster.Revision) Collection=$($issued.Evidence.CollectionId)" -and
+                $details.Count -eq 2 -and $details[0] -clike 'Decision Family=User Subject=u1 Check=account.expiry.flag *' -and
+                $details[1] -clike 'Decision Family=User Subject=u2 *' -and $lines -ccontains 'Exception=fixture-waiver' -and
+                $lines[-1] -ceq 'Settled' -and $scan.Output.Result -cnotmatch 'Subject=u3|private-owner|private-reason|S-1-|passwordNeverExpires' -and
+                $broker.ReconcileReport($id) -ceq 'Published/OriginalBytes') 'Unexpected foreground README output or publication.'
+        }
+        else {
+            $roster.DirectMembers = [string[]]@($b.Sid.Value)
+            if ($Readme) { $peer = Start-ReadmeSharedClient $b $pathB '-Profile synthetic -Report' $id }
+            else { $peer = Start-ForegroundPilotClient $b $pathB "-Profile synthetic -Report $id" -SharedPhase 'limited-read' }
+            $peer.Output = $peer.Process.StandardOutput.ReadToEndAsync()
+            Assert-ForegroundExit $peer 0 'limited-read' 15000
+            $rows = @($peer.Output.Result -split '\r?\n' | Where-Object { $_ })
+            $decisions = @($rows -clike 'Decision *')
+            $waivers = @($rows -clike 'Exception *')
+            Assert-CoordinatorFixture ($peer.First.Result -clike "Catalog Version=1 Route=$($job.Id) Request=$id *" -and
+                $peer.First.Result.Contains("Collection=$($issued.Evidence.CollectionId) ") -and
+                $peer.First.Result.Contains("Evaluation=$evaluation ") -and
+                $peer.First.Result.Contains('Status=Limited Coverage=Limited ') -and
+                @($rows -clike 'Family Family=User *Reason=PopulationRosterMismatch *Expected=3 Observed=2 Matched=2 Missing=1 *').Count -eq 1 -and
+                $decisions.Count -eq 2 -and $decisions[0] -clike 'Decision Index=1 Family=User Subject=u1 Check=account.expiry.flag *Outcome=Finding Reason=ConditionMet *Evidence=e1 *' -and
+                $decisions[1] -clike 'Decision Index=2 Family=User Subject=u2 *Outcome=Unknown *' -and
+                $decisions[1] -cnotlike '* Evidence=*' -and $waivers.Count -eq 1 -and
+                $waivers[0] -clike 'Exception Index=1 Approval=fixture-waiver Expires=*OwnerDisclosure=Withheld ReasonDisclosure=Withheld' -and
+                $rows[-1] -ceq "ReportTransfer=Complete Request=$id" -and
+                ($peer.First.Result + $peer.Output.Result) -cnotmatch 'Subject=u3|private-owner|private-reason|S-1-|passwordNeverExpires') (
+                'Protected retrieval changed the issued gap, exception or finding.'
+            )
+        }
+        Assert-CoordinatorFixture (($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch' -and
             ($job.Order.ToArray() -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/') (
-            'Protected retrieval changed the issued gap, exception, finding or provider work.'
+            'The Limited command sequence changed the approved provider work.'
         )
         Assert-SyntheticTrace ''
     }
@@ -7395,18 +7430,19 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged Save refused all eleven authority cuts and recovered without republishing after a discarded reply'
     'PASS packaged Save distinguished byte-identical competition, changed custody, lease contention and host quota'
 
-    foreach ($detachedReport in $false, $true) {
+    foreach ($reportCase in @{}, @{ Background = $true }, @{ Readme = $true }, @{ Background = $true; Readme = $true }) {
         New-CoordinatorDirectory $storagePath @() $null
         $storageOwned = $true
         [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
         $foregroundStorage = $true
         $foregroundReceipts = @()
-        Test-LimitedSavedReport -Background:$detachedReport
+        Test-LimitedSavedReport @reportCase
         $storageOwned = $false
         $foregroundStorage = $false
     }
     'PASS packaged peer reopened a Limited report without losing the exception link, underlying finding or missing subject count'
     'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
+    'PASS packaged README shared CLI without Verbose saved Limited detail, detached and reopened by confirmed ID'
 
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true

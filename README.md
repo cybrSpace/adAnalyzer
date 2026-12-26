@@ -47,6 +47,7 @@ Extract the package to a trusted local directory and start a fresh PowerShell pr
 | Task | Entry point | What it does |
 | --- | --- | --- |
 | Plan or collect a typed account assessment | Windows manifest, `New-ADAnalyzer -ProfilePath`, then `.Assessment` | Plan shows the selected check and bounded request. Scan explicitly acquires and evaluates. |
+| [Run a shared scan or read a saved report](#run-a-shared-foreground-scan-on-the-synthetic-host) | Windows, `bin/Invoke-ADAnalyzerForeground.ps1 -Shared` | Requires a running synthetic broker, an approved profile and current operator access. |
 | [Run the owner-only foreground pilot](#run-the-owner-only-foreground-pilot) | Windows, `bin/Invoke-ADAnalyzerForeground.ps1` | Runs the registered synthetic profile and displays the issued results. |
 | Plan a scan on the packaged worker | Windows manifest, `New-ADAnalyzer -UseScanWorker -WorkerProfile` | Issues an inert Plan for the worker. Start or Scan explicitly admits the approved read. |
 | View an exact approved artifact on Windows | `bin/Start-ADAnalyzer.ps1 -Operation recorded-report` | Displays the stored decision and evidence limits or returns one report object with `-PassThru`. |
@@ -95,7 +96,9 @@ To bind the assembly check to the physical installation you previously approved,
     -RootIdentity $approvedWitness.RootIdentity -DirectoryIdentity $approvedWitness.DirectoryIdentity
 ```
 
-Installer package checks use isolated remapped Windows locations and disposable fixture signers. They check native publication and loaded metadata in that scope. Installation at the production known folders and live directory or SYSVOL qualification require separate evidence.
+The Windows tests use disposable signatures and private locations for both installation layouts. They check the two selected commands in the caller and a fresh worker while the broker holds the selected package open. They also verify that a damaged second copy is refused and the original can still be selected explicitly. These tests do not establish automatic rollback, production signing or live AD and SYSVOL behavior.
+
+**A successful verification applies to that inspection.** The verifier releases its handles when it returns. An ordinary later import needs its own approval. Do not treat a previous metadata receipt as proof of which package a later process used.
 
 ## View an approved recorded report
 
@@ -585,6 +588,8 @@ New profiles start with a 15-character minimum, 24-password history, complexity,
 
 Supply verified classification in `acctType` (`personal` for humans), `manualServiceIdentity` or `managedServiceIdentity`. Use Boolean service flags. Missing, malformed or contradictory classification evidence leaves dependent checks unknown. Supply elapsed password age in whole days. Equivalent 32-bit and 64-bit day counts give the same expiry warning. Bind `PolicyAuthority` and use the page contract above for effective settings. Inspect each decision's `SubjectId`, `Policy` and `EvidenceId`. A stored setting can fail while a user receives a stronger policy. The domain profile cannot establish effective policy from an unbound scalar.
 
+For the Domain quota check, supply `machineAccountQuota` as a nonnegative Int32 or an equivalent in-range Int64. The check compares it with the profile's exact `expectedQuota`. Missing or invalid values leave the answer unknown. Verify delegated join rights separately.
+
 Keep approvals outside the profile. The trusted caller verifies the inventory independently before use. Set `DomainPolicy.DomainId` (initially the scope), `DomainPolicy.InventorySourceId` and positive integer `DomainPolicy.InventoryVersion`. Pass the separate map with `-ApprovedInventory`, or use `DomainProfile.WithInventory` as input to the C# catalog analyzer. The inventory must match `SourceId`, `Version`, `DomainId` and `ScopeId`, carry `Approved = $true`, an `ApprovalId` and a future `ExpiresUtc` as a DateTimeOffset. Its `Checks` map uses configured check IDs. Each entry supplies only the required external `Parameters` and `Bindings`, including approved identity and destination lists. A declaration or observed object cannot approve its own list. Missing, expired or mismatched approvals leave affected checks unknown. Inspect `Evaluation.BlockedChecks` on the report even when no subject was returned. If a required role mapping expires before evaluation or replay, the affected check also stays unknown. Independent checks continue.
 
 Set `DomainPolicy.Roles` before creating the analyzer. Each role names a family, one selector and the configured checks it changes. Reusing the observation above, this explicit naming convention replaces its 90-day threshold with 45 days for matching accounts.
@@ -791,7 +796,7 @@ The trusted broker can call `$coordinator.CancelScheduledScan($occurrence)` for 
 
 ### Run a shared foreground scan on the synthetic host
 
-Use a fresh Windows shell in the unpacked client directory. The fixture host registers one shared catalog, calls `EnableSharedForeground` with that route ID before listening and provisions the returned binding as `ADAnalyzer.foreground` beside the package. The host controls the profile, scope, reader and approval revision. Do not create a binding from an untrusted profile.
+Use a fresh Windows shell in the unpacked client directory. The fixture host registers one shared catalog, calls `EnableSharedForeground` with that route ID before listening and provisions the returned binding as `ADAnalyzer.foreground` in the unpacked client root alongside `bin`. The host controls the profile, scope, reader and approval revision. Do not create a binding from an untrusted profile.
 
 ```text
 powershell.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Verbose -Profile synthetic
@@ -800,7 +805,9 @@ pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1
 
 With `-Shared -Detail`, match the profile revision and collection ID to the scan. Population counts distinguish expected objects from the ones observed. A decision names its check, outcome and evidence. An `InventoryRow` records one position in a family with no enabled checks. Several positions can belong to the same object and share an evidence reference. For dimensional observations, `InventoryPosition` gives the one-based row number within this collection's inventory output. Use it only within that collection. Inventory rows carry no verdict. A disputed, unqualified or unbound position withholds its subject and evidence reference.
 
-Keep the `RecoveryId` from the offer. Only `ScanId` confirms the start. On an unresolved reply the command checks the same ID once. Use `StatusWithCleanup` on that ID before considering another scan. If a waiting profile is no longer approved, check the revision and scope before starting a new command.
+Keep the `RecoveryId` from the offer. Only a matching `ScanId` confirms the start. If the reply is lost after the offer, the client attempts one status check. Give the original ID to the broker operator for `StatusWithCleanup`. Do not resubmit an uncertain start.
+
+The default wait for the host slot is 1,800 seconds. Use `-WaitSeconds 0` to return Busy immediately if occupied. Only one waiter can attach. Exit 4 means Busy or the wait expired. Exit 5 with `Cancelled before confirmation.` means the client withdrew before confirming a start. If the approved revision changes while waiting, review the new profile and run a fresh command.
 
 Use the broker and shared client from the same package. Refresh the shared binding when upgrading. The broker now requires a fresh acknowledgment from the connected client after checking approval and before reserving the scan. A lost offer does not authorize a retry.
 
@@ -808,7 +815,7 @@ If a shared scan is cancelled before it issues decisions, the command returns ex
 
 Once `-Detail` starts printing report lines, Ctrl+C stops further detail and returns exit 1 at the next line boundary. An output writer reporting a closed consumer also ends display with exit 1. Neither case changes the issued result. Check the original request ID. Do not resubmit. A stalled write must return before the client can stop.
 
-The wait, display, severity and exit options match the owner pilot. Closing an authorized terminal requests cancellation. Losing approval ends that operator's access. A currently approved peer can still monitor and cancel the exact scan. The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery have separate requirements.
+Foreground scans use the [owner pilot's exit codes and severity thresholds](#run-the-owner-only-foreground-pilot). Closing an attached foreground terminal requests cancellation. Losing approval ends that operator's access. A currently approved peer can still monitor and cancel the exact scan. The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery have separate requirements.
 
 #### Save a shared report
 
@@ -818,15 +825,19 @@ On a synthetic Windows host where the broker has approved a private report store
 pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Detail -Save
 ```
 
-Keep the request ID. `Save=Published` confirms creation. The report contains the recorded assessment, including any coverage limits. A completed scan can still return exit 1 if saving fails. If the receipt is missing or unresolved, ask the broker operator to reconcile the original request. Starting another scan creates a different request.
+Match the request ID on the foreground `Save=Published` line to the confirmed ID. A published report can have Limited coverage (exit 2). If the scan completes but saving fails, exit 1 takes priority over coverage and severity. A display error can also return exit 1 after publication. Keep the ID even when the command fails.
 
-The broker enforces a host budget and a configurable profile budget for saved report bytes. Both must have space. A failed save leaves earlier reports in place. The controlled host also bounds each in-memory recording at 16 MiB or the lower configured capture limit. These limits do not reserve free disk space for Windows or recovery. A cancelled scan with no issued decisions has no report to publish.
+For a missing or uncertain receipt, the trusted broker can call `ReconcileReport(requestId)`. Check both the publication outcome and the current file state. `Published/OriginalBytes` confirms the original content. A missing, changed or unverified file cannot support that claim. Reconciliation can repair settlement metadata and does not start a scan or grant report access.
 
-The broker keeps a settled report for 30 days from completion unless the host set another whole-day period for that profile when saving. A later change applies to new reports. At expiry the broker stops disclosure. It checks for expired reports in the active profile at startup, hourly and when an expired reader closes. Activity or a held file can delay removal. An unresolved save or missing settlement proof stays protected. Reconcile the original request while its terminal journal receipt is available.
+**Broker setup.** Choose a private directory owned by the broker, separate from the journal at `ScanCoordinator.StoragePath`. Compare `InspectReportStore` with the independently approved store identity. After registering the shared route and before listening, call `EnableReportStore` with the store, approved identity, stable profile partition ID, approval and two positive byte limits. Keep the partition ID across revisions. Separate profiles need separate IDs even if their names match.
+
+The host limit counts saved catalog bytes across the store. The profile limit counts that partition's saved catalog bytes across revisions and cannot exceed the host limit. Both must have room. Reaching a limit preserves earlier reports. The broker also limits each in-memory recording to 16 MiB or the lower configured capture limit. Allow separate disk space for recovery metadata and Windows. A cancelled scan with no issued decisions has no report to publish.
+
+Retention starts at scan completion and defaults to 30 days. The host can set a positive whole-day override with `retentionDays` on `EnableReportStore`. Changing the period affects new reports only. At expiry the broker stops disclosure. It attempts to remove expired reports from the active partition at startup, hourly and when an expired reader closes. Active scans, profile changes and held files can delay removal. Stored reports still count toward both limits. The broker preserves unresolved records and reports without verified expiry or settlement. Reconcile the original request while its terminal journal receipt is available.
 
 #### Start a shared scan in the background
 
-On a host that approves background operation, include both `-Background` and `-Save`. Keep the terminal open until the command exits. It waits for the same host slot as a foreground scan. Use `-WaitSeconds 0` for an immediate Busy response.
+On a host that approves background operation, include both `-Background` and `-Save` with `-Shared`. Keep the terminal open until the command exits. The same slot wait applies. Only foreground launches accept `-Detail` and `-FailOn`.
 
 ```text
 pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Background -Save
@@ -838,7 +849,7 @@ If only `RecoveryId` appears, the start is uncertain. Give that ID to the broker
 
 ### Read a shared report
 
-In a fresh Windows shell, use the registered profile and the exact request ID from the saved scan. Replace the example ID with yours.
+In a fresh Windows shell, use the registered profile and the exact confirmed scan ID. Replace the example ID with yours. Use `-Report` separately from launch, wait and save options.
 
 ```text
 pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Report 12345678-1234-4321-9876-123456789abc

@@ -1064,6 +1064,7 @@ try {
                         'PASS packaged Save distinguished byte-identical competition, changed custody, lease contention and host quota'
                         'PASS packaged peer reopened a Limited report without losing the exception link, underlying finding or missing subject count'
                         'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
+                        'PASS packaged README shared CLI without Verbose saved Limited detail, detached and reopened by confirmed ID'
                         'PASS packaged background refused missing Save, stale consent and unavailable grants without replay'
                         'PASS packaged detached Save exited during the first page, kept its charge through the journal and reopened the exact report'
                         'PASS packaged detached scan refused foreground and direct starts through held page and journal while retaining peer control'
