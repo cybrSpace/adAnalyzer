@@ -14,14 +14,20 @@ if ($Mode -ceq 'Class') {
     . (Join-Path $PackageRoot 'bin/ADAnalyzer.ps1')
     $evaluator = [ADAnalyzerGpoPolicyEvaluator]::new()
     $evaluate = {
-        param($Path, $Digest)
+        param($Path, $Digest, $Approval)
+        if ($null -ne $Approval) {
+            return $evaluator.EvaluateApprovedCopiedFile($Path, $Digest, $Approval)
+        }
         $evaluator.EvaluateApprovedCopiedFile($Path, $Digest)
     }
 }
 else {
     Import-Module -Name (Join-Path $PackageRoot 'ADEnvironment.psd1') -ErrorAction Stop
     $evaluate = {
-        param($Path, $Digest)
+        param($Path, $Digest, $Approval)
+        if ($null -ne $Approval) {
+            return Test-ADAnalyzerGpoPolicy -CopiedPreferencePath $Path -ApprovedSha256 $Digest -CopyApproval $Approval -ErrorAction Stop
+        }
         Test-ADAnalyzerGpoPolicy -CopiedPreferencePath $Path -ApprovedSha256 $Digest -ErrorAction Stop
     }
 }
@@ -42,11 +48,11 @@ function Get-FixtureDigest([byte[]]$Bytes) {
     }
 }
 
-function Assert-Refused([string]$Path, [string]$Digest, [type]$Cause, [string]$ExpectedMessage) {
+function Assert-Refused([string]$Path, [string]$Digest, [type]$Cause, [string]$ExpectedMessage, $Approval = $null) {
     $rows = [Collections.Generic.List[object]]::new()
     $failure = $null
     try {
-        & $evaluate $Path $Digest | ForEach-Object { $rows.Add($_) }
+        & $evaluate $Path $Digest $Approval *>&1 | ForEach-Object { $rows.Add($_) }
     }
     catch {
         $failure = $_.Exception.GetBaseException()
@@ -54,6 +60,32 @@ function Assert-Refused([string]$Path, [string]$Digest, [type]$Cause, [string]$E
     Assert-Fixture ($rows.Count -eq 0 -and $null -ne $failure) 'Refusal produced output or succeeded'
     Assert-Fixture ($Cause.IsInstanceOfType($failure)) 'The refusal had an unexpected failure type'
     Assert-Fixture ($failure.Message -ceq $ExpectedMessage) 'The refusal changed or leaked input details'
+}
+
+function Assert-ScopedCopy($Approval, $Expected, $Agreement, $Gap) {
+    $start = [DateTimeOffset]::UtcNow
+    $rows = @(& $evaluate $path $Approval.Sha256 $Approval *>&1)
+    $finish = [DateTimeOffset]::UtcNow
+    $row = $rows[0]
+    $proof = $row.Provenance
+    Assert-Fixture ($rows.Count -eq 1 -and $row.Scope -ceq 'ApprovedCopiedFile' -and
+        $row.PhysicalFileId -ceq $opened[1] -and $row.Status -ceq $Expected -and
+        $proof.VersionStatus -ceq $Agreement -and $proof.Reason -ceq $Gap -and
+        $proof.FullFileCoverage -eq $Approval.FullFileCoverage -and
+        $proof.WithinApprovedInterval -eq ($Gap -cne 'CopyIntervalUnverified') -and
+        $proof.ReadStartedAt -ge $start -and $proof.ReadFinishedAt -ge $proof.ReadStartedAt -and
+        $proof.ReadFinishedAt -le $finish) 'The scoped copy lost its authority, timing or result.'
+    if ($Expected -ceq 'Unknown') {
+        Assert-Fixture ($null -eq $row.SecretPresent -and $row.Reason -ceq $Gap) 'An uncertain absence became definite.'
+    }
+    else {
+        Assert-Fixture ($null -eq $row.Reason -and $row.SecretPresent -is [bool] -and
+            $row.SecretPresent -eq ($Expected -ceq 'Present')) 'Qualified copied evidence was lost.'
+    }
+    $json = $row | ConvertTo-Json -Depth 10 -Compress
+    foreach ($sentinel in @($Approval.Sha256, $path.Replace('\', '\\'), $sid.Value, 'COPY_ONLY_SECRET', 'INVALID_COPY_TOKEN')) {
+        Assert-Fixture (-not $json.Contains($sentinel)) 'The approved copy receipt exposed withheld input.'
+    }
 }
 
 Add-Type -TypeDefinition @'
@@ -141,6 +173,65 @@ try {
         -not $rendered.Contains($path.Replace('\', '\\'))) 'The result disclosed raw approval or source content'
     Write-Output 'COPIED-PREFERENCE-OWNED-READ'
 
+    Assert-Fixture ($null -eq $actual[0].PSObject.Properties['Provenance']) 'Legacy file-only output changed.'
+    $now = [DateTimeOffset]::UtcNow
+    $approval = @{
+        Path = $path
+        Sha256 = $digest
+        PhysicalFileId = $opened[1]
+        ReaderSid = $sid.Value
+        ValidFrom = $now.AddMinutes(-5)
+        ValidThrough = $now.AddMinutes(5)
+        DirectoryVersion = '65537'
+        CopyVersion = '65537'
+        FullFileCoverage = $true
+    }
+    Assert-ScopedCopy $approval Present Match $null
+    $mismatch = $approval.Clone()
+    $mismatch.CopyVersion = '65538'
+    $mismatch.FullFileCoverage = $false
+    Assert-ScopedCopy $mismatch Present Mismatch CopyVersionMismatch
+    $wrong = $approval.Clone()
+    $wrong.PhysicalFileId = $other[1]
+    $wrongSource = 'The approved copied policy does not match this file and reader.'
+    Assert-Refused $path $digest ([IO.InvalidDataException]) $wrongSource $wrong
+    $wrong = $approval.Clone()
+    $wrong.ReaderSid = 'S-1-0-0'
+    Assert-Refused $path $digest ([IO.InvalidDataException]) $wrongSource $wrong
+    Assert-Refused $other[0] $digest ([IO.InvalidDataException]) 'The approved copied policy does not match this selection.' $approval
+
+    # Change only the decisive bytes. The independently recorded versions and physical file stay fixed.
+    $absent = $utf8.GetBytes($content.Replace('A_COPY_ONLY_SECRET', ''))
+    $approvedEmpty = $approval.Clone()
+    $approvedEmpty.Sha256 = Get-FixtureDigest $absent
+    [IO.File]::WriteAllBytes($file, $absent)
+    Assert-Refused $path $digest ([IO.InvalidDataException]) 'The copied preference file does not match the approved bytes.' $approval
+    Assert-Refused $path $approvedEmpty.Sha256 ([IO.InvalidDataException]) 'The approved copied policy does not match this selection.' $approval
+    Assert-ScopedCopy $approvedEmpty AbsentInSelectedFile Match $null
+    $mismatch.Sha256 = $approvedEmpty.Sha256
+    Assert-ScopedCopy $mismatch Unknown Mismatch CopyVersionMismatch
+    $unproven = $approvedEmpty.Clone()
+    $unproven.FullFileCoverage = $false
+    Assert-ScopedCopy $unproven Unknown Match CopyCoverageUnverified
+    $stale = $approvedEmpty.Clone()
+    $stale.ValidThrough = $now.AddMinutes(-1)
+    Assert-ScopedCopy $stale Unknown Match CopyIntervalUnverified
+    foreach ($bad in @($null, 'INVALID_COPY_TOKEN', '4294967296', '65537 ', 65537, @('65537','65537'))) {
+        $uncertain = $approvedEmpty.Clone()
+        $uncertain.CopyVersion = $bad
+        Assert-ScopedCopy $uncertain Unknown Unverified CopyVersionUnverified
+    }
+    $malformedBytes = $utf8.GetBytes('<Groups INVALID_COPY_TOKEN')
+    $unsafeXml = $approval.Clone()
+    $unsafeXml.Sha256 = Get-FixtureDigest $malformedBytes
+    [IO.File]::WriteAllBytes($file, $malformedBytes)
+    Assert-Refused $path $unsafeXml.Sha256 ([IO.InvalidDataException]) 'The approved preference XML could not be parsed with external content disabled.' $unsafeXml
+    $held = [IO.File]::Open($file, 'Open', 'Read', 'None')
+    try {
+        Assert-Refused $path $unsafeXml.Sha256 ([IO.IOException]) 'The approved preference file or its physical identity could not be read.' $unsafeXml
+    }
+    finally { $held.Dispose() }
+
     $substitute = $utf8.GetBytes($content.Replace('A_COPY_ONLY_SECRET', 'B_COPY_ONLY_SECRET'))
     [IO.File]::WriteAllBytes($file, $substitute)
     Assert-Refused $path $digest ([IO.InvalidDataException]) 'The copied preference file does not match the approved bytes.'
@@ -162,6 +253,12 @@ try {
         $null -eq $recorded[0].SecretPresent) 'The recorded indicator was treated as a stored value or as absence'
     Assert-Fixture ($recorded[0].Reason -ceq
         'The approved file contains a recorded credential presence indicator but no stored credential value.') 'The uncertainty lost its reason'
+    $markerApproval = $approval.Clone()
+    $markerApproval.Sha256 = Get-FixtureDigest $markerBytes
+    $marker = @(& $evaluate $path $markerApproval.Sha256 $markerApproval *>&1)
+    Assert-Fixture ($marker.Count -eq 1 -and $marker[0].Status -ceq 'Unknown' -and
+        $marker[0].Reason -ceq $recorded[0].Reason -and $null -eq $marker[0].SecretPresent -and
+        $null -eq $marker[0].Provenance.Reason) 'Version agreement overruled recorded-only uncertainty.'
 
     $mixed = $utf8.GetBytes('<Groups><User><Properties cpasswordPresent="true" cpassword="MIXED_COPY_SECRET" /></User></Groups>')
     [IO.File]::WriteAllBytes($file, $mixed)
@@ -200,6 +297,8 @@ try {
     $directoryAcl.SetAccessRuleProtection($false, $false)
     Set-Acl -LiteralPath $working -AclObject $directoryAcl
     Assert-Refused $path $digest ([UnauthorizedAccessException]) 'Access to the approved preference file was denied.'
+    Assert-Refused $path $digest ([UnauthorizedAccessException]) 'Access to the approved preference file was denied.' $approval
+    Write-Output 'COPIED-PREFERENCE-BOUND-VERSIONS'
     Write-Output 'COPIED-PREFERENCE-REFUSALS'
 }
 finally {

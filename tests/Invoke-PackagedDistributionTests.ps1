@@ -915,6 +915,7 @@ try {
                     'COPIED-PREFERENCE-OWNED-READ'
                     'COPIED-PREFERENCE-FRESH-APPROVAL'
                     'COPIED-PREFERENCE-RECORDED-MARKER'
+                    'COPIED-PREFERENCE-BOUND-VERSIONS'
                     'COPIED-PREFERENCE-REFUSALS'
                 )
                 if ($copiedFileExit -ne 0) {
@@ -925,6 +926,7 @@ try {
                         throw ('Missing or repeated copied preference proof via {0}: {1}' -f $case, $marker)
                     }
                 }
+                Write-Host "PASS copied local input versions and scope via $case"
             }
 
             if ($case -ceq 'Command' -and $windows) {

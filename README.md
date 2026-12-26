@@ -1131,6 +1131,23 @@ After loading `bin/ADAnalyzer.ps1`, use `[ADAnalyzerGpoPolicyEvaluator]::new().E
 
 The receipt identifies the opened file on this host. `Present` requires a nonempty `cpassword` in the approved, parsed bytes. A recorded `cpasswordPresent="true"` indicator without a raw value returns `Unknown` with a reason. `AbsentInSelectedFile` applies only to the selected copy. No credential value is returned. Directory authority, SYSVOL version, policy-tree coverage, and effective policy need separate evidence.
 
+To qualify absence against an independent record for that copy, pass `-CopyApproval $copyApproval` to the same command or supply the record as the third argument to `EvaluateApprovedCopiedFile`. Use the approved record as issued. Do not build it by inspecting the file under test.
+
+```powershell
+Test-ADAnalyzerGpoPolicy -CopiedPreferencePath $approvedPath -ApprovedSha256 $approvedSha256 -CopyApproval $copyApproval
+```
+
+The record is a hashtable with these nine fields.
+
+| Fields | Independent evidence |
+| --- | --- |
+| `Path`, `Sha256`, `PhysicalFileId`, `ReaderSid` | Exact local path, approved digest, file identity in the receipt format above, and the Windows SID approved to read this private copy. A mismatch refuses the read. |
+| `DirectoryVersion`, `CopyVersion` | Each is a single unconverted decimal UInt32 string from the corresponding approved observation. Use null when missing or duplicated. |
+| `ValidFrom`, `ValidThrough` | DateTimeOffset values delimiting the approved interval for the local read. |
+| `FullFileCoverage` | Boolean indicating whether the approved copy covers the complete selected file. |
+
+`Provenance` reports the actual local read interval, version comparison and any qualification gap. An observed value remains `Present` even when versions disagree. A version gap, read outside the approved interval or incomplete coverage makes an otherwise negative result `Unknown`. This check trusts the supplied observations for that single copy. It does not query a directory or open an additional policy file.
+
 The prerequisites command reports platform and package availability. Network checks require an explicit `-Online` request. The script's legacy `assess` and `report` modes collect. `plan` and `remediate` collect before producing a plan and can write it to an explicit output path. Neither applies an AD change. Legacy script exit `1` marks failure. Exit `2` covers a Partial result or failing or unreadable prerequisite checks. With `-FailOnFindings`, exit `3` indicates an unsuppressed Fail or Invalid finding after the earlier checks. The module function returns or throws without exiting its caller.
 
 Review a plan, its exact targets, and its proposed effects before any Apply. Apply requires an approved plan and journal destination. Undo uses guarded journal evidence. Both retain their own approval, scope, and postcondition checks. Preserve the reservation and journal after an uncertain operation. Reconcile the outcome before retrying or starting Undo. Report generation, evidence preparation, and Preview do not authorize effects. Protected artifact Save and durable recovery retain separate qualification.
