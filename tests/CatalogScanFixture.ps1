@@ -395,6 +395,74 @@ foreach ($rule in $templates) {
     if ($attempts.Count -ne 0) { throw 'Audit delivery attempted an ambient operation.' }
     Write-Host "PASS catalog audit delivery via $Loader $($deliveries.Count) cases, Scan and split evaluation"
 
+    # A position is the full ordinal tuple. Map insertion order cannot create an extra observation.
+    & {
+        $sample = @{
+            Family = 'AuditEvent'; SubjectId = 's' * 256; EvidenceId = 'e' * 128
+            ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true
+            Facts = @{ collectorMatch = 'Delivered'; deliveryDelaySeconds = 60 }
+        }
+        $empty = $sample.Clone()
+        $empty.Dimensions = @{}
+        $flat = $audit.Scan($intent, @($sample, $empty))
+        if ($flat.Evidence.Observed -ne 1 -or $flat.Evidence.DuplicateObservations -ne 1 -or
+            $flat.Decisions.Count -ne 1 -or $flat.Decisions[0].Reason -cne 'MissingDimension') {
+            throw 'Absent and empty dimensions must identify one incomplete observation.'
+        }
+        $first = $sample.Clone()
+        $first.Dimensions = [ordered]@{ sourceEvent = 'A'; collector = 'x y' }
+        $replay = $sample.Clone()
+        $replay.Dimensions = [ordered]@{ collector = 'x y'; sourceEvent = 'A' }
+        $second = $sample.Clone()
+        $second.Dimensions = @{ sourceEvent = 'a'; collector = 'x y' }
+        $issued = $audit.Scan($intent, @($first, $replay, $second))
+        if ($issued.Evidence.Observed -ne 2 -or $issued.Evidence.DuplicateObservations -ne 1 -or
+            $issued.Decisions.Count -ne 2 -or $issued.Decisions[0].Dimensions['sourceEvent'] -cne 'A' -or
+            $issued.Decisions[1].Dimensions['sourceEvent'] -cne 'a' -or
+            ($issued.Decisions.Outcome -join ',') -cne 'ScopedNonfinding,ScopedNonfinding') {
+            throw 'Reordered or case-distinct positions lost their identities.'
+        }
+
+        function Assert-InvalidField($Field, $Value, $Label) {
+            $bad = $sample.Clone()
+            $bad[$Field] = $Value
+            try { $null = $audit.Collect($intent, @($bad)) }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause -is [ArgumentException] -and $cause.Message -ceq 'Invalid, unsupported or unbound catalog input.') { return }
+                throw
+            }
+            throw "Catalog accepted $Field with $Label."
+        }
+        Assert-InvalidField Dimensions $null 'explicit null'
+        Assert-InvalidField Dimensions @{ axis = $null } 'null value'
+        Assert-InvalidField SubjectId ('s' * 257) 'oversize subject'
+        foreach ($code in 0, 9, 31, 127, 128, 159) {
+            Assert-InvalidField SubjectId ('a' + [char]$code + 'b') "embedded control $code"
+        }
+        foreach ($invalid in '', ' leading', 'trailing ', ([char]0x2003 + 'leading'), ('k' * 129)) {
+            Assert-InvalidField Dimensions @{ $invalid = 'v' } 'invalid key'
+            Assert-InvalidField Dimensions @{ axis = $invalid } 'invalid value'
+        }
+        $collision = [hashtable]::new([StringComparer]::Ordinal)
+        $collision.Add('axis', 'one')
+        $collision.Add('AXIS', 'two')
+        Assert-InvalidField Dimensions $collision 'case-variant keys'
+        Assert-InvalidField Facts $collision 'case-variant unused facts'
+        $bounded = $sample.Clone()
+        $bounded.Dimensions = @{}
+        $bounded.Facts = $sample.Facts.Clone()
+        for ($i = 0; $i -lt 64; $i++) { $bounded.Dimensions["axis$i"] = 'v' }
+        for ($i = 2; $i -lt 512; $i++) { $bounded.Facts["field$i"] = 0 }
+        $null = $audit.Collect($intent, @($bounded))
+        $bounded.Dimensions.extra = 'v'
+        $bounded.Facts.extra = 0
+        Assert-InvalidField Dimensions $bounded.Dimensions '65 axes'
+        Assert-InvalidField Facts $bounded.Facts '513 facts'
+        if ($attempts.Count) { throw 'Catalog input validation attempted ambient access.' }
+        Write-Host "PASS catalog input names, maps and position identity via $Loader"
+    }
+
     $index = @{}
     foreach ($template in $Templates) {
         if ($template.catalog -ceq 'ResultantPolicy') {

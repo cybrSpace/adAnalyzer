@@ -6150,8 +6150,11 @@ namespace ADAnalyzer.Assessment
         {
             string text = value as string;
             if (String.IsNullOrWhiteSpace(text) || text.Length > limit ||
-                text.Trim() != text || text.Any(Char.IsControl))
+                text.Trim() != text)
                 throw Invalid();
+            foreach (char c in text)
+                if (Char.IsControl(c))
+                    throw Invalid();
             return text;
         }
 
@@ -6162,9 +6165,10 @@ namespace ADAnalyzer.Assessment
             if (value == null || (value.GetType() != typeof(Hashtable) && value.GetType() != typeof(OrderedDictionary)))
                 throw Invalid();
             var data = (IDictionary)value;
-            if (data.Count > limit)
+            int count = data.Count;
+            if (count > limit)
                 throw Invalid();
-            var result = new Dictionary<string, object>(StringComparer.Ordinal);
+            var result = new Dictionary<string, object>(count, StringComparer.Ordinal);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (DictionaryEntry item in data)
             {
