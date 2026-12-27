@@ -344,8 +344,8 @@ jobs:
           def verify_extract(source, tree, temp):
               archive_path = temp / "native-pilot-package.zip"
               package = temp / "native package"
-              subprocess.run(["git", "-C", str(source), "archive", "--format=zip", f"--output={archive_path}",
-                              tree, "--", *PACKAGE_PATHS], check=True, timeout=60)
+              subprocess.run(["git", "-c", "core.autocrlf=false", "-C", str(source), "archive", "--format=zip",
+                              f"--output={archive_path}", tree, "--", *PACKAGE_PATHS], check=True, timeout=60)
               expected = {}
               files = runner.git_at(source, "ls-tree", "-r", "--full-tree", tree, "--", *PACKAGE_PATHS).splitlines()
               for row in files:
@@ -368,8 +368,8 @@ jobs:
               rows = []
               for name in sorted(expected):
                   path = package / name
-                  blob = runner.git_at(source, "hash-object", "--no-filters", "--", str(path))
-                  evidence.require(blob == expected[name], "native witness package bytes differ from Git")
+                  blob = runner.git_at(source, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "--", str(path))
+                  evidence.require(blob == expected[name], f"native witness package bytes differ from Git for {name}")
                   rows.append(name + "\t" + evidence.hash_file(path).upper())
               inventory = hashlib.sha256(("\n".join(rows) + "\n").encode()).hexdigest().upper()
               evidence.require(inventory == INVENTORY, "native witness package inventory differs from PR #35")
