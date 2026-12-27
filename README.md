@@ -1052,7 +1052,9 @@ To inspect one object, supply both `-Family` and `-Subject`. Use the original id
 pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Report 12345678-1234-4321-9876-123456789abc -Family User -Subject u1
 ```
 
-Use a separate command for each read. The broker checks access before and during transfer. After a profile edit it also requires approval for the original revision. An unknown family and subject pair returns exit 1 without disclosing the report.
+Use a separate command for each read. The broker checks access before and during transfer. After a profile edit it also requires approval for the original revision. When the slot is available, an unknown family and subject pair returns exit 1 without disclosing the report.
+
+If another reader holds the slot, a second approved reader receives `Saved report reader busy.` on stderr and exit 4. The broker allows three seconds after receiving the header and identifying the caller, including the current access check. This limit excludes client startup and connection time. It is separate from the scan admission wait. If it cannot confirm access or respond in time, the read is unavailable. A busy reply does not confirm that the report or object exists. It never starts a scan or retries. Request the same ID again after the first reader finishes.
 
 **Confirm transfer.** Require exit 0 and a final `ReportTransfer=Complete` line with the same request ID. On exit 1 the report was unavailable or transfer stopped. Discard incomplete output. Check the registration and permissions before requesting that ID again.
 

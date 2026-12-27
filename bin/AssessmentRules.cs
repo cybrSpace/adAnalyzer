@@ -2535,12 +2535,13 @@ namespace ADAnalyzer.Assessment
         }
 
         // The publisher stays in the authenticated choice. Only the connected peer receives a grant.
-        private bool MayReadReport(string caller, CatalogApproval original, string purpose)
+        private bool MayReadReport(string caller, CatalogApproval original, string purpose,
+            CancellationToken busyDeadline = default(CancellationToken))
         {
             var prior = Object.ReferenceEquals(reportApproval, original) ? null : original;
             return !closing && !faulted && CurrentEdition && original.Broker == brokerSid &&
                 original.ProfileId == reportApproval.ProfileId && original.Route == sharedRoute.Id &&
-                original.Reader == sharedRoute.ReaderSid && Approved(sharedRoute, caller, purpose, prior) &&
+                original.Reader == sharedRoute.ReaderSid && Approved(sharedRoute, caller, purpose, prior, busyDeadline) &&
                 !closing && !faulted && CurrentEdition;
         }
 

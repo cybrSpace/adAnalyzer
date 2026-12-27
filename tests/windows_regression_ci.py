@@ -44,7 +44,7 @@ def catalog_development(event, repository, commit):
         if path in editable and metadata.startswith("100644 blob "):
             line = "100644 blob\t" + path
         entries.append(line)
-    return hashlib.sha256("\n".join(entries).encode()).hexdigest() == "8f8566e085b6adad52eb6a0d38eab749765b18260572399bdbb55f845f4430c2"
+    return hashlib.sha256("\n".join(entries).encode()).hexdigest() == "52d25905520f3877f18c3c9a902e80c76832882dd4ec9c1e58174e627202090d"
 
 
 def verify_package_scope(transcript, scope):

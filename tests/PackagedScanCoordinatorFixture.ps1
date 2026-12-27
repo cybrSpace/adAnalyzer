@@ -3669,7 +3669,160 @@ function Assert-SavedObjectClient($Job, $Roster, [guid]$Request, $Issued, [guid]
     }
 }
 
+function Wait-ReportIdle($Broker, $Field) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($Field.GetValue($Broker) -ne 0) {
+        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 5000) ('Unreleased reader charge: ' + $Field.Name)
+        [Threading.Thread]::Sleep(5)
+    }
+}
+
+function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) {
+    $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+    $reader = $Broker.GetType().GetField('readingReport', $flags)
+    $reply = $Broker.GetType().GetField('answeringReportBusy', $flags)
+    $checks = $Broker.GetType().GetField('approvals', $flags).GetValue($Broker)
+    $late = $checks.GetType().GetField('checkingBusy', $flags)
+    $Roster.DirectMembers = [string[]]@($a.Sid.Value, $b.Sid.Value)
+    $Roster.Held = [Threading.ManualResetEventSlim]::new()
+    $Roster.Release = [Threading.ManualResetEventSlim]::new()
+    $Roster.Drained = [Threading.CountdownEvent]::new(1)
+    # Bound only test-owned barriers across the independent launch, reply and drain deadlines.
+    $Clock.HoldSeconds = 45 + 30 + 2 + 2 + 5 + 18 + 6 * 3 + 18
+    $Job.Pages.HoldSeconds += 18 + 5 + 10 + 2 * (18 + 4 + 18 + 5) + 18 + 2 + 2
+    $Clock.Held = [Threading.ManualResetEventSlim]::new()
+    $Clock.Release = [Threading.ManualResetEventSlim]::new()
+    $Job.Pages.Entered = [Threading.ManualResetEventSlim]::new()
+    $Job.Pages.Release = [Threading.ManualResetEventSlim]::new()
+    $Job.Pages.HoldAt = $Job.Pages.Calls.Count + 1
+    $absent = [guid]::NewGuid()
+    try {
+        $holder = Start-CoordinatorClient $a IndexedOwner $pathA $pathB $Job.Id $Request $absent
+        function Test-ContentionReply([string]$Stage) {
+            $before = $Roster.Calls.Count
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            Send-ControlSignal $other $Stage
+            Wait-ControlSignal $other "$Stage-done" 3000
+            Wait-ReportIdle $Broker $reply
+            $calls = @($Roster.Calls.ToArray() | Select-Object -Skip $before)
+            $expected = switch ($Stage) {
+                'stillHeld' { '' }
+                { $_ -cin 'validation','revoke','disconnect' } { 'B.ReportLookup|B.Lookup|B.Status|B.Disclose|B.Lookup|B.Cancel|B.Disclose' }
+                default { 'B.ReportLookup' }
+            }
+            Assert-CoordinatorFixture (($calls -join '|') -ceq $expected -and $reader.GetValue($Broker) -eq 1 -and
+                $watch.ElapsedMilliseconds -lt 3000) "Wrong authorization sequence, transfer charge or delay during $Stage."
+            Write-Host ("Indexed reader {0} response and drain {1} ms" -f $Stage, $watch.ElapsedMilliseconds)
+        }
+
+        Wait-ControlSignal $holder ready
+        Wait-ReportIdle $Broker $reader
+        # Hold ValidateReport in the existing OpenPublished check before pinning and hashing.
+        $Clock.HoldAt = $Clock.Reads + 1
+        $before = $Roster.Calls.Count
+        Send-ControlSignal $holder expiry
+        Assert-CoordinatorFixture ($Clock.Held.Wait(15000) -and $reader.GetValue($Broker) -eq 1 -and
+            (@($Roster.Calls.ToArray() | Select-Object -Skip $before) -join '|') -ceq
+                'A.ReportLookup|A.ReportRead|A.ReportRead') 'The validation hold missed the approved open.'
+        $heldAt = $Roster.Calls.Count
+
+        # Exercise the fresh, client-only build as well as the two preloaded callers.
+        $before = $Roster.Calls.Count
+        $shell = Start-ForegroundPilotClient $b $pathB "-Shared -Profile synthetic -Report $Request"
+        Assert-ForegroundExit $shell 4 'indexed report busy' 30000 ('Saved report reader busy.' + [Environment]::NewLine)
+        Wait-ReportIdle $Broker $reply
+        Assert-CoordinatorFixture ($shell.Output.Result.Length -eq 0 -and
+            (@($Roster.Calls.ToArray() | Select-Object -Skip $before) -join '|') -ceq 'B.ReportLookup') (
+            'A fresh contender disclosed a result or looked up the requested publication.'
+        )
+
+        # The preloaded contender does not wait on cold CLI startup.
+        $other = Start-CoordinatorClient $b IndexedContender $pathB $pathA $Job.Id $Request $absent
+        Wait-ControlSignal $other ready
+        Test-ContentionReply object
+        Test-ContentionReply wrongCase
+        Test-ContentionReply absent
+        $Roster.DirectMembers = [string[]]@($a.Sid.Value)
+        Test-ContentionReply denied
+        $Roster.DirectMembers = [string[]]@($a.Sid.Value, $b.Sid.Value)
+        $Roster.Mode = 'HoldLookupB'
+        Test-ContentionReply delayed
+        Assert-CoordinatorFixture ($Roster.Held.IsSet -and $late.GetValue($checks)) 'The late approval was not charged.'
+        Test-ContentionReply stillHeld
+        $Roster.Mode = 'Allow'
+        $Roster.Release.Set()
+        Assert-CoordinatorFixture ($Roster.Drained.Wait(3000) -and -not $Roster.TimedOut) 'The late approval did not drain.'
+        Wait-ReportIdle $checks $late
+
+        # One separately requested scan permits real control checks during both transfer phases.
+        Send-ControlSignal $other start
+        Wait-ControlSignal $other start-done
+        Assert-CoordinatorFixture ($Job.Pages.Entered.Wait(5000)) 'The control scan did not hold its page.'
+        Test-ContentionReply validation
+        $premature = @($Roster.Calls.ToArray() | Select-Object -Skip $heldAt | Where-Object { $_ -clike 'A.*' })
+        Assert-CoordinatorFixture (-not $Clock.TimedOut -and $Clock.Reads -eq $Clock.HoldAt -and
+            $premature.Count -eq 0) 'The holder requested disclosure before validation completed.'
+
+        # The admission sample remains valid. Expire at the first actual disclosure check under the pin.
+        $sweeps = $Broker.GetType().GetField('completedReportSweeps', $flags)
+        $previous = $sweeps.GetValue($Broker)
+        $before = $Roster.Calls.Count
+        $Clock.Set([DateTimeOffset]::UtcNow.AddDays(31))
+        $Clock.Release.Set()
+        Wait-ControlSignal $holder expired
+        Wait-ReportIdle $Broker $reader
+        $calls = @($Roster.Calls.ToArray() | Select-Object -Skip $before)
+        Assert-CoordinatorFixture (($calls -join '|') -ceq 'A.ReportDisclose' -and
+            $Clock.Reads -ge ($Clock.HoldAt + 2)) 'The pinned expiry did not reach disclosure and close.'
+        # The close must wake maintenance. The active control scan prevents retirement in this trial.
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while ($sweeps.GetValue($Broker) -eq $previous -and $wait.ElapsedMilliseconds -lt 10000) {
+            [Threading.Thread]::Sleep(10)
+        }
+        Assert-CoordinatorFixture ($sweeps.GetValue($Broker) -gt $previous -and
+            -not $Job.Pages.TimedOut -and -not $Job.Pages.Release.IsSet) 'The expired pin did not wake maintenance.'
+        # Restore the independent current-report control only after the maintenance pass.
+        $Clock.Set([DateTimeOffset]::UtcNow)
+        foreach ($stage in 'revoke','disconnect') {
+            Send-ControlSignal $holder $stage
+            Wait-ControlSignal $holder "$stage-held"
+            $before = $Roster.Calls.Count
+            Test-ContentionReply $stage
+            if ($stage -ceq 'revoke') { $Roster.DirectMembers = [string[]]@($b.Sid.Value) }
+            Send-ControlSignal $holder "$stage-release"
+            Wait-ControlSignal $holder "$stage-closed"
+            Wait-ReportIdle $Broker $reader
+            $grants = @($Roster.Calls.ToArray() | Select-Object -Skip $before | Where-Object { $_ -clike 'A.*' })
+            Assert-CoordinatorFixture ($grants.Count -eq [int]($stage -ceq 'revoke') -and
+                @($grants -cne 'A.ReportDisclose').Count -eq 0) 'A client disconnect was mistaken for revocation.'
+            $Roster.DirectMembers = [string[]]@($a.Sid.Value, $b.Sid.Value)
+        }
+        Assert-CoordinatorClientExit $holder
+        Assert-CoordinatorFixture ($Job.Pages.Calls.ToArray()[-1].CancellationToken.IsCancellationRequested -and
+            -not $Job.Pages.TimedOut -and -not $Job.Pages.Release.IsSet) 'The held scan did not retain cancellation.'
+        $Job.Pages.Release.Set()
+        Send-ControlSignal $other settle
+        Assert-CoordinatorClientExit $other
+        Wait-SharedCatalogDrain $Broker
+        Assert-CoordinatorFixture (($Roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|B.Dispatch' -and
+            ($Job.Order.ToArray() -join '|') -ceq
+            'proof/User|proof/Computer|page/User/|page/Computer/|proof/User|proof/Computer|page/User/') (
+            'The reader started an additional scan or repeated an acquisition.'
+        )
+        $control = [guid]::ParseExact([IO.File]::ReadAllText($other.PhaseFile + '.issued'), 'D')
+        $receipt = Get-IssuedReceiptName $Broker $Job.Id $b.Sid.Value $Roster.IntentB $control
+        Assert-CoordinatorFixture ($null -ne $receipt) 'Missing cancelled control receipt.'
+        $script:foregroundReceipts += $receipt
+    }
+    finally {
+        $Roster.Release.Set()
+        $Clock.Release.Set()
+        $Job.Pages.Release.Set()
+    }
+}
+
 function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$Oversized) {
+    $clock = $null
     $folder = if ($Background) { 'limitedB' } else { 'limited' }
     if ($Readme) { $folder += '-example' }
     if ($Oversized) { $folder += '-indexed' }
@@ -3813,6 +3966,15 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
             ($job.Order.ToArray() -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/') (
             'The Limited command sequence changed the approved provider work.'
         )
+        if ($Oversized) {
+            $clock = New-ReportClock $broker ([DateTimeOffset]::UtcNow)
+            Test-IndexedContention $broker $roster $job $id $clock
+            $order = $job.Order.Count
+            Assert-SavedObjectClient $job $roster $id $issued $evaluation -Oversized
+            Assert-CoordinatorFixture ($job.Order.Count -eq $order -and $roster.Dispatches.Count -eq 2) (
+                'A clean read following contention dispatched work.'
+            )
+        }
         Assert-SyntheticTrace ''
     }
     catch { $failure = $_; throw }
@@ -3833,6 +3995,11 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
                 $script:pilotDrained = $true
                 if ($null -ne $job.Pages.Entered) { $job.Pages.Entered.Dispose() }
                 if ($null -ne $job.Pages.Release) { $job.Pages.Release.Dispose() }
+                if ($null -ne $clock) {
+                    foreach ($signal in $clock.Held,$clock.Release,$roster.Held,$roster.Release,$roster.Drained) {
+                        if ($null -ne $signal) { $signal.Dispose() }
+                    }
+                }
             }
             catch {
                 if ($null -eq $failure) { throw }
@@ -3840,7 +4007,9 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
             }
         }
     }
-    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 1 -and
+    $expectedCount = 1 + [int]$Oversized.IsPresent
+    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq $expectedCount -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq $expectedCount -and
         ([IO.File]::GetAttributes($config) -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) -ceq [Convert]::ToBase64String($binding)) 'Unexpected registration or receipt.'
     [IO.File]::Delete($config)
@@ -3849,6 +4018,7 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
     foreach ($suffix in '.choice','.intent','.owned','.prepared','.catalog','.done','.settled') { $expected += $prefix + $suffix }
     Remove-PublicationFixtureStore $store $custody $root $expected
     Remove-CoordinatorFixtureStorage
+    if ($Oversized) { 'PASS packaged indexed report bounded the second reader during validation and row ACK while controls stayed responsive' }
 }
 
 function Test-SharedBackground {

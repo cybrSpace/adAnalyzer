@@ -319,6 +319,7 @@ namespace ADAnalyzer.Assessment
         internal const int OfferLength = 18;
         private int issuing;
         private int readingReport;
+        private int answeringReportBusy;
         private Task turnover;
         private bool Retiring { get { return turnover != null && turnover.Status != TaskStatus.RanToCompletion; } }
         private enum ScheduleAction { Queue, Advance, Observe, Cancel }
@@ -639,7 +640,8 @@ namespace ADAnalyzer.Assessment
         }
 
         // Only the server calls this reader. Never run it while holding the journal or active-control lock.
-        private bool Approved(Route route, string caller, string purpose, CatalogApproval prior = null)
+        private bool Approved(Route route, string caller, string purpose, CatalogApproval prior = null,
+            CancellationToken busyDeadline = default(CancellationToken))
         {
             if (!route.Admits(caller))
                 return false;
@@ -660,7 +662,8 @@ namespace ADAnalyzer.Assessment
                     () => ReadApproval(new OperatorRequest(caller, prior.Route, prior.Revision, prior.Intent,
                         "Receipt" + purpose, prior.Reader, brokerSid)));
             }
-            bool allowed = route.Shared ? approvals.Check(() => ReadApproval(request)) : ReadApproval(request);
+            bool allowed = route.Shared ? approvals.Check(() => ReadApproval(request), null, busyDeadline) :
+                ReadApproval(request);
             return allowed && (!admission || CurrentEdition);
         }
 
@@ -695,37 +698,47 @@ namespace ADAnalyzer.Assessment
             private readonly BlockingCollection<Action> work = new BlockingCollection<Action>(Capacity);
             private readonly List<Task> readers = new List<Task>();
             private int outstanding;
+            private bool checkingBusy;
 
-            internal bool Check(Func<bool> read, Func<bool> second = null)
+            internal bool Check(Func<bool> read, Func<bool> second = null,
+                CancellationToken busyDeadline = default(CancellationToken))
             {
                 var elapsed = Stopwatch.StartNew();
                 var answer = new TaskCompletionSource<bool>();
                 lock (readers)
                 {
-                    if (work.IsAddingCompleted || outstanding == Capacity)
+                    if (work.IsAddingCompleted || outstanding == Capacity ||
+                        (busyDeadline.CanBeCanceled && (checkingBusy || busyDeadline.IsCancellationRequested)))
                         return false;
                     if (readers.Count == outstanding)
                         readers.Add(Task.Factory.StartNew(Consume, CancellationToken.None,
                             TaskCreationOptions.LongRunning, TaskScheduler.Default));
+                    // A stalled competing lookup keeps its charge after the peer times out.
+                    if (busyDeadline.CanBeCanceled)
+                        checkingBusy = true;
                     outstanding++;
                     work.Add(() =>
                     {
                         bool allowed = false;
                         try
                         {
-                            allowed = elapsed.ElapsedMilliseconds < Budget && read() &&
+                            allowed = elapsed.ElapsedMilliseconds < Budget && !busyDeadline.IsCancellationRequested && read() &&
                                 (second == null || (elapsed.ElapsedMilliseconds < Budget && second()));
                         }
                         finally
                         {
                             lock (readers)
+                            {
+                                if (busyDeadline.CanBeCanceled)
+                                    checkingBusy = false;
                                 outstanding--;
+                            }
                             answer.TrySetResult(allowed);
                         }
                     });
                 }
                 var remaining = Budget - (int)Math.Min(Budget, elapsed.ElapsedMilliseconds);
-                return remaining > 0 && answer.Task.Wait(remaining) &&
+                return remaining > 0 && answer.Task.Wait(remaining, busyDeadline) &&
                     elapsed.ElapsedMilliseconds < Budget && answer.Task.Result;
             }
 
@@ -1242,10 +1255,25 @@ namespace ADAnalyzer.Assessment
                         frame[1] == (byte)Command.Report)
                     {
                         // Charge one listener through the binding read, storage, output and peer close.
-                        if (Interlocked.CompareExchange(ref readingReport, 1, 0) != 0)
+                        report = Interlocked.CompareExchange(ref readingReport, 1, 0) == 0;
+                        if (!report)
+                        {
+                            if (frame[0] == ForegroundPilot.ReportVersion ||
+                                Interlocked.CompareExchange(ref answeringReportBusy, 1, 0) != 0)
+                                continue;
+                            try
+                            {
+                                using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token))
+                                {
+                                    deadline.CancelAfter(3000);
+                                    await ServeSavedReport(listener, frame, caller, false, deadline.Token).ConfigureAwait(false);
+                                    await CoordinatorPipe.WaitForPeerClose(listener, deadline.Token).ConfigureAwait(false);
+                                }
+                            }
+                            finally { Interlocked.Exchange(ref answeringReportBusy, 0); }
                             continue;
-                        report = true;
-                        await ServeSavedReport(listener, frame, caller).ConfigureAwait(false);
+                        }
+                        await ServeSavedReport(listener, frame, caller, true, stopping.Token).ConfigureAwait(false);
                     }
                     else if (frame[0] == 5 && frame[1] == (byte)Command.Edit)
                     {
@@ -2516,9 +2544,9 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private async Task ServeSavedReport(NamedPipeServerStream pipe, byte[] frame, string caller)
+        private async Task ServeSavedReport(NamedPipeServerStream pipe, byte[] frame, string caller,
+            bool ownsTransfer, CancellationToken token)
         {
-            var token = stopping.Token;
             var binding = await CoordinatorPipe.ReadFrame(pipe, 32, token).ConfigureAwait(false);
             Guid route = ParseGuid(frame, 2), request = ParseGuid(frame, 18);
             bool complete = false;
@@ -2536,6 +2564,19 @@ namespace ADAnalyzer.Assessment
                     subject = await ForegroundPilot.ReadObjectSelector(pipe, 256, token).ConfigureAwait(false);
                     if (CoordinatorPipe.GetClientSid(pipe).Value != caller)
                         throw new UnauthorizedAccessException();
+                }
+
+                if (!ownsTransfer)
+                {
+                    // Disclose only route contention, never whether this report or object exists.
+                    if (reportStore == null || route != reportApproval.Route ||
+                        !MayReadReport(caller, reportApproval, "ReportLookup", token) ||
+                        CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                        throw new UnauthorizedAccessException();
+                    complete = true;
+                    await ForegroundPilot.Send(pipe, ForegroundPilot.ReportDenied,
+                        ForegroundPilot.ReportBusyText, token).ConfigureAwait(false);
+                    return;
                 }
 
                 // Version 6 readers expect the first row immediately and cannot acknowledge progress.

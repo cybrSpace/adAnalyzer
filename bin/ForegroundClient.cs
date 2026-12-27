@@ -497,6 +497,7 @@ namespace ADAnalyzer.Assessment
         private static readonly UTF8Encoding SelectorEncoding = new UTF8Encoding(false, true);
         internal const int ReportLimit = 4096 - 3;
         internal const string Unavailable = "Saved report unavailable.";
+        internal const string ReportBusyText = "Saved report reader busy.";
 
         internal static string Trailer(Guid request)
         {
@@ -686,7 +687,14 @@ namespace ADAnalyzer.Assessment
                             continue;
                         }
                         if (header[0] == ReportDenied)
+                        {
+                            if (!received && validations == 0 && text == ReportBusyText)
+                            {
+                                Console.Error.WriteLine(ReportBusyText);
+                                return 4;
+                            }
                             break;
+                        }
                         if (header[0] == ReportDone)
                         {
                             if (!received || inRow || text != Trailer(request))

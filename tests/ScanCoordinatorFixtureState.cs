@@ -262,7 +262,9 @@ public sealed class InterruptedStartReply
 public sealed class SyntheticReportClock
 {
     private long ticks;
-    public int Reads;
+    public int Reads, HoldAt, HoldSeconds;
+    public ManualResetEventSlim Held, Release;
+    public volatile bool TimedOut;
     public Func<DateTimeOffset> Callback { get { return Read; } }
 
     public void Set(DateTimeOffset value)
@@ -272,8 +274,18 @@ public sealed class SyntheticReportClock
 
     private DateTimeOffset Read()
     {
-        Interlocked.Increment(ref Reads);
-        return new DateTimeOffset(Interlocked.Read(ref ticks), TimeSpan.Zero);
+        // Freeze this validation sample. A later disclosure must sample again under the file pin.
+        long sampled = Interlocked.Read(ref ticks);
+        if (Interlocked.Increment(ref Reads) == HoldAt)
+        {
+            Held.Set();
+            if (!Release.Wait(TimeSpan.FromSeconds(HoldSeconds)))
+            {
+                TimedOut = true;
+                throw new InvalidOperationException("The validation barrier was not released.");
+            }
+        }
+        return new DateTimeOffset(sampled, TimeSpan.Zero);
     }
 }
 
@@ -355,6 +367,7 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
             return default(TGrant);
         bool held = (primary && mode == "HoldDetachA" && purpose == "Disclose" &&
             Interlocked.Increment(ref Disclosures) == 2) ||
+            (!primary && mode == "HoldLookupB" && purpose == "ReportLookup") ||
             (!primary && mode == "HoldCaptureB" && purpose == "Capture") ||
             primary && ((mode == "HoldStatusA" && purpose == "Status") ||
             (mode == "HoldCancelA" && purpose == "Cancel") ||
