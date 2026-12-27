@@ -8629,6 +8629,73 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
             }
         )
     }
+
+    # The starter retains six legacy decisions alongside managed rotation and reader checks.
+    & {
+        $legacy = @(
+            'user.service.password.age', 'user.service.expiration.remaining.1.30',
+            'user.service.expiration.remaining.31.60', 'user.service.expiration.remaining.61.90',
+            'user.service.password.expiration.flag', 'account.expiry.flag'
+        )
+        $checks = $legacy + @('account.managed.rotation', 'account.managed.readers')
+        $service = $selection.Clone()
+        $service.Templates = @(foreach ($id in $legacy) { $Lookup[$id] })
+        $starter = New-ADAnalyzerDomainProfile @service -ManagedRotationDays 30
+        $starter.DomainPolicy.InventorySourceId = 'independent'
+        $starter.DomainPolicy.InventoryVersion = 3
+        $owner = (New-ADAnalyzer -CatalogProfile $starter -ApprovedInventory $inventory).Assessment
+        $intent = $owner.Plan()
+        $reasons = @{
+            Finding = 'ConditionMet'; ScopedNonfinding = 'ConditionNotMet'
+            NotApplicable = 'OutsideRuleScope'; Unknown = 'ApplicabilityUnverified'
+        }
+
+        function Assert-ServiceReview($Role, [int]$Days, [bool]$Never, [string[]]$Expected) {
+            $row = $samples.User[0].Clone()
+            $row.EvidenceId = "age-$Role-$Days"
+            $row.Facts = $row.Facts.Clone()
+            $row.Facts.enabled = $Role -cne 'disabled'
+            $row.Facts.managedServiceIdentity = $Role -cnotin 'human', 'manual'
+            $row.Facts.manualServiceIdentity = $Role -cin 'manual', 'conflict'
+            if ($Role -ceq 'human') { $row.Facts.acctType = 'personal' }
+            if ($Role -ceq 'invalid') { $row.Facts.managedServiceIdentity = 1 }
+            $row.Facts.passwordNeverExpires = $Never
+            $row.Facts['days.whenCreated'] = 500
+            $row.Facts['days.pwdLastSet'] = $Days
+            $row.Facts['range.pwdLastSet'] = 'known'
+            $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($owner.Scan($intent, @($row)))
+            Assert-IssuedDetail $report User allowed 8
+            $issued = $report.Evaluation.Decisions
+            if ($issued.Count -ne 8 -or $ambient.Count) { throw 'Wrong service review scope.' }
+            for ($i = 0; $i -lt $checks.Count; $i++) {
+                $outcome = $Expected[$i]
+                $reference = if ($outcome -cne 'Unknown') { "age-$Role-$Days" }
+                $decision = $issued[$i]
+                if ($decision.CheckId -cne $checks[$i] -or $decision.Outcome -cne $outcome -or
+                    $decision.Reason -cne $reasons[$outcome] -or $reference -cne $decision.EvidenceId) {
+                    throw "Wrong $Role service decision at age $Days for $($checks[$i]) via $Loader."
+                }
+            }
+        }
+
+        $ok = 'ScopedNonfinding'
+        $hit = 'Finding'
+        $skip = 'NotApplicable'
+        # Days left under the 365-day horizon are 350, 61, 31, 30, 1 and 0.
+        Assert-ServiceReview managed 15 $true @($ok, $ok, $ok, $ok, $hit, $hit, $ok, $ok)
+        Assert-ServiceReview managed 304 $false @($ok, $ok, $ok, $hit, $ok, $ok, $ok, $ok)
+        Assert-ServiceReview managed 334 $false @($ok, $ok, $hit, $ok, $ok, $ok, $ok, $ok)
+        Assert-ServiceReview managed 335 $false @($ok, $hit, $ok, $ok, $ok, $ok, $ok, $ok)
+        Assert-ServiceReview managed 364 $false @($ok, $hit, $ok, $ok, $ok, $ok, $ok, $ok)
+        Assert-ServiceReview managed 365 $false @($hit, $ok, $ok, $ok, $ok, $ok, $ok, $ok)
+        Assert-ServiceReview manual 365 $true @($hit, $ok, $ok, $ok, $hit, $hit, $skip, $skip)
+        Assert-ServiceReview human 365 $true @($skip, $skip, $skip, $skip, $skip, $hit, $skip, $skip)
+        Assert-ServiceReview disabled 365 $true @($skip, $skip, $skip, $skip, $skip, $skip, $ok, $ok)
+        Assert-ServiceReview conflict 365 $true (@('Unknown') * 8)
+        Assert-ServiceReview invalid 365 $true (@('Unknown') * 8)
+        Write-Host "PASS domain service age and expiry alongside managed checks via $Loader"
+    }
+
     $calls = [Collections.Generic.List[string]]::new()
     $source = {
         param($request)

@@ -795,6 +795,8 @@ Overrides apply to editable comparison targets, with a numeric bound or Boolean 
 
 #### Managed credentials, OS support and exceptions
 
+When selected in a new domain profile, the three service expiry warnings, service password age and both never-expire checks also apply to enabled managed service accounts. The warnings use the service password age setting. A verified rotation interval and approved readers do not suppress an explicit never-expire finding. Each configured check keeps its own result.
+
 The domain chooses the managed rotation interval. To add both managed checks, supply the required number of days to the domain profile constructor. This synthetic example uses 30 days. In C#, append the declarations from `DomainProfile.ManagedAccountChecks(30)` before calling `Create`.
 
 ```powershell

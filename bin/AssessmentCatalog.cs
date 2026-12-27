@@ -3987,7 +3987,9 @@ namespace ADAnalyzer.Assessment
                     break;
                 case "account.expiry.flag":
                     AddFact(rule, CredentialField);
-                    rule["applies"] = All(rule["applies"], Test(CredentialField, "ne", "Managed"));
+                    // Keep missing or conflicting classification unknown even on a general flag check.
+                    rule["applies"] = All(rule["applies"],
+                        Any(Credential("Human"), Credential("Manual"), Credential("Managed")));
                     break;
                 case "user.personal.password.expiration.flag":
                 case "user.personal.password.age":
@@ -4004,7 +4006,8 @@ namespace ADAnalyzer.Assessment
                 case "user.service.expiration.remaining.31.60":
                 case "user.service.expiration.remaining.61.90":
                     AddFact(rule, CredentialField);
-                    rule["applies"] = All(Test("enabled", "eq", true), Credential("Manual"));
+                    rule["applies"] = All(Test("enabled", "eq", true),
+                        Any(Credential("Manual"), Credential("Managed")));
                     if ("user.service.password.expiration.flag".Equals(rule["id"]))
                         rule["when"] = Test("passwordNeverExpires", "eq", true);
                     break;
