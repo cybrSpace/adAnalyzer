@@ -233,15 +233,14 @@ namespace ADAnalyzer.Assessment
             {
                 Index(CatalogInput.Require(fields, "Nodes") as object[]);
                 object primary, complete;
-                if (!fields.TryGetValue("PrimaryComplete", out complete) || !true.Equals(complete) ||
-                    !fields.TryGetValue("PrimaryId", out primary))
+                bool hasPrimary = fields.TryGetValue("PrimaryId", out primary);
+                // Charge a supplied link even when it cannot prove membership.
+                if (primary != null)
+                    edgesLeft--;
+                if (!hasPrimary || !fields.TryGetValue("PrimaryComplete", out complete) || !true.Equals(complete))
                     Complete = false;
                 else if (primary != null)
-                {
-                    // Count the primary link even if a direct range repeats it.
-                    edgesLeft--;
                     Add(Guid.Empty, primary);
-                }
 
                 Follow(Guid.Empty, fields);
                 while (pending.Count != 0)

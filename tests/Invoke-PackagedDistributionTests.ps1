@@ -784,6 +784,7 @@ try {
                 "PASS CatalogAuthority $case 20 rules, 66 oracle cases, 2 default controls"
                 "PASS CatalogGroupIdentity $case 2 page orders, 54 decisions, alias and path isolation"
                 "PASS CatalogWorkerGroups $case 9 users, 2 assessed groups, one range change and 62 decisions"
+                "PASS CatalogWorkerPrimaryBudget $case 4 incomplete primary controls, Group tail denial and 30 decisions"
                 "PASS CatalogWorkerJoint $case 74 decisions, independent roster and disputed aliases"
                 "PASS CatalogWorkerFamilies $case 7 arms, 52 independent rosters and 52 pages per arm"
                 "PASS CatalogWorkerPairs $case 52 families, 264 default and 267 configured pairs, two synthetic roster authorities"

@@ -6277,6 +6277,68 @@ foreach ($rule in $templates) {
             while ($work.Proofs.Calls.TryDequeue([ref]$entry)) {}
         }
         Write-Host "PASS CatalogWorkerGroups $Loader 9 users, 2 assessed groups, one range change and 62 decisions"
+
+        # A supplied but unconfirmed primary consumes one edge without proving a match.
+        $edges = [ordered]@{ 'primary-only' = 0; 'at-limit' = 16383; 'over-limit' = 16384; 'no-primary' = 16384 }
+        $bounded = foreach ($name in $edges.Keys) {
+            $row = $users[0].Clone() # Primary only, with a known target and no direct ranges.
+            $row.Membership = $row.Membership.Clone()
+            $row.SubjectId = $row.Membership.SubjectId = $name
+            $row.EvidenceId = $row.Membership.EvidenceId = "input-$name"
+            $row.Membership.PrimaryComplete = $false
+            if ($name -ceq 'no-primary') { $row.Membership.PrimaryId = $null }
+            $row.Membership.Ranges = @(New-Range (@($target.Id) * $edges[$name]))
+            $row
+        }
+        $boundRoster = @{ User = [string[]]@($edges.Keys); Group = $rosters.Group }
+        $batch = @{
+            'User/' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]$bounded }
+            'Group/' = @{ Reply = 'ContinueFrom'; Source = 'dc1'; Rows = [hashtable[]]@($groups[0], $dependency); Next = 'tail' }
+            'Group/tail' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]@($groups[1]) }
+        }
+        $job = New-CatalogWorkerCase $mixed $enrollment $boundRoster $batch
+        foreach ($denied in $false, $true) {
+            if ($denied) { $batch['Group/tail'] = @{ Reply = 'Denied' } }
+            $view = Invoke-CatalogWorkerCase $job @('User/','Group/','Group/tail')
+            $result = $view.Evaluation
+            $proof = $result.Evidence
+            $admitted = 2 - [int]$denied
+            $coverage = if ($denied) { 'Limited' } else { 'Complete' }
+            $reason = if ($denied) { 'Denied' } else { 'Complete' }
+            $group = $proof.Population['Group']
+            if (-not $collections.Add($proof.CollectionId) -or $result.PopulationCoverage -cne $coverage -or
+                $proof.Population['User'].Reason -cne 'Complete' -or $proof.Population['User'].Matched -ne 4 -or
+                $group.Expected -ne 2 -or $group.Matched -ne $admitted -or $group.Reason -cne $reason -or
+                $proof.Dependencies -ne 1 -or $result.Status -cne 'Limited' -or $result.BlockedChecks.Count -or
+                $null -ne $view.InspectObject('Group', $target.Id.ToString('D')) -or
+                ($denied -and $null -ne $view.InspectObject('Group', 'nested-group')) -or
+                $attempts.Count -or $reads.Count -ne 2) { throw 'Wrong bounded membership coverage.' }
+
+            $expected = @{ 'empty/group.empty' = 'Finding'; 'empty/group.nested' = 'ScopedNonfinding' }
+            if (!$denied) {
+                $expected['nested-group/group.empty'] = 'ScopedNonfinding'
+                $expected['nested-group/group.nested'] = 'Finding'
+            }
+            foreach ($name in $edges.Keys) {
+                Assert-IssuedDetail $view 'User' $name 3
+                $expected["$name/playbook.hygiene.membership.threshold"] = 'Unknown'
+                $expected["$name/user.personal.privileged.membership"] = if ($name -cin 'at-limit','no-primary') { 'Finding' } else { 'Unknown' }
+                $expected["$name/user.sid.history"] = 'ScopedNonfinding'
+            }
+            foreach ($item in $result.Decisions) {
+                $key = "$($item.SubjectId)/$($item.CheckId)"
+                $reference = if ($expected[$key] -cne 'Unknown') { "input-$($item.SubjectId)" }
+                if (!$expected.ContainsKey($key) -or $item.Outcome -cne $expected[$key] -or
+                    $item.EvidenceId -cne $reference) { throw "Incorrect bounded membership result for $key ($($item.Outcome), expected $($expected[$key]))." }
+                $expected.Remove($key)
+            }
+            if ($expected.Count) { throw 'Lost a bounded membership result.' }
+            $entry = $null
+            while ($job.Order.TryDequeue([ref]$entry)) {}
+            while ($job.Pages.Calls.TryDequeue([ref]$entry)) {}
+            while ($job.Proofs.Calls.TryDequeue([ref]$entry)) {}
+        }
+        Write-Host "PASS CatalogWorkerPrimaryBudget $Loader 4 incomplete primary controls, Group tail denial and 30 decisions"
     }
 
     $bindings = @{ User = @{ SourceId = 'dc1'; AuthorityId = 'user-inventory' } }
