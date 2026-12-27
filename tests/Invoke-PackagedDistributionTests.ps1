@@ -762,6 +762,7 @@ try {
                 throw ('The packaged catalog assessment failed via ' + $case)
             }
             foreach ($marker in @(
+                "PASS current host approval at inventory dispatch via $case"
                 "PASS packaged catalog 909 decisions via $case"
                 "PASS catalog dimension and policy isolation via $case"
                 "PASS catalog configured dimension gaps via $case"

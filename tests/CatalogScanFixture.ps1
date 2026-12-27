@@ -16,6 +16,7 @@ else {
     . (Join-Path $PackageRoot 'bin/ADAnalyzer.ps1')
 }
 
+& (Join-Path $PSScriptRoot 'InventoryApprovalFixture.ps1') -PackageRoot $PackageRoot -Loader $Loader
 . (Join-Path $PSScriptRoot 'CatalogWorkerFixture.ps1')
 
 # Compare the exact issued instances in original order, including all positions of one check.

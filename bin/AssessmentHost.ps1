@@ -210,6 +210,16 @@ function New-ADAnalyzer {
         [Parameter(Mandatory, ParameterSetName = 'Catalog')]
         [object]$CatalogProfile,
 
+        [Parameter(Mandatory, ParameterSetName = 'Inventory')]
+        [object]$InventorySelection,
+
+        [Parameter(Mandatory, ParameterSetName = 'Inventory')]
+        [scriptblock]$CurrentApproval,
+
+        [Parameter(Mandatory, ParameterSetName = 'Inventory')]
+        [scriptblock]$RecordSource,
+
+        [Parameter(ParameterSetName = 'Inventory')]
         [Parameter(ParameterSetName = 'Worker')]
         [Parameter(ParameterSetName = 'Catalog')]
         [ValidateNotNull()]
@@ -248,6 +258,16 @@ function New-ADAnalyzer {
         [object]$DirectoryReadApproval
     )
 
+    if ($PSCmdlet.ParameterSetName -eq 'Inventory') {
+        if ([object]::ReferenceEquals($CurrentApproval, $RecordSource)) {
+            throw 'Supply the current approval independently of the inventory observation.'
+        }
+        Initialize-ADAnalyzerAssessmentTypes
+        return [ADAnalyzer.Assessment.InventoryReview]::new(
+            $InventorySelection, $ApprovedInventory,
+            [Func[ADAnalyzer.Assessment.InventoryRequest, object]]$CurrentApproval,
+            [Func[ADAnalyzer.Assessment.InventoryRequest, object]]$RecordSource)
+    }
     if ($PSCmdlet.ParameterSetName -eq 'Catalog') {
         Initialize-ADAnalyzerAssessmentTypes
         if ($PSBoundParameters.ContainsKey('ApprovedInventory')) {

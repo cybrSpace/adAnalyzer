@@ -14,6 +14,7 @@ $engineFiles = @(
     'CatalogRecording.cs'
     'DomainProfile.cs'
     'DomainEvidence.cs'
+    'InventoryReview.cs'
     'AssessmentOperations.cs'
     'AssessmentDocuments.cs'
     'ArtifactSave.cs'

@@ -1430,6 +1430,42 @@ Fixtures establish the predicates and partial paths they exercise. Native visibi
 | [DNS](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L179-L182) | **External.** Directory source naming and host discovery cannot establish resolver configuration or correctness. Catalog rules can evaluate supplied DNS observations. Native resolver behavior remains unqualified. | The DNS owner should verify resolver settings, intended name servers and observed resolution from the selected host scope. |
 | [Change Control](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L10-L16) | **Excluded.** The topic and six entries remain traceable. | Use the organization's approval, change, and rollback process. The engine does not assess that process. |
 
+### Confirm the enrolled object's identity before use
+
+After loading the package, use this standalone, synthetic example to check an administrator-approved inventory identity. The trusted host supplies the single current record at each dispatch. In this example the independent source and observation are simulated in memory. In an integration, fetch the current administrator decision from its authoritative source inside the approval callback. Never copy the planned approval to answer a fresh request.
+
+```powershell
+$selection = @{
+    Operation='AdminSDHolder.Identity'; DomainId='north.example.invalid'
+    ScopeId='north'; SourceId='onboarding'; Version=3; AuthorityId='records'
+    ReaderId='reviewer'; ReaderViewId='read-only'
+}
+$enrollment = $selection + @{
+    Approved=$true; ApprovalId='approval-3'; ExpiresUtc=[DateTimeOffset]::UtcNow.AddMinutes(5)
+    MaximumDuration=[TimeSpan]::FromSeconds(10); ObjectId=[guid]'6fad4e1d-5e16-4d6e-8801-b7fa768aeccc'
+}
+$hostRecord = $enrollment.Clone()
+$observation = $selection + @{
+    ObjectId=[guid]'6fad4e1d-5e16-4d6e-8801-b7fa768aeccc'; Visible=$true; Complete=$true
+}
+$review = New-ADAnalyzer -InventorySelection $selection -ApprovedInventory $enrollment -CurrentApproval {
+    param($request)
+    $hostRecord + @{RequestId=$request.RequestId; ObservedAt=[DateTimeOffset]::UtcNow}
+} -RecordSource {
+    param($request)
+    $observation + @{RequestId=$request.RequestId; ObservedAt=[DateTimeOffset]::UtcNow}
+}
+$plan = $review.Plan()
+$matched = $review.Scan($plan)
+$hostRecord.Approved = $false
+$withdrawn = $review.Scan($plan)
+$matched, $withdrawn | Select-Object Status, Reason, ReadAttempts
+```
+
+The first result is `IdentityMatched` with one record read. The second is `Unknown / ApprovalNotCurrent` with zero reads. Plan performs no reads. A missing or pending enrollment needs administrator approval. A changed identity requires a new independent review. If the host cannot confirm the current record, verify its source and revision before retrying. Keep an unavailable or incomplete observation Unknown.
+
+The callbacks are trusted, synchronous host code. Supply one record per request, honor cancellation and the remaining time, and avoid emitting sensitive output. The engine checks elapsed time on return. It cannot forcibly interrupt a blocked callback or detect a withdrawal hidden by the trusted host. The identity check performs no native lookup, changes no enrollment and gives no policy verdict.
+
 AdminSDHolder DACL inheritance remains a separate post-D38 candidate outside the A82 count. It needs independently qualified selected-domain object identity and a readable DACL protection fact.
 
 ### A82 evidence stages

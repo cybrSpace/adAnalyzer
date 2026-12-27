@@ -29,7 +29,7 @@ $shipment = @(
 )
 $assessment = @(
     'AssessmentModel', 'DomainAssessment', 'RulePredicate', 'CatalogMembership', 'CatalogPolicy'
-    'CatalogProfile', 'CatalogRecording', 'DomainProfile', 'DomainEvidence', 'AssessmentOperations'
+    'CatalogProfile', 'CatalogRecording', 'DomainProfile', 'DomainEvidence', 'InventoryReview', 'AssessmentOperations'
     'AssessmentDocuments', 'ArtifactSave', 'AssessmentReports', 'AssessmentRecheck', 'AssessmentWorker'
     'CheckpointStore', 'CheckpointRetention', 'CheckpointProgressStore', 'CheckpointSession', 'CheckpointStep'
     'AuthorizedDirectoryReader', 'ScanCoordinator', 'ForegroundPilot', 'CoordinatorJournal', 'DomainPaging'
