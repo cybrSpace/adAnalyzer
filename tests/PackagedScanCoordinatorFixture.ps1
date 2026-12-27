@@ -916,9 +916,9 @@ function Start-JournalSiblings($Barrier, $Mode, $Route, $Revision) {
         $fresh = Join-Path $Barrier ('journal-' + $Mode + '-' + $side)
         $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -JournalFault {1} -JournalClaim {2} -FixtureRoot "{3}" -PackageRoot "{4}"' -f
             $PSCommandPath, $Mode, $side, $fresh, $PackageRoot
-        $shell = Start-CoordinatorCrashChild $arguments -RedirectInput -ReportDialogue
-        try { Send-RecoveryControl $shell @($Route, $Revision, $a.Sid.Value, $b.Sid.Value) }
-        finally { $shell.Process.StandardInput.Close() }
+        $shell = Start-CoordinatorCrashChild $arguments -ReportDialogue -JournalFrame (
+            @($route, $revision, $a.Sid.Value, $b.Sid.Value) -join '|'
+        )
         @{ Side = $side; Shell = $shell }
     }
     foreach ($entry in $pair) {
@@ -978,9 +978,9 @@ function Test-JournalRecovery([string]$Mode, [switch]$Siblings) {
         $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -JournalFault {1} -FixtureRoot "{2}" -PackageRoot "{3}"' -f
             $PSCommandPath, $Mode, $fresh, $PackageRoot
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        $child = Start-CoordinatorCrashChild $arguments -RedirectInput -ReportDialogue
-        try { Send-RecoveryControl $child @($route, $revision, $a.Sid.Value, $b.Sid.Value) }
-        finally { $child.Process.StandardInput.Close() }
+        $child = Start-CoordinatorCrashChild $arguments -ReportDialogue -JournalFrame (
+            @($route, $revision, $a.Sid.Value, $b.Sid.Value) -join '|'
+        )
         # Both cold shells load independently. No admission or held page until both are ready.
         $peer = Start-CoordinatorClient $a ('Journal' + $Mode) $pathA $pathB $route ([guid]::NewGuid()) $revision -FreshCache:$Siblings
         Assert-CoordinatorFixture ((Receive-ReportSignal $child.Dialogue 'ready' 90000 $child) -ceq $Mode) 'Wrong fault owner.'
@@ -6525,17 +6525,20 @@ function Assert-CoordinatorInventoryResult($Scan, [string]$Mode) {
     $evaluation.Collection
 }
 
-function Start-CoordinatorCrashChild([string]$Arguments, [switch]$RedirectInput, [switch]$ReportDialogue) {
+function Start-CoordinatorCrashChild([string]$Arguments, [switch]$RedirectInput, [switch]$ReportDialogue,
+    [string]$JournalFrame) {
     $startup = [Diagnostics.ProcessStartInfo]::new($engine, $Arguments)
     $startup.UseShellExecute = $false
-    if ($RedirectInput) {
-        $startup.RedirectStandardInput = $true
+    if ($RedirectInput -or $JournalFrame) {
+        $startup.RedirectStandardInput = $RedirectInput.IsPresent
         $parent = if ($PSVersionTable.PSEdition -eq 'Desktop') { $compilerRoot } else { $FixtureRoot }
         $scratch = Join-Path $parent ('read-' + [guid]::NewGuid().ToString('N'))
         New-CoordinatorDirectory $scratch @() $null
         $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $scratch 'analysis'
         $startup.EnvironmentVariables['TEMP'] = $scratch
         $startup.EnvironmentVariables['TMP'] = $scratch
+        # Publish the bounded test identities before launch so the parent never waits on a cold stdin pipe.
+        if ($JournalFrame) { Send-ReportSignal $scratch 'journal-input' $JournalFrame }
     }
     $startup.CreateNoWindow = $true
     $startup.RedirectStandardOutput = $true
@@ -6864,16 +6867,13 @@ if ($JournalFault) {
             $dialogue.StartsWith($temporary, [StringComparison]::OrdinalIgnoreCase) -and
             [IO.Path]::GetFileName($dialogue) -cmatch '^read-[0-9a-f]{32}$') 'Unexpected journal control.'
         Assert-OrdinaryDirectory $dialogue
-        $inputFrame = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false,$true), $true)
-        try {
-            $route = [guid]::ParseExact($inputFrame.ReadLine(), 'D')
-            $revision = [guid]::ParseExact($inputFrame.ReadLine(), 'D')
-            $a = @{ Sid = [Security.Principal.SecurityIdentifier]::new($inputFrame.ReadLine()) }
-            $b = @{ Sid = [Security.Principal.SecurityIdentifier]::new($inputFrame.ReadLine()) }
-            $eof = $inputFrame.ReadLineAsync()
-            Assert-CoordinatorFixture ($eof.Wait(10000) -and $null -eq $eof.Result) 'Missing journal input terminator.'
-        }
-        finally { $inputFrame.Dispose() }
+        $fields = (Receive-ReportSignal $dialogue 'journal-input' 10000).Split([char]'|')
+        [IO.File]::Delete([IO.Path]::Combine($dialogue, 'journal-input'))
+        Assert-CoordinatorFixture ($fields.Length -eq 4) 'Invalid journal input.'
+        $route = [guid]::ParseExact($fields[0], 'D')
+        $revision = [guid]::ParseExact($fields[1], 'D')
+        $a = @{ Sid = [Security.Principal.SecurityIdentifier]::new($fields[2]) }
+        $b = @{ Sid = [Security.Principal.SecurityIdentifier]::new($fields[3]) }
         $stage = 'Load'
         $env:ADPS_LoadDefaultDrive = '0'
         . (Join-Path $PackageRoot 'bin/AssessmentHost.ps1')
