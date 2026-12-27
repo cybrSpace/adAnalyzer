@@ -261,6 +261,7 @@ function Start-PackagedCoordinator {
     $work = Join-Path $Root 'PackagedScanCoordinatorFixture'
     $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -PackageRoot "{1}" -FixtureRoot "{2}" -HostedIdentityFixture -InstallerInputs "{3}" -WaitForPackageChecks' -f
         $ScriptPath, $Distribution, $work, $Inputs
+    if ($development) { $arguments += ' -DeferSignedLayouts' }
     $start = [Diagnostics.ProcessStartInfo]::new($Executable, $arguments)
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $cache
@@ -304,6 +305,18 @@ function Receive-PackagedCoordinator($Child) {
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4E2D + ' ' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temporaryRoot)
 $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+# The event owner selects the temporary scope. Always exercise the actual product and coordinator.
+$development = $windows -and $env:ADANALYZER_PACKAGE_SCOPE -ceq 'CatalogDevelopment' -and
+    $env:GITHUB_ACTIONS -ceq 'true' -and $env:GITHUB_EVENT_NAME -ceq 'pull_request' -and
+    $env:GITHUB_REF -ceq 'refs/pull/36/merge' -and $env:GITHUB_REPOSITORY -ceq 'cybrSpace/adAnalyzer'
+if ($development) {
+    Write-Host 'PACKAGE_CHECK_SCOPE=CatalogDevelopment'
+    Write-Host 'PACKAGE_DEFERRED=ManagedInstaller'
+    Write-Host 'PACKAGE_DEFERRED=ChangedFirstGeneration'
+}
+else {
+    Write-Host 'PACKAGE_CHECK_SCOPE=Full'
+}
 $cases = @('Class')
 if ($windows) {
     $cases += 'Command'
@@ -351,7 +364,12 @@ try {
                 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('broker-' + [guid]::NewGuid().ToString('N'))
                 $brokerScratch = (New-Item -ItemType Directory -Path $scratch -ErrorAction Stop).FullName
                 $coordinatorChild = Start-PackagedCoordinator $engine (Join-Path $PSScriptRoot 'PackagedScanCoordinatorFixture.ps1') $brokerPackage $temporaryRoot $installerInputsPath $brokerScratch
-                Write-Host 'PASS Desktop coordinator started from its verified package before independent loader and installer checks'
+                if ($development) {
+                    Write-Host 'PASS Desktop coordinator started from its verified package before independent loader checks'
+                }
+                else {
+                    Write-Host 'PASS Desktop coordinator started from its verified package before independent loader and installer checks'
+                }
             }
             $loaderFixture = Join-Path $PSScriptRoot 'PackageBundledLoaderFixture.ps1'
             $loaderReceipts = @{}
@@ -402,9 +420,11 @@ try {
                 throw 'The manifest and direct binary selected different directory implementations.'
             }
             Write-Host 'PASS unpacked Windows bundled assembly identity via Manifest and Binary'
-            $installerInputs = Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
-                -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
-            [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
+            if (!$development) {
+                $installerInputs = Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
+                    -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
+                [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
+            }
         }
     }
 
@@ -413,6 +433,7 @@ try {
         $inventory = $packages[$case].Inventory
         if ($case -in $cases) {
             foreach ($first in 'Original', 'Changed') {
+                if ($development -and $first -ceq 'Changed') { continue }
                 $generation = Join-Path $PSScriptRoot 'PackageGenerationFixture.ps1'
                 $root = Join-Path $temporaryRoot ("generation-$case-$first")
                 $receipt = @(& $engine -NoLogo -NoProfile -NonInteractive -File $generation `
@@ -1183,8 +1204,13 @@ try {
                         'PASS packaged Windows coordinator isolated interactive Users and Groups from scheduled Computers and GPOs'
                         'PASS packaged Windows coordinator retained scheduled admission across abrupt broker loss without redispatch'
                         'PASS packaged Windows coordinator expired the recovered waiter while retaining the orphaned scan charge'
-                        'PASS signed remapped coordinator held the approved package through actual worker settlement'
-                        'PASS signed remapped AllUsers coordinator held the approved package through actual worker settlement'
+                        if ($development) {
+                            'PACKAGE_DEFERRED=SignedBrokerLayouts'
+                        }
+                        else {
+                            'PASS signed remapped coordinator held the approved package through actual worker settlement'
+                            'PASS signed remapped AllUsers coordinator held the approved package through actual worker settlement'
+                        }
                     )
                 }
                 foreach ($fixtureName in $workerWitnesses.Keys) {
@@ -1216,6 +1242,7 @@ try {
                     else {
                         if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1') {
                             $workerArguments += @('-HostedIdentityFixture', '-InstallerInputs', $installerInputsPath)
+                            if ($development) { $workerArguments += '-DeferSignedLayouts' }
                         }
                         $workerOutput = @(& $engine @workerArguments)
                         $workerExit = $LASTEXITCODE

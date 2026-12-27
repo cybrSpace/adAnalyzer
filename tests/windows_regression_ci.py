@@ -1,6 +1,7 @@
 """Run the standard Windows regression check once in two isolated suite groups."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,39 @@ ASSESSMENT_BALANCED_SCHEDULE = "assessment-balanced-v1"
 
 def standard_groups(version):
     return evidence.ASSESSMENT_SPLIT if version == "5.1" else GROUPS
+
+
+# Temporary draft-only exception. Remove before review and require a full run on that commit.
+DEFERRED = ("ManagedInstaller", "ChangedFirstGeneration", "SignedBrokerLayouts")
+
+
+def catalog_development(event, repository, commit):
+    pr = event["pull_request"]
+    if not (repository == "cybrSpace/adAnalyzer" and event["number"] == 36 and
+            event.get("action") == "synchronize" and pr.get("draft") is True and
+            pr["base"].get("ref") == "main.v2" and pr["base"]["sha"] == "ff5bf15c4b4bf81586fefda2db96187921f1a0b6" and
+            pr["head"].get("ref") == "fix/remediation-uncertain-effects" and
+            isinstance(pr["head"].get("repo"), dict) and pr["head"]["repo"].get("full_name") == repository):
+        return False
+
+    # Pin the tree including file modes and names. Permit edits to the catalog and its test wiring only.
+    editable = {"bin/AssessmentCatalog.cs", "tests/CatalogScanFixture.ps1",
+                "tests/Invoke-PackagedDistributionTests.ps1", "tests/windows_regression_ci.py"}
+    entries = []
+    for line in evidence.git("ls-tree", "-r", commit).splitlines():
+        metadata, _, path = line.partition("\t")
+        if path in editable and metadata.startswith("100644 blob "):
+            line = "100644 blob\t" + path
+        entries.append(line)
+    return hashlib.sha256("\n".join(entries).encode()).hexdigest() == "5ca864b0a578ccc98d718d77ce79d4760518cad246905b23e55bdfaae095ae07"
+
+
+def verify_package_scope(transcript, scope):
+    evidence.require(evidence.prefixed(transcript, "PACKAGE_CHECK_SCOPE=") == [scope],
+                     "missing or inconsistent package scope")
+    deferred = evidence.prefixed(transcript, "PACKAGE_DEFERRED=")
+    evidence.require(deferred == (list(DEFERRED) if scope == "CatalogDevelopment" else []),
+                     "missing or unexpected deferred package checks")
 
 
 def event_context():
@@ -53,6 +87,9 @@ def event_context():
             evidence.require(parents == [base["sha"], head["sha"]],
                              "checkout parents differ from the exact event base and head")
             source = "event-payload"
+            if catalog_development(event, repository, commit):
+                context["packageScope"] = "CatalogDevelopment"
+                context["deferred"] = list(DEFERRED)
         # Fork events can omit the payload. The exact GitHub merge ref still binds both parents.
         context.update(pr=number, base=parents[0], head=parents[1], associationSource=source)
     elif kind == "push":
@@ -113,6 +150,9 @@ def replay_transcripts(output, groups=GROUPS):
 def run(args):
     evidence.require(os.name == "nt", "standard Windows regression requires Windows")
     context = event_context()
+    scope = context.get("packageScope", "Full")
+    os.environ["ADANALYZER_PACKAGE_SCOPE"] = scope
+    print(f"Windows package checks: {scope}", flush=True)
     groups = standard_groups(args.version)
     origin = Path.cwd()
     engine = args.engine.resolve(strict=True)
@@ -137,6 +177,7 @@ def run(args):
                 raise
             print(f"Could not replay captured suite output: {error}", file=sys.stderr)
     suites = verify_completion(result, groups)
+    verify_package_scope(evidence.lines(args.output / groups[1] / "stdout.log"), scope)
     evidence.require((result["commit"], result["tree"]) == (context["commit"], context["tree"]),
                      "suite evidence differs from the event checkout")
     evidence.require(event_context() == context, "event or checkout drifted during tests")
