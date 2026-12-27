@@ -751,6 +751,35 @@ function Invoke-FixtureWorkerUser {
     $currentOperation = $null
     'PASS packaged worker self-dependent wait and disposal refusal'
 
+    # Change only the disposable worker's compiler input after the caller has issued its Plan.
+    [PackagedScanFixture]::Reset($false, $false)
+    [PackagedScanFixture]::ReleasePreparation.Reset()
+    $inputPath = Join-Path $temporary 'bin/CheckpointProfile.cs'
+    $originalBytes = [IO.File]::ReadAllBytes($inputPath)
+    $currentOperation = $assessment.Start($plan, $credential)
+    Wait-WorkerEvent ([PackagedScanFixture]::Preparation) 'generation rebind'
+    [IO.File]::AppendAllText($inputPath, "`n// Different package generation.`n", [Text.UTF8Encoding]::new($false))
+    $observer = [PackagedScanFixture]::ObserveResult($assessment, $currentOperation)
+    [PackagedScanFixture]::ReleasePreparation.Set()
+    $failure = Wait-WorkerResult $observer
+    $failed = $assessment.Status($currentOperation)
+    Assert-WorkerFixture ($failed.Settled -and $failed.CleanupState -ceq 'Complete') 'The changed worker package did not settle.'
+    [IO.File]::WriteAllBytes($inputPath, $originalBytes)
+    Assert-WorkerFixture ([Collections.StructuralComparisons]::StructuralEqualityComparer.Equals(
+        $originalBytes, [IO.File]::ReadAllBytes($inputPath))) 'The original worker input was not restored.'
+    Assert-WorkerFixture ($failed.Phase -ceq 'Failed' -and -not $failed.CancellationRequested -and
+        $failed.Admissions -eq 1 -and $failed.DirectoryReadAttempts -eq 0 -and -not $failed.ResultAvailable -and
+        $null -eq $assessment.GetAvailableResult($currentOperation)) 'The worker did not refuse the changed package before acquisition.'
+    Assert-WorkerFixture ($failure -is [InvalidOperationException] -and
+        $failure.Message -ceq 'The packaged scan worker failed.' -and
+        $failure.GetBaseException().Message -ceq 'The loaded ADAnalyzer engine does not match this package. Start a fresh PowerShell process.') (
+        'The worker failed for a reason other than the package generation mismatch.'
+    )
+    Assert-WorkerTrace 'Preparation|Cleanup'
+    $currentOperation.Dispose()
+    $currentOperation = $null
+    'PASS packaged worker refused a changed engine generation before acquisition and settled without retry'
+
     [PackagedScanFixture]::Reset($false, $true)
     $records = @(& { $assessment.Scan($plan, $credential) } 3>&1)
     Assert-WorkerFixture ($records.Count -eq 2 -and $records[0] -is [Management.Automation.WarningRecord] -and

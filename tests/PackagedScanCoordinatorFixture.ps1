@@ -389,39 +389,34 @@ function New-RecordedReadObserver {
         [IO.File]::Copy($path, (Join-Path $bin ([IO.Path]::GetFileName($path))))
     }
     $boundaries = @{
-        'CatalogProfile.cs' = @{
-            'internal CatalogEvidence(CatalogPlan plan, Func<' = 'Pages'
-            'internal CatalogEvidence(CatalogPlan plan, object[]' = 'Rows'
-            'internal CatalogResult(CatalogEvidence evidence,' = 'Evaluate'
-        }
-        'AssessmentOperations.cs' = @{ 'internal DirectoryCollector(' = 'Directory' }
-        'AuthorizedDirectoryReader.cs' = @{ 'private AuthorizedDirectoryReader(' = 'Reader' }
-        'DomainAssessment.cs' = @{ 'internal static ScanResult Evaluate(Plan plan,' = 'Domain' }
-        'AssessmentDocuments.cs' = @{ 'internal static FileStream Open(string path' = 'Resolve' }
-        'ArtifactSave.cs' = @{ 'internal static ArtifactSaveReceipt Execute(' = 'Save' }
-        'CatalogPublication.cs' = @{ 'internal ScanCoordinator.SavedCatalog OpenPublished(' = 'Transfer' }
-        'CatalogRecording.cs' = @{
-            'internal static RecordedReport Create(' = 'Produce'
-            'internal static XmlReader ReadReport(' = 'Read'
-        }
+        'internal CatalogEvidence(CatalogPlan plan, Func<' = 'Pages'
+        'internal CatalogEvidence(CatalogPlan plan, object[]' = 'Rows'
+        'internal CatalogResult(CatalogEvidence evidence,' = 'Evaluate'
+        'internal DirectoryCollector(' = 'Directory'
+        'private AuthorizedDirectoryReader(' = 'Reader'
+        'internal static ScanResult Evaluate(Plan plan,' = 'Domain'
+        'internal static FileStream Open(string path' = 'Resolve'
+        'internal static ArtifactSaveReceipt Execute(' = 'Save'
+        'internal ScanCoordinator.SavedCatalog OpenPublished(' = 'Transfer'
+        'internal static RecordedReport Create(' = 'Produce'
+        'internal static XmlReader ReadReport(' = 'Read'
     }
     $encoding = [Text.UTF8Encoding]::new($false)
-    foreach ($file in $boundaries.Keys) {
-        $path = Join-Path $bin $file
-        $code = [IO.File]::ReadAllText($path)
-        foreach ($signature in $boundaries[$file].Keys) {
-            $hits = [regex]::Matches($code, ([regex]::Escape($signature) + '[^{};]*\)\s*\{'))
-            Assert-CoordinatorFixture ($hits.Count -eq 1) ('Rebind the cold observer for ' + $signature)
-            $insert = ' RecordedReadProbe.Enter("' + $boundaries[$file][$signature] + '");'
-            $code = $code.Insert($hits[0].Index + $hits[0].Length, $insert)
-        }
-        [IO.File]::WriteAllText($path, $code, $encoding)
+    $path = Join-Path $bin 'AssessmentEngine.cs'
+    $code = [IO.File]::ReadAllText($path)
+    foreach ($signature in $boundaries.Keys) {
+        $hits = [regex]::Matches($code, ([regex]::Escape($signature) + '[^{};]*\)\s*\{'))
+        Assert-CoordinatorFixture ($hits.Count -eq 1) ('Rebind the cold observer for ' + $signature)
+        $insert = ' RecordedReadProbe.Enter("' + $boundaries[$signature] + '");'
+        $code = $code.Insert($hits[0].Index + $hits[0].Length, $insert)
     }
     # The actual entry points reject inert inputs. The observer must keep the caught attempts.
     $probe = @'
 
 namespace ADAnalyzer.Assessment
 {
+    using global::System;
+
     public static class RecordedReadProbe
     {
         private static readonly System.Collections.Concurrent.ConcurrentQueue<string> calls =
@@ -457,7 +452,7 @@ namespace ADAnalyzer.Assessment
     }
 }
 '@
-    [IO.File]::AppendAllText((Join-Path $bin 'CatalogRecording.cs'), $probe, $encoding)
+    [IO.File]::WriteAllText($path, $code + [Environment]::NewLine + $probe, $encoding)
     $root
 }
 

@@ -383,19 +383,19 @@ function Invoke-AssessmentFixtureCalibration {
 }
 
 if ($Case -ceq 'FreshRecheckPackaged') {
-    . (Join-Path $PSScriptRoot 'FreshAccountRecheckFixture.ps1')
+    . (Join-Path $PSScriptRoot 'AccountObservationFixture.ps1')
     Invoke-FreshAccountRecheckFixture $commandScope $script:AssessmentFixtureState $originalIdentity $originalUserPage $forbidden
     return
 }
 
 if ($Case -ceq 'CollectedEvidencePackaged') {
-    . (Join-Path $PSScriptRoot 'CollectedAccountEvidenceFixture.ps1')
+    . (Join-Path $PSScriptRoot 'AccountObservationFixture.ps1')
     Invoke-CollectedAccountEvidenceFixture $script:AssessmentFixtureState
     return
 }
 
 if ($Case -ceq 'OriginalEvidencePackaged') {
-    . (Join-Path $PSScriptRoot 'OriginalAccountEvidenceFixture.ps1')
+    . (Join-Path $PSScriptRoot 'AccountObservationFixture.ps1')
     Invoke-OriginalAccountEvidenceFixture $commandScope $script:AssessmentFixtureState $originalIdentity $originalUserPage $forbidden
     return
 }
@@ -413,7 +413,7 @@ if ($Case -ceq 'PreparedEvidencePackaged') {
 }
 
 if ($Case -ceq 'PreparedDisabledEvidencePackaged') {
-    . (Join-Path $PSScriptRoot 'PreparedDisabledEvidenceFixture.ps1')
+    . (Join-Path $PSScriptRoot 'PreparedAccountEvidenceFixture.ps1')
     Invoke-PreparedDisabledEvidenceFixture $RepositoryRoot $script:AssessmentFixtureState
     return
 }
@@ -443,22 +443,19 @@ function Invoke-AccountFixtureChecks([scriptblock]$RunCase, [string]$DirectCase)
 }
 
 if ($Case -in 'NamedNondelegablePackaged', 'NamedNondelegableDirect') {
-    . (Join-Path $PSScriptRoot 'AccountFlagsFixture.ps1')
-    . (Join-Path $PSScriptRoot 'NamedDisabledUserFixture.ps1')
-    . (Join-Path $PSScriptRoot 'NamedNondelegableFixture.ps1')
+    . (Join-Path $PSScriptRoot 'AccountControlChecksFixture.ps1')
     Invoke-AccountFixtureChecks ${function:Invoke-NamedNondelegableFixture} 'NamedNondelegableDirect'
     return
 }
 
 if ($Case -in 'NamedDisabledUserPackaged', 'NamedDisabledUserDirect') {
-    . (Join-Path $PSScriptRoot 'AccountFlagsFixture.ps1')
-    . (Join-Path $PSScriptRoot 'NamedDisabledUserFixture.ps1')
+    . (Join-Path $PSScriptRoot 'AccountControlChecksFixture.ps1')
     Invoke-AccountFixtureChecks ${function:Invoke-NamedDisabledUserFixture} 'NamedDisabledUserDirect'
     return
 }
 
 if ($Case -in 'AccountFlagsPackaged', 'AccountFlagsDirect') {
-    . (Join-Path $PSScriptRoot 'AccountFlagsFixture.ps1')
+    . (Join-Path $PSScriptRoot 'AccountControlChecksFixture.ps1')
     Invoke-AccountFixtureChecks ${function:Invoke-AccountFlagsFixture} 'AccountFlagsDirect'
     return
 }

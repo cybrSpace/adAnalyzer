@@ -50,7 +50,6 @@ try {
         [IO.Path]::GetFullPath($arguments[$file + 1]) -eq $PSCommandPath) {
         $client = @{
             LiteralPath = @(
-                Join-Path $PSScriptRoot 'CoordinatorPipe.cs'
                 Join-Path $PSScriptRoot 'ForegroundClient.cs'
             )
             ErrorAction = 'Stop'

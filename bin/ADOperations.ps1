@@ -2285,7 +2285,9 @@ function Initialize-ADAnalyzerJournalTypes {
         return
     }
     try {
-        Add-Type -Path (Join-Path $PSScriptRoot 'ADJournalLease.cs') -ErrorAction Stop
+        Add-Type -TypeDefinition (
+            "#define ADANALYZER_JOURNAL_LEASE`n" + [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RuntimeSupport.cs'))
+        ) -ErrorAction Stop
     }
     catch {
         # A concurrent runspace may have loaded the same package types.
@@ -2790,7 +2792,7 @@ function Copy-ADAnalyzerReviewedPlanInput {
     }
     if (-not ('ADAnalyzer.ReviewedPlanInput' -as [type])) {
         $compile = @{
-            Path = Join-Path $PSScriptRoot 'ADReviewedPlanInput.cs'
+            TypeDefinition = "#define ADANALYZER_REVIEWED_PLAN`n" + [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RuntimeSupport.cs'))
             ErrorAction = 'Stop'
         }
         if ($PSVersionTable.PSEdition -eq 'Desktop') {
@@ -3205,7 +3207,9 @@ class ADAnalyzerRemediationExecutor {
 
         $rowType = 'ADAnalyzer.Remediation.PreviewAction' -as [type]
         if (-not $rowType) {
-            Microsoft.PowerShell.Utility\Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ADRemediationPreview.cs') -ErrorAction Stop
+            Microsoft.PowerShell.Utility\Add-Type -TypeDefinition (
+                "#define ADANALYZER_REMEDIATION_PREVIEW`n" + [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RuntimeSupport.cs'))
+            ) -ErrorAction Stop
             $rowType = 'ADAnalyzer.Remediation.PreviewAction' -as [type]
         }
 

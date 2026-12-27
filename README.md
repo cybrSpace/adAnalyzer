@@ -56,7 +56,9 @@ Extract the package to a trusted local directory and start a fresh PowerShell pr
 | Inspect copied Group Policy files | Class loader or Windows manifest, `Read-ADAnalyzerGpo` | Parses a local copy and reports recognized settings and unparsed inventory. |
 | Review a proposed remediation | Windows manifest, `New-ADAnalyzerRemediationPlan` | Produces a plan for review. Apply and Undo are distinct, guarded operations. |
 
-The bundled provider supports directory reads on Windows. Live directory acquisition requires an authorized reader, a reachable AD Web Services endpoint, and access to the requested directory objects. GPO collection also needs read access to SYSVOL. The Class loader supports offline operations without importing the provider. Start another process when changing package versions so already loaded types do not carry over.
+The bundled provider supports directory reads on Windows. Live directory acquisition requires an authorized reader, a reachable AD Web Services endpoint, and access to the requested directory objects. GPO collection also needs read access to SYSVOL. The Class loader supports offline operations without importing the provider. Start a fresh PowerShell process when changing package versions. If the loaded assessment engine differs from the selected package, the factory and scan worker refuse to proceed. Let outstanding scans settle before replacing package files.
+
+The shipped `bin/` directory contains PowerShell entry points and five C# compilation inputs. Edit the grouped C# sources in `src/`, then run `pwsh -File src/Build-TypeBundles.ps1` to refresh the shipped bundles.
 
 ## Install a pinned Windows package
 

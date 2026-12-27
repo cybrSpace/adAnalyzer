@@ -4,7 +4,9 @@
 
 # Configuration capsules expose no automatically serialized profile properties.
 if (-not ('ADAnalyzer.ConfigurationState' -as [type])) {
-    Add-Type -Path (Join-Path $PSScriptRoot 'ADConfiguration.cs') -ErrorAction Stop
+    Add-Type -TypeDefinition (
+        "#define ADANALYZER_CONFIGURATION`n" + [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RuntimeSupport.cs'))
+    ) -ErrorAction Stop
 }
 
 function ConvertTo-ADAnalyzerHashtable {

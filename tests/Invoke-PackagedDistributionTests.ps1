@@ -38,6 +38,10 @@ foreach ($line in (Invoke-PackageGit (@('ls-tree', '-r', '--full-tree', $SourceT
 }
 [string[]]$expectedPaths = @($expectedBlobs.Keys)
 [Array]::Sort($expectedPaths, [StringComparer]::Ordinal)
+$shippedBinFiles = @($expectedPaths.Where({ $_.StartsWith('bin/', [StringComparison]::Ordinal) }))
+if ($shippedBinFiles.Count -gt 30) {
+    throw 'The selected package exceeds the 30-file shipping limit for bin/.'
+}
 
 function Get-VerifiedPackageInventory {
     param(
@@ -311,6 +315,16 @@ $brokerScratch = $null
 $receivedCoordinator = $false
 $packages = @{}
 try {
+    $bundleArchive = Join-Path $temporaryRoot 'bundle inputs.zip'
+    $bundleRoot = Join-Path $temporaryRoot 'bundle inputs'
+    $null = Invoke-PackageGit @(
+        'archive', '--format=zip', ('--output=' + $bundleArchive), $SourceTree, '--', 'src',
+        'bin/AssessmentEngine.cs', 'bin/RuntimeSupport.cs'
+    )
+    Expand-Archive -LiteralPath $bundleArchive -DestinationPath $bundleRoot
+    & (Join-Path $bundleRoot 'src/Build-TypeBundles.ps1') -Check
+    & (Join-Path $PSScriptRoot 'PackageBundleInventoryFixture.ps1') -BundleRoot $bundleRoot -ShippedPaths $expectedPaths -OwnedRoot $temporaryRoot
+
     $hashFixture = Join-Path $PSScriptRoot 'PackageHashInventoryFixture.ps1'
     & $hashFixture -Inventory ${function:Get-VerifiedPackageInventory} -OwnedRoot $temporaryRoot
     # Each loader needs an independent extraction and inventory of the same source tree.
@@ -406,6 +420,17 @@ try {
         $package = $packages[$case].Path
         $inventory = $packages[$case].Inventory
         if ($case -in $cases) {
+            foreach ($first in 'Original', 'Changed') {
+                $generation = Join-Path $PSScriptRoot 'PackageGenerationFixture.ps1'
+                $root = Join-Path $temporaryRoot ("generation-$case-$first")
+                $receipt = @(& $engine -NoLogo -NoProfile -NonInteractive -File $generation `
+                    -Archive $zip -Root $root -Loader $case -First $first)
+                $receipt | Write-Host
+                $expected = "PASS packaged engine generation $first first via $case with identical reuse, changed root and in-place refusal"
+                if ($LASTEXITCODE -ne 0 -or @($receipt | Where-Object { $_ -ceq $expected }).Count -ne 1) {
+                    throw "Missing package generation receipt via $case ($first first)."
+                }
+            }
             $output = Join-Path $temporaryRoot ($case + ' output')
             $linkedOutput = Join-Path $temporaryRoot ($case + ' linked output')
             $gpoOutput = Join-Path $temporaryRoot ($case + ' GPO output')
@@ -1035,6 +1060,7 @@ try {
                         'PASS packaged worker bounded admission and detached intent'
                         'PASS packaged pair refused while the scan worker owns capacity'
                         'PASS packaged worker self-dependent wait and disposal refusal'
+                        'PASS packaged worker refused a changed engine generation before acquisition and settled without retry'
                         'PASS packaged worker usable result while cleanup owns capacity'
                         'PASS packaged worker settled while its foreground observer reentered Status and waited for the issued result'
                         'PASS packaged worker independent scoped decisions and known population gaps'

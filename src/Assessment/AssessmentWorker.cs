@@ -791,6 +791,7 @@ $DebugPreference = 'Continue'
     try {
         & $module {
             param($Work, $Credential)
+            Initialize-ADAnalyzerAssessmentTypes
 
             if ($Work.UsesCheckpoint) {
                 $dispatch = [Action[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryReadResponse]] {

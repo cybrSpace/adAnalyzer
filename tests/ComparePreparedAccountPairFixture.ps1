@@ -9,32 +9,29 @@ if ($observed) {
         [IO.File]::Copy($inputPath, (Join-Path $temporary ([IO.Path]::GetFileName($inputPath))))
     }
     $points = @{
-        'AssessmentDocuments.cs' = @{
-            'public SavedEvaluation Evaluate(' = 'PairProbe.Deny("Evaluate");'
-            'internal static FileStream Open(string path' = 'PairProbe.Opens.Add(path);'
-            'public static SavedAccountEvidence Read(' = 'PairProbe.Admit(input);'
-            'public AccountEvidenceComparison Compare(SavedAccountEvidence' = 'PairProbe.Decisions++;'
-        }
-        'AssessmentOperations.cs' = @{
-            'internal DirectoryCollector(' = 'PairProbe.Deny("Collect");'
-            'internal AccountResult EvaluateSetting(AccountRule' = 'PairProbe.Deny("Rule");'
-        }
-        'AuthorizedDirectoryReader.cs' = @{ 'private AuthorizedDirectoryReader(' = 'PairProbe.Deny("Reader");' }
+        'public SavedEvaluation Evaluate(' = 'PairProbe.Deny("Evaluate");'
+        'internal static FileStream Open(string path' = 'PairProbe.Opens.Add(path);'
+        'public static SavedAccountEvidence Read(' = 'PairProbe.Admit(input);'
+        'public AccountEvidenceComparison Compare(SavedAccountEvidence' = 'PairProbe.Decisions++;'
+        'internal DirectoryCollector(' = 'PairProbe.Deny("Collect");'
+        'internal AccountResult EvaluateSetting(AccountRule' = 'PairProbe.Deny("Rule");'
+        'private AuthorizedDirectoryReader(' = 'PairProbe.Deny("Reader");'
     }
     $encoding = [Text.UTF8Encoding]::new($false)
-    foreach ($file in $points.Keys) {
-        $path = Join-Path $temporary $file
-        $code = [IO.File]::ReadAllText($path)
-        foreach ($signature in $points[$file].Keys) {
-            $hits = [regex]::Matches($code, ([regex]::Escape($signature) + '[^{};]*\)\s*\{'))
-            Assert-AccountComparison ($hits.Count -eq 1) ('Rebind the pair probe at ' + $signature)
-            $code = $code.Insert($hits[0].Index + $hits[0].Length, ' ' + $points[$file][$signature])
-        }
-        [IO.File]::WriteAllText($path, $code, $encoding)
+    $path = Join-Path $temporary 'AssessmentEngine.cs'
+    $code = [IO.File]::ReadAllText($path)
+    foreach ($signature in $points.Keys) {
+        $hits = [regex]::Matches($code, ([regex]::Escape($signature) + '[^{};]*\)\s*\{'))
+        Assert-AccountComparison ($hits.Count -eq 1) ('Rebind the pair probe at ' + $signature)
+        $code = $code.Insert($hits[0].Index + $hits[0].Length, ' ' + $points[$signature])
     }
     $probeSource = @'
 namespace ADAnalyzer.Assessment
 {
+    using global::System;
+    using global::System.Collections.Generic;
+    using global::System.IO;
+
     public static class PairProbe
     {
         public static readonly List<string> Opens = new List<string>();
@@ -80,7 +77,7 @@ namespace ADAnalyzer.Assessment
     }
 }
 '@
-    [IO.File]::AppendAllText((Join-Path $temporary 'AssessmentDocuments.cs'), $probeSource, $encoding)
+    [IO.File]::WriteAllText($path, $code + [Environment]::NewLine + $probeSource, $encoding)
     . $hostPath
 }
 

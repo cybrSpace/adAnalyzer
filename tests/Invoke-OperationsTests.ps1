@@ -4006,8 +4006,8 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
 
     Invoke-Test 'compound journal failures identify the dispatched reservation' {
         $engine = (Get-Process -Id $PID).Path
-        $fixture = Join-Path $PSScriptRoot 'RemediationPersistenceContextFixture.ps1'
-        $output = @(& $engine -NoLogo -NoProfile -NonInteractive -File $fixture -RepositoryRoot $RepositoryRoot)
+        $fixture = Join-Path $PSScriptRoot 'RemediationContextFixture.ps1'
+        $output = @(& $engine -NoLogo -NoProfile -NonInteractive -File $fixture -RepositoryRoot $RepositoryRoot -Scenario Persistence)
         if ($LASTEXITCODE -ne 0) {
             throw 'The compound remediation failure fixture failed.'
         }
@@ -4017,8 +4017,8 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
 
     Invoke-Test 'ambiguous remediation errors identify the held account attempt' {
         $engine = (Get-Process -Id $PID).Path
-        $fixture = Join-Path $PSScriptRoot 'RemediationFailureContextFixture.ps1'
-        $output = @(& $engine -NoLogo -NoProfile -NonInteractive -File $fixture -RepositoryRoot $RepositoryRoot)
+        $fixture = Join-Path $PSScriptRoot 'RemediationContextFixture.ps1'
+        $output = @(& $engine -NoLogo -NoProfile -NonInteractive -File $fixture -RepositoryRoot $RepositoryRoot -Scenario Failure)
         if ($LASTEXITCODE -ne 0) {
             throw 'The remediation failure context fixture failed.'
         }

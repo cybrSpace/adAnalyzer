@@ -2580,10 +2580,7 @@ function Install-InputObserver([string]$Source) {
             'if (trace != null) trace.Enqueue(string.Join("|", new object[] { ' + $calls[$method] + ' }));'
         $code = $code.Insert($binding.Index + $binding.Length, $trace)
     }
-    [IO.File]::WriteAllText($Source, $code, [Text.UTF8Encoding]::new($false))
 
-    $domain = Join-Path ([IO.Path]::GetDirectoryName($Source)) 'DomainAssessment.cs'
-    $code = [IO.File]::ReadAllText($domain)
     $method = 'internal AccountResult Decide(Guid subject, MembershipLinks links, int? primaryGroupId, bool usersComplete)'
     $bindings = [regex]::Matches($code, ([regex]::Escape($method) + '\s*\{'))
     Assert-DomainFixture ($bindings.Count -eq 1) 'The membership evaluator observer needs rebinding.'
@@ -2608,12 +2605,9 @@ if (observed != null)
 }
 '@
     $code = $code.Replace($boundary, $catalogTrace + [Environment]::NewLine + $boundary)
-    [IO.File]::WriteAllText($domain, $code, [Text.UTF8Encoding]::new($false))
 
     # CatalogRule rebuilds the adapter's facts and binds settings separately.
     # In this disposable compile, inspect both maps at the two predicate calls.
-    $catalog = Join-Path ([IO.Path]::GetDirectoryName($Source)) 'CatalogProfile.cs'
-    $code = [IO.File]::ReadAllText($catalog)
     $predicateTrace = @'
 {
     var trace = AppDomain.CurrentDomain.GetData("ADAnalyzerFixture.Inputs") as System.Collections.Concurrent.ConcurrentQueue<string>;
@@ -2647,7 +2641,7 @@ if (observed != null)
         $observer = $predicateTrace.Replace('STAGE', $stage)
         $code = $code.Replace($boundary, $observer + [Environment]::NewLine + $boundary)
     }
-    [IO.File]::WriteAllText($catalog, $code, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($Source, $code, [Text.UTF8Encoding]::new($false))
 }
 
 function Get-ExpectedCatalogInputs([string]$Check, [guid]$Subject, [string]$Facts, [guid]$Runspace,
@@ -2694,7 +2688,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $PackageRoot $path) -Destination $temporary -Recurse
     }
     if ($ObserveInputs) {
-        Install-InputObserver (Join-Path $temporary 'bin/AssessmentOperations.cs')
+        Install-InputObserver (Join-Path $temporary 'bin/AssessmentEngine.cs')
     }
     $hostSource = Join-Path $temporary 'bin/AssessmentHost.ps1'
     $overlay = @'

@@ -96,7 +96,7 @@ function New-FixturePackage {
     }
     $encoding = [Text.UTF8Encoding]::new($false)
     $eol = [string][char]10
-    $savePath = Join-Path $bin 'ArtifactSave.cs'
+    $savePath = Join-Path $bin 'AssessmentEngine.cs'
     $source = [IO.File]::ReadAllText($savePath)
     $before = 'if (directory.CommitChild(stage, approval.Leaf))'
     $after = 'PublishRecord(directory, prefix + ".save-done", Encode(admission, intent, "Published", identity));'
@@ -114,7 +114,7 @@ function New-FixturePackage {
 
     $hostPath = Join-Path $bin 'AssessmentHost.ps1'
     $source = [IO.File]::ReadAllText($hostPath)
-    $anchor = 'Join-Path $PSScriptRoot ''ArtifactSave.cs'''
+    $anchor = 'Join-Path $PSScriptRoot ''AssessmentEngine.cs'''
     Assert-Fixture ([regex]::Matches($source, [regex]::Escape($anchor)).Count -eq 1) 'The Class loader did not identify the artifact Save source.'
     $source = $source.Replace($anchor, $anchor + $eol +
         '            Join-Path $PSScriptRoot ''SaveRecoveryFixtureBoundary.cs''' + $eol +
