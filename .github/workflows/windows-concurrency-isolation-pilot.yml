@@ -1,5 +1,5 @@
 name: Windows 5.1 concurrency pilot
-run-name: Windows 5.1 concurrency at 3a9bf28
+run-name: Windows 5.1 concurrency at 3a9bf28 (other arm receipt recovery)
 
 on:
   push:
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [baseline, package, gpo-operations-auxiliary, other]
+        arm: [other]
     env:
       PILOT_COMMIT: c1e0f71c8288785c156e2eae6af6a5a5c0cd12be
       PILOT_TREE: 1adf0c3b51f3ffe2c7c15a754d985e6da2ca17cf
@@ -190,8 +190,8 @@ jobs:
                       evidence.require(not any(re.match(r"^(FAIL|SKIP)\b", text) for text in [*lines, *errors]),
                                        f"{suite} contained an unsuccessful scenario")
                       evidence.PLAN["sample"] = (suite,)
-                      if suite != "Quality":
-                          lines = [f"PILOT_SUITE_BEGIN {suite}", *lines, f"PILOT_SUITE_END {suite} 0"]
+                      # The direct child already settled in its own Job Object.
+                      lines = [f"PILOT_SUITE_BEGIN {suite}", *lines, f"PILOT_SUITE_END {suite} 0"]
                       suites.update(evidence.results(lines, errors, "sample", tree, minimum_counts=True))
                       print(f"PILOT_SUITE_SECONDS {suite} {(clock() - elapsed) / 1_000_000_000:.3f}", flush=True)
                   runner.assert_checkout(source, target, tree)
