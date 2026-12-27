@@ -4,6 +4,13 @@ function Initialize-ADAnalyzerAssessmentTypes {
     $compile = @{
         LiteralPath = @(
             Join-Path $PSScriptRoot 'AssessmentEngine.cs'
+            Join-Path $PSScriptRoot 'AssessmentCatalog.cs'
+            Join-Path $PSScriptRoot 'AssessmentRules.cs'
+            Join-Path $PSScriptRoot 'DomainAssessment.cs'
+            Join-Path $PSScriptRoot 'AssessmentEvidence.cs'
+            Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
+            Join-Path $PSScriptRoot 'AssessmentProgress.cs'
+            Join-Path $PSScriptRoot 'AssessmentCoordinator.cs'
             Join-Path $PSScriptRoot 'LocalFileAdmission.cs'
             Join-Path $PSScriptRoot 'CheckpointProfile.cs'
             Join-Path $PSScriptRoot 'ForegroundClient.cs'

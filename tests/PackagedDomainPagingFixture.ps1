@@ -84,9 +84,13 @@ try {
 
     # Compile the internal adapter and its checks in the same assembly only on this disposable copy.
     $encoding = [Text.UTF8Encoding]::new($false)
-    $engineSource = Join-Path $copy 'bin/AssessmentEngine.cs'
-    $engineText = [IO.File]::ReadAllText($engineSource)
-    [IO.File]::WriteAllText($engineSource, ("#define ADANALYZER_PAGING_FIXTURE`n" + $engineText), $encoding)
+    # Guard both the transport imports and the adapter in this disposable copy.
+    $evidenceSource = Join-Path $copy 'bin/AssessmentEvidence.cs'
+    $evidenceText = [IO.File]::ReadAllText($evidenceSource)
+    if ([regex]::Matches($evidenceText, '(?m)^[ \t]*#if[ \t]+ADANALYZER_PAGING_FIXTURE[ \t]*\r?$').Count -ne 2) {
+        throw 'Rebind the paging fixture to the guarded adapter source.'
+    }
+    [IO.File]::WriteAllText($evidenceSource, ("#define ADANALYZER_PAGING_FIXTURE`n" + $evidenceText), $encoding)
     $source = Join-Path $copy 'bin/AssessmentHost.ps1'
     $hostText = [IO.File]::ReadAllText($source)
     $marker = '    Microsoft.PowerShell.Utility\Add-Type @compile'

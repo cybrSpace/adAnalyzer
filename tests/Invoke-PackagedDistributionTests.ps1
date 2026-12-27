@@ -39,8 +39,8 @@ foreach ($line in (Invoke-PackageGit (@('ls-tree', '-r', '--full-tree', $SourceT
 [string[]]$expectedPaths = @($expectedBlobs.Keys)
 [Array]::Sort($expectedPaths, [StringComparer]::Ordinal)
 $shippedBinFiles = @($expectedPaths.Where({ $_.StartsWith('bin/', [StringComparison]::Ordinal) }))
-if ($shippedBinFiles.Count -gt 30) {
-    throw 'The selected package exceeds the 30-file shipping limit for bin/.'
+if ($shippedBinFiles.Count -ne 37 -or $expectedPaths.Count -ne 59) {
+    throw 'The direct-source package must contain 37 files in bin/ and 59 shipped files in total.'
 }
 
 function Get-VerifiedPackageInventory {
@@ -315,18 +315,6 @@ $brokerScratch = $null
 $receivedCoordinator = $false
 $packages = @{}
 try {
-    $bundleArchive = Join-Path $temporaryRoot 'bundle inputs.zip'
-    $bundleRoot = Join-Path $temporaryRoot 'bundle inputs'
-    $null = Invoke-PackageGit @(
-        'archive', '--format=zip', ('--output=' + $bundleArchive), $SourceTree, '--', 'src',
-        'bin/AssessmentEngine.cs', 'bin/RuntimeSupport.cs'
-    )
-    Expand-Archive -LiteralPath $bundleArchive -DestinationPath $bundleRoot
-    & (Join-Path $bundleRoot 'src/Build-TypeBundles.ps1') -Check
-    & (Join-Path $PSScriptRoot 'PackageBundleInventoryFixture.ps1') -BundleRoot $bundleRoot -ShippedPaths $expectedPaths -OwnedRoot $temporaryRoot
-
-    $hashFixture = Join-Path $PSScriptRoot 'PackageHashInventoryFixture.ps1'
-    & $hashFixture -Inventory ${function:Get-VerifiedPackageInventory} -OwnedRoot $temporaryRoot
     # Each loader needs an independent extraction and inventory of the same source tree.
     $zip = Join-Path $temporaryRoot 'distribution.zip'
     $null = Invoke-PackageGit (@('archive', '--format=zip', ('--output=' + $zip), $SourceTree, '--') + $packageRoots)
@@ -335,6 +323,10 @@ try {
         $inventoryFile = Join-Path $temporaryRoot ($case + '.sha256')
         Expand-Archive -LiteralPath $zip -DestinationPath $package
 
+        if ($case -ceq 'Class') {
+            & (Join-Path $PSScriptRoot 'PackageInventoryFixture.ps1') -Inventory ${function:Get-VerifiedPackageInventory} `
+                -OwnedRoot $temporaryRoot -ShippedPaths $expectedPaths -Distribution $package
+        }
         $inventory = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Initial')
         [IO.File]::WriteAllText($inventoryFile, $inventory + [char]10, $encoding)
         (Get-FileHash -LiteralPath $inventoryFile -Algorithm SHA256).Hash

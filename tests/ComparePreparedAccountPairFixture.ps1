@@ -18,12 +18,22 @@ if ($observed) {
         'private AuthorizedDirectoryReader(' = 'PairProbe.Deny("Reader");'
     }
     $encoding = [Text.UTF8Encoding]::new($false)
-    $path = Join-Path $temporary 'AssessmentEngine.cs'
-    $code = [IO.File]::ReadAllText($path)
+    # Every observer must bind once across the copied owners, including methods in different files.
+    $bound = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($path in [IO.Directory]::GetFiles($temporary, '*.cs')) {
+        $code = [IO.File]::ReadAllText($path)
+        $before = $bound.Count
+        foreach ($signature in $points.Keys) {
+            $hits = [regex]::Matches($code, ([regex]::Escape($signature) + '[^{};]*\)\s*\{'))
+            foreach ($hit in $hits) {
+                Assert-AccountComparison ($hits.Count -eq 1 -and $bound.Add($signature)) ('Rebind the pair probe at ' + $signature)
+                $code = $code.Insert($hit.Index + $hit.Length, ' ' + $points[$signature])
+            }
+        }
+        if ($bound.Count -ne $before) { [IO.File]::WriteAllText($path, $code, $encoding) }
+    }
     foreach ($signature in $points.Keys) {
-        $hits = [regex]::Matches($code, ([regex]::Escape($signature) + '[^{};]*\)\s*\{'))
-        Assert-AccountComparison ($hits.Count -eq 1) ('Rebind the pair probe at ' + $signature)
-        $code = $code.Insert($hits[0].Index + $hits[0].Length, ' ' + $points[$signature])
+        Assert-AccountComparison ($bound.Contains($signature)) ('Rebind the pair probe at ' + $signature)
     }
     $probeSource = @'
 namespace ADAnalyzer.Assessment
@@ -77,7 +87,7 @@ namespace ADAnalyzer.Assessment
     }
 }
 '@
-    [IO.File]::WriteAllText($path, $code + [Environment]::NewLine + $probeSource, $encoding)
+    [IO.File]::AppendAllText((Join-Path $temporary 'AssessmentEngine.cs'), [Environment]::NewLine + $probeSource, $encoding)
     . $hostPath
 }
 

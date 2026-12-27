@@ -1482,6 +1482,19 @@ AdminSDHolder DACL inheritance remains a separate post-D38 candidate outside the
 
 The standard Windows workflow verifies the selected runtime and package without RSAT. Its synthetic fixtures exercise the Class and manifest routes, directory and policy projections, offline artifacts, and the recorded launcher in a fresh process. Verify a proposed package's exact revision in its own run. Native reader visibility, live SYSVOL provenance, and effectful operations require independently qualified evidence.
 
-The shipped `bin/` directory contains PowerShell entry points and five C# compilation inputs. Edit the grouped C# sources in `src/`, then run `pwsh -File src/Build-TypeBundles.ps1` to refresh the shipped bundles.
+Edit the C# files directly in `bin/`. The package runs those same files. Start a fresh process after changing them. The loader rejects a different assessment version in an existing process.
+
+| Responsibility | File in `bin/` |
+|---|---|
+| Assessment model, operations and worker | `AssessmentEngine.cs` |
+| Profiles, check configuration and inventory approval | `AssessmentCatalog.cs` |
+| Rule evaluation and catalog results | `AssessmentRules.cs` |
+| Domain assessments | `DomainAssessment.cs` |
+| Evidence and reader contracts | `AssessmentEvidence.cs` |
+| Saved assessments, reports and rechecks | `AssessmentDocuments.cs` |
+| Checkpoints, progress and retention | `AssessmentProgress.cs` |
+| Host coordination, foreground operations and journal | `AssessmentCoordinator.cs` |
+
+`AssessmentHost.ps1` compiles these eight sources with `CheckpointProfile.cs`, `LocalFileAdmission.cs` and `ForegroundClient.cs`. Standalone commands select their own helpers from `RuntimeSupport.cs`.
 
 Detailed reference for the verified predecessor remains available for [constructors](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#constructor-api), [profiles](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#profiles-and-assessment-coverage), [baseline imports](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#baseline-imports), [fresh recheck](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#explicit-fresh-recheck-of-one-approved-finding), [reservations](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#account-remediation-reservations), and [validation](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#validation).

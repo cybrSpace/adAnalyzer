@@ -65,7 +65,11 @@ if ($plan.ProfileId -cne 'generation' -or $plan.Families.Count -ne 52 -or
     throw 'The packaged plan did not use the selected generation.'
 }
 Assert-Refusal $other
-foreach ($name in 'AssessmentEngine.cs', 'CheckpointProfile.cs', 'LocalFileAdmission.cs', 'ForegroundClient.cs') {
+foreach ($name in @(
+    'AssessmentEngine.cs', 'AssessmentCatalog.cs', 'AssessmentRules.cs', 'DomainAssessment.cs'
+    'AssessmentEvidence.cs', 'AssessmentDocuments.cs', 'AssessmentProgress.cs', 'AssessmentCoordinator.cs'
+    'CheckpointProfile.cs', 'LocalFileAdmission.cs', 'ForegroundClient.cs'
+)) {
     $inputPath = Join-Path $selected ('bin/' + $name)
     $bytes = [IO.File]::ReadAllBytes($inputPath)
     try {

@@ -2559,8 +2559,10 @@ function Assert-BudgetResult($Scan, [string]$Reason, [string]$Route) {
 Assert-DomainFixture (-not (Test-Path -LiteralPath $FixtureRoot)) 'Use a fresh owned fixture directory.'
 # A second, disposable compile records the scalar arguments inside each actual evaluator.
 # The ordinary packaged run separately verifies the unchanged implementation.
-function Install-InputObserver([string]$Source) {
-    $code = [IO.File]::ReadAllText($Source)
+function Install-InputObserver([string]$Bin) {
+    $encoding = [Text.UTF8Encoding]::new($false)
+    $source = Join-Path $Bin 'AssessmentEngine.cs'
+    $code = [IO.File]::ReadAllText($source)
     $calls = @{
         'EvaluateSetting' = 'rule.RuleId, allowPasswordNeverExpires, guid, enabled, flagSet, readerViewVerified, decisionCovered'
         'EvaluateNextLogonPasswordChange' = 'rule.RuleId, guid, lastSet, enabled, neverExpires, readerViewVerified, terminalPage'
@@ -2580,7 +2582,10 @@ function Install-InputObserver([string]$Source) {
             'if (trace != null) trace.Enqueue(string.Join("|", new object[] { ' + $calls[$method] + ' }));'
         $code = $code.Insert($binding.Index + $binding.Length, $trace)
     }
+    [IO.File]::WriteAllText($source, $code, $encoding)
 
+    $source = Join-Path $Bin 'DomainAssessment.cs'
+    $code = [IO.File]::ReadAllText($source)
     $method = 'internal AccountResult Decide(Guid subject, MembershipLinks links, int? primaryGroupId, bool usersComplete)'
     $bindings = [regex]::Matches($code, ([regex]::Escape($method) + '\s*\{'))
     Assert-DomainFixture ($bindings.Count -eq 1) 'The membership evaluator observer needs rebinding.'
@@ -2605,9 +2610,12 @@ if (observed != null)
 }
 '@
     $code = $code.Replace($boundary, $catalogTrace + [Environment]::NewLine + $boundary)
+    [IO.File]::WriteAllText($source, $code, $encoding)
 
     # CatalogRule rebuilds the adapter's facts and binds settings separately.
     # In this disposable compile, inspect both maps at the two predicate calls.
+    $source = Join-Path $Bin 'AssessmentCatalog.cs'
+    $code = [IO.File]::ReadAllText($source)
     $predicateTrace = @'
 {
     var trace = AppDomain.CurrentDomain.GetData("ADAnalyzerFixture.Inputs") as System.Collections.Concurrent.ConcurrentQueue<string>;
@@ -2641,7 +2649,7 @@ if (observed != null)
         $observer = $predicateTrace.Replace('STAGE', $stage)
         $code = $code.Replace($boundary, $observer + [Environment]::NewLine + $boundary)
     }
-    [IO.File]::WriteAllText($Source, $code, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($source, $code, $encoding)
 }
 
 function Get-ExpectedCatalogInputs([string]$Check, [guid]$Subject, [string]$Facts, [guid]$Runspace,
@@ -2688,7 +2696,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $PackageRoot $path) -Destination $temporary -Recurse
     }
     if ($ObserveInputs) {
-        Install-InputObserver (Join-Path $temporary 'bin/AssessmentEngine.cs')
+        Install-InputObserver (Join-Path $temporary 'bin')
     }
     $hostSource = Join-Path $temporary 'bin/AssessmentHost.ps1'
     $overlay = @'

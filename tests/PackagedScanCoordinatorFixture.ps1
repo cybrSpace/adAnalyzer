@@ -402,13 +402,23 @@ function New-RecordedReadObserver {
         'internal static XmlReader ReadReport(' = 'Read'
     }
     $encoding = [Text.UTF8Encoding]::new($false)
-    $path = Join-Path $bin 'AssessmentEngine.cs'
-    $code = [IO.File]::ReadAllText($path)
+    # Every observer must bind once across the copied owners, including methods in different files.
+    $bound = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($path in [IO.Directory]::GetFiles($bin, '*.cs')) {
+        $code = [IO.File]::ReadAllText($path)
+        $before = $bound.Count
+        foreach ($signature in $boundaries.Keys) {
+            $hits = [regex]::Matches($code, ([regex]::Escape($signature) + '[^{};]*\)\s*\{'))
+            foreach ($hit in $hits) {
+                Assert-CoordinatorFixture ($hits.Count -eq 1 -and $bound.Add($signature)) ('Rebind the cold observer for ' + $signature)
+                $insert = ' RecordedReadProbe.Enter("' + $boundaries[$signature] + '");'
+                $code = $code.Insert($hit.Index + $hit.Length, $insert)
+            }
+        }
+        if ($bound.Count -ne $before) { [IO.File]::WriteAllText($path, $code, $encoding) }
+    }
     foreach ($signature in $boundaries.Keys) {
-        $hits = [regex]::Matches($code, ([regex]::Escape($signature) + '[^{};]*\)\s*\{'))
-        Assert-CoordinatorFixture ($hits.Count -eq 1) ('Rebind the cold observer for ' + $signature)
-        $insert = ' RecordedReadProbe.Enter("' + $boundaries[$signature] + '");'
-        $code = $code.Insert($hits[0].Index + $hits[0].Length, $insert)
+        Assert-CoordinatorFixture ($bound.Contains($signature)) ('Rebind the cold observer for ' + $signature)
     }
     # The actual entry points reject inert inputs. The observer must keep the caught attempts.
     $probe = @'
@@ -452,7 +462,7 @@ namespace ADAnalyzer.Assessment
     }
 }
 '@
-    [IO.File]::WriteAllText($path, $code + [Environment]::NewLine + $probe, $encoding)
+    [IO.File]::AppendAllText((Join-Path $bin 'AssessmentEngine.cs'), [Environment]::NewLine + $probe, $encoding)
     $root
 }
 

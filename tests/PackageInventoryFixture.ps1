@@ -1,10 +1,79 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][scriptblock]$Inventory,
-    [Parameter(Mandatory)][string]$OwnedRoot
+    [Parameter(Mandatory)][string]$OwnedRoot,
+    [Parameter(Mandatory)][string[]]$ShippedPaths,
+    [Parameter(Mandatory)][string]$Distribution
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Compare the selected Git tree with an independent manifest before testing hash batching.
+$shipment = @(
+    'ADEnvironment.psd1', 'README.md', 'lib/Microsoft.ActiveDirectory.Management.dll'
+    foreach ($name in @(
+        'ADAccountControl.ps1', 'ADAdmxResolver.ps1', 'ADAnalyzer.ps1', 'ADAssessment.ps1'
+        'ADAssessmentComparison.ps1', 'ADAssessmentReport.ps1', 'ADDirectoryAnalysis.ps1'
+        'ADDirectoryPolicyEvaluation.ps1', 'ADEnvironment.psm1', 'ADFile.ps1', 'ADGpo.ps1'
+        'ADHostAnalysis.ps1', 'ADHostCollection.ps1', 'ADHostScanState.ps1', 'ADLocalGroupReader.ps1'
+        'ADOperations.ps1', 'ADPolicyAnalysis.ps1', 'ADPolicyValueSemantics.ps1', 'ADPrerequisites.ps1'
+        'ADPrincipalGroupReader.ps1', 'ADProfile.ps1', 'ADSecret.ps1', 'AssessmentEngine.cs'
+        'AssessmentCatalog.cs', 'AssessmentRules.cs', 'DomainAssessment.cs', 'AssessmentEvidence.cs'
+        'AssessmentDocuments.cs', 'AssessmentProgress.cs', 'AssessmentCoordinator.cs'
+        'AssessmentHost.ps1', 'CheckpointProfile.cs', 'ForegroundClient.cs', 'Invoke-ADAnalyzerForeground.ps1'
+        'LocalFileAdmission.cs', 'RuntimeSupport.cs', 'Start-ADAnalyzer.ps1'
+    )) { 'bin/' + $name }
+    'profiles/default.psd1', 'profiles/example.psd1', 'profiles/Catalog-ResultantPolicy-01.psd1'
+    foreach ($part in 1..7) { "profiles/Catalog-ADEnvironment-0$part.psd1" }
+    foreach ($part in 1..9) { "profiles/Catalog-HardeningPlaybook-0$part.psd1" }
+)
+
+function Assert-Paths([string[]]$Expected, [string[]]$Actual) {
+    $remaining = [Collections.Generic.HashSet[string]]::new($Actual, [StringComparer]::Ordinal)
+    foreach ($path in $Expected) {
+        if (-not $remaining.Remove($path)) { throw "Missing inventory path $path" }
+    }
+    if ($remaining.Count -or $Actual.Count -ne $Expected.Count) { throw 'Unexpected or duplicate inventory path.' }
+}
+
+function Assert-Refused([scriptblock]$Check, [string]$Reason) {
+    try { & $Check }
+    catch {
+        if ($_.Exception.Message -cne $Reason) { throw }
+        return
+    }
+    throw "Inventory failed to detect $Reason"
+}
+
+Assert-Paths $shipment $ShippedPaths
+
+# Removing a source from the loader and package together must still fail.
+$copy = Join-Path $OwnedRoot 'source inventory'
+Copy-Item -LiteralPath $Distribution -Destination $copy -Recurse
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+$hostPath = Join-Path $copy 'bin/AssessmentHost.ps1'
+$hostText = [IO.File]::ReadAllText($hostPath, $utf8)
+$line = "            Join-Path `$PSScriptRoot 'DomainAssessment.cs'`n"
+if (!$hostText.Contains($line)) { throw 'Missing DomainAssessment loader control.' }
+[IO.File]::WriteAllText($hostPath, $hostText.Replace($line, ''), $utf8)
+$source = Join-Path $copy 'bin/DomainAssessment.cs'
+[IO.File]::Delete($source)
+$remaining = @(foreach ($file in Get-ChildItem -LiteralPath $copy -File -Force -Recurse) {
+    $file.FullName.Substring($copy.Length + 1).Replace('\', '/')
+})
+Assert-Refused { Assert-Paths $shipment $remaining } 'Missing inventory path bin/DomainAssessment.cs'
+
+Copy-Item -LiteralPath (Join-Path $Distribution 'bin/AssessmentHost.ps1') -Destination $hostPath -Force
+Copy-Item -LiteralPath (Join-Path $Distribution 'bin/DomainAssessment.cs') -Destination $source
+$other = Join-Path $copy 'bin/Other.cs'
+[IO.File]::Move($source, $other)
+Assert-Refused { & $Inventory -PackageRoot $copy } 'Missing package file: bin/DomainAssessment.cs'
+[IO.File]::Move($other, $source)
+[IO.File]::AppendAllText($source, "// Different source revision`n", $utf8)
+Assert-Refused { & $Inventory -PackageRoot $copy } 'Package bytes differ from Git: bin/DomainAssessment.cs'
+[IO.Directory]::Delete($copy, $true)
+Write-Host 'PASS independent direct-source inventory, coordinated omission, equal-count substitution and changed bytes'
+
 $package = Join-Path $OwnedRoot ('hash control ' + [char]0x4E2D)
 $null = [IO.Directory]::CreateDirectory($package)
 $expectedPaths = @('a.txt', 'b.txt', 'repeat.txt')
