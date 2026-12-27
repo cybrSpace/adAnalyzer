@@ -516,6 +516,19 @@ foreach ($rule in $templates) {
             $flat.Decisions.Count -ne 1 -or $flat.Decisions[0].Reason -cne 'MissingDimension') {
             throw 'Absent and empty dimensions must identify one incomplete observation.'
         }
+        foreach ($axis in 'sourceEvent', 'collector') {
+            $partial = $sample.Clone()
+            $partial.Qualified = $false
+            $partial.Dimensions = @{ $axis = 'only' }
+            $incomplete = $audit.Scan($intent, @($partial))
+            $item = $incomplete.Decisions[0]
+            if ($incomplete.Decisions.Count -ne 1 -or $item.Outcome -cne 'Unknown' -or
+                $item.Reason -cne 'MissingDimension' -or $null -ne $item.EvidenceId -or
+                $item.Dimensions.Count -ne 1 -or $item.Dimensions[$axis] -cne 'only') {
+                throw "Wrong partial position for $axis."
+            }
+        }
+        Write-Host "PASS missing dimension before qualification on either axis via $Loader"
         $first = $sample.Clone()
         $first.Dimensions = [ordered]@{ sourceEvent = 'A'; collector = 'x y' }
         $replay = $sample.Clone()

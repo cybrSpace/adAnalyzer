@@ -845,8 +845,9 @@ namespace ADAnalyzer.Assessment
         {
             if (blocked != null && reference == null)
                 return new CatalogDecision(this, row, "Unknown", blocked);
-            if (Dimensions.Any(name => !row.Dimensions.ContainsKey(name)))
-                return new CatalogDecision(this, row, "Unknown", "MissingDimension");
+            foreach (string name in Dimensions)
+                if (!row.Dimensions.ContainsKey(name))
+                    return new CatalogDecision(this, row, "Unknown", "MissingDimension");
             if (!row.Qualified || row.Conflict)
                 return new CatalogDecision(this, row, "Unknown", row.Conflict ? "ConflictingIdentity" : "UnqualifiedEvidence");
             if (row.UnboundPage && (UsesPolicy || usesMembership))

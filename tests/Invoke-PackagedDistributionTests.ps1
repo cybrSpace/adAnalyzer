@@ -853,6 +853,7 @@ try {
                 "PASS CatalogPages $case 52 families, 264 active checks, split collection and rejected page controls"
                 "PASS catalog audit delivery via $case 18 cases, Scan and split evaluation"
                 "PASS catalog input names, maps and position identity via $case"
+                "PASS missing dimension before qualification on either axis via $case"
                 "PASS CatalogResultantProof $case 11 definitions, 9 example decisions, 13 isolated omissions"
                 "PASS CatalogControls $case 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
             )) {
