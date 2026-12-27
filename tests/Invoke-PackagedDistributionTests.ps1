@@ -1112,6 +1112,8 @@ try {
                         'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
                         'PASS packaged restricted journal retained a successful result without a terminal receipt and refused replay after owner loss'
                         'PASS packaged restricted journal recovered one committed receipt across failed retirement and two racing claimants'
+                        'PASS packaged restricted journal race between sibling processes retained one unresolved reservation without replay'
+                        'PASS packaged restricted journal race between sibling processes recovered the original terminal receipt without replay'
                         'PASS packaged shared catalog revoked the connected initiator and allowed the authenticated peer to cancel'
                         'PASS packaged shared catalog retained stalled authorization charges and preserved both operation issuers'
                         'PASS packaged shared catalog rechecked peer summary disclosure without additional reads'
