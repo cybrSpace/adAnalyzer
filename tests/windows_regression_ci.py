@@ -14,6 +14,11 @@ import windows_suite_pilot as evidence
 import windows_suite_runner as runner
 
 GROUPS = ("OpsGpoAuxiliary", "Remaining")
+ASSESSMENT_BALANCED_SCHEDULE = "assessment-balanced-v1"
+
+
+def standard_groups(version):
+    return evidence.ASSESSMENT_SPLIT if version == "5.1" else GROUPS
 
 
 def event_context():
@@ -59,9 +64,10 @@ def event_context():
     return context
 
 
-def verify_completion(result):
+def verify_completion(result, groups=GROUPS):
+    evidence.require(groups in (GROUPS, evidence.ASSESSMENT_SPLIT), "unrecognized completion plan")
     samples = result["samples"]
-    evidence.require(tuple(row["group"] for row in samples) == GROUPS, "missing or duplicate suite group")
+    evidence.require(tuple(row["group"] for row in samples) == groups, "missing or duplicate suite group")
     evidence.require(all(tuple(row["suiteIds"]) == evidence.PLAN[row["group"]] for row in samples),
                      "suite group membership or order differs from the execution plan")
     suites = [suite for row in samples for suite in row["suiteIds"]]
@@ -81,14 +87,14 @@ def verify_completion(result):
     return suites
 
 
-def replay_transcripts(output):
+def replay_transcripts(output, groups=GROUPS):
     # Captured child output is diagnostic data. Keep it from issuing Actions commands.
     token = uuid.uuid4().hex
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
     if hosted:
         print(f"::stop-commands::{token}", flush=True)
     try:
-        for group in GROUPS:
+        for group in groups:
             print(f"Suite group {group}", flush=True)
             for name in ("stdout.log", "stderr.log"):
                 transcript = output / group / name
@@ -107,6 +113,7 @@ def replay_transcripts(output):
 def run(args):
     evidence.require(os.name == "nt", "standard Windows regression requires Windows")
     context = event_context()
+    groups = standard_groups(args.version)
     origin = Path.cwd()
     engine = args.engine.resolve(strict=True)
     engine_sha = evidence.hash_file(engine)
@@ -119,17 +126,17 @@ def run(args):
         return time.monotonic_ns() - start
 
     try:
-        result = runner.run_groups(args.output, GROUPS, args.version, context["commit"], context["tree"],
+        result = runner.run_groups(args.output, groups, args.version, context["commit"], context["tree"],
                                    str(engine), tools_sha, origin, clock, minimum_counts=True)
     finally:
         primary = sys.exc_info()[1]
         try:
-            replay_transcripts(args.output)
+            replay_transcripts(args.output, groups)
         except OSError as error:
             if primary is None:
                 raise
             print(f"Could not replay captured suite output: {error}", file=sys.stderr)
-    suites = verify_completion(result)
+    suites = verify_completion(result, groups)
     evidence.require((result["commit"], result["tree"]) == (context["commit"], context["tree"]),
                      "suite evidence differs from the event checkout")
     evidence.require(event_context() == context, "event or checkout drifted during tests")
@@ -137,6 +144,8 @@ def run(args):
                      "selected engine or pinned tools changed during tests")
     receipt = {"context": context, "version": args.version, "engineSha256": engine_sha,
                "toolsSha256": tools_sha, "suiteIds": suites, "result": result}
+    if groups == evidence.ASSESSMENT_SPLIT:
+        receipt["suiteSchedule"] = ASSESSMENT_BALANCED_SCHEDULE
     evidence.write_json(args.output / "receipt.json", receipt)
     print("STANDARD_WINDOWS_RECEIPT=" + json.dumps(receipt, separators=(",", ":")), flush=True)
     return receipt

@@ -7599,9 +7599,7 @@ function Invoke-CoordinatorUserReply {
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
     $foregroundStorage = $true
     $foregroundReceipts = @()
-    # The package drain handshake is independent of the Desktop history schedule.
-    $overlapDesktopHistory = $WaitForPackageChecks -and $PSVersionTable.PSEdition -ceq 'Desktop'
-    if ($overlapDesktopHistory) {
+    if ($WaitForPackageChecks) {
         # Keep disk-heavy history fills serial. Use the separate cold Save launches for overlap.
         Assert-CoordinatorFixture ($volume.AvailableFreeSpace -ge (4 * 16384 * 8KB)) 'Insufficient space for protected fixtures.'
         Invoke-IndependentHistoryFill $programData { Test-SharedSave }
@@ -8843,7 +8841,7 @@ function Invoke-CoordinatorUserReply {
     $orphanObserved = $true
     $coordinator.Dispose()
     $coordinator = $null
-    if (-not $overlapDesktopHistory) { Assert-PhysicalReceiptCapacity $programData }
+    if (-not $WaitForPackageChecks) { Assert-PhysicalReceiptCapacity $programData }
     Assert-SyntheticTrace $domainTrace
 }
 catch {

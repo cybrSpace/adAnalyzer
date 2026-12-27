@@ -179,6 +179,25 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(len(FIRST) + len(REMAINING), 13)
         self.assertEqual(ci.verify_completion(completion()), list(FIRST + REMAINING))
 
+        moved = "Invoke-AssessmentTests.ps1"
+        balanced_first = (*FIRST, moved)
+        balanced_remaining = tuple(suite for suite in REMAINING if suite != moved)
+        groups = ci.evidence.ASSESSMENT_SPLIT
+        self.assertEqual(ci.standard_groups("5.1"), groups)
+        for version in ("7.6.10", "7.7.0"):
+            self.assertEqual(ci.standard_groups(version), ci.GROUPS)
+        value = completion()
+        for sample, group, suites in zip(value["samples"], groups, (balanced_first, balanced_remaining)):
+            sample.update(group=group, suiteIds=list(suites))
+        self.assertEqual(ci.verify_completion(value, groups), list(balanced_first + balanced_remaining))
+        with self.assertRaises(BAD):
+            ci.verify_completion(value)
+        with self.assertRaises(BAD):
+            ci.verify_completion(completion(), groups)
+        value["samples"][1]["suiteIds"].append(moved)
+        with self.assertRaises(BAD):
+            ci.verify_completion(value, groups)
+
     def test_empty_missing_duplicate_or_reordered_group_rejected(self):
         value = completion()
         for samples in ([], value["samples"][:1], value["samples"] * 2, value["samples"][::-1]):
@@ -227,10 +246,15 @@ class CompletionTests(unittest.TestCase):
 
 class RawReplayTests(unittest.TestCase):
     def test_stdout_stderr_artifacts_remain_raw_and_actions_commands_are_suppressed(self):
+        for groups in (ci.GROUPS, ci.evidence.ASSESSMENT_SPLIT):
+            with self.subTest(groups=groups):
+                self.assert_safe_replay(groups)
+
+    def assert_safe_replay(self, groups):
         with tempfile.TemporaryDirectory(prefix="ad-stream-fixture-") as value:
             root = Path(value)
             original = {}
-            for group in ci.GROUPS:
+            for group in groups:
                 folder = root / group
                 folder.mkdir()
                 original[folder / "stdout.log"] = b"\xef\xbb\xbfstdout caf\xc3\xa9 \xf0\x9f\x9a\x80\r\ntrailing \t\x1b[31mred\x1b[0m\r\n::error::literal child text\nno final newline"
@@ -242,12 +266,14 @@ class RawReplayTests(unittest.TestCase):
             with patch.dict(ci.os.environ, {"GITHUB_ACTIONS": "true"}), \
                     patch.object(ci.sys, "stdout", out), patch.object(ci.sys, "stderr", err), \
                     patch.object(ci.uuid, "uuid4", return_value=SimpleNamespace(hex=token)):
-                ci.replay_transcripts(root)
+                ci.replay_transcripts(root, groups)
             for path, raw in original.items():
                 self.assertEqual(path.read_bytes(), raw)
             self.assertTrue(out.getvalue().startswith("::stop-commands::" + token + "\n"))
             self.assertTrue(out.getvalue().endswith("::" + token + "::\n"))
             self.assertEqual(out.getvalue().count("::stop-commands::" + token), 1)
+            self.assertEqual([line for line in out.getvalue().splitlines() if line.startswith("Suite group ")],
+                             [f"Suite group {group}" for group in groups])
             self.assertIn("::error::literal child text", out.getvalue())
             self.assertEqual(err.getvalue(), "")
             self.assertEqual(out.getvalue().count("stderr | stderr exception detail"), 2)
