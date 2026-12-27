@@ -36,23 +36,45 @@ function New-CoordinatorSignedPayload($Inputs, [string]$Directory, [string]$Prov
                 Assert-CoordinatorFixture ($old[0] -ceq ($digest + [char]9 + $size + [char]9 + $path)) (
                     'The worker host bytes differ from the independently approved base inventory.'
                 )
-                $overlay = $ProviderOverlay + @'
+                # Keep the actual resolver available for identity checks. Only substitute the reads.
+                $capture = @'
+
+$script:SignedResolver = (Microsoft.PowerShell.Core\Get-Command Get-ADAnalyzerDirectoryCommand -CommandType Function).ScriptBlock
+
+'@
+                $overlay = $capture + $ProviderOverlay + @'
 
 $script:SignedFixtureFactory = (Microsoft.PowerShell.Core\Get-Command New-ADAnalyzerAssessmentInstance -CommandType Function).ScriptBlock
 function New-ADAnalyzerAssessmentInstance {
     param($Configuration, [switch]$UseScanWorker, $ReadApproval)
 
     if ([Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId -ne [ScanCoordinatorFixtureState]::Foreground) {
-        foreach ($name in 'Get-ADRootDSE', 'Get-ADUser') {
+        $pair = foreach ($name in 'Get-ADRootDSE', 'Get-ADUser') {
             $selected = @(Microsoft.PowerShell.Core\Get-Command -Name $name -CommandType Cmdlet -ListImported -All)
-            if ($selected.Count -ne 1 -or
-                -not [object]::ReferenceEquals($selected[0].ImplementingType.Assembly, [ScanCoordinatorFixtureState]::ExpectedAssembly) -or
+            $resolved = @(& $script:SignedResolver -Name $name)
+            if ($selected.Count -ne 1 -or $resolved.Count -ne 1 -or
+                $selected[0].ImplementingType -ne $resolved[0].ImplementingType -or
                 $selected[0].Module.Path -ine [ScanCoordinatorFixtureState]::ExpectedModulePath -or
                 $selected[0].ImplementingType.Assembly.Location -ine [ScanCoordinatorFixtureState]::ExpectedModulePath) {
-                [ScanCoordinatorFixtureState]::Trace.Enqueue('Installed.AttestationRefused')
-                throw 'The signed fixture refused an unapproved worker provider before dispatch.'
+                throw 'The signed worker did not resolve the approved package commands.'
             }
+            $resolved[0]
         }
+        if (-not [object]::ReferenceEquals($pair[0].ImplementingType.Assembly, [ScanCoordinatorFixtureState]::ExpectedAssembly)) {
+            try {
+                [ScanCoordinatorFixtureState]::AttestImplementation.Invoke(
+                    [ScanCoordinatorFixtureState]::ExpectedAssembly, $pair[0].Module.Path)
+            }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause.GetType() -ne [InvalidOperationException] -or
+                    $cause.Message -cne 'The selected provider did not bind to the verified package.') { throw }
+                [ScanCoordinatorFixtureState]::Trace.Enqueue('Installed.AttestationRefused')
+                throw
+            }
+            throw 'The package accepted a different implementing assembly.'
+        }
+        [ScanCoordinatorFixtureState]::Attest.Invoke($pair[0], $pair[1])
         [ScanCoordinatorFixtureState]::Trace.Enqueue('Installed.Attested')
     }
 
@@ -96,8 +118,28 @@ function Assert-CoordinatorPackageReadLock([string]$Readme, [bool]$Pinned) {
     Assert-CoordinatorFixture ($closed -eq (-not $Pinned)) 'The signed package custody boundary lost or retained its README lock.'
 }
 
-function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
+function New-CoordinatorProgramFilesParent([string]$Path) {
+    # Only this disposable parent gets the remapped AllUsers policy. The broker root stays private.
+    $admins = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+    $system = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $users = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null)
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner($admins)
+    $allow = [Security.AccessControl.AccessControlType]::Allow
+    $full = [Security.AccessControl.FileSystemRights]::FullControl
+    $read = [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [Security.AccessControl.FileSystemRights]::Synchronize
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($admins, $full, $allow))
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($system, $full, $allow))
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($users, $read, $allow))
+    [ScanCoordinatorFixtureState]::CreateOwnedDirectory($Path, $acl.GetSecurityDescriptorBinaryForm())
+}
+
+function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath, [string]$Layout) {
     $inputs = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($InputsPath))
+    Assert-CoordinatorFixture ($Layout -cin 'CurrentUser', 'AllUsers' -and $inputs.Layout -ceq $Layout) (
+        'The signed coordinator approval selected a different installation layout.'
+    )
     $inputRoot = [IO.Path]::GetDirectoryName($InputsPath)
     Assert-OwnedFixtureTree $inputRoot
     $suiteRoot = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($inputRoot))
@@ -105,10 +147,17 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
         ([IO.File]::GetAttributes($inputs.Bootstrap) -band [IO.FileAttributes]::ReparsePoint) -eq 0) (
         'The signed coordinator fixture requires the owned preflight bootstrap.'
     )
-    $dir = [IO.Path]::Combine($Root, 'approved')
     New-CoordinatorDirectory $Root @() $null
     Add-CoordinatorFixturePhase $Root 'signed-root'
-    New-CoordinatorDirectory $dir @() $null
+    if ($Layout -ceq 'AllUsers') {
+        $parent = [IO.Path]::Combine($Root, 'pf')
+        New-CoordinatorProgramFilesParent $parent
+        $dir = [IO.Path]::Combine($parent, 'ADAnalyzer')
+    }
+    else {
+        $dir = [IO.Path]::Combine($Root, 'approved')
+        New-CoordinatorDirectory $dir @() $null
+    }
     $env:ADPS_LoadDefaultDrive = '0'
     $env:PSModulePath = Join-Path $PSHOME 'Modules'
     $env:PSModuleAnalysisCachePath = Join-Path $Root 'analysis'
@@ -121,7 +170,7 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
     $static = [Reflection.BindingFlags]'Static,NonPublic'
     $inventoryType = $library.GetType('ADAnalyzer.Packaging.PackageInventory', $true)
     $packageType = $library.GetType('ADAnalyzer.Packaging.PinnedPackage', $true)
-    $installerType = $library.GetType('ADAnalyzer.Packaging.CurrentUserInstaller', $true)
+    $installerType = $library.GetType(('ADAnalyzer.Packaging.' + $Layout + 'Installer'), $true)
     $envelope = [IO.File]::ReadAllBytes((Join-Path $inputRoot 'inventory.p7m'))
     $inventory = $inventoryType.GetMethod('VerifySigned').Invoke(
         $null, [object[]]@($envelope, $inputs.SignerSha256, $inputs.InventorySha256)
@@ -130,11 +179,14 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
     $generation = [guid]$inputs.Generation
     $archive = [IO.File]::OpenRead((Join-Path $inputRoot 'payload.zip'))
     try {
+        # Reflection requires a CLR string. Join-Path output can still carry a PSObject wrapper.
+        Add-CoordinatorFixturePhase $Root 'signed-staging'
         $stage = $installerType.GetMethod('StageInApprovedRoot', $static).Invoke(
             $null, [object[]]@($dir, $inventory, $archive, $generation, $inputs.ProviderSha256)
         )
         try {
             $witness = $stage.Witness
+            Add-CoordinatorFixturePhase $Root 'signed-publishing'
             $installed = $stage.Publish()
         }
         finally {
@@ -153,8 +205,9 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
     $installedPath = [IO.Path]::Combine($dir, $generation.ToString('N'))
     $readme = Join-Path $installedPath 'README.md'
     Assert-CoordinatorPackageReadLock $readme $false
-    $lease = $packageType.GetMethod('OpenApprovedRoot', $static).Invoke(
-        $null, [object[]]@($installedPath, $inventory, $inputs.ProviderSha256, $true, $witness.DirectoryIdentity)
+    $scope = [Enum]::Parse($library.GetType('ADAnalyzer.Packaging.InstallationScope', $true), $Layout)
+    $lease = $packageType.GetMethod('OpenPublishedRoot', $static).Invoke(
+        $null, [object[]]@($scope, $dir, $inventory, $witness.PSObject.BaseObject, $inputs.ProviderSha256)
     )
     $installedCoordinator = $null
     $installedModule = $null
@@ -162,17 +215,35 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
         $metadata = $library.GetType('ADAnalyzer.Packaging.ProviderMetadata', $true).GetMethod('Inspect').Invoke(
             $null, [object[]]@($lease, $PSHOME)
         )
-        $provider = $packageType.GetField('acceptedAssembly', [Reflection.BindingFlags]'NonPublic,Instance').GetValue($lease)
         $expectedModulePath = Join-Path $installedPath 'lib/Microsoft.ActiveDirectory.Management.dll'
-        Assert-CoordinatorFixture ($null -ne $provider -and $provider.Location -ieq $expectedModulePath -and
-            $metadata.ModuleVersionId -eq $provider.ManifestModule.ModuleVersionId) (
-            'No exact inspected implementing assembly was retained by the signed package.'
-        )
         Add-CoordinatorFixturePhase $Root 'signed-metadata'
         [ScanCoordinatorFixtureState]::Foreground = [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId
         [ScanCoordinatorFixtureState]::ExpectedModulePath = $expectedModulePath
         [ScanCoordinatorFixtureState]::ExpectedAssembly = [Management.Automation.PowerShell].Assembly
         $installedModule = Import-Module -Name $lease.ManifestPath -PassThru -DisableNameChecking
+        $pair = foreach ($name in 'Get-ADRootDSE', 'Get-ADUser') {
+            $resolved = @(& $installedModule {
+                param([string]$Name)
+                & $script:SignedResolver -Name $Name
+            } $name)
+            Assert-CoordinatorFixture ($resolved.Count -eq 1 -and $resolved[0].Name -ceq $name) (
+                'The signed caller did not select one command.'
+            )
+            $provider = $resolved[0].ImplementingType.Assembly
+            Assert-CoordinatorFixture ($provider.Location -ieq $expectedModulePath -and
+                $provider.ManifestModule.ModuleVersionId -eq $metadata.ModuleVersionId) (
+                'The signed caller did not retain the inspected provider.'
+            )
+            $resolved[0]
+        }
+        $lease.AttestCommands($pair[0], $pair[1])
+        [ScanCoordinatorFixtureState]::AttestImplementation = [Delegate]::CreateDelegate(
+            [Action[Reflection.Assembly, string]], $lease.PSObject.BaseObject, $packageType.GetMethod('AttestImplementation')
+        )
+        [ScanCoordinatorFixtureState]::Attest = [Delegate]::CreateDelegate(
+            [Action[Management.Automation.CmdletInfo, Management.Automation.CmdletInfo]],
+            $lease.PSObject.BaseObject, $packageType.GetMethod('AttestCommands')
+        )
         $route = New-CoordinatorDomainRoute ([guid]$inputs.Route) 2
         Assert-SyntheticTrace ''
         $installedCoordinator = [ADAnalyzer.Assessment.ScanCoordinator]::new()
@@ -230,9 +301,16 @@ function Invoke-SignedCoordinatorBroker([string]$Root, [string]$InputsPath) {
             if ($null -ne $installedModule) { Remove-Module -ModuleInfo $installedModule }
         }
         finally {
+            [ScanCoordinatorFixtureState]::Attest = $null
+            [ScanCoordinatorFixtureState]::AttestImplementation = $null
             $lease.Dispose()
         }
     }
     Assert-CoordinatorPackageReadLock $readme $false
-    'PASS signed remapped coordinator held the approved package through actual worker settlement'
+    if ($scope.ToString() -ceq 'AllUsers') {
+        'PASS signed remapped AllUsers coordinator held the approved package through actual worker settlement'
+    }
+    else {
+        'PASS signed remapped coordinator held the approved package through actual worker settlement'
+    }
 }

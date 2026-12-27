@@ -2684,28 +2684,49 @@ Invoke-DirectoryTest 'generic AD objects with raw objectSid retain stable group 
     Assert-DirectoryEqual 0 $membership.Unresolved.Count
 }
 
-foreach ($case in @(
-        'Construction',
-        'Ordered',
-        'Cycles',
-        'Aliases',
-        'Duplicates',
-        'Snapshot',
-        'Serialization',
-        'Isolation',
-        'LongChain',
-        'DirectoryRoute',
-        'CollectorPrivilegeLookup'
-    )) {
+$membershipGraphCases = @('Ordered', 'Cycles', 'Aliases', 'Duplicates', 'Snapshot', 'Serialization', 'Isolation', 'LongChain')
+$membershipGraphFixture = Join-Path $PSScriptRoot 'MembershipGraphFixture.ps1'
+$membershipGraphEngine = (Get-Process -Id $PID).Path
+foreach ($case in (@('Construction') + $membershipGraphCases + @('DirectoryRoute', 'CollectorPrivilegeLookup'))) {
+    if ($case -ceq $membershipGraphCases[0]) {
+        $batch = & {
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            $lines = @(& $membershipGraphEngine -NoLogo -NoProfile -NonInteractive -File $membershipGraphFixture -Batch 2>&1)
+            [pscustomobject]@{ Lines = $lines; ExitCode = $LASTEXITCODE }
+        }
+        $membershipGraphResults = @{}
+        $batchFailed = $false
+        if ($batch.Lines.Count -eq $membershipGraphCases.Count) {
+            for ($index = 0; $index -lt $membershipGraphCases.Count; $index++) {
+                $expectedCase = $membershipGraphCases[$index]
+                $line = $batch.Lines[$index]
+                if ($line -is [string] -and $line -ceq ('PASS membership graph ' + $expectedCase)) {
+                    $membershipGraphResults.Add($expectedCase, $line)
+                }
+                elseif ($line -is [string] -and $line -clike "FAIL membership graph ${expectedCase}: *") {
+                    $membershipGraphResults.Add($expectedCase, $line)
+                    $batchFailed = $true
+                }
+            }
+        }
+        $membershipGraphComplete = $membershipGraphResults.Count -eq $membershipGraphCases.Count -and
+            $batch.ExitCode -eq [int]$batchFailed
+    }
     Invoke-DirectoryTest ('constructor membership graph: ' + $case) {
-        $executable = (Get-Process -Id $PID).Path
-        $output = & $executable -NoLogo -NoProfile -NonInteractive -File (
-            Join-Path $PSScriptRoot 'MembershipGraphFixture.ps1'
-        ) -Case $case 2>&1
+        $marker = 'PASS membership graph ' + $case
+        if ($case -cin $membershipGraphCases) {
+            if (-not $membershipGraphComplete) {
+                throw ('The membership graph batch evidence is incomplete. ' + ($batch.Lines -join [Environment]::NewLine))
+            }
+            Assert-DirectoryTrue ($membershipGraphResults[$case] -ceq $marker) $membershipGraphResults[$case]
+            return
+        }
+        $output = & $membershipGraphEngine -NoLogo -NoProfile -NonInteractive -File $membershipGraphFixture -Case $case 2>&1
         if ($LASTEXITCODE -ne 0) {
             throw ($output -join [Environment]::NewLine)
         }
-        Assert-DirectoryTrue (($output -join ' ') -like ('*PASS membership graph ' + $case + '*')) 'Fresh process did not execute the selected case.'
+        Assert-DirectoryEqual 1 @($output -ceq $marker).Count
     }
 }
 

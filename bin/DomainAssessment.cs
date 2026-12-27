@@ -1694,6 +1694,71 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // This prefix is history only. Its identity and facts never enter a replacement collection.
+    // The outer chain already binds the initiating user, exact plan, original roster and cohort.
+    internal sealed class PausedComputers
+    {
+        private const int Format = 0x31504341;
+        private readonly string withheld;
+        internal readonly Guid Replacement;
+        internal readonly DateTimeOffset Observed;
+        internal readonly DateTimeOffset Until;
+
+        internal PausedComputers(BinaryReader reader, DateTimeOffset committed, Guid original)
+        {
+            if (reader.ReadInt32() != Format)
+                throw new InvalidDataException("Unknown Computer checkpoint format.");
+            Replacement = new Guid(reader.ReadBytes(16));
+            Observed = new DateTimeOffset(reader.ReadInt64(), TimeSpan.Zero);
+            Until = new DateTimeOffset(reader.ReadInt64(), TimeSpan.Zero);
+            withheld = Encoding.ASCII.GetString(reader.ReadBytes(64));
+            int count = reader.ReadByte();
+            if (Replacement == Guid.Empty || Replacement == original || !Documents.IsDigest(withheld) ||
+                Observed == DateTimeOffset.MinValue || Observed > committed || Until <= Observed ||
+                count == 0 || reader.BaseStream.Length - reader.BaseStream.Position != 20L * count)
+                throw new InvalidDataException("Invalid Computer checkpoint.");
+        }
+
+        internal bool Withheld(string cursor)
+        {
+            return cursor != null && Documents.SourceDigest(cursor) == withheld;
+        }
+
+        internal static byte[] Encode(DomainPage page, PopulationSnapshot reference, DateTimeOffset until)
+        {
+            if (page.Terminal || page.RowCount == 0 || !page.ReaderViewVerified ||
+                page.RowCount > reference.Subjects.Length || page.RowCount > byte.MaxValue ||
+                page.ObservedAt >= until || DateTimeOffset.UtcNow >= until)
+                throw new InvalidOperationException("The first Computer page cannot be checkpointed.");
+
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream))
+            {
+                writer.Write(Format);
+                writer.Write(Guid.NewGuid().ToByteArray());
+                writer.Write(page.ObservedAt.UtcTicks);
+                writer.Write(until.UtcTicks);
+                // Only keep an ordinal rejection fingerprint. A provider token cannot cross sessions.
+                writer.Write(Encoding.ASCII.GetBytes(Documents.SourceDigest(page.NextToken)));
+                writer.Write((byte)page.RowCount);
+                var seen = new HashSet<Guid>();
+                foreach (var account in page.Accounts)
+                {
+                    if (account == null || !account.ObjectGuid.HasValue || account.ObjectGuid.Value == Guid.Empty)
+                        throw new InvalidDataException("Missing Computer identity in a pending page.");
+                    Guid id = account.ObjectGuid.Value;
+                    if (!seen.Add(id) || !account.UserAccountControl.HasValue ||
+                        Array.BinarySearch(reference.Subjects, id.ToString("D"), StringComparer.Ordinal) < 0)
+                        throw new InvalidDataException("An unqualified Computer cannot enter a checkpoint.");
+                    writer.Write(id.ToByteArray());
+                    writer.Write(account.UserAccountControl.Value);
+                }
+                writer.Flush();
+                return stream.ToArray();
+            }
+        }
+    }
+
     public sealed class DomainFamilyEvidence
     {
         public string ObjectFamily { get; private set; }
@@ -2197,6 +2262,12 @@ namespace ADAnalyzer.Assessment
                     {
                         families.Add(CommittedUsers.Restore(payload, plan, references, rows, batches,
                             preparedAt, out computerFrom, out validUntil));
+                        if (step.Session.Paused != null)
+                        {
+                            var previous = step.Session.Paused;
+                            if (previous.Until < validUntil) validUntil = previous.Until;
+                            if (previous.Observed > computerFrom) computerFrom = previous.Observed;
+                        }
                         budget.CommitUsers(rows);
                     }
                     catch (InvalidDataException error)
@@ -2364,6 +2435,12 @@ namespace ADAnalyzer.Assessment
                 if (reason != null)
                     break;
 
+                if (step != null && step.Session.Paused != null && step.Session.Paused.Withheld(page.NextToken))
+                {
+                    reason = "CheckpointCursorExpired";
+                    break;
+                }
+
                 if (requested.Population != null)
                 {
                     if (page.SourceId != requested.Population.SourceId || page.CohortId == null ||
@@ -2479,9 +2556,22 @@ namespace ADAnalyzer.Assessment
                     break;
                 }
                 reason = "PageBudgetExhausted";
-                // Only a terminal Users batch can be saved. Computer continuations stay in this call.
                 if (step != null && !step.Resume)
                     break;
+                if (step != null && step.Next == DomainCheckpointRead.FirstComputerPage)
+                {
+                    // The caller selected a deliberate stop before the first continuation. EndRead
+                    // has already returned. An interrupted or denied read cannot create this record.
+                    var history = PausedComputers.Encode(page, reference, approvedUntil);
+                    try
+                    {
+                        execution.RequireActive();
+                        step.Session.PauseComputers(history);
+                    }
+                    finally { Array.Clear(history, 0, history.Length); }
+                    reason = "CheckpointRestartPending";
+                    break;
+                }
                 token = page.NextToken;
             }
             return new DomainFamilyEvidence(family, firstRow, rows.Count - firstRow, calls,
@@ -3219,6 +3309,10 @@ namespace ADAnalyzer.Assessment
                     return "Confirm that the configured source is the approved directory before requesting another observation.";
                 case "CheckpointPending":
                     return "Resume the approved checkpoint to assess the pending Computer population.";
+                case "CheckpointRestartPending":
+                    return "Authorize RestartComputers to read the Computer population from its first page.";
+                case "CheckpointCursorExpired":
+                    return "The source offered a previous session cursor. Check its paging session before a new scan.";
                 case "DirectoryReadDenied":
                     return "Confirm authorized read access for the existing scope and reader before requesting another observation.";
                 case "DirectoryReadUnavailable":

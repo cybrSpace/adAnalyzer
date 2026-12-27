@@ -22,6 +22,7 @@ $firstFilter = '(&(objectClass=user)(objectCategory=person)(objectGUID=\67\45\23
 $secondFilter = '(&(objectClass=user)(objectCategory=person)(objectGUID=\98\BA\DC\FE\54\76\21\43\90\90\00\11\22\33\44\55))'
 $sourceServer = 'dc.checkpoint.fixture.invalid'
 $readerIdentity = 'reader@checkpoint.fixture.invalid'
+$wrapMarker = 'PASS packaged checkpoint retained the exact ticket set across wrap, interruption and a retired anchor'
 $sparseMarker = 'PASS packaged checkpoint sparse retention across Start and Resume'
 $privateRoot = if ($Role -ceq 'Sparse') {
     Join-Path $FixtureRoot 'sparse fixture store'
@@ -636,7 +637,7 @@ function New-SparseRetentionTickets($Store, [DateTimeOffset]$Now) {
             if ($number -in 129,130) { continue }
             $id = [guid]::ParseExact($number.ToString('x32'), 'N')
             $finished = $Now
-            if ($number -in 3,75) { $finished = $Now.AddDays(-31) }
+            if ($number -in 3,75,512,1023) { $finished = $Now.AddDays(-31) }
             $argsList = [object[]]@($id, [guid]::NewGuid(), $finished, $digests)
             $item = $constructor.Invoke($argsList)
             $null = $publish.Invoke($null, [object[]]@($directory.PSObject.BaseObject, $item.PSObject.BaseObject))
@@ -931,6 +932,62 @@ if ($Role -ne 'Parent') {
             Assert-ResumeTrace $Role ($prior + '|' + $firstTrace + '|' + $secondTrace)
             Write-Output ('SPARSE tickets=1024 startUpperMs={0} resumeUpperMs={1} cancelSweepMs={2} followSweepMs={3}' -f
                 $startMs, $resumeMs, $late.LeaseMs, $follow.LeaseMs)
+            # Wrap through a live ticket, then resume from the now-retired anchor.
+            $tail = [guid]::ParseExact((1023).ToString('x32'), 'N')
+            $tailFile = Join-Path $privateRoot ($tail.ToString('N') + '.retention')
+            $saved = $RequestId
+            $RequestId = [guid]::ParseExact((1026).ToString('x32'), 'N')
+            $cut = Invoke-FixtureRetentionCursor $store -Anchor ([guid]::ParseExact((1022).ToString('x32'), 'N'))
+            Assert-ResumeFixture ($cut.Anchor.ToString('N') -ceq (1022).ToString('x32') -and
+                [IO.File]::Exists($tailFile)) 'Missing tail or wrap anchor.'
+            $inventory = @([IO.Directory]::GetFiles($privateRoot, '*.retention') | Sort-Object)
+            $probe = New-ResumeSelection
+            try {
+                $inspected = $probe.Operations.ReadCheckpoint($probe.Plan, $saved, $probe.Store)
+                Assert-ResumeFixture ($inspected.RunId -eq $two.RunId -and $inventory.Count -eq 1022 -and
+                    ($inventory -join '|') -ceq (([IO.Directory]::GetFiles($privateRoot, '*.retention') | Sort-Object) -join '|')) (
+                    'Plan or readback touched the pending tail.'
+                )
+            } finally { $probe.Credential.Password.Dispose() }
+            $kept = @($inventory | Where-Object { $_ -cne $tailFile })
+            $wrap = $operations.StartCheckpoint($plan, $RequestId, $store, $credential)
+            try {
+                $step = $operations.GetCheckpointResult($wrap)
+                Assert-ResumeProgress $step 1 $false
+                Assert-ResumeReceipt $step.Completed[0] 0 $firstGuid $false
+                $beforeStatus = @([IO.Directory]::GetFiles($privateRoot, '*.retention') | Sort-Object)
+                $status = $operations.CheckpointStatus($wrap)
+                $afterStatus = @([IO.Directory]::GetFiles($privateRoot, '*.retention') | Sort-Object)
+                Assert-ResumeFixture ($status.Settled -and $status.ResultAvailable -and
+                    $status.CleanupState -ceq 'Complete' -and $status.DirectoryReadAttempts -eq 2 -and
+                    ($beforeStatus -join '|') -ceq ($kept -join '|') -and
+                    ($afterStatus -join '|') -ceq ($kept -join '|')) 'Wrap or Status retired an unrelated ticket.'
+            } finally { $wrap.Dispose() }
+            # Three tail names and 61 from the start, with ticket 3 already gone.
+            $wrapped = Invoke-FixtureRetentionCursor $store
+            Assert-ResumeFixture ($wrapped.Version -eq ($cut.Version + 1) -and
+                $wrapped.Anchor.ToString('N') -ceq (62).ToString('x32')) 'Start wrapped to the wrong position.'
+            $stale = Invoke-FixtureRetentionCursor $store -Anchor $tail
+            Assert-ResumeFixture ($stale.Anchor -eq $tail -and -not [IO.File]::Exists($tailFile)) 'Expected a retired anchor.'
+            $interrupted = Invoke-FixtureCheckpointSweep $store ([DateTimeOffset]::UtcNow) -StopAfterNames $kept.Count
+            $unchanged = Invoke-FixtureRetentionCursor $store
+            Assert-ResumeFixture ($interrupted.Calls -eq ($kept.Count + 1) -and
+                $unchanged.Anchor -eq $tail -and $unchanged.Version -eq $stale.Version) 'Cancellation moved the stale anchor.'
+            $resumeWrap = $operations.Resume($plan, $RequestId, $store, $credential)
+            $completed = Get-SettledResumeStep $selection $resumeWrap
+            Assert-ResumeProgress $completed 2 $false
+            Assert-ResumeReceipt $completed.Completed[1] 1 $secondGuid $true
+            $next = Invoke-FixtureRetentionCursor $store
+            $current = @([IO.Directory]::GetFiles($privateRoot, '*.retention') | Sort-Object)
+            $own = Join-Path $privateRoot ($RequestId.ToString('N') + '.retention')
+            Assert-ResumeFixture ($next.Version -eq ($stale.Version + 1) -and
+                $next.Anchor.ToString('N') -ceq (63).ToString('x32') -and $current.Count -eq 1022 -and
+                ($current -join '|') -ceq (($kept + $own) -join '|') -and
+                (Get-ResumeReceiptWitness $completed) -ceq (Get-ResumeReceiptWitness $step) -and
+                $digest -ceq (Get-FileHash -LiteralPath (Join-Path $privateRoot $shadow) -Algorithm SHA256).Hash -and
+                -not [IO.File]::Exists($claim)) 'Resume changed the first receipt, protected set or stale-anchor progress.'
+            Assert-ResumeTrace $Role ($prior + '|' + $firstTrace + '|' + $secondTrace + '|' + $firstTrace + '|' + $secondTrace)
+            Write-Output $wrapMarker
             Write-Output $sparseMarker
             break
         }
@@ -1834,6 +1891,9 @@ function Invoke-ResumeFixtureUser {
     $metrics = @([IO.File]::ReadAllLines((Join-Path $FixtureRoot 'Sparse.out')) | Where-Object { $_ -cmatch '^SPARSE tickets=1024 ' })
     Assert-ResumeFixture ($metrics.Count -eq 1) 'Missing or repeated sparse retention telemetry.'
     Write-Output $metrics[0]
+    $proof = @([IO.File]::ReadAllLines((Join-Path $FixtureRoot 'Sparse.out')) | Where-Object { $_ -ceq $wrapMarker })
+    Assert-ResumeFixture ($proof.Count -eq 1) 'Missing or repeated sparse cursor wrap control.'
+    Write-Output $wrapMarker
     Write-Output $sparseMarker
     $normalRequest = [guid]::NewGuid()
     $normal = Start-ResumeFixtureChild Normal $normalRequest

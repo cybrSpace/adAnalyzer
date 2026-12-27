@@ -13,7 +13,7 @@ namespace ADAnalyzer.Assessment
 {
     public static class Documents
     {
-        private const int MaximumBytes = 64 * 1024;
+        internal const int MaximumBytes = 64 * 1024;
 
         public static ArtifactSaveReceipt Save(PreparedAccountEvidence artifact, ArtifactSaveApproval approval)
         {
@@ -844,6 +844,84 @@ namespace ADAnalyzer.Assessment
             {
                 stream.Dispose();
                 throw;
+            }
+        }
+    }
+
+    public sealed class LocalAccountOriginal
+    {
+        internal readonly string Path;
+        internal readonly int Length;
+        internal readonly DateTimeOffset Observation;
+        private readonly string sha256;
+        private readonly string artifact;
+        private readonly string version;
+
+        public LocalAccountOriginal(string path, int length, string sha256, string artifactId,
+            string artifactVersion, DateTimeOffset observation)
+        {
+            if (!Documents.IsExactLocalPathShape(path) || !Documents.IsDigest(sha256) ||
+                !SavedFields.IsText(artifactId) || !SavedFields.IsText(artifactVersion))
+                throw new ArgumentException("Select the independently approved local artifact, version and digest.");
+            if (length < 1 || length > Documents.MaximumBytes)
+                throw new ArgumentOutOfRangeException("length");
+            Path = path;
+            Length = length;
+            Observation = observation;
+            this.sha256 = sha256;
+            artifact = artifactId;
+            version = artifactVersion;
+        }
+
+        internal SavedAccountEvidence Admit(FileStream stream)
+        {
+            if (stream.Length != Length)
+                throw new InvalidDataException("The selected account evidence does not match the approved length.");
+            return Documents.Read(stream, Path, sha256, artifact, version);
+        }
+    }
+
+    public sealed class LocalAccountComparer
+    {
+        private int reservedBytes;
+
+        public AccountEvidenceComparison Compare(LocalAccountOriginal reference, LocalAccountOriginal candidate,
+            Profile approvedProfile, string approvedRuleVersion, Guid approvedSubject,
+            bool bothReaderViewsQualified, bool bothTerminalCoveragesQualified)
+        {
+            if (reference == null || candidate == null ||
+                StringComparer.OrdinalIgnoreCase.Equals(reference.Path, candidate.Path))
+                throw new ArgumentException("Select two independently approved local originals.");
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+                throw new PlatformNotSupportedException("Exact local account comparison requires Windows.");
+
+            // Reserve one bounded pair per consumer before opening either file. Never wait with one pin.
+            int bytes = checked(reference.Length + candidate.Length);
+            if (System.Threading.Interlocked.CompareExchange(ref reservedBytes, bytes, 0) != 0)
+                throw new InvalidOperationException("This comparer already holds a pair.");
+            try
+            {
+                using (var left = ApprovedLocalFile.Open(reference.Path))
+                using (var right = ApprovedLocalFile.Open(candidate.Path))
+                {
+                    var earlier = reference.Admit(left);
+                    var later = candidate.Admit(right);
+                    return earlier.Compare(later, approvedProfile, approvedRuleVersion, approvedSubject,
+                        reference.Observation, candidate.Observation, bothReaderViewsQualified,
+                        bothTerminalCoveragesQualified);
+                }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                throw new UnauthorizedAccessException("Access to the approved pair was denied.");
+            }
+            catch (IOException)
+            {
+                throw new IOException("The approved pair could not be read.");
+            }
+            finally
+            {
+                System.Threading.Interlocked.Exchange(ref reservedBytes, 0);
             }
         }
     }

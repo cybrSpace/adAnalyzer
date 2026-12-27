@@ -3,7 +3,8 @@ param(
     [string]$RepositoryRoot,
     [string]$ExpectedVersion,
     [ValidateSet('Regression', 'Quality', 'All')][string]$Mode = 'Regression',
-    [ValidateSet('All', 'OpsGpoAuxiliary', 'Remaining')][string]$SuiteGroup = 'All',
+    [ValidateSet('All', 'OpsGpoAuxiliary', 'Remaining',
+        'OpsGpoAuxiliaryWithAssessment', 'RemainingWithoutAssessment')][string]$SuiteGroup = 'All',
     [switch]$ReportSuiteEvidence
 )
 $ErrorActionPreference = 'Stop'
@@ -45,6 +46,7 @@ if ($ExpectedVersion) {
     }
 }
 
+$firstWindowsGroup = $SuiteGroup -in 'OpsGpoAuxiliary', 'OpsGpoAuxiliaryWithAssessment'
 if ($Mode -in 'Regression', 'All') {
     # Class/static state must not leak between independent suites.
     $suites = @(
@@ -69,10 +71,16 @@ if ($Mode -in 'Regression', 'All') {
                 'Invoke-OperationsTests.ps1'
                 'Invoke-AuxiliaryTests.ps1'
             )
-            if ($SuiteGroup -eq 'OpsGpoAuxiliary') {
+            if ($firstWindowsGroup) {
                 $suites = @($suites | Where-Object { $_ -in $opsGpoAuxiliary })
+                if ($SuiteGroup -eq 'OpsGpoAuxiliaryWithAssessment') {
+                    $suites += 'Invoke-AssessmentTests.ps1'
+                }
             }
             else {
+                if ($SuiteGroup -eq 'RemainingWithoutAssessment') {
+                    $opsGpoAuxiliary += 'Invoke-AssessmentTests.ps1'
+                }
                 $suites = @($suites | Where-Object { $_ -notin $opsGpoAuxiliary })
             }
         }
@@ -100,7 +108,7 @@ if ($Mode -in 'Regression', 'All') {
         }
     }
 }
-if ($Mode -eq 'All' -and $SuiteGroup -ne 'OpsGpoAuxiliary') {
+if ($Mode -eq 'All' -and -not $firstWindowsGroup) {
     # Pester and the module import also start with a fresh process.
     $arguments = @('-NoLogo',
         '-NoProfile',

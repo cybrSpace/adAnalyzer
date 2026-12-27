@@ -503,6 +503,9 @@ try {
         }
     }
 
+    $groupComparisonModes = @('Comparison', 'Sets', 'Connections', 'Validation', 'Failures')
+    $groupComparisonFixture = Join-Path $PSScriptRoot 'GroupComparisonFixture.ps1'
+    $groupComparisonEngine = (Get-Process -Id $PID).Path
     foreach ($mode in @('Inert',
             'Comparison',
             'Sets',
@@ -511,21 +514,58 @@ try {
             'Failures',
             'Class',
             'Cli')) {
+        if ($mode -ceq $groupComparisonModes[0]) {
+            $savedErrorActionPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $groupComparisonOutput = @(& $groupComparisonEngine -NoLogo -NoProfile -NonInteractive -File $groupComparisonFixture `
+                        -RepositoryRoot $RepositoryRoot -Batch 2>&1)
+                $groupComparisonExit = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $savedErrorActionPreference
+            }
+            $groupComparisonResults = @{}
+            $groupComparisonFailed = $false
+            if ($groupComparisonOutput.Count -eq $groupComparisonModes.Count) {
+                for ($index = 0; $index -lt $groupComparisonModes.Count; $index++) {
+                    $case = $groupComparisonModes[$index]
+                    $result = $groupComparisonOutput[$index]
+                    if ($result -is [string] -and $result -ceq ('PASS group comparison ' + $case)) {
+                        $groupComparisonResults.Add($case, $result)
+                    }
+                    elseif ($result -is [string] -and $result -clike "FAIL group comparison ${case}: *") {
+                        $groupComparisonResults.Add($case, $result)
+                        $groupComparisonFailed = $true
+                    }
+                }
+            }
+            $groupComparisonComplete = $groupComparisonResults.Count -eq $groupComparisonModes.Count -and
+                $groupComparisonExit -eq [int]$groupComparisonFailed
+        }
         Invoke-AuxiliaryTest ('group comparison contract: ' + $mode) {
+            $expected = 'PASS group comparison ' + $mode
+            if ($mode -cin $groupComparisonModes) {
+                if (-not $groupComparisonComplete) {
+                    throw ('The group comparison batch evidence is incomplete. ' + ($groupComparisonOutput -join [Environment]::NewLine))
+                }
+                Assert-True ($groupComparisonResults[$mode] -ceq $expected) $groupComparisonResults[$mode]
+                return
+            }
             $childArguments = @(
                 '-NoLogo'
                 '-NoProfile'
                 '-NonInteractive'
                 '-File'
-                (Join-Path $RepositoryRoot 'tests/GroupComparisonFixture.ps1')
+                $groupComparisonFixture
                 '-RepositoryRoot'
                 $RepositoryRoot
                 '-Mode'
                 $mode
             )
-            $output = @(& (Get-Process -Id $PID).Path @childArguments)
+            $output = @(& $groupComparisonEngine @childArguments)
             Assert-Equal 0 $LASTEXITCODE
-            Assert-True (($output -join ' ') -match ('PASS group comparison ' + $mode)) 'Group comparison child did not finish'
+            Assert-True (@($output -ceq $expected).Count -eq 1) 'Group comparison child did not finish'
         }
     }
     $nameFixture = Join-Path $script:Temporary 'computer-admin-name-fixture.ps1'

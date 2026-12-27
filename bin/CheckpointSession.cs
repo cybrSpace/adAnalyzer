@@ -337,16 +337,24 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    // Controlled terminal Users-to-Computers handoff. Both steps hold the existing private store lease.
+    // A deliberate pause is only available between confirmed page reads.
+    public enum DomainCheckpointRead
+    {
+        FirstComputerPage = 1,
+        RestartComputers = 2
+    }
+
     internal sealed class DomainCheckpointStep
     {
+        internal readonly DomainCheckpointRead? Next;
         private readonly CheckpointProfile storage;
         private readonly Guid request;
         internal readonly bool Resume;
         internal DomainCheckpointSession Session { get; private set; }
 
-        internal DomainCheckpointStep(CheckpointProfile storage, Guid request, bool resume)
+        internal DomainCheckpointStep(CheckpointProfile storage, Guid request, bool resume, DomainCheckpointRead? next)
         {
+            Next = next;
             this.storage = storage;
             this.request = request;
             Resume = resume;
@@ -385,6 +393,7 @@ namespace ADAnalyzer.Assessment
         private FileStream active;
         private byte[] claim;
         private byte[] users;
+        internal PausedComputers Paused { get; private set; }
         private DateTimeOffset committed;
         private int position;
         private bool read;
@@ -504,6 +513,25 @@ namespace ADAnalyzer.Assessment
                 if (ticket != null && position < 5)
                     throw new InvalidOperationException("The retained checkpoint is missing terminal records.");
             }
+            // A pause reuses the six immutable names. Four holds history and five records
+            // the replacement dispatch. Only a matching ticket proves it settled.
+            bool restart = execution.DomainStep.Next == DomainCheckpointRead.RestartComputers;
+            if (Paused != null)
+            {
+                if (position == 5)
+                {
+                    RecoverRestartSettlement();
+                    throw new InvalidOperationException("The checkpoint run is already finished.");
+                }
+                if (!restart || position != 4)
+                    throw new InvalidOperationException("The paused checkpoint requires explicit RestartComputers.");
+                if (DateTimeOffset.UtcNow >= Paused.Until)
+                    throw new InvalidOperationException("The paused checkpoint approval expired.");
+                Sweep(execution);
+                return;
+            }
+            if (restart)
+                throw new InvalidOperationException("The checkpoint has no paused Computer page.");
             // Recover lost settlement acknowledgments without reopening a provider or returning expired evidence.
             if (position >= 4 || (users != null && users.Length == 1 && users[0] == 0))
             {
@@ -520,7 +548,7 @@ namespace ADAnalyzer.Assessment
         {
             lock (gate)
             {
-                Require(2);
+                Require(Paused == null ? 2 : 4);
                 var copy = (byte[])users.Clone();
                 read = true;
                 return copy;
@@ -543,7 +571,17 @@ namespace ADAnalyzer.Assessment
             {
                 if (!resume || !read)
                     throw new InvalidOperationException("Read and reauthorize the exact User batch before continuing.");
-                Advance(3, null);
+                Advance(Paused == null ? 3 : 5, null);
+            }
+        }
+
+        internal void PauseComputers(byte[] history)
+        {
+            lock (gate)
+            {
+                if (!resume || !read || history == null || history.Length > MaximumPayload)
+                    throw new InvalidOperationException("Select one bounded pending Computer batch.");
+                Advance(4, history);
             }
         }
 
@@ -551,7 +589,7 @@ namespace ADAnalyzer.Assessment
         internal void RequirePage()
         {
             lock (gate)
-                Require(resume ? 3 : 1);
+                Require(Paused != null ? 5 : resume ? 3 : 1);
         }
 
         // Called only by the owner after synchronous reads and worker cleanup have settled.
@@ -560,8 +598,14 @@ namespace ADAnalyzer.Assessment
             lock (gate)
             {
                 Require(position);
-                if (position == 2)
-                    return; // The committed Users batch still needs an explicit, reauthorized Resume.
+                if (position == 2 || (Paused != null && position == 4))
+                    return; // No outstanding read. The next acquisition still needs explicit approval.
+                if (Paused != null)
+                {
+                    Require(5);
+                    ConfirmFinished(DateTimeOffset.UtcNow);
+                    return;
+                }
                 if (position == 1)
                     Advance(2, new byte[] { 0 });
                 CompleteRetirement();
@@ -577,7 +621,43 @@ namespace ADAnalyzer.Assessment
             if (position == 4)
                 Advance(5, null);
             Require(5);
-            CheckpointRetention.EnsureTicket(directory, new CheckpointRetentionTicket(requestId, RunId, committed, digests));
+            ConfirmFinished(committed);
+        }
+
+        private void RecoverRestartSettlement()
+        {
+            Require(5);
+            using (var input = CheckpointStore.OpenExisting(directory, CheckpointRetentionTicket.Name(requestId)))
+            {
+                if (input == null)
+                    throw new InvalidOperationException("The checkpoint has unresolved work and cannot be resumed.");
+                byte[] bytes = CheckpointStore.ReadProtected(input, 512);
+                try
+                {
+                    var ticket = CheckpointRetentionTicket.Decode(bytes, CheckpointStore.HashCustody(directory), requestId);
+                    if (ticket.RunId != RunId || ticket.FinishedUtc < committed || ticket.FinishedUtc > DateTimeOffset.UtcNow)
+                        throw new InvalidDataException("The restart settlement does not match the checkpoint.");
+                    CheckpointRetention.RequireTicket(directory,
+                        new CheckpointRetentionTicket(requestId, RunId, ticket.FinishedUtc, digests));
+                    ReleaseClaim();
+                }
+                finally
+                {
+                    Array.Clear(bytes, 0, bytes.Length);
+                }
+            }
+        }
+
+        private void ConfirmFinished(DateTimeOffset finished)
+        {
+            if (finished < committed)
+                throw new InvalidOperationException("The checkpoint clock moved backward.");
+            CheckpointRetention.EnsureTicket(directory, new CheckpointRetentionTicket(requestId, RunId, finished, digests));
+            ReleaseClaim();
+        }
+
+        private void ReleaseClaim()
+        {
             active.Dispose();
             active = null;
             CheckpointSession.ReleaseClaim(directory, claim);
@@ -610,7 +690,7 @@ namespace ADAnalyzer.Assessment
                     writer.Write(CollectionId.ToByteArray());
                     writer.Write(digests[position]);
                     // Repair of a lost finish acknowledgement cannot extend the original retention deadline.
-                    writer.Write(next == 5 ? committed.UtcTicks : DateTimeOffset.UtcNow.UtcTicks);
+                    writer.Write(next == 5 && Paused == null ? committed.UtcTicks : DateTimeOffset.UtcNow.UtcTicks);
                     if (payload != null)
                         writer.Write(payload);
                 }
@@ -642,7 +722,7 @@ namespace ADAnalyzer.Assessment
             byte[] bytes = CheckpointStore.ReadRetentionRecord(directory, Name(next), MaximumRecord, out digests[next]);
             try
             {
-                if (bytes.Length < HeaderBytes || (next == 2) != (bytes.Length > HeaderBytes) ||
+                if (bytes.Length < HeaderBytes || (next != 4 && (next == 2) != (bytes.Length > HeaderBytes)) ||
                     (expected != null && !StructuralComparisons.StructuralEqualityComparer.Equals(bytes, expected)))
                     throw new InvalidDataException("Unexpected checkpoint record.");
                 using (var reader = new BinaryReader(new MemoryStream(bytes, false)))
@@ -656,12 +736,17 @@ namespace ADAnalyzer.Assessment
                         throw new InvalidDataException("The checkpoint generation or preceding record changed.");
                     long ticks = reader.ReadInt64();
                     if (ticks < committed.UtcTicks || ticks > DateTimeOffset.UtcNow.UtcTicks ||
-                        (next == 5 && ticks != committed.UtcTicks))
+                        (next == 5 && Paused == null && ticks != committed.UtcTicks))
                         throw new InvalidDataException("Invalid checkpoint transition time.");
                     committed = new DateTimeOffset(ticks, TimeSpan.Zero);
                     CollectionId = collection;
                     if (next == 2)
                         users = reader.ReadBytes(bytes.Length - HeaderBytes);
+                    if (next == 4 && bytes.Length > HeaderBytes)
+                    {
+                        Paused = new PausedComputers(reader, committed, collection);
+                        CollectionId = Paused.Replacement;
+                    }
                     position = next;
                 }
             }

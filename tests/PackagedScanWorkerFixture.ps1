@@ -817,6 +817,56 @@ function Invoke-FixtureWorkerUser {
     Assert-WorkerTrace 'Preparation|Identity|User|Cleanup'
     Assert-WorkerCredentialReleased $credential
 
+    # A foreground observer can call back into the operation. Settlement must not need its return.
+    [PackagedScanFixture]::Reset($false, $false)
+    [PackagedScanFixture]::ReleaseCleanup.Reset()
+    $watch = @{ Entered = $false; Returned = $false }
+    $observe = [Action] {
+        if ($watch.Entered) { return }
+        $watch.Entered = $true
+        $progress = $currentAssessment.Status($currentOperation)
+        Assert-WorkerFixture ($progress.ResultAvailable -and -not $progress.Settled -and
+            $progress.CleanupState -ceq 'Running' -and -not $observer.IsCompleted -and
+            -not $currentAssessment.Cancel($currentOperation) -and
+            [object]::ReferenceEquals($available, $currentAssessment.GetAvailableResult($currentOperation)) -and
+            [Management.Automation.Runspaces.Runspace]::DefaultRunspace.InstanceId -eq [PackagedScanFixture]::Foreground) (
+            'The foreground callback could not inspect the same issued result during cleanup.'
+        )
+        [PackagedScanFixture]::ReleaseCleanup.Set()
+        $watch.Result = Wait-WorkerResult $observer
+        $watch.Returned = $true
+    }
+    $rejectIdentity = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.DirectoryIdentity]] {
+        throw 'Unexpected caller identity read.'
+    }
+    $rejectPage = [Func[ADAnalyzer.Assessment.DirectoryRequest, object, ADAnalyzer.Assessment.UserPage]] {
+        throw 'Unexpected caller page read.'
+    }
+    $currentAssessment = [ADAnalyzer.Assessment.Analyzer]::CreatePackagedWorker(
+        $plan.Profile, [Func[object, string]] { throw 'Unexpected caller reader lookup.' }, $rejectIdentity,
+        $rejectPage, $manifest, $observe, $null
+    ).Assessment
+    $observerPlan = $currentAssessment.Plan()
+    $currentOperation = $currentAssessment.Start($observerPlan, $credential)
+    Wait-WorkerEvent ([PackagedScanFixture]::Cleanup) 'reentrant observer cleanup'
+    $available = $currentAssessment.GetAvailableResult($currentOperation)
+    $observer = [PackagedScanFixture]::ObserveResult($currentAssessment, $currentOperation)
+    Wait-WorkerEvent ([PackagedScanFixture]::ObserverReady) 'independent result waiter'
+    $observed = $currentAssessment.GetResult($currentOperation)
+    $settled = $currentAssessment.Status($currentOperation)
+    Assert-WorkerFixture ($watch.Entered -and $watch.Returned -and $settled.Settled -and
+        $settled.CleanupState -ceq 'Complete' -and $settled.Phase -ceq 'Completed' -and
+        $settled.Admissions -eq 1 -and $settled.DirectoryReadAttempts -eq 2 -and
+        [object]::ReferenceEquals($watch.Result, $available) -and [object]::ReferenceEquals($observed, $available)) (
+        'The independent waiter did not receive the issued result while the observer was active.'
+    )
+    Assert-WorkerScan $observed $observerPlan $true
+    Assert-WorkerTrace 'Preparation|Identity|User|Cleanup'
+    Assert-WorkerCredentialReleased $credential
+    $currentOperation.Dispose()
+    $currentOperation = $null
+    'PASS packaged worker settled while its foreground observer reentered Status and waited for the issued result'
+
     $populationCases = [ordered]@{
         Full = 'Complete|ScopedNonfinding|PasswordNeverExpiresClear|3'
         Replay = 'Limited|Unknown|ScopedResponseUnverified|1'

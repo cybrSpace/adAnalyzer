@@ -4159,6 +4159,26 @@ finally {
     Set-Item Function:script:Test-ADAnalyzerGpoPolicy $originalOptionalGpoPolicy
 }
 
+function Invoke-AssessmentInMemoryFixture([string]$Fixture) {
+    $executable = (Get-Process -Id $PID).Path
+    # Capture native stderr before checking the child exit code on 5.1.
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = @(& $executable -NoLogo -NoProfile -NonInteractive -File $Fixture -Case InMemory 2>&1)
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        foreach ($line in $output) {
+            Write-Host ('Fixture output: ' + [string]$line)
+        }
+    }
+    [pscustomobject]@{
+        ExitCode = $exitCode
+        Output = $output
+    }
+}
+
+$profileFixture = Join-Path $PSScriptRoot 'ProfileClassFixture.ps1'
+$profileInMemoryCases = @('Parity', 'Types', 'Merge', 'Serialization')
 foreach ($case in @(
         'Construction',
         'Parity',
@@ -4172,11 +4192,18 @@ foreach ($case in @(
         'ProfileOnly',
         'NativeValues'
     )) {
+    if ($case -ceq $profileInMemoryCases[0]) {
+        $profileBatch = Invoke-AssessmentInMemoryFixture $profileFixture
+    }
     Test-Assessment ('constructor profile API: ' + $case) {
+        if ($case -in $profileInMemoryCases) {
+            Assert-Equal 0 $profileBatch.ExitCode
+            $marker = 'PASS profile class ' + $case
+            Assert-Equal 1 @($profileBatch.Output | Where-Object { $_ -is [string] -and $_ -ceq $marker }).Count
+            return
+        }
         $executable = (Get-Process -Id $PID).Path
-        $output = & $executable -NoLogo -NoProfile -NonInteractive -File (
-            Join-Path $PSScriptRoot 'ProfileClassFixture.ps1'
-        ) -Case $case 2>&1
+        $output = & $executable -NoLogo -NoProfile -NonInteractive -File $profileFixture -Case $case 2>&1
         if ($LASTEXITCODE -ne 0) {
             foreach ($line in $output) {
                 Write-Host ('Fixture output: ' + [string]$line)
@@ -4200,15 +4227,23 @@ $checkFactoryCases = [ordered]@{
     Failures = 72
     Direct = 38
 }
+$checkFactoryFixture = Join-Path $PSScriptRoot 'CheckFactoryFixture.ps1'
+$checkFactoryInMemoryCases = @('Creation', 'Suppression')
+$checkFactoryBatch = Invoke-AssessmentInMemoryFixture $checkFactoryFixture
 foreach ($case in $checkFactoryCases.Keys) {
     Test-Assessment ('check factory API: ' + $case) {
+        $marker = 'PASS check factory ' + $case + ' ' + $checkFactoryCases[$case]
+        if ($case -in $checkFactoryInMemoryCases) {
+            Assert-Equal 0 $checkFactoryBatch.ExitCode
+            Assert-Equal 1 @($checkFactoryBatch.Output | Where-Object { $_ -is [string] -and $_ -ceq $marker }).Count
+            return
+        }
+
         $executable = (Get-Process -Id $PID).Path
-        $fixture = Join-Path $PSScriptRoot 'CheckFactoryFixture.ps1'
-        $output = & $executable -NoLogo -NoProfile -NonInteractive -File $fixture -Case $case 2>&1
+        $output = & $executable -NoLogo -NoProfile -NonInteractive -File $checkFactoryFixture -Case $case 2>&1
         if ($LASTEXITCODE -ne 0) {
             throw ($output -join [Environment]::NewLine)
         }
-        $marker = 'PASS check factory ' + $case + ' ' + $checkFactoryCases[$case]
         Assert-True ($marker -cin @($output)) 'Fresh process did not execute every check factory case.'
     }
 }

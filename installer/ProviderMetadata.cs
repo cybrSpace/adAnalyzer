@@ -39,19 +39,9 @@ namespace ADAnalyzer.Packaging
                 if (shell.HadErrors || values.Count != 2)
                     throw new InvalidOperationException("The package did not expose its two expected directory commands.");
 
-                string[] expected = { "Get-ADRootDSE", "Get-ADUser" };
-                Assembly approved = null;
-                for (int i = 0; i < expected.Length; i++)
-                {
-                    var command = values[i].BaseObject as CmdletInfo;
-                    if (command == null || command.Name != expected[i] || command.Module == null)
-                        throw new InvalidOperationException("The package returned unexpected directory metadata.");
-
-                    Assembly implementation = command.ImplementingType.Assembly;
-                    package.AttestImplementation(implementation, command.Module.Path);
-                    approved = implementation;
-                }
-                return new ProviderReceipt(approved);
+                var root = values[0].BaseObject as CmdletInfo;
+                package.AttestCommands(root, values[1].BaseObject as CmdletInfo);
+                return new ProviderReceipt(root.ImplementingType.Assembly);
             }
         }
 

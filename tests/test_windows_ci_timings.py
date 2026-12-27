@@ -8,8 +8,8 @@ import tempfile
 import unittest
 
 from read_windows_ci_timings import read_durations, read_receipt
-from windows_regression_ci import GROUPS
-from windows_suite_pilot import PLAN
+from windows_regression_ci import ASSESSMENT_BALANCED_SCHEDULE, GROUPS
+from windows_suite_pilot import ASSESSMENT, ASSESSMENT_SPLIT, PLAN
 
 
 def suite_evidence(suite, milliseconds=1):
@@ -64,25 +64,28 @@ class TimingReceiptTests(unittest.TestCase):
         self.record = {
             "context": self.context.copy(),
             "version": "7.6.10",
-            "suiteIds": [suite for group in GROUPS for suite in PLAN[group]],
             "result": {
                 "commit": self.context["commit"],
                 "tree": self.context["tree"],
                 "overlapWitness": 20,
-                "samples": [],
             },
         }
-        for group in GROUPS:
+        self.use_schedule(self.record, GROUPS, {"PSEdition": "Core", "PSVersion": "7.6.10"})
+
+    def use_schedule(self, record, groups, runtime):
+        record["suiteIds"] = [suite for group in groups for suite in PLAN[group]]
+        record["result"]["samples"] = []
+        for group in groups:
             suites = list(PLAN[group])
-            output = root / group / "stdout.log"
-            output.parent.mkdir()
+            output = self.receipt.parent / group / "stdout.log"
+            output.parent.mkdir(exist_ok=True)
             stdout = "".join(suite_evidence(suite) for suite in suites).encode("utf-8-sig")
             output.write_bytes(stdout)
-            self.record["result"]["samples"].append({
+            record["result"]["samples"].append({
                 "group": group, "suiteIds": suites,
                 "stdoutSha256": hashlib.sha256(stdout).hexdigest(),
                 "started": 10, "rootExited": 2_000_000_010,
-                "runtime": {"PSEdition": "Core", "PSVersion": "7.6.10"},
+                "runtime": runtime.copy(),
                 "exitCode": 0,
                 "jobAccounting": {"activeProcesses": 0, "terminatedForLimits": 0, "totalProcesses": 2},
             })
@@ -95,6 +98,26 @@ class TimingReceiptTests(unittest.TestCase):
         timing = self.read(self.record)
         self.assertEqual(timing["context"], self.context)
         self.assertEqual(timing["suiteElapsedMilliseconds"]["Remaining"]["Quality"], 1)
+
+    def test_assessment_balanced_receipt_requires_its_explicit_windows_5_1_schedule(self):
+        desktop = {"PSEdition": "Desktop", "PSVersion": "5.1.26100.1"}
+        self.record["version"] = "5.1"
+        self.use_schedule(self.record, GROUPS, desktop)
+        self.assertEqual(self.read(self.record, version="5.1")["suiteElapsedMilliseconds"]["Remaining"][ASSESSMENT], 1)
+
+        self.use_schedule(self.record, ASSESSMENT_SPLIT, desktop)
+        with self.assertRaisesRegex(ValueError, "missing or duplicate suite group"):
+            self.read(self.record, version="5.1")
+        self.record["suiteSchedule"] = ASSESSMENT_BALANCED_SCHEDULE
+        timing = self.read(self.record, version="5.1")["suiteElapsedMilliseconds"]
+        self.assertEqual(timing[ASSESSMENT_SPLIT[0]][ASSESSMENT], 1)
+        self.assertNotIn(ASSESSMENT, timing[ASSESSMENT_SPLIT[1]])
+
+        for version in ("7.6.10", "7.7.0"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "ineligible"):
+                self.read({**self.record, "version": version}, version=version)
+        with self.assertRaisesRegex(ValueError, "ineligible"):
+            self.read({**self.record, "suiteSchedule": None}, version="5.1")
 
     def test_refuses_wrong_context_or_lane(self):
         for key in self.context:

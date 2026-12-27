@@ -186,23 +186,54 @@ $records = @(
 Write-Pol $pol $records
 try {
     $parsed = Read-ADAnalyzerGpo $policyRoot
-    foreach ($mode in @('Construction', 'Read', 'Parsers', 'Errors', 'Streaming', 'Compatibility', 'Isolation', 'Paths', 'Rights')) {
-        Test-Gpo ('constructor GPO reader: ' + $mode) {
-            $childArguments = @(
-                '-NoLogo'
-                '-NoProfile'
-                '-NonInteractive'
-                '-File'
-                (Join-Path $RepositoryRoot 'tests/GpoReaderClassFixture.ps1')
-                '-RepositoryRoot'
-                $RepositoryRoot
-                '-Mode'
-                $mode
-            )
-            $output = @(& (Get-Process -Id $PID).Path @childArguments)
+    $readerClassArguments = @(
+        '-NoLogo'
+        '-NoProfile'
+        '-NonInteractive'
+        '-File'
+        (Join-Path $RepositoryRoot 'tests/GpoReaderClassFixture.ps1')
+        '-RepositoryRoot'
+        $RepositoryRoot
+    )
+    $readerClassBatches = @{
+        ReadAndParsers = @('Read', 'Parsers')
+        PathsAndRights = @('Paths', 'Rights')
+    }
+    $readerClassModes = @(
+        'Construction'
+        'ReadAndParsers'
+        'Errors'
+        'Streaming'
+        'Compatibility'
+        'Isolation'
+        'PathsAndRights'
+    )
+    foreach ($mode in $readerClassModes) {
+        $expectedModes = @($mode)
+        if ($readerClassBatches.ContainsKey($mode)) {
+            $expectedModes = $readerClassBatches[$mode]
+        }
+
+        $readerClassFailure = $null
+        try {
+            $output = @(& (Get-Process -Id $PID).Path @readerClassArguments -Mode $mode)
             Assert-Equal 0 $LASTEXITCODE
-            if (($output -join ' ') -notmatch ('PASS GPO reader class ' + $mode)) {
-                throw 'GPO reader constructor consumer did not finish.'
+            Assert-Equal $expectedModes.Count $output.Count
+            for ($index = 0; $index -lt $expectedModes.Count; $index++) {
+                if ($output[$index] -cne ('PASS GPO reader class ' + $expectedModes[$index])) {
+                    throw 'The GPO reader fixture did not finish every case in order.'
+                }
+            }
+        }
+        catch {
+            $readerClassFailure = $_
+        }
+
+        foreach ($case in $expectedModes) {
+            Test-Gpo ('constructor GPO reader: ' + $case) {
+                if ($null -ne $readerClassFailure) {
+                    throw $readerClassFailure
+                }
             }
         }
     }

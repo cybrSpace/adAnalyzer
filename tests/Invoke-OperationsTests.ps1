@@ -3351,20 +3351,56 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         Reader = 2
         Standalone = 1
     }
+    $nativeInMemoryCases = @('LocalName', 'Attributes', 'Traversal', 'Payload', 'Presence', 'DataMembers', 'Serialization', 'SafeData')
+    $nativeFixture = Join-Path $PSScriptRoot 'XmlNativePropertyFixture.ps1'
+    $nativeEngine = (Get-Process -Id $PID).Path
     foreach ($case in $nativeCases.Keys) {
+        if ($case -ceq $nativeInMemoryCases[0]) {
+            $nativeBatch = & {
+                $ErrorActionPreference = 'Continue'
+                $PSNativeCommandUseErrorActionPreference = $false
+                $lines = @(& $nativeEngine -NoLogo -NoProfile -NonInteractive -File $nativeFixture -Batch 2>&1)
+                [pscustomobject]@{
+                    Lines = $lines
+                    ExitCode = $LASTEXITCODE
+                }
+            }
+            $nativeResults = @{}
+            $nativeBatchFailed = $false
+            if ($nativeBatch.Lines.Count -eq $nativeInMemoryCases.Count) {
+                for ($index = 0; $index -lt $nativeInMemoryCases.Count; $index++) {
+                    $expectedCase = $nativeInMemoryCases[$index]
+                    $expected = 'PASS XML native properties ' + $expectedCase + ' ' + $nativeCases[$expectedCase]
+                    $line = $nativeBatch.Lines[$index]
+                    if ($line -is [string] -and $line -ceq $expected) {
+                        $nativeResults.Add($expectedCase, $line)
+                    }
+                    elseif ($line -is [string] -and $line -clike "FAIL XML native properties ${expectedCase}: *") {
+                        $nativeResults.Add($expectedCase, $line)
+                        $nativeBatchFailed = $true
+                    }
+                }
+            }
+            $nativeBatchComplete = $nativeResults.Count -eq $nativeInMemoryCases.Count -and
+                $nativeBatch.ExitCode -eq [int]$nativeBatchFailed
+        }
         Invoke-Test ('XML native properties: ' + $case) {
-            $executable = (Get-Process -Id $PID).Path
-            $output = & $executable -NoLogo -NoProfile -NonInteractive -File (
-                Join-Path $PSScriptRoot 'XmlNativePropertyFixture.ps1'
-            ) -Case $case 2>&1
+            $marker = 'PASS XML native properties ' + $case + ' ' + $nativeCases[$case]
+            if ($case -cin $nativeInMemoryCases) {
+                if (-not $nativeBatchComplete) {
+                    throw ('The XML native-property batch evidence is incomplete. ' + ($nativeBatch.Lines -join [Environment]::NewLine))
+                }
+                Assert-True ($nativeResults[$case] -ceq $marker) $nativeResults[$case]
+                return
+            }
+            $output = & $nativeEngine -NoLogo -NoProfile -NonInteractive -File $nativeFixture -Case $case 2>&1
             if ($LASTEXITCODE -ne 0) {
                 foreach ($line in $output) {
                     Write-Host ('Fixture output: ' + [string]$line)
                 }
                 throw 'Fresh native-property fixture failed.'
             }
-            $marker = 'PASS XML native properties ' + $case + ' ' + $nativeCases[$case]
-            Assert-True (($output -join ' ') -like ('*' + $marker + '*')) 'Fresh process did not execute every selected scenario.'
+            Assert-Equal 1 @($output -ceq $marker).Count
         }
     }
     $consumerCases = [ordered]@{
@@ -3418,27 +3454,43 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         HostIdentity = 15
         Normalization = 4
     }
+    $dictionaryBatch = @('Lookup', 'Comparers', 'Projection', 'Baseline', 'Membership', 'Rights', 'HostIdentity', 'Normalization')
+    $dictionaryEngine = (Get-Process -Id $PID).Path
+    $dictionaryArguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File',
+        (Join-Path $PSScriptRoot 'GenericDictionaryFixture.ps1'))
+    $dictionaryErrorPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $dictionaryBatchOutput = @(& $dictionaryEngine @dictionaryArguments -BatchInMemory 2>&1)
+        $dictionaryBatchExit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $dictionaryErrorPreference
+    }
+    if ($dictionaryBatchExit -ne 0) {
+        foreach ($line in $dictionaryBatchOutput) {
+            Write-Host ('Dictionary batch output: ' + [string]$line)
+        }
+    }
     foreach ($case in $dictionaryCases.Keys) {
         Invoke-Test ('Dictionary interface: ' + $case) {
-            $executable = (Get-Process -Id $PID).Path
-            $arguments = @(
-                '-NoLogo'
-                '-NoProfile'
-                '-NonInteractive'
-                '-File'
-                (Join-Path $PSScriptRoot 'GenericDictionaryFixture.ps1')
-                '-Case'
-                $case
-            )
-            $output = & $executable @arguments 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                foreach ($line in $output) {
-                    Write-Host ('Fixture output: ' + [string]$line)
+            if ($case -in $dictionaryBatch) {
+                if ($dictionaryBatchExit -ne 0) {
+                    throw 'In-memory dictionary fixture batch did not complete.'
                 }
-                throw 'Fresh dictionary interface fixture failed.'
+                $output = $dictionaryBatchOutput
+            }
+            else {
+                $output = @(& $dictionaryEngine @dictionaryArguments -Case $case 2>&1)
+                if ($LASTEXITCODE -ne 0) {
+                    foreach ($line in $output) {
+                        Write-Host ('Fixture output: ' + [string]$line)
+                    }
+                    throw 'Fresh dictionary interface fixture failed.'
+                }
             }
             $marker = 'PASS dictionary interface ' + $case + ' ' + $dictionaryCases[$case]
-            Assert-True (($output -join ' ') -like ('*' + $marker + '*')) 'Fresh process did not execute all required dictionary scenarios.'
+            Assert-Equal 1 @($output | Where-Object { $_ -is [string] -and $_ -ceq $marker }).Count
         }
     }
 

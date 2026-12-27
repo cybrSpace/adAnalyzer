@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$RepositoryRoot,
     [Parameter(Mandatory)][string]$Directory,
+    [Parameter(Mandatory)][string]$ExpiryDigests,
     [Parameter(Mandatory)][string]$ApprovedDigests
 )
 
@@ -43,13 +44,14 @@ $entry = Get-Command -Name Open-ADAnalyzerAccountEvidence -ErrorAction Stop
 Assert-DisabledEvidence ($entry.ScriptBlock.File -ceq (Join-Path $RepositoryRoot 'bin/AssessmentHost.ps1') -and
     -not ('ADAnalyzer.Assessment.Documents' -as [type])) 'The package consumer did not start cold through the Class loader.'
 
-function Open-FixtureEvidence([string]$Name, [string]$Digest, [hashtable]$Decision, [string]$ArtifactName = $Name) {
+function Open-FixtureEvidence([string]$Name, [string]$Digest, [hashtable]$Decision, [string]$ArtifactName = $Name,
+    [string]$Prefix = 'disabled-') {
     $path = Join-Path $Directory ($Name + '.json')
     $content = [IO.File]::ReadAllBytes($path)
     $selection = @{
         SourcePath = $path
         Sha256 = $Digest
-        ArtifactId = 'disabled-' + $ArtifactName
+        ArtifactId = $Prefix + $ArtifactName
         ArtifactVersion = 'evidence-v1'
     }
     $stream = [IO.File]::OpenRead($path)
@@ -124,6 +126,40 @@ foreach ($name in $cases.Keys) {
         $explicitReport.ObjectGuid -eq $subject -and $explicitReport.ObservedAt.EqualsExact($caseDecision.ApprovedObservation)) (
         "Recorded and explicit Open-to-Report decisions were not independently preserved for $name."
     )
+    # Each call selects exactly one independently approved original. The source is unavailable for a second open.
+    if ($index -eq 0) { $typed = [ADAnalyzer.Assessment.Profile]::new($profile) }
+    $guard = [IO.File]::Open((Join-Path $Directory ($name + '.json')), [IO.FileMode]::Open,
+        [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try {
+        $saved = $recorded.Evidence
+        $original = $saved.Recorded
+        $bytes = [Convert]::ToBase64String($saved.GetOriginalBytes())
+        $issued = $saved.Evaluate($typed, 'disabled-state-v1', $subject, $caseDecision.ApprovedObservation, $true, $true)
+        $directReport = [ADAnalyzer.Assessment.Reports]::Generate($saved, $issued)
+        Assert-DisabledEvidence ($issued.Execution -ceq 'Reevaluated' -and $issued.EvaluationId -and
+            $issued.EvaluationId -cne $original.EvaluationId -and $issued.EvaluationId -cne $explicitReport.EvaluationId -and
+            $directReport.EvaluationId -ceq $issued.EvaluationId -and $directReport.Outcome -ceq $outcome -and
+            $directReport.Reason -ceq $reason -and $directReport.Coverage -ceq $coverage -and
+            $directReport.EvidenceSha256 -ceq $digests[$index] -and $directReport.ObjectGuid -eq $subject -and
+            $directReport.ObservedAt.EqualsExact($caseDecision.ApprovedObservation) -and
+            [object]::Equals($directReport.Enabled, $enabled) -and $null -eq $directReport.PasswordNeverExpires) (
+            "Direct offline Evaluate lost the approved disabled-state decision for $name."
+        )
+        if ($name -ceq 'Disabled') {
+            $unsupported = $saved.Evaluate($typed, '1', $subject, $observed, $true, $true)
+            $refusal = [ADAnalyzer.Assessment.Reports]::Generate($saved, $unsupported)
+            Assert-DisabledEvidence ($unsupported.Execution -ceq 'UnsupportedImplementation' -and
+                $null -eq $unsupported.EvaluationId -and $null -eq $refusal.EvaluationId -and
+                $refusal.Outcome -ceq 'Unknown' -and $refusal.Reason -ceq 'CompatibleAccountRuleUnavailable' -and
+                $refusal.Coverage -ceq 'Limited' -and $null -eq $refusal.Enabled) (
+                'An incompatible local version issued a disabled-state decision.'
+            )
+        }
+        Assert-DisabledEvidence ([object]::ReferenceEquals($saved.Recorded, $original) -and
+            $saved.Recorded.EvaluationId -ceq $recordedReport.EvaluationId -and
+            [Convert]::ToBase64String($saved.GetOriginalBytes()) -ceq $bytes) 'Explicit Evaluate changed the original.'
+    }
+    finally { $guard.Dispose() }
     $admitted.Add($name, $recorded.Evidence)
     $expectedExplanation = switch ($name) {
         'Missing' { 'The saved evidence has no usable account-control fact for the selected account.' }
@@ -137,6 +173,68 @@ foreach ($name in $cases.Keys) {
         "The recorded disabled-state report did not retain the decision and explain its evidence limit for $name."
     )
     $index++
+}
+
+# These are separate approved opens. An equal observation time does not imply a shared collection.
+$expiryDefinition = $profile.Clone()
+$expiryDefinition.RuleId = 'ACCOUNT.PASSWORD_NEVER_EXPIRES'
+$expiryDefinition.Remove('SubjectGuid')
+$expiryDefinition.CheckId = 'check-expiry-fixture'
+$expiryProfile = [ADAnalyzer.Assessment.Profile]::new($expiryDefinition)
+$issuedAt = $observed.AddMinutes(1)
+$peer = [guid]'22222222-2222-4222-8222-222222222222'
+$hashes = $ExpiryDigests.Split(',')
+Assert-DisabledEvidence ($hashes.Length -eq 2 -and $hashes[0] -cne $hashes[1]) 'Two approved expiry digests are required.'
+$expiryRecords = @{}
+foreach ($name in 'Peer','First') {
+    $isPeer = $name -ceq 'Peer'
+    $id = if ($isPeer) { $peer } else { $subject }
+    $hash = $hashes[[int]$isPeer]
+    $grant = @{
+        ApprovedProfile = $expiryDefinition; ApprovedRuleVersion = '1'; ApprovedSubject = $id
+        ApprovedObservation = $issuedAt; ApprovedReaderView = $true; ApprovedTerminalCoverage = $true
+    }
+    $record = Open-FixtureEvidence $name $hash @{} -Prefix 'expiry-'
+    $opened = Open-FixtureEvidence $name $hash $grant -Prefix 'expiry-'
+    $source = $record.Evidence
+    $expiryRecords[$name] = $source
+    $separate = $source.Evaluate($expiryProfile, '1', $id, $issuedAt, $true, $true)
+    $originalReason = if ($isPeer) { 'UserAccountControlMissing' } else { 'PasswordNeverExpiresClear' }
+    $outcome = if ($isPeer) { 'Unknown' } else { 'ScopedNonfinding' }
+    $reason = if ($isPeer) { 'DecisiveAccountFactUnavailable' } else { 'PasswordNeverExpiresClear' }
+    $coverage = if ($isPeer) { 'Limited' } else { 'Complete' }
+    Assert-DisabledEvidence ($null -eq $record.Evaluation -and $source.RuleId -ceq 'ACCOUNT.PASSWORD_NEVER_EXPIRES' -and
+        $source.CheckId -ceq 'check-expiry-fixture' -and $source.Recorded.Reason -ceq $originalReason -and
+        $source.Recorded.Coverage -ceq 'Limited' -and $source.Recorded.Outcome -ceq $outcome -and
+        $opened.Evidence.Recorded.EvaluationId -ceq $source.Recorded.EvaluationId -and
+        $opened.Evaluation.EvaluationId -cne $separate.EvaluationId) 'The separate expiry selections changed the original.'
+    $reports = @(
+        [ADAnalyzer.Assessment.Reports]::ForOpened($opened)
+        [ADAnalyzer.Assessment.Reports]::Generate($source, $separate)
+    )
+    foreach ($report in $reports) {
+        Assert-DisabledEvidence ($report.ObjectGuid -eq $id -and $report.ObservedAt.EqualsExact($issuedAt) -and
+            $report.EvidenceSha256 -ceq $hash -and $report.Execution -ceq 'Reevaluated' -and
+            $report.EvaluationId -and $report.EvaluationId -cne $source.Recorded.EvaluationId -and
+            $report.Outcome -ceq $outcome -and $report.Reason -ceq $reason -and $report.Coverage -ceq $coverage) (
+            "Wrong explicit expiry result for $name."
+        )
+    }
+}
+$first = $expiryRecords.First
+Assert-DisabledEvidence ($first.ObjectGuid -eq $admitted.Enabled.ObjectGuid -and
+    $first.ObservedAt.EqualsExact($admitted.Enabled.ObservedAt) -and $first.CheckId -cne $admitted.Enabled.CheckId -and
+    $first.Recorded.EvaluationId -cne $admitted.Enabled.Recorded.EvaluationId -and
+    $first.ProvenanceIdentifier -cne $admitted.Enabled.ProvenanceIdentifier -and
+    $first.Recorded.EvaluationId -ceq $expiryRecords.Peer.Recorded.EvaluationId -and
+    $first.ProvenanceIdentifier -ceq $expiryRecords.Peer.ProvenanceIdentifier) 'The approved positions lost their distinct bindings.'
+foreach ($other in $admitted.Enabled, $expiryRecords.Peer) {
+    $failure = $null
+    try { $null = [ADAnalyzer.Assessment.Reports]::Generate($first, $other.Recorded) }
+    catch { $failure = $_.Exception.GetBaseException() }
+    Assert-DisabledEvidence ($failure -is [ArgumentException] -and $failure.ParamName -ceq 'selected') (
+        'A check or subject substitution reused another recorded decision.'
+    )
 }
 
 $profileWithWrongSubject = $profile.Clone()
@@ -155,6 +253,11 @@ foreach ($probe in $invalidApprovals) {
     $changed[$probe.Field] = $probe.Value
     $refused = Open-FixtureEvidence 'Disabled' $digests[0] $changed
     $report = [ADAnalyzer.Assessment.Reports]::ForOpened($refused)
+    if ($probe.Execution -ceq 'UnsupportedImplementation') {
+        Assert-DisabledEvidence ($null -eq $refused.Evaluation.EvaluationId -and $null -eq $report.EvaluationId) (
+            'An unsupported explicit Open issued an evaluation identity.'
+        )
+    }
     Assert-DisabledEvidence ($refused.Evidence.Recorded.Outcome -ceq 'Finding' -and $report.Outcome -ceq 'Unknown' -and
         $report.Execution -ceq $probe.Execution -and $report.Reason -ceq $probe.Reason -and $null -eq $report.Enabled) (
         'An unqualified approval changed the recorded finding or received a resolved outcome.'
@@ -170,7 +273,6 @@ Assert-DisabledEvidence ($wrongVersion.Evidence.Recorded.Outcome -ceq 'Finding' 
     'An unqualified stored version or conflicting password flag changed the recorded result or received a definite decision.'
 )
 
-$typed = [ADAnalyzer.Assessment.Profile]::new($profile)
 $compared = $admitted.Disabled.Compare(
     $admitted.Enabled, $typed, 'disabled-state-v1', $subject, $observed, $observed.AddMinutes(1), $true, $true
 )
@@ -180,6 +282,14 @@ Assert-DisabledEvidence ($compared.Status -ceq 'Changed' -and $compared.Reason -
     $compared.CandidateSha256 -ceq $admitted.Enabled.Sha256 -and $admitted.Disabled.Recorded.Outcome -ceq 'Finding' -and
     $admitted.Enabled.Recorded.Outcome -ceq 'ScopedNonfinding') (
     'The two independently admitted prepared artifacts did not preserve the named Enabled change and original decisions.'
+)
+$reverse = $admitted.Enabled.Compare(
+    $admitted.Disabled, $typed, 'disabled-state-v1', $subject, $observed.AddMinutes(1), $observed, $true, $true
+)
+Assert-DisabledEvidence ($reverse.Status -ceq 'Incomparable' -and $reverse.Reason -ceq 'CandidateObservationNotNewer' -and
+    $reverse.ReferenceSha256 -ceq $digests[1] -and $reverse.CandidateSha256 -ceq $digests[0] -and
+    $null -eq $reverse.EnabledChanged -and $null -eq $reverse.PasswordNeverExpiresChanged) (
+    'The reverse comparison disclosed a change for an older original.'
 )
 $path = Join-Path $Directory 'Disabled.json'
 $stream = [IO.File]::OpenRead($path)
@@ -203,4 +313,7 @@ Assert-DisabledEvidence ($script:Attempts.Count -eq 0 -and @(
             $_.GetName().Name -ceq 'Microsoft.ActiveDirectory.Management'
         }
     ).Count -eq 0) 'The cold named evidence route attempted acquisition or loaded the native AD provider.'
+Assert-DisabledEvidence ($admitted.Count -eq 6) 'Not all six approved decisions were exercised.'
+'PASS cold disabled-state explicit Evaluate and Open, six single selections and version refusal'
+'PASS cold separate originals, two checks for one subject and one check for two subjects'
 'PASS cold disabled-state borrowed Open and Report'

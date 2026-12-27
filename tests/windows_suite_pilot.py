@@ -35,6 +35,11 @@ SERIAL = (
 )
 FIRST = ("Invoke-GpoReaderTests.ps1", "Invoke-OperationsTests.ps1", "Invoke-AuxiliaryTests.ps1")
 PLAN = dict(zip(GROUPS, (SERIAL, FIRST, tuple(s for s in SERIAL if s not in FIRST))))
+# Existing comparison pilots keep their established default groups.
+ASSESSMENT_SPLIT = ("OpsGpoAuxiliaryWithAssessment", "RemainingWithoutAssessment")
+ASSESSMENT = "Invoke-AssessmentTests.ps1"
+PLAN[ASSESSMENT_SPLIT[0]] = (*FIRST, ASSESSMENT)
+PLAN[ASSESSMENT_SPLIT[1]] = tuple(suite for suite in PLAN["Remaining"] if suite != ASSESSMENT)
 COUNTS = {
     "Invoke-RegressionTests.ps1": "47 entry-point/profile tests passed; 0 failed",
     "Invoke-ClassContractTests.ps1": "80 class-contract tests passed; 0 failed",

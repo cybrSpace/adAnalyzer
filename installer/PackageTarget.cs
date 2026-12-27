@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Management.Automation;
 using System.Reflection;
 using System.Security.Principal;
 #if ADANALYZER_INSTALLER
@@ -259,6 +260,21 @@ namespace ADAnalyzer.Packaging
                 if (entry.Value.Count != 0)
                     throw new InvalidDataException("The package is missing a file in the signed inventory.");
             }
+        }
+
+        // Validate the whole selection before recording a provider on this lease.
+        public void AttestCommands(CmdletInfo root, CmdletInfo user)
+        {
+            RequireHeld();
+            if (root == null || root.Name != "Get-ADRootDSE" || root.Module == null || root.ImplementingType == null ||
+                user == null || user.Name != "Get-ADUser" || user.Module == null || user.ImplementingType == null)
+                throw new InvalidOperationException("The package returned unexpected directory metadata.");
+
+            Assembly implementation = root.ImplementingType.Assembly;
+            if (!object.ReferenceEquals(implementation, user.ImplementingType.Assembly) ||
+                !StringComparer.OrdinalIgnoreCase.Equals(root.Module.Path, user.Module.Path))
+                throw new InvalidOperationException("The directory commands did not select one provider.");
+            AttestImplementation(implementation, root.Module.Path);
         }
 
         public void AttestImplementation(Assembly implementation, string modulePath)

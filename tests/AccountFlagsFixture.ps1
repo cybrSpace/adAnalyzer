@@ -59,9 +59,7 @@ function Assert-AccountFlagsFixtureDecision($Result, [guid]$Identity, [string]$O
 }
 
 function Invoke-AccountFlagsFixture([string]$Case) {
-    Assert-AccountFixture ($null -eq ('ADAnalyzer.Assessment.AccountSettingEvaluator' -as [type])) (
-        'The selected account flag profile must trigger fresh packaged first use of the C# evaluator.'
-    )
+    Assert-AccountFixtureEvaluatorLoad 'The selected account flag profile started with an unexpected evaluator.'
     # A82-selected-account-oracle.json uses independently recorded synthetic flag cases.
     # The explicit decimal observations and outcomes below do not use the candidate's mask table.
     $rules = @(
