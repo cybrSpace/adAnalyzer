@@ -1,0 +1,95 @@
+name: Validate the README-only test scope
+on:
+  push:
+    branches: [ci-pilot-windows-concurrency-3a9bf28-20261227]
+    paths: [.github/workflows/windows-readme-scope-pilot.yml]
+permissions:
+  contents: read
+jobs:
+  test-scope:
+    name: Execute exact README-only classifier against isolated revisions
+    runs-on: ubuntu-latest
+    outputs:
+      readme_only: ${{ steps.scope.outputs.readme_only }
+      mixed_only: ${{ steps.scope.outputs.mixed_only }
+    steps:
+      - id: scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          classifier="$RUNNER_TEMP/readme-scope.sh"
+          cat > "$classifier" <<'EXACT_SCOPE'
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo 'The checkout does not match the event commit.' >&2
+            exit 1
+          fi
+
+          base=''
+          sha='^[0-9a-f]{40}$'
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_BASE" =~ $sha && "$PR_HEAD" =~ $sha &&
+                "$(git show -s --format=%P "$GITHUB_SHA")" == "$PR_BASE $PR_HEAD" ]]; then
+            base="$PR_BASE"
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$PUSH_BEFORE" =~ $sha ]] &&
+               git merge-base --is-ancestor "$PUSH_BEFORE" "$GITHUB_SHA" 2>/dev/null; then
+            base="$PUSH_BEFORE"
+          fi
+
+          # A single modification to the existing regular README is eligible. Changes to
+          # a launcher, the workflow, file modes, or any other path run the full matrix.
+          pattern=$'^:100644 100644 [0-9a-f]{40} [0-9a-f]{40} M\tREADME\\.md$'
+          if [[ -n "$base" ]] &&
+             change=$(git diff-tree --no-commit-id --no-renames --raw --no-abbrev -r "$base" "$GITHUB_SHA") &&
+             [[ "$change" =~ $pattern ]]; then
+            printf 'README-only diff at %s against %s. Windows testing is inapplicable.\n' "$GITHUB_SHA" "$base"
+            echo 'readme_only=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'readme_only=false' >> "$GITHUB_OUTPUT"
+          fi
+          EXACT_SCOPE
+          test_repo=$(mktemp -d "$RUNNER_TEMP/readme-scope.XXXXXXXX")
+          git init -q "$test_repo"
+          cd "$test_repo"
+          git config user.name 'Local CI fixture'
+          git config user.email 'ci-fixture@example.invalid'
+          printf 'Existing documentation\n' > README.md
+          printf 'This represents test code\n' > test.py
+          git add README.md test.py
+          git commit -qm 'Base'
+          base=$(git rev-parse HEAD)
+          printf 'Documentation edit only\n' > README.md
+          git commit -qam 'Documentation edit'
+          readme=$(git rev-parse HEAD)
+          printf 'A code change\n' > test.py
+          git commit -qam 'Also update code'
+          mixed=$(git rev-parse HEAD)
+          for kind in readme mixed; do
+            if [[ "$kind" == readme ]]; then
+              target="$readme"
+              want=true
+            else
+              target="$mixed"
+              want=false
+            fi
+            git checkout --quiet --detach "$target"
+            result="$RUNNER_TEMP/$kind-scope"
+            GITHUB_SHA="$target" GITHUB_EVENT_NAME=push PR_BASE= PR_HEAD= PUSH_BEFORE="$base" \
+              GITHUB_OUTPUT="$result" bash "$classifier"
+            [[ "$(cat "$result")" == "readme_only=$want" ]]
+            printf '%s_only=%s\n' "$kind" "$want" >> "$GITHUB_OUTPUT"
+          done
+
+  readme_proof:
+    name: README-only expensive job must be skipped
+    needs: test-scope
+    if: ${{ !cancelled() && (needs.test-scope.result != 'success' || needs.test-scope.outputs.readme_only != 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1
+  mixed_proof:
+    name: Mixed changes keep the same execution condition
+    needs: test-scope
+    if: ${{ !cancelled() && (needs.test-scope.result != 'success' || needs.test-scope.outputs.mixed_only != 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Mixed code and documentation changes remained eligible for required tests.'
