@@ -249,6 +249,13 @@ function Test-ManagedInstallerPackage {
     }
 }
 
+function Close-PackagedCoordinatorInput([Diagnostics.Process]$Process) {
+    try { $Process.StandardInput.Close() }
+    catch [IO.IOException] {
+        # Closing can flush a failed write after the child exits. Still drain the child result.
+    }
+}
+
 # A fresh Desktop shell under each disposable identity is expensive. Keep the
 # coordinator's clients ordered, but let independent package cases run while it owns the broker.
 function Start-PackagedCoordinator {
@@ -274,7 +281,7 @@ function Start-PackagedCoordinator {
         }
     }
     catch {
-        $child.StandardInput.Close()
+        Close-PackagedCoordinatorInput $child
         $child.WaitForExit()
         $child.Dispose()
         throw
@@ -285,7 +292,7 @@ function Receive-PackagedCoordinator($Child) {
     # Only this suite can release its isolated owner-pilot phase. Failure sends EOF.
     try { $Child.Process.StandardInput.WriteLine('package-checks-finished') }
     catch [IO.IOException] { } # A failed child can already have closed its input. Preserve its own error.
-    finally { $Child.Process.StandardInput.Close() }
+    finally { Close-PackagedCoordinatorInput $Child.Process }
     $Child.Process.WaitForExit()
     $lines = $Child.Lines.GetAwaiter().GetResult()
     $errors = $Child.Errors.GetAwaiter().GetResult()
@@ -297,9 +304,13 @@ function Receive-PackagedCoordinator($Child) {
     $lines -split '\r?\n' | Where-Object { $_.Length }
 }
 
+$windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+# Start the Core broker alongside independent package checks on the qualified hosted runtime.
+$overlapCoreCoordinator = $windows -and [Environment]::Is64BitProcess -and
+    $PSVersionTable.PSEdition -ceq 'Core' -and $env:GITHUB_ACTIONS -ceq 'true' -and
+    $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and $PSVersionTable.PSVersion.ToString() -ceq '7.6.10'
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4E2D + ' ' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temporaryRoot)
-$windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $cases = @('Class')
 if ($windows) {
     $cases += 'Command'
@@ -335,7 +346,7 @@ try {
             $installerInputsPath = Join-Path $temporaryRoot 'installer inputs.json'
             # The signed broker reads installer inputs only after package-checks-finished.
             # Earlier cases own a separate verified copy, working directory and cache.
-            if ($env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop') {
+            if ($overlapCoreCoordinator -or ($env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop')) {
                 $brokerPackage = Join-Path $temporaryRoot 'Broker distribution'
                 Expand-Archive -LiteralPath $zip -DestinationPath $brokerPackage
                 if ((Get-VerifiedPackageInventory -PackageRoot $brokerPackage) -cne $inventory) {
@@ -345,7 +356,12 @@ try {
                 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('broker-' + [guid]::NewGuid().ToString('N'))
                 $brokerScratch = (New-Item -ItemType Directory -Path $scratch -ErrorAction Stop).FullName
                 $coordinatorChild = Start-PackagedCoordinator $engine (Join-Path $PSScriptRoot 'PackagedScanCoordinatorFixture.ps1') $brokerPackage $temporaryRoot $installerInputsPath $brokerScratch
-                Write-Host 'PASS Desktop coordinator started from its verified package before independent loader and installer checks'
+                if ($overlapCoreCoordinator) {
+                    Write-Host 'CORE_COORDINATOR_OVERLAP=StartedFromVerifiedPackage'
+                }
+                else {
+                    Write-Host 'PASS Desktop coordinator started from its verified package before independent loader and installer checks'
+                }
             }
             $loaderFixture = Join-Path $PSScriptRoot 'PackageBundledLoaderFixture.ps1'
             $loaderReceipts = @{}
@@ -1291,7 +1307,7 @@ finally {
             # Drain even if a sibling failed. Only the enclosing Windows job owns the suite deadline.
             try {
                 if (-not $receivedCoordinator) {
-                    $coordinatorChild.Process.StandardInput.Close()
+                    Close-PackagedCoordinatorInput $coordinatorChild.Process
                     $coordinatorChild.Process.WaitForExit()
                     $null = $coordinatorChild.Lines.GetAwaiter().GetResult()
                     $null = $coordinatorChild.Errors.GetAwaiter().GetResult()

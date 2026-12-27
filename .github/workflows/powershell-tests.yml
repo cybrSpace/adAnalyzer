@@ -9,7 +9,55 @@ permissions:
   contents: read
 
 jobs:
+  test-scope:
+    name: Determine Windows test scope
+    runs-on: ubuntu-latest
+    outputs:
+      readme_only: ${{ steps.scope.outputs.readme_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Classify the exact revision
+        id: scope
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo 'The checkout does not match the event commit.' >&2
+            exit 1
+          fi
+
+          base=''
+          sha='^[0-9a-f]{40}$'
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_BASE" =~ $sha && "$PR_HEAD" =~ $sha &&
+                "$(git show -s --format=%P "$GITHUB_SHA")" == "$PR_BASE $PR_HEAD" ]]; then
+            base="$PR_BASE"
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$PUSH_BEFORE" =~ $sha ]] &&
+               git merge-base --is-ancestor "$PUSH_BEFORE" "$GITHUB_SHA" 2>/dev/null; then
+            base="$PUSH_BEFORE"
+          fi
+
+          # A single modification to the existing regular README is eligible. Changes to
+          # a launcher, the workflow, file modes, or any other path run the full matrix.
+          pattern=$'^:100644 100644 [0-9a-f]{40} [0-9a-f]{40} M\tREADME\\.md$'
+          if [[ -n "$base" ]] &&
+             change=$(git diff-tree --no-commit-id --no-renames --raw --no-abbrev -r "$base" "$GITHUB_SHA") &&
+             [[ "$change" =~ $pattern ]]; then
+            printf 'README-only diff at %s against %s. Windows testing is inapplicable.\n' "$GITHUB_SHA" "$base"
+            echo 'readme_only=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'readme_only=false' >> "$GITHUB_OUTPUT"
+          fi
+
   regression:
+    needs: test-scope
+    if: ${{ !cancelled() && (needs.test-scope.result != 'success' || needs.test-scope.outputs.readme_only != 'true') }}
     name: Tests (${{ matrix.name }})
     runs-on: windows-2025
     strategy:
