@@ -25,7 +25,9 @@ param(
     [string]$Case = 'PasswordExpiryPackaged',
 
     [ValidateSet('Class', 'Command')]
-    [string]$Loader = 'Class'
+    [string]$Loader = 'Class',
+
+    [switch]$IncludeDirect
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,19 +38,60 @@ function Assert-AccountFixture([bool]$Condition, [string]$Message) {
     }
 }
 
-$script:AssessmentFixtureState = @{
-    Authority = 'directory-fixture-a'
-    NamingContext = 'DC=fixture,DC=invalid'
-    Server = 'dc1.fixture.invalid'
-    Scope = 'scope-fixture-users'
-    SearchBase = 'OU=Fixture Users,DC=fixture,DC=invalid'
-    UserDn = 'CN=Password Expiry Fixture User,OU=Fixture Users,DC=fixture,DC=invalid'
-    UserId = [guid]'11111111-1111-4111-8111-111111111111'
-    ObjectClasses = @('top', 'person', 'organizationalPerson', 'user')
-    Credential = [pscredential]::new('reader-fixture-a@fixture.invalid', [Security.SecureString]::new())
-    AmbientAttempts = [Collections.Generic.List[string]]::new()
-    Trace = [Collections.Generic.List[object]]::new()
-    ResponseCount = 0
+if ($IncludeDirect -and $Case -cnotin 'AccountFlagsPackaged', 'NamedDisabledUserPackaged', 'NamedNondelegablePackaged') {
+    throw 'Only a supported packaged scenario can include its direct checks.'
+}
+
+function New-AssessmentFixtureState {
+    @{
+        Authority = 'directory-fixture-a'
+        NamingContext = 'DC=fixture,DC=invalid'
+        Server = 'dc1.fixture.invalid'
+        Scope = 'scope-fixture-users'
+        SearchBase = 'OU=Fixture Users,DC=fixture,DC=invalid'
+        UserDn = 'CN=Password Expiry Fixture User,OU=Fixture Users,DC=fixture,DC=invalid'
+        UserId = [guid]'11111111-1111-4111-8111-111111111111'
+        ObjectClasses = @('top', 'person', 'organizationalPerson', 'user')
+        Credential = [pscredential]::new('reader-fixture-a@fixture.invalid', [Security.SecureString]::new())
+        AmbientAttempts = [Collections.Generic.List[string]]::new()
+        Trace = [Collections.Generic.List[object]]::new()
+        ResponseCount = 0
+        # D38-source-independent-fixtures.json, SHA-256 b8145e7b2c49d7224a8a6b6d391710f99449c619dba370f1ea2368906d488a68.
+        # The observer owns these expectations, independently of the plan and dispatch.
+        Allowed = @(
+            [pscustomobject][ordered]@{
+                Operation = 'ReadBoundDirectoryIdentity'
+                DirectoryAuthority = 'directory-fixture-a'
+                SourceId = 'source-fixture-a'
+                Server = 'dc1.fixture.invalid'
+                ReaderViewId = 'reader-fixture-a'
+                ReaderIdentity = 'reader-fixture-a@fixture.invalid'
+            }
+            [pscustomobject][ordered]@{
+                Operation = 'ReadScopedUserPage'
+                DirectoryAuthority = 'directory-fixture-a'
+                SourceId = 'source-fixture-a'
+                Server = 'dc1.fixture.invalid'
+                ReaderViewId = 'reader-fixture-a'
+                ReaderIdentity = 'reader-fixture-a@fixture.invalid'
+                ScopeId = 'scope-fixture-users'
+                SearchBase = 'OU=Fixture Users,DC=fixture,DC=invalid'
+                SearchScope = 'OneLevel'
+                PopulationFilter = '(&(objectClass=user)(objectCategory=person))'
+                Properties = @('objectGUID', 'userAccountControl', 'objectClass', 'objectCategory', 'distinguishedName')
+                PageSize = 4
+                ContinuationToken = $null
+            }
+        )
+    }
+}
+
+$script:AssessmentFixtureState = New-AssessmentFixtureState
+$script:qualifiedAccountEvaluator = $null
+
+function Assert-AccountFixtureEvaluatorLoad([string]$Message) {
+    $loaded = 'ADAnalyzer.Assessment.AccountSettingEvaluator' -as [type]
+    Assert-AccountFixture ([object]::ReferenceEquals($loaded, $script:qualifiedAccountEvaluator)) $Message
 }
 
 function Stop-AssessmentFixtureAmbientProvider {
@@ -92,34 +135,6 @@ else {
     }
     . (Join-Path $RepositoryRoot 'bin/ADAnalyzer.ps1')
 }
-
-# D38-source-independent-fixtures.json, SHA-256 b8145e7b2c49d7224a8a6b6d391710f99449c619dba370f1ea2368906d488a68.
-# The controlled-d38-scoped-provider-io observer owns these expectations, independently of the plan and dispatch.
-$script:AssessmentFixtureState.Allowed = @(
-    [pscustomobject][ordered]@{
-        Operation = 'ReadBoundDirectoryIdentity'
-        DirectoryAuthority = 'directory-fixture-a'
-        SourceId = 'source-fixture-a'
-        Server = 'dc1.fixture.invalid'
-        ReaderViewId = 'reader-fixture-a'
-        ReaderIdentity = 'reader-fixture-a@fixture.invalid'
-    }
-    [pscustomobject][ordered]@{
-        Operation = 'ReadScopedUserPage'
-        DirectoryAuthority = 'directory-fixture-a'
-        SourceId = 'source-fixture-a'
-        Server = 'dc1.fixture.invalid'
-        ReaderViewId = 'reader-fixture-a'
-        ReaderIdentity = 'reader-fixture-a@fixture.invalid'
-        ScopeId = 'scope-fixture-users'
-        SearchBase = 'OU=Fixture Users,DC=fixture,DC=invalid'
-        SearchScope = 'OneLevel'
-        PopulationFilter = '(&(objectClass=user)(objectCategory=person))'
-        Properties = @('objectGUID', 'userAccountControl', 'objectClass', 'objectCategory', 'distinguishedName')
-        PageSize = 4
-        ContinuationToken = $null
-    }
-)
 
 function New-AccountFixtureProfile {
     @{
@@ -409,24 +424,42 @@ if ($Case -ceq 'NextLogonPasswordChange') {
     return
 }
 
+function Invoke-AccountFixtureChecks([scriptblock]$RunCase, [string]$DirectCase) {
+    & $RunCase $Case
+    if ($IncludeDirect) {
+        # The packaged arm already proved first use for this loader and rule family.
+        # Reuse its evaluator and give the distinct direct arm a new observer and inputs.
+        $script:qualifiedAccountEvaluator = 'ADAnalyzer.Assessment.AccountSettingEvaluator' -as [type]
+        Assert-AccountFixture ($null -ne $script:qualifiedAccountEvaluator) 'The packaged arm did not initialize its evaluator.'
+        $script:AssessmentFixtureState = New-AssessmentFixtureState
+        if ($null -ne $commandScope) {
+            & $commandScope $installFixture $script:AssessmentFixtureState $observer $reject $forbidden
+        }
+        else {
+            . $installFixture $script:AssessmentFixtureState $observer $reject $forbidden
+        }
+        & $RunCase $DirectCase
+    }
+}
+
 if ($Case -in 'NamedNondelegablePackaged', 'NamedNondelegableDirect') {
     . (Join-Path $PSScriptRoot 'AccountFlagsFixture.ps1')
     . (Join-Path $PSScriptRoot 'NamedDisabledUserFixture.ps1')
     . (Join-Path $PSScriptRoot 'NamedNondelegableFixture.ps1')
-    Invoke-NamedNondelegableFixture $Case
+    Invoke-AccountFixtureChecks ${function:Invoke-NamedNondelegableFixture} 'NamedNondelegableDirect'
     return
 }
 
 if ($Case -in 'NamedDisabledUserPackaged', 'NamedDisabledUserDirect') {
     . (Join-Path $PSScriptRoot 'AccountFlagsFixture.ps1')
     . (Join-Path $PSScriptRoot 'NamedDisabledUserFixture.ps1')
-    Invoke-NamedDisabledUserFixture $Case
+    Invoke-AccountFixtureChecks ${function:Invoke-NamedDisabledUserFixture} 'NamedDisabledUserDirect'
     return
 }
 
 if ($Case -in 'AccountFlagsPackaged', 'AccountFlagsDirect') {
     . (Join-Path $PSScriptRoot 'AccountFlagsFixture.ps1')
-    Invoke-AccountFlagsFixture $Case
+    Invoke-AccountFixtureChecks ${function:Invoke-AccountFlagsFixture} 'AccountFlagsDirect'
     return
 }
 

@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('VerifyOriginal', 'Creation', 'Suppression', 'Failures', 'Direct')]
+    [ValidateSet('VerifyOriginal', 'Creation', 'Suppression', 'Failures', 'Direct', 'InMemory')]
     [string]$Case = 'Creation'
 )
 
@@ -763,7 +763,12 @@ $failureCases = @(
 )
 $executed = 0
 
-switch ($Case) {
+$selectedCases = @($Case)
+if ($Case -eq 'InMemory') {
+    # Both use fresh objects and the same reference helper.
+    $selectedCases = @('Creation', 'Suppression')
+}
+switch ($selectedCases) {
     'VerifyOriginal' {
         $tokens = $null
         $parseErrors = $null
@@ -906,5 +911,8 @@ switch ($Case) {
             $null -eq $row.Exception) 'Direct suppression lost the expiry cause or applied partial suppression.'
         $executed++
     }
+    { $true } {
+        Write-Host "PASS check factory $_ $executed"
+        $executed = 0
+    }
 }
-Write-Host "PASS check factory $Case $executed"

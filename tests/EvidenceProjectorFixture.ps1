@@ -309,7 +309,7 @@ function Get-EvidenceCapabilities {
     }
 }
 
-function Get-EvidenceScenarios {
+function Get-EvidenceScenarios([switch]$BindingOnly) {
     New-EvidenceScenario Omitted Binding Omitted $null
     New-EvidenceScenario Null Binding Explicit $null
     New-EvidenceScenario EmptyPipeline Binding Pipeline ([object[]]@())
@@ -321,6 +321,11 @@ function Get-EvidenceScenarios {
     $wrapped.PSTypeNames.Insert(0, 'ADAnalyzer.EvidenceFixture081.WrappedArray')
     New-EvidenceScenario WrappedExplicit Binding Explicit $wrapped
     New-EvidenceScenario WrappedPipeline Binding PipelineOne $wrapped
+    if ($BindingOnly) {
+        # Calibrate both accepted commands without replaying unrelated projection cases.
+        New-EvidenceScenario LookupOmitted Lookup LookupOmitted $null
+        return
+    }
     $scalarValues = [ordered]@{
         EmptyString = ''
         OrdinaryString = 'ordinary'
@@ -1519,8 +1524,12 @@ try {
     Initialize-EvidenceNativeTypes $assemblyPath
     $sourceBefore = Get-EvidenceHash $sourcePath
     $capabilities = @(Get-EvidenceCapabilities)
-    $scenarios = @(Get-EvidenceScenarios)
-    Assert-Evidence (@($scenarios.Name | Sort-Object -Unique).Count -eq $scenarios.Count) 'Scenario identities are not unique.'
+    $bindingOnly = $Case -ceq 'Binding'
+    $usesScenarioMatrix = $Case -in 'Characterization', 'Direct', 'Binding', 'Ownership'
+    if ($usesScenarioMatrix -or $Case -ceq 'RecordBaseline') {
+        $scenarios = @(Get-EvidenceScenarios -BindingOnly:$bindingOnly)
+        Assert-Evidence (@($scenarios.Name | Sort-Object -Unique).Count -eq $scenarios.Count) 'Scenario identities are not unique.'
+    }
     if ($Case -eq 'RecordBaseline') {
         Assert-Evidence (-not ('ADAnalyzerEvidenceProjector' -as [type])) 'Capture accepted original functions before the class migration.'
         Assert-Evidence ($sourceBefore -ceq $acceptedSource) 'Accepted source identity changed before capture.'
@@ -1580,27 +1589,32 @@ try {
     Assert-Evidence ($baseline.SourceSha256 -ceq $acceptedSource) 'Frozen source identity changed.'
     $service = [ADAnalyzerEvidenceProjector]::new()
     $runtimeExpected = @{}
-    if ($Case -in @('Characterization', 'Direct', 'Binding', 'Ownership')) {
+    if ($usesScenarioMatrix) {
+        $frozenByName = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+        foreach ($row in $baseline.Results) {
+            Assert-Evidence (-not $frozenByName.ContainsKey($row.Name)) 'An immutable baseline scenario is duplicated.'
+            $frozenByName.Add($row.Name, $row)
+        }
         $script:EvidenceOracleCalls = 0
         $script:EvidenceLookupOracleCalls = 0
         $acceptedCaptures = @(& {
-                param($Text)
+                param($Text, [bool]$SelectedBindingOnly)
                 . ([scriptblock]::Create($Text))
-                foreach ($scenario in @(Get-EvidenceScenarios)) {
+                foreach ($scenario in @(Get-EvidenceScenarios -BindingOnly:$SelectedBindingOnly)) {
                     Get-EvidenceCapture $scenario
                 }
-            } (Get-EvidenceOracleSource))
+            } (Get-EvidenceOracleSource) $bindingOnly)
         Assert-Evidence ($acceptedCaptures.Count -eq $scenarios.Count -and
             $script:EvidenceOracleCalls -gt 0 -and
             $script:EvidenceLookupOracleCalls -gt 0) 'The accepted same-engine characterization did not execute.'
         foreach ($capture in $acceptedCaptures) {
             Assert-Evidence (-not $runtimeExpected.ContainsKey($capture.Name)) 'Duplicate accepted scenario.'
             $runtimeExpected[$capture.Name] = $capture
-            $frozen = @($baseline.Results | Where-Object Name -ceq $capture.Name)
-            Assert-Evidence ($frozen.Count -eq 1) 'An immutable baseline scenario is missing.'
+            $frozen = $null
+            Assert-Evidence ($frozenByName.TryGetValue($capture.Name, [ref]$frozen)) 'An immutable baseline scenario is missing.'
             if ($PSVersionTable.PSEdition -eq 'Desktop') {
                 $actualBusiness = ConvertTo-EvidenceJson (Get-EvidenceHistoricalBusiness $capture)
-                $frozenBusiness = ConvertTo-EvidenceJson (Get-EvidenceHistoricalBusiness $frozen[0])
+                $frozenBusiness = ConvertTo-EvidenceJson (Get-EvidenceHistoricalBusiness $frozen)
                 if ($actualBusiness -cne $frozenBusiness) {
                     Write-Host ('Frozen business: ' + $frozenBusiness)
                     Write-Host ('Accepted native business: ' + $actualBusiness)
@@ -1608,7 +1622,7 @@ try {
                 Assert-Evidence ($actualBusiness -ceq $frozenBusiness) ('Accepted native business differs from immutable data: ' + $capture.Name)
             }
             else {
-                Assert-EvidenceParity $capture $frozen[0] ('Accepted engine differs from immutable baseline: ' + $capture.Name)
+                Assert-EvidenceParity $capture $frozen ('Accepted engine differs from immutable baseline: ' + $capture.Name)
             }
         }
     }

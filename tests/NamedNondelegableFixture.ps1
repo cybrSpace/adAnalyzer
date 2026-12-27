@@ -17,9 +17,7 @@ function Assert-NamedNondelegableDenial($Analyzer, $Plan, [datetimeoffset]$Obser
 }
 
 function Invoke-NamedNondelegableFixture([string]$Case) {
-    Assert-AccountFixture ($null -eq ('ADAnalyzer.Assessment.AccountSettingEvaluator' -as [type])) (
-        'The configured profile must trigger fresh packaged first use of the C# evaluator.'
-    )
+    Assert-AccountFixtureEvaluatorLoad 'The configured profile started with an unexpected evaluator.'
     $rule = 'ACCOUNT.NONDELEGABLE_REQUIRED'
     $check = 'check-fixture-nondelegable'
     $subjectGuidText = '20406080-a0c0-4e70-9011-223344556677'

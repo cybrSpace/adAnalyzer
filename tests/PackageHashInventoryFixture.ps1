@@ -37,6 +37,7 @@ if ($expectedBlobs['a.txt'] -ceq $expectedBlobs['b.txt'] -or $expectedBlobs['b.t
 $expectedInventory = $expectedRows -join [char]10
 $nativeGit = ${function:Invoke-PackageGit}
 $script:hashCalls = [Collections.Generic.List[int]]::new()
+$script:hashVectors = [Collections.Generic.List[string[]]]::new()
 $script:firstHashInputs = $null
 $script:response = 'Native'
 
@@ -48,6 +49,7 @@ function Invoke-PackageGit {
     }
     $paths = $Arguments[3..($Arguments.Count - 1)]
     $script:hashCalls.Add($paths.Count)
+    $script:hashVectors.Add([string[]]$paths)
     if ($script:hashCalls.Count -eq 1) {
         $script:firstHashInputs = $paths
     }
@@ -87,12 +89,20 @@ function Invoke-PackageGit {
         }
         'Wrapper' { $ids }
         'Oversized' { $ids }
+        'OversizedLaterMissing' {
+            if ($script:hashCalls.Count -ne 2) {
+                $ids
+            }
+            elseif ($ids.Count -gt 1) {
+                $ids[0..($ids.Count - 2)]
+            }
+        }
         default { throw 'Unexpected package hash fixture response mode.' }
     }
 }
 
 function Assert-HashFailure {
-    param([string]$Message, [int]$BatchArgumentLimit = 16000, [switch]$BeforeGit)
+    param([string]$Message, [int]$BatchArgumentLimit = 16000, [int]$ExpectedCalls = 1, [switch]$BeforeGit)
 
     $script:hashCalls.Clear()
     $failure = $null
@@ -102,7 +112,9 @@ function Assert-HashFailure {
     catch {
         $failure = $_
     }
-    $expectedCalls = if ($BeforeGit) { 0 } else { 1 }
+    if ($BeforeGit) {
+        $ExpectedCalls = 0
+    }
     if ($null -eq $failure -or $failure.Exception.Message -notlike $Message -or $script:hashCalls.Count -ne $expectedCalls) {
         throw ('Expected one qualifying package hash failure for ' + $Message)
     }
@@ -164,7 +176,7 @@ Assert-HashFailure '*Package bytes differ from Git: a.txt'
 }
 
 & {
-    # Force an oversized vector at the standard limit without writing or hashing another package.
+    # Force multiple bounded native vectors without writing or hashing another package.
     $expectedPaths = @(0..127 | ForEach-Object { 'synthetic-package-argument-' + $_.ToString('D3') + '.txt' })
     $expectedBlobs = @{}
     $synthesizedFiles = foreach ($name in $expectedPaths) {
@@ -185,11 +197,30 @@ Assert-HashFailure '*Package bytes differ from Git: a.txt'
     }
     $script:response = 'Oversized'
     $script:hashCalls.Clear()
+    $script:hashVectors.Clear()
     $over = & $Inventory -PackageRoot $package
-    if ($script:hashCalls.Count -ne $expectedPaths.Count -or $over.Split([char]10).Count -ne $expectedPaths.Count -or
-        @($script:hashCalls | Where-Object { $_ -ne 1 }).Count) {
-        throw 'An oversized package used batch Git or returned incomplete output.'
+    $sourcePaths = @($synthesizedFiles | ForEach-Object FullName)
+    $checkedPaths = @(foreach ($vector in $script:hashVectors) {
+        $characters = 1
+        foreach ($argument in @($git, '-c', 'core.autocrlf=false', '-C', $RepositoryRoot,
+                'hash-object', '--no-filters', '--') + $vector) {
+            $characters += 2 * $argument.Length + 3
+        }
+        if ($characters -ge 16000) {
+            throw 'An inventory batch exceeded the native argument budget.'
+        }
+        $vector
+    })
+    $expectedRows = foreach ($name in $expectedPaths) {
+        $name + [char]9 + ('A' * 64)
     }
+    if ($script:hashCalls.Count -le 1 -or $script:hashCalls.Count -ge $expectedPaths.Count -or
+        ($checkedPaths -join [char]10) -cne ($sourcePaths -join [char]10) -or
+        $over -cne ($expectedRows -join [char]10)) {
+        throw 'An oversized package did not preserve every ordered hash across bounded calls.'
+    }
+    $script:response = 'OversizedLaterMissing'
+    Assert-HashFailure '*unexpected number of package blob IDs*' -ExpectedCalls 2
 }
 
 Write-Host 'PASS package Git batch, fallback and failure controls'

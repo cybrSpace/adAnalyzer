@@ -7074,6 +7074,7 @@ try {
         }
 
         # Build only the API fixture clients' common types. Do not prime the broker, CLI or either SID's cold control.
+        $desktopClientTypesPath = Join-Path $assets 'CoordinatorTests.dll'
         $build = {
             param($Root)
             $ErrorActionPreference = 'Stop'
@@ -7086,7 +7087,8 @@ try {
         }
         $output = @(& $engine -NoLogo -NoProfile -NonInteractive -Command $build -Args $assets)
         Assert-CoordinatorFixture ($LASTEXITCODE -eq 0 -and $output.Count -eq 0 -and
-            [IO.File]::Exists((Join-Path $assets 'CoordinatorTests.dll'))) 'The Desktop client fixture build failed.'
+            [IO.File]::Exists($desktopClientTypesPath)) 'The Desktop client fixture build failed.'
+        $desktopClientTypesHash = (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $desktopClientTypesPath -Algorithm SHA256).Hash
     }
 
     $env:ADPS_LoadDefaultDrive = '0'
@@ -7625,7 +7627,8 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged Save refused all eleven authority cuts and recovered without republishing after a discarded reply'
     'PASS packaged Save distinguished byte-identical competition, changed custody, lease contention and host quota'
 
-    foreach ($reportCase in @{}, @{ Background = $true }, @{ Readme = $true }, @{ Background = $true; Readme = $true }, @{ Oversized = $true }) {
+    # The exact README background command covers Limited Save and whole-report reopening.
+    foreach ($reportCase in @{}, @{ Readme = $true }, @{ Background = $true; Readme = $true }, @{ Oversized = $true }) {
         New-CoordinatorDirectory $storagePath @() $null
         $storageOwned = $true
         [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
@@ -7671,16 +7674,39 @@ function Invoke-CoordinatorUserReply {
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
     $foregroundStorage = $true
     $foregroundReceipts = @()
-    [IO.File]::WriteAllLines((Join-Path $assets 'ForegroundDisplayFixture.ps1'), [string[]]@(
+    $displayFixture = @(
         '[CmdletBinding()]'
         'param([string]$OutputCase, [switch]$Shared, [string]$ProfileId, [switch]$Detail, [string]$FailOn)'
         '$ErrorActionPreference = "Stop"'
+    )
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        # These three cases exercise display and console behavior. The real direct and cmd clients still start cold.
+        $displayFixture += @(
+            ('$expectedClientHash = "{0}"' -f $desktopClientTypesHash)
+            '$clientPath = Join-Path $PSScriptRoot "CoordinatorTests.dll"'
+            '$file = [IO.File]::OpenRead($clientPath)'
+            'try {'
+            '    $clientHash = (Microsoft.PowerShell.Utility\Get-FileHash -InputStream $file -Algorithm SHA256).Hash'
+            '    if ($clientHash -cne $expectedClientHash) { throw "Unexpected Desktop display client assembly hash." }'
+            '    $clientTypes = [Reflection.Assembly]::LoadFrom($clientPath)'
+            '    $analyzer = "ADAnalyzer.Assessment.Analyzer" -as [type]'
+            '    $pilot = "ADAnalyzer.Assessment.ForegroundPilot" -as [type]'
+            '    if ($clientTypes.Location -ine $clientPath -or $null -eq $analyzer -or $null -eq $pilot -or'
+            '        $clientTypes -ne $analyzer.Assembly -or $clientTypes -ne $pilot.Assembly) {'
+            '        throw "The Desktop display client did not bind to the owned fixture assembly."'
+            '    }'
+            '}'
+            'finally { $file.Dispose() }'
+        )
+    }
+    $displayFixture += @(
         '[void][Reflection.Assembly]::LoadFrom((Join-Path $PSScriptRoot "ForegroundClientFixture.exe"))'
         '[ForegroundDisplayGate]::Attach($OutputCase)'
         '[void]$PSBoundParameters.Remove("OutputCase")'
         '& (Join-Path $PSScriptRoot "bin\Invoke-ADAnalyzerForeground.ps1") @PSBoundParameters'
         'exit $LASTEXITCODE'
-    ))
+    )
+    [IO.File]::WriteAllLines((Join-Path $assets 'ForegroundDisplayFixture.ps1'), [string[]]$displayFixture)
     Test-SharedForeground
     Test-InventoryDetail
     [ScanCoordinatorFixtureState]::VerifyForegroundWithdrawal([ADAnalyzer.Assessment.ScanCoordinator])

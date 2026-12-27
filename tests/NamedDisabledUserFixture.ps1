@@ -61,9 +61,7 @@ function Invoke-NamedAccountFixtureCalibration([string]$DefaultFilter) {
 }
 
 function Invoke-NamedDisabledUserFixture([string]$Case) {
-    Assert-AccountFixture ($null -eq ('ADAnalyzer.Assessment.AccountSettingEvaluator' -as [type])) (
-        'The named profile must trigger fresh packaged first use of the C# evaluator.'
-    )
+    Assert-AccountFixtureEvaluatorLoad 'The named profile started with an unexpected evaluator.'
     $namedRule = 'ACCOUNT.DISABLED_STATE'
     $opaqueCheck = 'check-named-disabled-user-fixture'
     $subjectText = '01234567-89ab-4def-8080-28292a5cff00'

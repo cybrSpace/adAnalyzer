@@ -69,42 +69,53 @@ function Get-VerifiedPackageInventory {
     )
     $hashArguments = @('hash-object', '--no-filters', '--')
     # Bound UTF-16 command-line length, including executable, quoting and terminator.
-    $argumentCharacters = 1
-    $nativeArguments = @($git, '-c', 'core.autocrlf=false', '-C', $RepositoryRoot) + $hashArguments + $orderedFiles
+    $prefixCharacters = 1
+    $nativeArguments = @($git, '-c', 'core.autocrlf=false', '-C', $RepositoryRoot) + $hashArguments
     foreach ($argument in $nativeArguments) {
-        $argumentCharacters += 2 * $argument.Length + 3
+        $prefixCharacters += 2 * $argument.Length + 3
     }
-    $useBatch = $orderedFiles.Count -gt 0 -and $argumentCharacters -lt $BatchArgumentLimit -and
-        [IO.Path]::GetExtension($git) -notin '.cmd', '.bat'
-    if ($useBatch) {
+    $wrapper = [IO.Path]::GetExtension($git) -in '.cmd', '.bat'
+    $batch = [Collections.Generic.List[string]]::new()
+    $batches = [Collections.Generic.List[string[]]]::new()
+    $batchCharacters = $prefixCharacters
+    $argumentCharacters = $prefixCharacters
+    foreach ($file in $orderedFiles) {
+        $pathCharacters = 2 * $file.Length + 3
+        $argumentCharacters += $pathCharacters
+        if ($batch.Count -and ($wrapper -or $batchCharacters + $pathCharacters -ge $BatchArgumentLimit)) {
+            $batches.Add($batch.ToArray())
+            $batch.Clear()
+            $batchCharacters = $prefixCharacters
+        }
+        $batch.Add($file)
+        $batchCharacters += $pathCharacters
+    }
+    if ($batch.Count) {
+        $batches.Add($batch.ToArray())
+    }
+    $checked = 0
+    $usedBatch = $false
+    foreach ($batchPaths in $batches) {
         $hashCalls++
-        $blobIds = @(Invoke-PackageGit ($hashArguments + $orderedFiles))
-        if ($blobIds.Count -ne $expectedPaths.Count) {
+        $usedBatch = $usedBatch -or ($batchPaths.Count -gt 1)
+        $blobIds = @(Invoke-PackageGit ($hashArguments + $batchPaths))
+        if ($blobIds.Count -ne $batchPaths.Count) {
             throw 'Git returned an unexpected number of package blob IDs.'
+        }
+        foreach ($blob in $blobIds) {
+            $path = $expectedPaths[$checked]
+            if ($blob -isnot [string] -or $blob -cnotmatch '\A[0-9a-f]{40}\z') {
+                throw 'Git returned an invalid package blob ID.'
+            }
+            if ($blob -cne $expectedBlobs[$path]) {
+                throw ('Package bytes differ from Git: ' + $path)
+            }
+            $checked++
         }
     }
 
-    $records = for ($index = 0; $index -lt $expectedPaths.Count; $index++) {
-        $path = $expectedPaths[$index]
-        $file = $orderedFiles[$index]
-        $blob = if ($useBatch) {
-            $blobIds[$index]
-        }
-        else {
-            $hashCalls++
-            $lines = @(Invoke-PackageGit ($hashArguments + @($file)))
-            if ($lines.Count -ne 1) {
-                throw 'Git returned an unexpected number of package blob IDs.'
-            }
-            $lines[0]
-        }
-        if ($blob -isnot [string] -or $blob -cnotmatch '\A[0-9a-f]{40}\z') {
-            throw 'Git returned an invalid package blob ID.'
-        }
-        if ($blob -cne $expectedBlobs[$path]) {
-            throw ('Package bytes differ from Git: ' + $path)
-        }
-        $digest = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+    $records = foreach ($path in $expectedPaths) {
+        $digest = (Get-FileHash -LiteralPath $files[$path] -Algorithm SHA256).Hash
         $path + [char]9 + $digest
     }
     $inventoryText = $records -join [char]10
@@ -112,7 +123,7 @@ function Get-VerifiedPackageInventory {
         $timer.Stop()
         $work = [ordered]@{
             Phase = $Phase
-            Batch = $useBatch
+            Batch = $usedBatch
             Files = $orderedFiles.Count
             HashObjectCalls = $hashCalls
             BatchUtf16Bound = $argumentCharacters
@@ -302,11 +313,12 @@ $packages = @{}
 try {
     $hashFixture = Join-Path $PSScriptRoot 'PackageHashInventoryFixture.ps1'
     & $hashFixture -Inventory ${function:Get-VerifiedPackageInventory} -OwnedRoot $temporaryRoot
+    # Each loader needs an independent extraction and inventory of the same source tree.
+    $zip = Join-Path $temporaryRoot 'distribution.zip'
+    $null = Invoke-PackageGit (@('archive', '--format=zip', ('--output=' + $zip), $SourceTree, '--') + $packageRoots)
     $inventoryHashes = foreach ($case in @('Class', 'Command')) {
-        $zip = Join-Path $temporaryRoot ($case + '.zip')
         $package = Join-Path $temporaryRoot ($case + ' distribution')
         $inventoryFile = Join-Path $temporaryRoot ($case + '.sha256')
-        $null = Invoke-PackageGit (@('archive', '--format=zip', ('--output=' + $zip), $SourceTree, '--') + $packageRoots)
         Expand-Archive -LiteralPath $zip -DestinationPath $package
 
         $inventory = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Initial')
@@ -548,7 +560,13 @@ try {
             if ($windows) {
                 $assessmentCases.PairedOriginPackaged = 'PASS unpacked package paired approved origin and targeted recheck'
             }
+            $pairedDirectCases = @{
+                AccountFlagsPackaged = 'AccountFlagsDirect'
+                NamedDisabledUserPackaged = 'NamedDisabledUserDirect'
+                NamedNondelegablePackaged = 'NamedNondelegableDirect'
+            }
             foreach ($scopeCase in $assessmentCases.Keys) {
+                if ($scopeCase -cin $pairedDirectCases.Values) { continue }
                 $childArguments = @(
                     '-NoLogo'
                     '-NoProfile'
@@ -562,8 +580,19 @@ try {
                     '-Case'
                     $scopeCase
                 )
+                $directCase = $pairedDirectCases[$scopeCase]
+                if ($directCase) {
+                    $childArguments += '-IncludeDirect'
+                }
                 $childOutput = @(& $engine @childArguments)
                 $childExit = $LASTEXITCODE
+                if ($directCase) {
+                    $directMarker = $assessmentCases[$directCase]
+                    if ($childExit -ne 0 -or @($childOutput -ceq $directMarker).Count -ne 1) {
+                        throw ('The unpacked account assessment {0} test via {1} did not execute successfully.' -f $directCase, $case)
+                    }
+                    $childOutput = @($childOutput -cne $directMarker)
+                }
                 $childOutput | Write-Host
                 $matched = @($childOutput | Where-Object { $_ -ceq $assessmentCases[$scopeCase] })
                 if ($childExit -ne 0 -or $matched.Count -ne 1) {
@@ -636,6 +665,10 @@ try {
                     }
                 }
                 Write-Host ('PASS unpacked account assessment {0} via {1}' -f $scopeCase, $case)
+                if ($directCase) {
+                    Write-Host $directMarker
+                    Write-Host ('PASS unpacked account assessment {0} via {1}' -f $directCase, $case)
+                }
             }
 
             $pagingArguments = @(

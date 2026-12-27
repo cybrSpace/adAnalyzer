@@ -3,10 +3,20 @@ param(
     [ValidateSet('Probe', 'Lookup', 'Comparers', 'Projection', 'ExportDefault',
         'ExportContinue', 'ExportStop', 'Baseline', 'Membership', 'Rights',
         'Legacy', 'HostIdentity', 'Normalization')]
-    [string]$Case = 'Lookup'
+    [string]$Case = 'Lookup',
+
+    [switch]$BatchInMemory
 )
 
 $ErrorActionPreference = 'Stop'
+$cases = @($Case)
+if ($BatchInMemory) {
+    if ($PSBoundParameters.ContainsKey('Case')) {
+        throw 'Select either a single dictionary case or the in-memory batch.'
+    }
+    # These cases create fresh inputs and use the same already-loaded helpers.
+    $cases = @('Lookup', 'Comparers', 'Projection', 'Baseline', 'Membership', 'Rights', 'HostIdentity', 'Normalization')
+}
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 if ($Case -eq 'Legacy') {
     # Load metadata and the real script module without registering the provider.
@@ -178,7 +188,22 @@ if ($Case -eq 'Probe') {
     return
 }
 
-switch ($Case) {
+$expectedCases = @{
+    Lookup = 72
+    Comparers = 18
+    Projection = 84
+    ExportDefault = 3
+    ExportContinue = 3
+    ExportStop = 3
+    Baseline = 18
+    Membership = 3
+    Rights = 24
+    Legacy = 12
+    HostIdentity = 15
+    Normalization = 4
+}
+
+switch ($cases) {
     'Lookup' {
         $samples = @(
             @{
@@ -715,21 +740,12 @@ finally {
             $script:Scenarios++
         }
     }
+    { $true } {
+        $completedCase = [string]$_
+        Assert-Dictionary ($script:Scenarios -eq $expectedCases[$completedCase]) (
+            'Required dictionary cases were not all executed for ' + $completedCase + '.'
+        )
+        Write-Host ('PASS dictionary interface ' + $completedCase + ' ' + $script:Scenarios)
+        $script:Scenarios = 0
+    }
 }
-
-$expectedCases = @{
-    Lookup = 72
-    Comparers = 18
-    Projection = 84
-    ExportDefault = 3
-    ExportContinue = 3
-    ExportStop = 3
-    Baseline = 18
-    Membership = 3
-    Rights = 24
-    Legacy = 12
-    HostIdentity = 15
-    Normalization = 4
-}
-Assert-Dictionary ($script:Scenarios -eq $expectedCases[$Case]) 'Required dictionary cases were not all executed.'
-Write-Host ('PASS dictionary interface ' + $Case + ' ' + $script:Scenarios)

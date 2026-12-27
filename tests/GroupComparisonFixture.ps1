@@ -1,8 +1,10 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Single')]
 param(
     [string]$RepositoryRoot,
+    [Parameter(ParameterSetName = 'Single')]
     [ValidateSet('Comparison', 'Inert', 'Sets', 'Connections', 'Validation', 'Failures', 'Class', 'Cli')]
-    [string]$Mode = 'Comparison'
+    [string]$Mode = 'Comparison',
+    [Parameter(Mandatory, ParameterSetName = 'InMemory')][switch]$Batch
 )
 
 $ErrorActionPreference = 'Stop'
@@ -190,132 +192,154 @@ if ($null -eq $function) {
 
 . $path
 Assert-Equal 0 $global:GroupComparisonFixture.Calls.Count
-$arguments = @{
-    SourceGroup = 'DL-Desktop-Support-Z'
-    ReferenceGroup = 'GL-Desktop-Support-Z'
-}
 
-switch ($Mode) {
-    'Inert' {
-        Assert-Equal 0 $global:GroupComparisonFixture.Calls.Count
+function Invoke-GroupComparisonFixture([string]$Mode) {
+    $arguments = @{
+        SourceGroup = 'DL-Desktop-Support-Z'
+        ReferenceGroup = 'GL-Desktop-Support-Z'
     }
-    'Comparison' {
-        $rows = @(Get-ADAnalyzerGroupMemberDifference @arguments)
-        Assert-Equal 50 $rows.Count
-        Assert-Equal ((50..99 | ForEach-Object { "sam$_" }) -join '|') ($rows -join '|')
-        Assert-Equal 2 @($global:GroupComparisonFixture.Calls | Where-Object { $_.Kind -eq 'Group' }).Count
-        Assert-Equal 50 @($global:GroupComparisonFixture.Calls | Where-Object { $_.Kind -eq 'Object' }).Count
-        foreach ($call in @($global:GroupComparisonFixture.Calls | Where-Object { $_.Kind -ne 'Import' })) {
-            Assert-Equal 'Stop' ([string]$call.ErrorAction)
-            $expectedProperty = if ($call.Kind -eq 'Group') {
-                'Member'
-            }
-            else {
-                'SamAccountName'
-            }
-            Assert-Equal $expectedProperty ([string]$call.Properties)
+
+    switch ($Mode) {
+        'Inert' {
+            Assert-Equal 0 $global:GroupComparisonFixture.Calls.Count
         }
-    }
-    'Sets' {
-        foreach ($members in @(@(), @('CN=Member0,DC=example,DC=invalid'))) {
-            $global:GroupComparisonFixture.Groups[$arguments.SourceGroup] = $members
-            $global:GroupComparisonFixture.Groups[$arguments.ReferenceGroup] = $members
-            Assert-Equal 0 @(Get-ADAnalyzerGroupMemberDifference @arguments).Count
-        }
-        $global:GroupComparisonFixture.Groups[$arguments.SourceGroup] = @(
-            'CN=MEMBER0,DC=example,DC=invalid'
-            'CN=Member1,DC=example,DC=invalid'
-            'CN=Member1,DC=example,DC=invalid'
-        )
-        $global:GroupComparisonFixture.Groups[$arguments.ReferenceGroup] = 'cn=member0,dc=example,dc=invalid'
-        $global:GroupComparisonFixture.Names['CN=Member1,DC=example,DC=invalid'] = 'membre-' + [char]0x00E9
-        Assert-Equal (('membre-' + [char]0x00E9 + '|') + 'membre-' + [char]0x00E9) ((Get-ADAnalyzerGroupMemberDifference @arguments) -join '|')
-        $global:GroupComparisonFixture.Groups[$arguments.SourceGroup] = 'CN=Member2,DC=example,DC=invalid'
-        $global:GroupComparisonFixture.Groups[$arguments.ReferenceGroup] = $null
-        Assert-Equal 'sam2' (Get-ADAnalyzerGroupMemberDifference @arguments)
-    }
-    'Connections' {
-        $credential = [pscredential]::new('fixture', (ConvertTo-SecureString 'fixture-only' -AsPlainText -Force))
-        foreach ($selected in @($null, [pscredential]::Empty, $credential)) {
-            Reset-Fixture
-            $null = Get-ADAnalyzerGroupMemberDifference @arguments -Server 'dc.example.invalid' -Credential $selected
+        'Comparison' {
+            $rows = @(Get-ADAnalyzerGroupMemberDifference @arguments)
+            Assert-Equal 50 $rows.Count
+            Assert-Equal ((50..99 | ForEach-Object { "sam$_" }) -join '|') ($rows -join '|')
+            Assert-Equal 2 @($global:GroupComparisonFixture.Calls | Where-Object { $_.Kind -eq 'Group' }).Count
+            Assert-Equal 50 @($global:GroupComparisonFixture.Calls | Where-Object { $_.Kind -eq 'Object' }).Count
             foreach ($call in @($global:GroupComparisonFixture.Calls | Where-Object { $_.Kind -ne 'Import' })) {
-                Assert-Equal 'dc.example.invalid' $call.Server
-                Assert-Equal ($null -ne $selected -and $selected -ne [pscredential]::Empty) $call.ContainsKey('Credential')
-                if ($call.ContainsKey('Credential')) {
-                    Assert-Equal $true ([object]::ReferenceEquals($credential, $call.Credential))
+                Assert-Equal 'Stop' ([string]$call.ErrorAction)
+                $expectedProperty = if ($call.Kind -eq 'Group') {
+                    'Member'
                 }
+                else {
+                    'SamAccountName'
+                }
+                Assert-Equal $expectedProperty ([string]$call.Properties)
             }
         }
-        Reset-Fixture
-        $source = "CN=Source'*)(,DC=example,DC=invalid"
-        $reference = 'CN=Reference[1],DC=example,DC=invalid'
-        $global:GroupComparisonFixture.Groups[$source] = 'CN=Member1,DC=example,DC=invalid'
-        $global:GroupComparisonFixture.Groups[$reference] = @()
-        Assert-Equal 'sam1' (Get-ADAnalyzerGroupMemberDifference -SourceGroup $source -ReferenceGroup $reference)
-        $calls = @($global:GroupComparisonFixture.Calls | Where-Object { $_.Kind -ne 'Import' })
-        Assert-Equal $source $calls[0].Identity
-        Assert-Equal $reference $calls[1].Identity
-        foreach ($call in $calls) {
-            Assert-Equal $false $call.ContainsKey('Server')
-            Assert-Equal $false $call.ContainsKey('Credential')
+        'Sets' {
+            foreach ($members in @(@(), @('CN=Member0,DC=example,DC=invalid'))) {
+                $global:GroupComparisonFixture.Groups[$arguments.SourceGroup] = $members
+                $global:GroupComparisonFixture.Groups[$arguments.ReferenceGroup] = $members
+                Assert-Equal 0 @(Get-ADAnalyzerGroupMemberDifference @arguments).Count
+            }
+            $global:GroupComparisonFixture.Groups[$arguments.SourceGroup] = @(
+                'CN=MEMBER0,DC=example,DC=invalid'
+                'CN=Member1,DC=example,DC=invalid'
+                'CN=Member1,DC=example,DC=invalid'
+            )
+            $global:GroupComparisonFixture.Groups[$arguments.ReferenceGroup] = 'cn=member0,dc=example,dc=invalid'
+            $global:GroupComparisonFixture.Names['CN=Member1,DC=example,DC=invalid'] = 'membre-' + [char]0x00E9
+            Assert-Equal (('membre-' + [char]0x00E9 + '|') + 'membre-' + [char]0x00E9) ((Get-ADAnalyzerGroupMemberDifference @arguments) -join '|')
+            $global:GroupComparisonFixture.Groups[$arguments.SourceGroup] = 'CN=Member2,DC=example,DC=invalid'
+            $global:GroupComparisonFixture.Groups[$arguments.ReferenceGroup] = $null
+            Assert-Equal 'sam2' (Get-ADAnalyzerGroupMemberDifference @arguments)
         }
-    }
-    'Validation' {
-        foreach ($invalid in @($null, '', ' ')) {
-            Assert-Fails { Get-ADAnalyzerGroupMemberDifference -SourceGroup $invalid -ReferenceGroup 'reference' }
-            Assert-Fails { Get-ADAnalyzerGroupMemberDifference -SourceGroup 'source' -ReferenceGroup $invalid }
-        }
-        Assert-Equal 0 $global:GroupComparisonFixture.Calls.Count
-        $global:GroupComparisonFixture.Groups[$arguments.SourceGroup] = @('CN=Member0,DC=example,DC=invalid', ' ')
-        Assert-Fails { Get-ADAnalyzerGroupMemberDifference @arguments }
-        Assert-Equal 0 @($global:GroupComparisonFixture.Calls | Where-Object { $_.Kind -eq 'Object' }).Count
-    }
-    'Failures' {
-        foreach ($preference in @('Continue', 'Stop')) {
-            $ErrorActionPreference = $preference
-            foreach ($identity in @($arguments.SourceGroup, $arguments.ReferenceGroup, 'CN=Member99,DC=example,DC=invalid')) {
-                foreach ($fault in @('Missing', 'Multiple', 'Throw', 'Error', 'Unnamed')) {
-                    if ($fault -eq 'Unnamed' -and $identity -notlike 'CN=*') {
-                        continue
+        'Connections' {
+            $credential = [pscredential]::new('fixture', (ConvertTo-SecureString 'fixture-only' -AsPlainText -Force))
+            foreach ($selected in @($null, [pscredential]::Empty, $credential)) {
+                Reset-Fixture
+                $null = Get-ADAnalyzerGroupMemberDifference @arguments -Server 'dc.example.invalid' -Credential $selected
+                foreach ($call in @($global:GroupComparisonFixture.Calls | Where-Object { $_.Kind -ne 'Import' })) {
+                    Assert-Equal 'dc.example.invalid' $call.Server
+                    Assert-Equal ($null -ne $selected -and $selected -ne [pscredential]::Empty) $call.ContainsKey('Credential')
+                    if ($call.ContainsKey('Credential')) {
+                        Assert-Equal $true ([object]::ReferenceEquals($credential, $call.Credential))
                     }
-                    Reset-Fixture
-                    $global:GroupComparisonFixture.Fault = $fault
-                    $global:GroupComparisonFixture.FaultIdentity = $identity
-                    Assert-Fails { Get-ADAnalyzerGroupMemberDifference @arguments }
+                }
+            }
+            Reset-Fixture
+            $source = "CN=Source'*)(,DC=example,DC=invalid"
+            $reference = 'CN=Reference[1],DC=example,DC=invalid'
+            $global:GroupComparisonFixture.Groups[$source] = 'CN=Member1,DC=example,DC=invalid'
+            $global:GroupComparisonFixture.Groups[$reference] = @()
+            Assert-Equal 'sam1' (Get-ADAnalyzerGroupMemberDifference -SourceGroup $source -ReferenceGroup $reference)
+            $calls = @($global:GroupComparisonFixture.Calls | Where-Object { $_.Kind -ne 'Import' })
+            Assert-Equal $source $calls[0].Identity
+            Assert-Equal $reference $calls[1].Identity
+            foreach ($call in $calls) {
+                Assert-Equal $false $call.ContainsKey('Server')
+                Assert-Equal $false $call.ContainsKey('Credential')
+            }
+        }
+        'Validation' {
+            foreach ($invalid in @($null, '', ' ')) {
+                Assert-Fails { Get-ADAnalyzerGroupMemberDifference -SourceGroup $invalid -ReferenceGroup 'reference' }
+                Assert-Fails { Get-ADAnalyzerGroupMemberDifference -SourceGroup 'source' -ReferenceGroup $invalid }
+            }
+            Assert-Equal 0 $global:GroupComparisonFixture.Calls.Count
+            $global:GroupComparisonFixture.Groups[$arguments.SourceGroup] = @('CN=Member0,DC=example,DC=invalid', ' ')
+            Assert-Fails { Get-ADAnalyzerGroupMemberDifference @arguments }
+            Assert-Equal 0 @($global:GroupComparisonFixture.Calls | Where-Object { $_.Kind -eq 'Object' }).Count
+        }
+        'Failures' {
+            foreach ($preference in @('Continue', 'Stop')) {
+                $ErrorActionPreference = $preference
+                foreach ($identity in @($arguments.SourceGroup, $arguments.ReferenceGroup, 'CN=Member99,DC=example,DC=invalid')) {
+                    foreach ($fault in @('Missing', 'Multiple', 'Throw', 'Error', 'Unnamed')) {
+                        if ($fault -eq 'Unnamed' -and $identity -notlike 'CN=*') {
+                            continue
+                        }
+                        Reset-Fixture
+                        $global:GroupComparisonFixture.Fault = $fault
+                        $global:GroupComparisonFixture.FaultIdentity = $identity
+                        Assert-Fails { Get-ADAnalyzerGroupMemberDifference @arguments }
+                    }
                 }
             }
         }
-    }
-    'Class' {
-        $type = 'ADAnalyzerGroupComparison' -as [type]
-        Assert-Equal $false ($null -eq $type)
-        Assert-Fails { $type::new($null, 'reference') }
-        Assert-Fails { $type::new('source', '') }
-        $first = $type::new($arguments.SourceGroup, $arguments.ReferenceGroup)
-        $second = $type::new($arguments.SourceGroup, $arguments.ReferenceGroup)
-        $connection = @{
-            Server = 'dc.example.invalid'
+        'Class' {
+            $type = 'ADAnalyzerGroupComparison' -as [type]
+            Assert-Equal $false ($null -eq $type)
+            Assert-Fails { $type::new($null, 'reference') }
+            Assert-Fails { $type::new('source', '') }
+            $first = $type::new($arguments.SourceGroup, $arguments.ReferenceGroup)
+            $second = $type::new($arguments.SourceGroup, $arguments.ReferenceGroup)
+            $connection = @{
+                Server = 'dc.example.invalid'
+            }
+            $groupReader = Get-Command Get-ADGroup
+            $objectReader = Get-Command Get-ADObject
+            Assert-Equal 50 @($first.Compare($groupReader, $objectReader, $connection)).Count
+            Assert-Equal 1 $connection.Count
+            $global:GroupComparisonFixture.Groups[$arguments.SourceGroup] = @()
+            Assert-Equal 0 @($second.Compare($groupReader, $objectReader, @{})).Count
+            Assert-Fails { $first.Compare($null, $objectReader, @{}) }
+            Assert-Fails { $first.Compare($groupReader, $null, @{}) }
+            Assert-Fails { $first.Compare($groupReader, $objectReader, $null) }
+            $serialized = ConvertTo-Json -InputObject $first -Compress
+            Assert-Equal $false ($serialized -match 'Credential|fixture-only|CommandInfo|SessionState')
+            Assert-Equal 0 @($first.PSObject.Properties).Count
+            Assert-Equal 0 @($first.Compare($groupReader, $objectReader, @{})).Count
         }
-        $groupReader = Get-Command Get-ADGroup
-        $objectReader = Get-Command Get-ADObject
-        Assert-Equal 50 @($first.Compare($groupReader, $objectReader, $connection)).Count
-        Assert-Equal 1 $connection.Count
-        $global:GroupComparisonFixture.Groups[$arguments.SourceGroup] = @()
-        Assert-Equal 0 @($second.Compare($groupReader, $objectReader, @{})).Count
-        Assert-Fails { $first.Compare($null, $objectReader, @{}) }
-        Assert-Fails { $first.Compare($groupReader, $null, @{}) }
-        Assert-Fails { $first.Compare($groupReader, $objectReader, $null) }
-        $serialized = ConvertTo-Json -InputObject $first -Compress
-        Assert-Equal $false ($serialized -match 'Credential|fixture-only|CommandInfo|SessionState')
-        Assert-Equal 0 @($first.PSObject.Properties).Count
-        Assert-Equal 0 @($first.Compare($groupReader, $objectReader, @{})).Count
+        'Cli' {
+            Assert-Fails { & $path }
+            Assert-Equal 0 $global:GroupComparisonFixture.Calls.Count
+            Assert-Equal 50 @(& $path @arguments).Count
+        }
     }
-    'Cli' {
-        Assert-Fails { & $path }
-        Assert-Equal 0 $global:GroupComparisonFixture.Calls.Count
-        Assert-Equal 50 @(& $path @arguments).Count
-    }
+
+    Write-Output ('PASS group comparison ' + $Mode)
 }
 
-Write-Output ('PASS group comparison ' + $Mode)
+if (-not $Batch) {
+    Invoke-GroupComparisonFixture $Mode
+    return
+}
+
+# Each case gets new inputs and its own preference scope in the same loaded command.
+$failed = $false
+foreach ($case in 'Comparison', 'Sets', 'Connections', 'Validation', 'Failures') {
+    try {
+        Reset-Fixture
+        Invoke-GroupComparisonFixture $case
+    }
+    catch {
+        $failed = $true
+        'FAIL group comparison {0}: {1}' -f $case, ($_.Exception.GetBaseException().Message -replace '[\r\n]+', ' ')
+    }
+}
+if ($failed) { exit 1 }

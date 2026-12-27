@@ -1,17 +1,17 @@
-﻿[CmdletBinding()]
+﻿[CmdletBinding(DefaultParameterSetName = 'Single')]
 param(
+    [Parameter(ParameterSetName = 'Single')]
     [ValidateSet('RecordBaseline', 'Parity', 'LocalName', 'Attributes', 'Traversal',
         'Payload', 'Presence', 'DataMembers', 'Serialization', 'SafeData', 'Export', 'Policy',
         'Admx', 'Provided', 'Reader', 'Standalone')]
-    [string]$Case = 'Parity'
+    [string]$Case = 'Parity',
+    [Parameter(Mandatory, ParameterSetName = 'InMemory')][switch]$Batch
 )
 
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repositoryRoot 'bin/ADAnalyzer.ps1')
 $script:Marker = 'NATIVE_PROPERTY_PAYLOAD_074'
-$script:Sink = [Collections.Generic.List[object]]::new()
-$script:Scenarios = 0
 
 function Assert-Native($Condition, [string]$Message) {
     if (-not $Condition) {
@@ -214,7 +214,9 @@ function New-NativeAssessment($Evidence) {
     }
 }
 
-try {
+function Invoke-NativePropertyCase([string]$Case) {
+    $script:Sink = [Collections.Generic.List[object]]::new()
+    $script:Scenarios = 0
     if ($Case -eq 'RecordBaseline') {
         $body = (Get-Command Get-ADAnalyzerXmlSecretName).ScriptBlock.ToString()
         Assert-Native ($body.Contains('$Node.Attributes')) 'Capture the accepted implementation before native-member changes.'
@@ -638,9 +640,23 @@ try {
     Assert-Native ($script:Scenarios -eq $expectedScenarios[$Case]) 'Required native-property scenarios were not all executed.'
     Write-Host ('PASS XML native properties ' + $Case + ' ' + $script:Scenarios)
 }
-catch {
-    # Deliberately report only the input-free assertion, never fixture XML/data.
-    $message = $_.Exception.Message.Replace($script:Marker, '[fixture]')
-    Write-Host ('FAIL XML native properties ' + $Case + ': ' + $message)
-    exit 1
+$selectedCases = if ($Batch) {
+    'LocalName', 'Attributes', 'Traversal', 'Payload', 'Presence', 'DataMembers', 'Serialization', 'SafeData'
 }
+else {
+    $Case
+}
+
+$failed = $false
+foreach ($selectedCase in $selectedCases) {
+    try {
+        Invoke-NativePropertyCase $selectedCase
+    }
+    catch {
+        # Deliberately report only the input-free assertion, never fixture XML/data.
+        $failed = $true
+        $message = $_.Exception.Message.Replace($script:Marker, '[fixture]') -replace '[\r\n]+', ' '
+        Write-Host ('FAIL XML native properties ' + $selectedCase + ': ' + $message)
+    }
+}
+if ($failed) { exit 1 }

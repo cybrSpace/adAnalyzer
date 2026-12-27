@@ -11,7 +11,8 @@ param(
         'Serialization',
         'Ownership',
         'ProfileOnly',
-        'NativeValues')]
+        'NativeValues',
+        'InMemory')]
     [string]$Case = 'Construction'
 )
 
@@ -139,7 +140,12 @@ $baseline = Microsoft.PowerShell.Management\Get-Content -LiteralPath (
     Join-Path $PSScriptRoot 'ProfileClassBaseline.json'
 ) -Raw -Encoding UTF8 | ConvertFrom-Json
 
-switch ($Case) {
+$selectedCases = @($Case)
+if ($Case -eq 'InMemory') {
+    # The in-memory cases own their inputs and share the analyzer and frozen baseline.
+    $selectedCases = @('Parity', 'Types', 'Merge', 'Serialization')
+}
+switch ($selectedCases) {
     'Construction' {
         $configuration = [ADAnalyzerProfile]::new()
         Assert-Profile ((Get-TypeRowsJson ($configuration.ToHashtable())) -ceq $baseline.NormalizedNull) 'Default constructor changed normalized values or types.'
@@ -936,6 +942,7 @@ public sealed class ADAnalyzerProfileFixtureFaultingDictionary : Hashtable
         $configuration = [ADAnalyzerProfile]::new()
         Assert-Profile ((Get-TypeRowsJson ($configuration.ToHashtable())) -ceq $baseline.NormalizedNull) 'Profile-only bootstrap cannot construct valid profiles.'
     }
+    { $true } {
+        Write-Output ('PASS profile class ' + $_)
+    }
 }
-
-Write-Output ('PASS profile class ' + $Case)
