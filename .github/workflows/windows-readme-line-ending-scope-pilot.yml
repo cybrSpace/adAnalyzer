@@ -1,0 +1,65 @@
+name: Verify exact README line-ending scope
+on:
+  push:
+    branches: [ci-pilot-windows-concurrency-3a9bf28-20261227]
+    paths: [.github/workflows/windows-readme-line-ending-scope-pilot.yml]
+permissions:
+  contents: read
+jobs:
+  check:
+    name: Test the published classifier in a local fixture
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: fa8c7e94e475d4d49e69dcbc421b9e37c3bde250
+          persist-credentials: false
+      - name: Exercise only the changed scope decision
+        shell: bash
+        run: |
+          python3 -B - <<'PY'
+          import os
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          workflow = Path(".github/workflows/powershell-tests.yml").read_text()
+          block = workflow.split("        run: |\n", 1)[1].split("\n  regression:", 1)[0]
+          scope = "\n".join(line[10:] for line in block.splitlines())
+          readme = Path("README.md").read_bytes().replace(b"\r\n", b"\n")
+          fence = (chr(96) * 3 + "powershell").encode() + b"\n"
+          cases = {
+              "prose": (readme.replace(b"\n", b"\nNew explanation.\n", 1), True),
+              "CRLF": (readme.replace(b"\n", b"\r\n"), True),
+              "lone CR": (readme.replace(fence, fence[:-1] + b"\r", 1), False),
+              "Unicode separator": (readme.replace(fence, fence[:-1] + chr(0x2028).encode(), 1), False),
+          }
+          with tempfile.TemporaryDirectory(prefix="readme-scope-") as directory:
+              root = Path(directory)
+              env = {**os.environ, "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                     "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+              def git(*args):
+                  return subprocess.check_output(["git", "-C", str(root), *args], env=env, text=True).strip()
+
+              git("init", "-q")
+              git("config", "core.autocrlf", "false")
+              (root / "README.md").write_bytes(readme)
+              git("add", "README.md")
+              git("commit", "-qm", "base")
+              base = git("rev-parse", "HEAD")
+              for name, (data, keep) in cases.items():
+                  assert data != readme, name
+                  git("checkout", "-q", "--detach", base)
+                  (root / "README.md").write_bytes(data)
+                  git("commit", "-qam", name)
+                  head = git("rev-parse", "HEAD")
+                  result = root / ".git" / "scope-output"
+                  result.write_text("")
+                  command = subprocess.run(["bash", "-c", scope], cwd=root, text=True, capture_output=True,
+                                           env={**env, "GITHUB_SHA": head, "GITHUB_EVENT_NAME": "push",
+                                                "PUSH_BEFORE": base, "PR_BASE": "", "PR_HEAD": "",
+                                                "GITHUB_OUTPUT": str(result)})
+                  assert command.returncode == 0 and result.read_text() == f"readme_only={str(keep).lower()}\n", (
+                      name, command.stdout, command.stderr, result.read_text())
+                  print("PASS", name)
+          PY
