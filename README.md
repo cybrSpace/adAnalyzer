@@ -1468,6 +1468,10 @@ The first result is `IdentityMatched` with one record read. The second is `Unkno
 
 The callbacks are trusted, synchronous host code. Supply one record per request, honor cancellation and the remaining time, and avoid emitting sensitive output. The engine checks elapsed time on return. It cannot forcibly interrupt a blocked callback or detect a withdrawal hidden by the trusted host. The identity check performs no native lookup, changes no enrollment and gives no policy verdict.
 
+For an automatic identity observation, add `DomainProfile.IdentityObservation(true)` to the domain profile templates. The trusted C# host passes the independent `InventoryReview` to the five-argument `CatalogAnalyzer.CreateManagedWorker` overload. Use separate managed sources for pages, population, current approval and the record. Plan performs no reads. The worker requires a complete Domain roster with one qualified row whose subject is the profile's domain ID. Other families remain independent.
+
+A current match appears as `Observed` with the record request reference. A missing approval, a replacement or insufficient evidence leaves the result `Unknown`. Check the enrollment, reader and roster before retrying. A disabled rule makes no approval or record request. This option does not change the default templates or enable native collection. The ordinary PowerShell catalog factory and the broker do not supply these trusted callbacks.
+
 AdminSDHolder DACL inheritance remains a separate post-D38 candidate outside the A82 count. It needs independently qualified selected-domain object identity and a readable DACL protection fact.
 
 ### A82 evidence stages

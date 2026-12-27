@@ -2392,6 +2392,8 @@ namespace ADAnalyzer.Assessment
         public string Phase { get; private set; }
         public int DirectoryReadAttempts { get; private set; }
         public int CatalogPopulationAttempts { get; private set; }
+        public int CatalogApprovalAttempts { get; private set; }
+        public int CatalogRecordAttempts { get; private set; }
         public int CatalogPageAttempts { get; private set; }
         public bool CancellationRequested { get; private set; }
         public bool Settled { get; private set; }
@@ -2402,11 +2404,14 @@ namespace ADAnalyzer.Assessment
         internal bool ReadOutstanding { get; private set; }
 
         internal ScanProgress(string phase, int attempts, bool cancelled, bool settled,
-            bool resultAvailable, string cleanupState, bool readOutstanding, int populationAttempts, int pageAttempts)
+            bool resultAvailable, string cleanupState, bool readOutstanding, int populationAttempts, int pageAttempts,
+            int approvalAttempts, int recordAttempts)
         {
             Phase = phase;
             DirectoryReadAttempts = attempts;
             CatalogPopulationAttempts = populationAttempts;
+            CatalogApprovalAttempts = approvalAttempts;
+            CatalogRecordAttempts = recordAttempts;
             CatalogPageAttempts = pageAttempts;
             CancellationRequested = cancelled;
             Settled = settled;
@@ -2427,6 +2432,7 @@ namespace ADAnalyzer.Assessment
         private Guid workerRunspace;
         private ScanResult result;
         private CatalogResult catalogResult;
+        private int approvalAttempts, recordAttempts;
         private int populationAttempts;
         private int pageAttempts;
         private readonly CancellationTokenSource catalogCancellation;
@@ -2478,7 +2484,7 @@ namespace ADAnalyzer.Assessment
         {
             lock (gate)
                 return new ScanProgress(phase, attempts, cancelled, settled, ResultAvailable, cleanupState,
-                    outstandingReads != 0, populationAttempts, pageAttempts);
+                    outstandingReads != 0, populationAttempts, pageAttempts, approvalAttempts, recordAttempts);
         }
 
         internal void BindRunspace(Runspace runspace)
@@ -2556,6 +2562,21 @@ namespace ADAnalyzer.Assessment
                 notificationFailed = true;
             }
             finally { currentCatalog.Value = previous; }
+        }
+
+        internal object ReadInventory(Func<InventoryRequest, object> reader, InventoryRequest request, bool approval)
+        {
+            lock (gate)
+            {
+                RequireActive();
+                if (approval)
+                    approvalAttempts++;
+                else
+                    recordAttempts++;
+                outstandingReads++;
+            }
+            try { return reader(request); }
+            finally { EndRead(); }
         }
 
         internal TReply ReadCatalog<TRequest, TReply>(Func<TRequest, TReply> reader,

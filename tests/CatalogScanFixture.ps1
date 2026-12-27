@@ -66,6 +66,112 @@ foreach ($template in $templates) {
     $lookup.Add($template.id, $template)
 }
 if ($lookup.Count -ne 268) { throw 'Incomplete rule inventory.' }
+
+& {
+    param($Loader,$ComputerRule)
+    $ambient = [Collections.Generic.List[string]]::new()
+    function Refuse-Ambient { $ambient.Add('unexpected'); throw 'Ambient acquisition.' }
+    foreach ($name in 'Get-ADObject','Get-ADUser','Get-ADDomain','Get-ADRootDSE','Get-CimInstance',
+        'Invoke-RestMethod','Invoke-WebRequest','Resolve-DnsName','Invoke-Command','New-PSDrive') {
+        Set-Alias -Scope Local -Name $name -Value Refuse-Ambient
+    }
+    $operation = 'AdminSDHolder.Identity'
+    $selection = @{
+        Operation = $operation; DomainId = 'north.example.invalid'; ScopeId = 'north'
+        SourceId = 'onboarding'; AuthorityId = 'records'; ReaderId = 'reviewer'
+        ReaderViewId = 'read-only'; Version = 3
+    }
+    $approved = $selection + @{
+        Approved = $true; ApprovalId = 'approval-3'; ExpiresUtc = [DateTimeOffset]::UtcNow.AddMinutes(5)
+        MaximumDuration = [TimeSpan]::FromSeconds(10); ObjectId = [guid]'6fad4e1d-5e16-4d6e-8801-b7fa768aeccc'
+    }
+    $adapter = ('CatalogApprovalSource`1' -as [type]).MakeGenericType([ADAnalyzer.Assessment.InventoryRequest])
+    $issued = [Collections.Generic.HashSet[guid]]::new()
+    foreach ($mode in 'approved','disabled','withdrawn','insufficient','replaced','wrong-domain','missing',
+        'pending','different-approval','expired-roster') {
+        $grant = [Activator]::CreateInstance($adapter)
+        $record = [Activator]::CreateInstance($adapter)
+        $grant.Reply = $approved.Clone()
+        $record.Reply = $selection + @{ ObjectId = $approved.ObjectId; Visible = $true; Complete = $true }
+        $frozen = $approved.Clone()
+        if ($mode -ceq 'pending') { $frozen.Approved = $false }
+        $review = [ADAnalyzer.Assessment.InventoryReview]::new($selection, $frozen, $grant.Callback, $record.Callback)
+        $rule = [ADAnalyzer.Assessment.DomainProfile]::IdentityObservation($mode -cne 'disabled')
+        $profile = [ADAnalyzer.Assessment.DomainProfile]::Create('demo','north','read-only',@($rule,$ComputerRule))
+        $profile.DomainPolicy.DomainId = 'north.example.invalid'
+        $domain = if ($mode -ceq 'wrong-domain') { 'other.example.invalid' } else { 'north.example.invalid' }
+        $subjects = @{ Domain = [string[]]@($domain); Computer = [string[]]@('peer') }
+        $enrollment = @{}
+        $pages = @{}
+        foreach ($name in 'Domain','Computer') {
+            $enrollment[$name] = @{SourceId = 'dc1'; AuthorityId = "roster-$name"}
+            $facts = if ($name -ceq 'Computer') { @{ enabled = $false } } else { @{} }
+            $pages["$name/"] = @{ Reply='CompleteFrom'; Source='dc1'; Rows=[hashtable[]]@(@{
+                Family=$name; SubjectId=$subjects[$name][0]; Qualified=$true; ScopeId='north'; ReaderViewId='read-only'
+                Facts=$facts; EvidenceId="input-$name"
+            }) }
+        }
+        $job = New-CatalogWorkerCase $profile $enrollment $subjects $pages -Scope north -View read-only
+        if ($mode -cne 'missing') {
+            $job.Owner = [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker(
+                $profile,$job.Pages.Callback,$job.Proofs.Callback,$enrollment,$review).Assessment
+            $job.Plan = $job.Owner.Plan()
+        }
+        try { $null = $job.Owner.Collect($job.Plan); throw 'Unexpected standalone collection.' }
+        catch { if ($_.Exception.GetBaseException() -isnot [ArgumentException]) { throw } }
+        if ($job.Order.Count -or $record.Calls.Count -or $grant.Calls.Count) { throw 'Early approval or page attempt.' }
+        $enabled = $mode -cne 'disabled'
+        if ($job.Plan.ActiveChecks.Contains($operation) -ne $enabled -or
+            $job.Plan.DisabledChecks.Contains($operation) -eq $enabled) { throw 'Lost enabled state.' }
+        if ($mode -ceq 'different-approval') { $grant.Reply.DomainId = 'other.example.invalid' }
+        if ($mode -ceq 'expired-roster') {
+            $grant.HoldUntil = [DateTimeOffset]::UtcNow.AddSeconds(2)
+            $job.Proofs.Inputs.Domain.Grant.ValidUntil = $grant.HoldUntil
+        }
+        if ($mode -ceq 'withdrawn') { $grant.Reply.Approved = $false }
+        if ($mode -ceq 'insufficient') { $record.Reply.Visible = $false }
+        if ($mode -ceq 'replaced') { $record.Reply.ObjectId = [guid]'1bdc6736-0372-4614-aa73-8bd5f4229842' }
+        $report = Invoke-CatalogWorkerCase $job @('Domain/','Computer/') -Overlap
+        $confirmed = [int]($mode -cin 'approved','withdrawn','insufficient','replaced','different-approval','expired-roster')
+        $read = [int]($mode -cin 'approved','insufficient','replaced')
+        if ($ambient.Count -or $grant.Calls.Count -ne $confirmed -or $record.Calls.Count -ne $read -or
+            $job.Receipt.CatalogApprovalAttempts -ne $confirmed -or $job.Receipt.CatalogRecordAttempts -ne $read) {
+            throw "Wrong approval or target attempts in $mode."
+        }
+        foreach ($request in @($grant.Calls.ToArray()) + @($record.Calls.ToArray())) {
+            if (!$issued.Add($request.RequestId) -or $request.RequestId -eq [guid]::Empty -or
+                $request.DomainId -cne 'north.example.invalid' -or $request.ReaderId -cne 'reviewer' -or
+                $request.ReaderViewId -cne 'read-only' -or $request.ScopeId -cne 'north' -or
+                $request.Operation -cne $operation -or $request.SourceId -cne 'onboarding' -or
+                $request.AuthorityId -cne 'records') { throw 'Wrong approval dispatch.' }
+        }
+        if ($mode -ceq 'disabled' -and ($report.Evaluation.Status -cne 'Complete' -or
+            $report.Evaluation.BlockedChecks.ContainsKey($operation))) { throw 'Disabled check affected the peer.' }
+        $peer = @($report.InspectObject('Computer','peer').Decisions)
+        $result = @($report.InspectObject('Domain',$domain).Decisions)
+        $coverage = if ($mode -ceq 'expired-roster') { 'Limited' } else { 'Complete' }
+        if ($peer.Count -ne 1 -or $peer[0].Outcome -cne 'Observed' -or $peer[0].EvidenceId -cne 'input-Computer' -or
+            $result.Count -ne [int]$enabled -or $report.Evaluation.PopulationCoverage -cne $coverage) {
+            throw "Changed independent outcome or roster for $mode."
+        }
+        if (!$enabled) { continue }
+        $item = $result[0]
+        $expected = @{
+            approved='ApprovedIdentityObserved'; withdrawn='ApprovalNotCurrent'; insufficient='UnqualifiedObservation'
+            pending='ApprovalRequired'; 'different-approval'='ApprovalNotCurrent'; 'expired-roster'='DomainUnverified'
+            replaced='IdentityChanged'; 'wrong-domain'='DomainUnverified'; missing='ApprovalRequired'
+        }
+        if ($item.CheckId -cne $operation -or $item.Reason -cne $expected[$mode]) { throw "Wrong identity reason for $mode." }
+        if ($mode -ceq 'approved') {
+            if ($item.Outcome -cne 'Observed' -or $item.EvidenceId -cne $record.Calls.ToArray()[0].RequestId.ToString('D') -or
+                $report.Evaluation.Status -cne 'Complete') { throw 'Missing distinct issued reference.' }
+        } elseif ($item.Outcome -cne 'Unknown' -or $null -ne $item.EvidenceId -or $report.Evaluation.Status -cne 'Limited') {
+            throw "Unexpected identity verdict for $mode."
+        }
+    }
+    Write-Host "PASS managed profile inventory observation and independent peer via $Loader"
+} $Loader $lookup['computer.disabled.flag']
+
 $example = @{
     ProfileId = 'example'
     ScopeId = 'example.invalid'

@@ -157,6 +157,29 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
         return result;
     }
 }
+// Supply an independent, request-bound response to the managed worker.
+public sealed class CatalogApprovalSource<T>
+{
+    public DateTimeOffset? HoldUntil;
+    public Hashtable Reply;
+    public readonly ConcurrentQueue<T> Calls = new ConcurrentQueue<T>();
+    public Func<T, object> Callback { get { return Read; } }
+    public object Read(T request)
+    {
+        Calls.Enqueue(request);
+        if (HoldUntil.HasValue)
+        {
+            TimeSpan interval = HoldUntil.Value - DateTimeOffset.UtcNow;
+            if (interval > TimeSpan.Zero && interval < TimeSpan.FromSeconds(5))
+                Thread.Sleep(interval + TimeSpan.FromMilliseconds(10));
+        }
+        var result = (Hashtable)Reply.Clone();
+        result.Add("RequestId", typeof(T).GetProperty("RequestId").GetValue(request, null));
+        result.Add("ObservedAt", DateTimeOffset.UtcNow);
+        return result;
+    }
+}
+
 '@
 
 function New-CatalogWorkerCase($Definition, $Enrollment, $Rosters, $Inputs, $Inventory = $null,
@@ -208,6 +231,7 @@ function Invoke-CatalogWorkerCase($Case, [string[]]$Pages, [switch]$Overlap) {
             $result.ReversedOverlaps -gt $result.OverlappingBatches -or
             (-not $eligible -and $result.OverlappingBatches)) { throw 'Wrong evaluation reserve or activity.' }
         $status = $owner.Status($op)
+        $Case.Receipt = $status
         $families = $Case.Plan.Families
         $trace = @(foreach ($name in $families) { "proof/$name" }) + @(foreach ($page in $Pages) { "page/$page" })
         if ($status.Phase -cne 'Completed' -or $status.CleanupState -cne 'Complete' -or -not $status.Settled -or -not $status.ResultAvailable -or
