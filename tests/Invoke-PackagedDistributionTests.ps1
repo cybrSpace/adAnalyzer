@@ -682,6 +682,7 @@ try {
                     }
                     else {
                         $readmeMarkers += 'PASS unpacked README Class worker opt-in refusals 2 without acquisition'
+                        $readmeMarkers += 'PASS unpacked README offline example with finding, explicit clear and missing evidence'
                     }
                     foreach ($marker in $readmeMarkers) {
                         if (@($childOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {

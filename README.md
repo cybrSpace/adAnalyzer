@@ -1,28 +1,103 @@
 # AD Analyzer
 
-AD Analyzer collects and evaluates Active Directory, Group Policy, and Windows host evidence. Start with the smallest scope that can answer your question. Keep the result together with its source, observation time, and coverage.
+AD Analyzer evaluates evidence about Active Directory objects, Group Policy and Windows hosts. An approved profile defines the scope and rules. The report shows the findings for each affected object and explains where evidence is missing.
+
+Start with the offline example below. If you already have a report, [reopen it by scan ID](#read-a-shared-report) or [view an approved local artifact](#view-an-approved-recorded-report). Both display recorded results without a new scan.
+
+## Try an offline example
+
+Extract the trusted package to a local directory. Keep `ADEnvironment.psd1`, `bin/`, `lib/` and `profiles/` together. Start a fresh PowerShell session in that directory. The Windows test matrix covers Windows PowerShell 5.1, PowerShell 7.6.10 LTS and PowerShell 7.7.0.
+
+This example uses the Class loader, one packaged rule and three synthetic observations. It needs no directory connection, credentials, RSAT or broker. Paste the whole block into that session. The report stays in memory.
+
+```powershell
+. ./bin/ADAnalyzer.ps1
+$part = Import-PowerShellDataFile -LiteralPath './profiles/Catalog-ResultantPolicy-01.psd1'
+$catalogProfile = @{
+    ProfileId = 'example'
+    ScopeId = 'example.invalid'
+    ReaderViewId = 'reviewed'
+    Families = @('User')
+    Rules = @($part.Rules | Where-Object id -CEQ 'account.expiry.flag')
+}
+$assessment = (New-ADAnalyzer -CatalogProfile $catalogProfile).Assessment
+$plan = $assessment.Plan()
+$examples = foreach ($name in 'demo-one', 'demo-two', 'demo-three') {
+    $facts = @{ enabled = $true }
+    if ($name -cne 'demo-three') {
+        $facts.passwordNeverExpires = ($name -ceq 'demo-one')
+    }
+    @{
+        Family = 'User'
+        SubjectId = $name
+        EvidenceId = "evidence-$name"
+        ScopeId = 'example.invalid'
+        ReaderViewId = 'reviewed'
+        Qualified = $true
+        Facts = $facts
+    }
+}
+$result = $assessment.Scan($plan, [object[]]$examples)
+$report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+$report.Evaluation | Format-List Status, PopulationCoverage
+$report.FindingsByObject
+$report.Evaluation.Decisions | Format-Table SubjectId, CheckId, Outcome, Reason, EvidenceId -Wrap
+$report.InspectObject('User', 'demo-two').Decisions
+```
+
+### Read the first report
+
+| Object | Expected outcome | Why |
+| --- | --- | --- |
+| `demo-one` | `Finding` | The enabled account has the flag set. This is the only object in `FindingsByObject`. |
+| `demo-two` | `ScopedNonfinding` | The flag is explicitly clear. The last command shows the check and evidence reference even though the object has no finding. |
+| `demo-three` | `Unknown` | The observation omits the flag. No decisive reference can be issued for this check. |
+
+Here `Status` and `PopulationCoverage` are both `Limited` for different reasons. The missing flag prevents a decision for one account. The three supplied observations also lack an independent roster proving that every expected account was seen. Keep the other two decisions and their scope.
+
+### Choose your next task
+
+| I want to… | Start here |
+| --- | --- |
+| Use an approved domain profile | [Scan the catalog](#scan-all-object-classes-and-review-findings-by-object) or [create a domain profile](#create-an-independent-domain-profile) |
+| Review an assessment on the synthetic Windows host | [Start a foreground scan](#run-a-shared-foreground-scan-on-the-synthetic-host), [save it](#save-a-shared-report) or [launch in the background](#start-a-shared-scan-in-the-background) |
+| Understand a gap | [Check the population](#check-population-coverage), [check missing rule contexts](#check-for-missing-rule-contexts) and [review the playbook limits](#playbook-coverage) |
+| Work with existing evidence | [Read, compare or explicitly reevaluate](#prepare-open-and-compare-cold-evidence) |
+| Recover interrupted work | [Check the broker record](#coordinate-scans-on-a-shared-windows-host) or [resume a private checkpoint](#resume-a-bounded-checkpoint-scan) |
+| Check package requirements | [Choose the loader](#choose-a-route) and [review installation requirements](#install-a-pinned-windows-package) |
+
+The examples below describe separate workflows. Read the prerequisites for your selected route before running a block. Keep reports, identifiers and evidence private.
 
 ## Scan all object classes and review findings by object
 
-Create one profile per domain. Each scan asks your authorized page reader for every object class in that profile and runs every applicable enabled rule on the objects it returns. You don't need to select individual objects or checks.
+Use one approved profile per domain. Its selected families, enabled checks and settings apply automatically to every applicable object the reader returns. The host supplies the reader and its authority separately. The profile contains no list of expected subjects.
 
-After loading the package, use your approved normalized reader (`$readPage`). The reader is supplied by the host. This example makes no implicit connection to Active Directory.
+**Before running this example**, load the package and supply your approved normalized page reader as `$readPage`. The scan invokes that reader. It has no implicit directory connection. For a self-contained alternative, use [supplied observations](#evaluate-a-catalog-of-supplied-observations) and the [synthetic page example](#read-the-selected-families-in-pages).
 
 ```powershell
-$profile = New-ADAnalyzerDomainProfile -ProfileId 'baseline' -ScopeId 'example.invalid' -ReaderViewId 'unit'
-$assessment = (New-ADAnalyzer -CatalogProfile $profile -PageSource $readPage).Assessment
+$catalogProfile = New-ADAnalyzerDomainProfile -ProfileId 'baseline' -ScopeId 'example.invalid' -ReaderViewId 'unit'
+$assessment = (New-ADAnalyzer -CatalogProfile $catalogProfile -PageSource $readPage).Assessment
 $report = $assessment.ScanReport()
 $report.Evaluation | Format-List Status, PopulationCoverage
 $report.FindingsByObject | Format-Table Family, SubjectId, @{Name='Checks'; Expression={ $_.Findings.CheckId -join ', ' }} -Wrap
 ```
 
-Each group keeps the original findings, including severity, guidance and evidence IDs, in `Findings`. Only objects with findings appear here. For the overall counts, inspect `$report.Totals`. Check `Evaluation.Decisions` for unknowns and `Evaluation.BlockedChecks` for missing approvals. An empty list cannot establish compliance when coverage is limited.
+Read `Status` and `PopulationCoverage` first. Then inspect the report at the level you need.
 
-The default profile includes all 52 packaged families and 264 enabled checks. Three checks remain held and the backup role requires explicit selection. Supply the domain's managed rotation interval to add managed-account checks. Use a [custom profile](#create-an-independent-domain-profile) for a narrower scope. The [reader example](#read-the-selected-families-in-pages) shows how to return pages. Existing readers and explicit templates keep their scope.
+| Question | Where to look |
+| --- | --- |
+| How many outcomes were issued? | `$report.Totals` |
+| Which objects have findings? | `FindingsByObject` groups the original findings with severity, guidance and evidence IDs. |
+| What happened to an object with no findings? | `InspectObject` with the exact family and subject ID returns all issued decisions for that pair. Missing detail leaves the question unanswered. |
+| Which checks need more evidence? | Check `Evaluation.Decisions` for unknowns, `Evaluation.BlockedChecks` for missing approvals and `Evaluation.DimensionGaps` for missing positions. |
+
+An empty findings list cannot establish compliance when coverage is limited. A supported exclusion appears as `NotApplicable`. An active exception leaves the original finding visible.
+
+The default profile spans 52 families. Of 268 templates, 264 are enabled by default. Of those, 248 are decision rules and 16 produce diagnostics, review information or other observations. Three templates remain on hold and the backup role needs explicit selection. The [domain profile](#create-an-independent-domain-profile) can narrow the selection. Supplying the domain's managed rotation interval adds managed-account checks. Existing readers and explicit templates keep their own scope.
 
 ### Review groups
 
-A group is an assessed object in its own right. Return one qualified `Group` observation per group from the authorized page reader. A group mentioned only in a user's membership path does not count as a group observation. To see the group findings from the same report, use the following filter.
+A group needs its own qualified `Group` observation. A reference in a user's membership path cannot supply that observation. Filter the issued report to review group findings.
 
 ```powershell
 $report.FindingsByObject | Where-Object Family -CEQ 'Group' | ForEach-Object {
@@ -30,35 +105,37 @@ $report.FindingsByObject | Where-Object Family -CEQ 'Group' | ForEach-Object {
 }
 ```
 
-The profile checks missing ownership, owners outside the approved inventory, empty groups, nesting, built-in operator membership and foreign members in privileged groups. Supply the observed member and parent counts, including explicit zeros. Missing or unreadable counts leave the affected check unknown. Built-in groups are excluded from the general empty and nested checks. When requested, `sid` and `groupSid` must describe the same group. The owner approval and privileged SID checks use the domain's separate approved inventory.
+The profile covers missing and unapproved owners, empty groups, nesting, built-in operator membership and foreign members of privileged groups. General empty and nested checks exclude built-in groups.
+
+The reader must provide observed member and parent counts, including explicit zeros. Missing or unreadable counts leave the affected check unknown. When requested, `sid` and `groupSid` must identify the same group. Owner approval and privileged SIDs come from the domain’s separate approved inventory.
 
 ## Tactical Hardening Playbook
 
-1. **Start with an offline report or an inert Plan.** If you already have an independently approved artifact, use [recorded reporting](#view-an-approved-recorded-report). Otherwise [plan one account check](#plan-a-bounded-account-assessment) with an approved source, reader view, and OU. Inspect the planned rule, request, and scope before supplying a credential.
-2. **Collect only the approved evidence.** Run the bounded scan explicitly with the authorized reader. Use the general assessment only for a wider, separately reviewed scope. Add host or ACL collection only when the finding needs that evidence and the reader can access it.
-3. **Prioritize supported findings and investigate gaps.** Review the finding's subject, rule, source, time, and coverage together. For typed account results, a `Finding` is a supported observation and a `ScopedNonfinding` is a clear result within the checked scope. `NotApplicable` requires a supported exclusion. `Unknown` or `Limited` signals missing facts or coverage. General results have their own check statuses, so inspect the affected rows and collection errors even when the aggregate says `Complete`.
-4. **Choose the smallest safe follow-up.** Verify the subject, source, rule, reader visibility, coverage, and freshness before interpreting an incomplete or incomparable result. Use the [controlled original-to-recheck workflow](#controlled-original-to-recheck-workflow) where its exact approvals and evidence qualify. A recorded result, new standalone observation, and qualified linked clearance are distinct outcomes.
-5. **Keep any change under the responsible owner's approval.** Read-only collection, a remediation plan, and Preview expose evidence or intent. They grant no authority to make a change. Use the relevant directory, host, backup, or policy owner's separate approval and recovery process, then confirm the outcome through comparable evidence. See the [playbook coverage and next observations](#playbook-coverage).
+Use the [17-topic guide](#playbook-coverage) to interpret the limits of a result. The [five evidence stages](#a82-evidence-stages) distinguish a documented rule, an exercised implementation, saved evidence, separate action approval and release qualification.
+
+1. **Confirm scope.** Use an [approved recorded report](#view-an-approved-recorded-report) or inspect an [inert Plan](#plan-a-bounded-account-assessment). Keep the source, reader view, subject, rule, time and coverage together. A wider assessment, host collection or ACL collection needs its own reviewed scope and permissions.
+2. **Read the underlying decisions.** A scoped result applies only to the subject and evidence shown. General assessments have separate check statuses. Review collection errors and individual results even when the aggregate says `Complete`.
+3. **Keep follow-up separate.** A recorded answer, a new standalone observation and a [qualified linked recheck](#controlled-original-to-recheck-workflow) make different claims. A read-only report, plan or Preview grants no authority to make changes. Changes require the responsible owner's approval, recovery process and comparable follow-up evidence.
 
 ## Choose a route
 
-Extract the package to a trusted local directory and start a fresh PowerShell process there. Keep `ADEnvironment.psd1`, `bin/`, `lib/`, and `profiles/` together. Windows PowerShell 5.1, PowerShell 7.6 LTS, and PowerShell 7.7 are covered by the Windows regression matrix. The shipped workflow pins PowerShell 7.6.10 and 7.7.0 for the two Core lanes. The Windows manifest loads the packaged directory provider. Installed RSAT, GroupPolicy, and GPMC are unnecessary.
+The Class loader supports offline work without importing the provider. The Windows manifest loads the bundled provider. It requires no installed RSAT, GroupPolicy or GPMC. For the Windows versions and package layout, see [first use](#try-an-offline-example).
 
 | Task | Entry point | What it does |
 | --- | --- | --- |
-| Plan or collect a typed account assessment | Windows manifest, `New-ADAnalyzer -ProfilePath`, then `.Assessment` | Plan shows the selected check and bounded request. Scan explicitly acquires and evaluates. |
+| [Plan a bounded account assessment](#plan-a-bounded-account-assessment) | Windows manifest, `New-ADAnalyzer -ProfilePath`, then `.Assessment` | Plan shows the selected check and bounded request. Scan explicitly acquires and evaluates. |
 | [Run a shared scan or read a saved report](#run-a-shared-foreground-scan-on-the-synthetic-host) | Windows, `bin/Invoke-ADAnalyzerForeground.ps1 -Shared` | Requires a running synthetic broker, an approved profile and current operator access. |
 | [Run the owner-only foreground pilot](#run-the-owner-only-foreground-pilot) | Windows, `bin/Invoke-ADAnalyzerForeground.ps1` | Runs the registered synthetic profile and displays the issued results. |
-| Plan a scan on the packaged worker | Windows manifest, `New-ADAnalyzer -UseScanWorker -WorkerProfile` | Issues an inert Plan for the worker. Start or Scan explicitly admits the approved read. |
-| View an exact approved artifact on Windows | `bin/Start-ADAnalyzer.ps1 -Operation recorded-report` | Displays the stored decision and evidence limits or returns one report object with `-PassThru`. |
-| Open, report, or explicitly reevaluate a cold artifact | Class loader, `bin/ADAnalyzer.ps1` | Uses a caller-approved local stream. Runs on supported PowerShell on Windows and the portable offline route on macOS. |
-| Use the general assessment and reporting workflow | Windows manifest, `Get-ADAnalyzerAssessment` and `Export-ADAnalyzerAssessment` | Collects the requested scope and exports JSON, HTML, or CSV when requested. |
+| [Plan a worker scan](#run-a-scan-on-the-packaged-worker) | Windows manifest, `New-ADAnalyzer -UseScanWorker -WorkerProfile` | Issues an inert Plan for the worker. Start or Scan explicitly admits the approved read. |
+| [View an approved artifact on Windows](#view-an-approved-recorded-report) | `bin/Start-ADAnalyzer.ps1 -Operation recorded-report` | Displays the stored decision and evidence limits or returns one report object with `-PassThru`. |
+| [Open or reevaluate a cold artifact](#prepare-open-and-compare-cold-evidence) | Class loader, `bin/ADAnalyzer.ps1` | Uses a caller-approved local stream. Runs on supported PowerShell on Windows and the portable offline route on macOS. |
+| [Use general reporting](#general-reporting-and-operator-safety) | Windows manifest, `Get-ADAnalyzerAssessment` and `Export-ADAnalyzerAssessment` | Collects the requested scope and exports JSON, HTML, or CSV when requested. |
 | Inspect copied Group Policy files | Class loader or Windows manifest, `Read-ADAnalyzerGpo` | Parses a local copy and reports recognized settings and unparsed inventory. |
 | Review a proposed remediation | Windows manifest, `New-ADAnalyzerRemediationPlan` | Produces a plan for review. Apply and Undo are distinct, guarded operations. |
 
-The bundled provider supports directory reads on Windows. Live directory acquisition requires an authorized reader, a reachable AD Web Services endpoint, and access to the requested directory objects. GPO collection also needs read access to SYSVOL. The Class loader supports offline operations without importing the provider. Start a fresh PowerShell process when changing package versions. If the loaded assessment engine differs from the selected package, the factory and scan worker refuse to proceed. Let outstanding scans settle before replacing package files.
+**Changing package versions.** Let outstanding scans settle before replacing files. Start a fresh PowerShell process in the selected package. The factory and scan worker refuse a loaded assessment engine from a different generation.
 
-The shipped `bin/` directory contains PowerShell entry points and five C# compilation inputs. Edit the grouped C# sources in `src/`, then run `pwsh -File src/Build-TypeBundles.ps1` to refresh the shipped bundles.
+**Provider boundary.** Directory acquisition on Windows requires an authorized reader, access to the selected objects and a reachable AD Web Services endpoint. GPO collection also needs SYSVOL read access. The offline example needs neither.
 
 ## Install a pinned Windows package
 
@@ -98,15 +175,17 @@ To bind the assembly check to the physical installation you previously approved,
     -RootIdentity $approvedWitness.RootIdentity -DirectoryIdentity $approvedWitness.DirectoryIdentity
 ```
 
-The Windows tests use disposable signatures and private locations for both installation layouts. They check the two selected commands in the caller and a fresh worker while the broker holds the selected package open. They also verify that a damaged second copy is refused and the original can still be selected explicitly. These tests do not establish automatic rollback, production signing or live AD and SYSVOL behavior.
+Windows fixtures use disposable signatures and private locations for both installation layouts. They check the two selected provider commands in the caller and a fresh worker under the broker’s held package. A separate test uses two physical copies of the same signed inventory, refuses a damaged copy and explicitly reopens the original. Automatic rollback, production signing and live AD or SYSVOL behavior remain separate qualifications.
 
-**A successful verification applies to that inspection.** The verifier releases its handles when it returns. An ordinary later import needs its own approval. Do not treat a previous metadata receipt as proof of which package a later process used.
+**Verification ends with the inspection.** The verifier releases its handles on return. A later import needs its own approval and proof of package identity.
 
 ## View an approved recorded report
 
-Obtain the exact file path, artifact ID, version, and SHA-256 through your independent approval process. Use that approved digest rather than deriving approval from the file you are about to open. Select a stable ordinary file in a trusted directory tree on a local fixed Windows drive. The launcher rejects network paths, links and reparse points, device paths, and path aliases outside its exact local path contract.
+Use this Windows route for a standalone artifact. For a broker report, [use the confirmed scan ID](#read-a-shared-report).
 
-With the four approved values already assigned in your process, run:
+Obtain the exact path, artifact ID, version and SHA-256 independently of the file. Select a stable ordinary file in a trusted directory tree on a fixed local Windows drive. The launcher rejects network paths, links, reparse points, device paths and aliases outside its exact local path contract.
+
+Assign all four approved values in the current process before opening the report.
 
 ```powershell
 $artifactSelection = @{
@@ -119,13 +198,18 @@ $artifactSelection = @{
 $LASTEXITCODE
 ```
 
-The display includes `Execution: Recorded`, the recorded `Outcome`, `Coverage`, `Uncertainty`, and `NextSafeObservation`. When invoking the script inside PowerShell, use `-PassThru` for the report object. A separate `-File` process emits text on stdout. Exit `0` means the recorded report was admitted and rendered. Exit `1` means the script refused the request or encountered an error. A recorded Finding or Limited decision can render successfully. A recorded Unknown with Limited coverage retains the issued decision and can explain a recognized evidence limit. A recorded next-logon Unknown describes the uncertainty and points to a fresh comparable observation.
+Check `Execution: Recorded`, `Outcome`, `Coverage`, `Uncertainty` and `NextSafeObservation`. A recorded `Unknown` can explain the evidence gap. For a next-logon result it can point to a fresh comparable observation.
 
-`recorded-report` is a script operation. It accepts the artifact selection and optional `PassThru`. It makes no directory reads, reevaluates no rule, and publishes no files. It owns and disposes its read-only handle. The exported `Start-ADAnalyzer` function retains its existing operations.
+| Script exit | Interpretation |
+| --- | --- |
+| 0 | The report was admitted and rendered. It can contain a finding or Limited coverage. |
+| 1 | The request was refused or rendering failed. |
+
+The `recorded-report` script operation accepts the artifact selection and optional `-PassThru` for an object inside PowerShell. A separate `-File` process emits text on stdout. The script closes its read-only handle and performs no directory reads, reevaluation or publication. The exported `Start-ADAnalyzer` function keeps its existing operations.
 
 ## Plan a bounded account assessment
 
-Create a restricted PowerShell data file containing the intended typed assessment profile. Use approved values for the exact directory authority, naming context, server, reader identity and view, scope ID, and search base. This profile is distinct from the general rule profiles used by `Import-ADAnalyzerProfile`. Start with Plan and inspect the request before using a credential. This example is for planning only. Replace the example values with the configuration approved for your scope.
+This Plan example uses a restricted PowerShell data file for a single typed check. General profiles loaded by `Import-ADAnalyzerProfile` use a different format. The example values are synthetic. The exact directory authority, naming context, server, reader identity and view, scope ID and search base require independent approval before use.
 
 ```powershell
 @{
@@ -160,7 +244,7 @@ The typed profile runs one case-sensitive `RuleId`. Omit it for the default. Add
 
 Default and scoped opt-in profiles reject the `SubjectGuid` key even when it is set to `$null`. Exact-user and exact-computer profiles require a nonempty GUID, supplied as a typed GUID in a dictionary or as a canonical hyphenated string without braces. Omitted, null, empty, all-zero, or malformed selections are refused before planning a read.
 
-For a scoped opt-in, add this field to a copy of the input profile:
+A scoped opt-in adds one field to a copy of the profile.
 
 ```powershell
 @{
@@ -168,7 +252,7 @@ For a scoped opt-in, add this field to a copy of the input profile:
 }
 ```
 
-For an exact-user opt-in, add both fields. Replace this example GUID with the independently approved subject:
+An exact-user opt-in adds both fields. The sample GUID stands for the independently approved subject.
 
 ```powershell
 @{
@@ -177,7 +261,7 @@ For an exact-user opt-in, add both fields. Replace this example GUID with the in
 }
 ```
 
-Open a fresh Windows PowerShell process and use the manifest to inspect the plan without acquiring directory data:
+In a fresh Windows PowerShell process, the manifest can show the Plan without reading directory data.
 
 ```powershell
 $env:ADPS_LoadDefaultDrive = '0'
@@ -190,7 +274,7 @@ $plan
 
 Plan itself performs no directory I/O. Manifest import loads the bundled provider. To plan without loading it, use the portable Class loader by dot-sourcing `./bin/ADAnalyzer.ps1` in a fresh process, then call the same typed factory and Plan. The user request covers one OU level and one bounded page of up to four rows. Exact-user selection adds the approved GUID to that request. Inspect `$plan.Profile.RuleId`, `$plan.UserRequest`, and `$plan.EvidenceBoundary` to confirm the actual check and request.
 
-Only when you intend the approved read, pass the selected reader credential explicitly:
+The following block requires an explicitly approved read and the selected reader credential.
 
 ```powershell
 $scan = $analyzer.Assessment.Scan($plan, $approvedReaderCredential)
@@ -198,7 +282,7 @@ $scan.Status
 $scan.Results
 ```
 
-For a separate acquisition and evaluation, use the same reviewed plan:
+Use the same reviewed Plan to separate collection from evaluation.
 
 ```powershell
 $evidence = $analyzer.Assessment.Collect($plan, $approvedReaderCredential)
@@ -246,7 +330,18 @@ $domainPlan.GetDomainSettings().UsesAutomaticPaging()
 $domainPlan.UserRequest
 ```
 
-An explicit `ObjectFamilies` array can select `Users`, `Computers`, `Groups`, and `GPOs` in the desired collection order. Select at least one supported check for each selected account family. Users support the two checks shown above. An explicit Users selection also supports `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING`. Only that check adds `pwdLastSet` to the user request. Missing or invalid values leave its decision Unknown without invalidating sibling checks. Computers support `COMPUTER.DISABLED_STATE`. By default Groups and GPOs provide inventory only. A plan that selects only inventory families uses `Checks = @()`. For example, set `ObjectFamilies = @("GPOs")` for a GPO inventory. `$domainPlan.GetDomainRequests()` shows the ordered directory requests. Each family uses its own continuation and evidence. A short or empty page can have a successor. Inspect `$scan.GetDomainEvaluation().Collection.GetFamilyEvidence()` for the admitted observations, terminal replies, and limitations for each family. The packaged typed paths exercise these selections with synthetic replies. The Windows coordinator binds the original ordered family selection and every request when it replays an ordinary or scheduled scan. For example, use one approved profile for interactive Users and Groups and another for scheduled Computers and GPOs. Each scan covers its own approved families and reader observation. Native Domain paging and SYSVOL acquisition require separate qualification.
+Use `ObjectFamilies` to specify collection order. Each selected account family needs at least one supported check.
+
+| Family | Selection and evidence |
+| --- | --- |
+| `Users` | The two checks above share the same observations. Explicit Users selection also supports `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING`. Only this check adds `pwdLastSet`. A missing or invalid value leaves that decision Unknown without invalidating sibling checks. |
+| `Computers` | Supports `COMPUTER.DISABLED_STATE`. |
+| `Groups` | Inventory by default. A subtree profile can also select the supported Group checks. |
+| `GPOs` | Inventory by default. A GPO-only inventory uses `ObjectFamilies = @("GPOs")` and `Checks = @()`. |
+
+For an inventory-only selection, use an empty `Checks` array. Inspect `$domainPlan.GetDomainRequests()` for the ordered requests. Each family has its own continuation and evidence. A short or empty page may still have a successor. After a scan, `$scan.GetDomainEvaluation().Collection.GetFamilyEvidence()` identifies admitted observations, terminal replies and limits.
+
+The Windows coordinator binds the original family order and requests for ordinary and scheduled replay. Interactive Users and Groups and scheduled Computers and GPOs can use independent profiles. Each result covers its own scope and reader observation. Packaged tests use synthetic replies. Native Domain paging and SYSVOL acquisition require separate qualification.
 
 **Declare policy in the profile.** For a versioned profile, use the same format for every entry in `Checks`. Start with the Domain example above. This copy keeps the original shorthand profile available for the examples below. The operator chooses the approved profile and scope once. Scan applies each enabled check to every applicable account it discovers, including later pages.
 
@@ -283,7 +378,17 @@ A set flag on an enabled user produces a finding under this rule. Setting `Expec
 
 Use Review, Low, Medium, High or Critical for severity and up to 512 characters of non-sensitive guidance. A malformed or unsupported declaration fails before collection. A profile grants no directory access or remediation authority. Stored account flags and effective password policy require separate evidence.
 
-**Automatic paging.** Omit both `MaximumPages` and `MaximumRows`. No population estimate or count query is needed. The default `PageSize` is 128 and you can select a smaller positive size. `UsesAutomaticPaging()` returns true and both total limits read as zero to indicate omission. Supplying zero explicitly is invalid. A scan stops a family after 32 consecutive empty nonterminal replies or when a whole page would exceed the shared 512 MiB estimated evidence budget. The estimate charges for retained text, continuations, batches, rows and decision storage. Actual process memory varies. Automatic paging also refuses an account page before parsing if a distinguished name or category exceeds 4,096 characters or an account has more than 16 classes. Check `GetFamilyEvidence()` for `PageFieldLimitExceeded`, `PageProgressUnavailable` or `EvidenceBudgetExhausted`. Prior accepted batches remain available with Limited coverage. Completion describes the observed pages and reader view. A changing directory can prevent a point-in-time population claim.
+**Automatic paging.** Omit `MaximumPages` and `MaximumRows`. The default `PageSize` is 128 and permits smaller positive values. `UsesAutomaticPaging()` returns true. Both total limits read as zero when omitted. Explicit zero is invalid. The reader needs no population estimate or count query.
+
+When a family stops early, inspect `GetFamilyEvidence()`. Earlier admitted batches remain available with Limited coverage.
+
+| Reason | Boundary |
+| --- | --- |
+| `PageFieldLimitExceeded` | Before parsing an account page, a distinguished name or category exceeds 4,096 characters or an account has more than 16 classes. |
+| `PageProgressUnavailable` | The reader returns 32 consecutive empty nonterminal replies. |
+| `EvidenceBudgetExhausted` | The next whole page would exceed the shared 512 MiB evidence estimate for retained text, continuations, batches, rows and decisions. Actual process memory varies. |
+
+Completion describes the observed pages and reader view. A changing directory can prevent a point-in-time population claim.
 
 **Explicit limits.** To require a fixed ceiling, supply `PageSize` and `MaximumPages` (up to 32). With `MaximumRows` supplied, the page ceiling can be up to 1,024. The row ceiling is 100,000 for a single family. Multiple explicit families can request more within their page envelope. The collector reserves one initial page request per remaining family. A page exceeding the remaining row budget is refused as a whole. These limits stay bound to the approved Plan and scheduled occurrence.
 
@@ -324,7 +429,17 @@ Deadline checks begin with the scan or collection operation and include worker p
 
 Use distinct check IDs. To compare two password-expiry settings on the same observations, select `ACCOUNT.PASSWORD_NEVER_EXPIRES` twice, with a different ID for each check. Set `AllowPasswordNeverExpires` to `$false` (the default) on one and `$true` on the other. With complete evidence for an enabled user whose flag is set, the first reports a finding and the second reports `AllowedByProfile`. Repeating the same effective setting is rejected. The shorthand format supports up to three checks with explicit families. The separate named-account route still requires a subject GUID for next-logon checks.
 
-A qualified typed page provider admits each reply through the active request, which checks the row limit before copying it. The two user checks evaluate the same acquired users and account-control values. A computer check evaluates only the admitted computers. The Domain report’s `GetGroups()` method returns the directory GUID and distinguished name of each verified, unambiguous Group observation in collection order. Inspect the Group family’s coverage before interpreting that inventory. Group inventory alone does not establish membership. `GetGpos()` returns verified directory object GUIDs, policy GUIDs, and distinguished names from the selected domain’s policy container. This inventory does not read policy files, resolve links, or evaluate effective policy. Inspect `$scan.GetDomainEvaluation().Collection` for accepted pages and page coverage, and `$scan.GetDomainEvaluation().Checks` for each check's decisions. `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` projects the issued evaluation without acquisition or reevaluation. The bundled `Get-ADUser` binding cannot attest this bounded page contract. Native Domain paging and durable Domain recovery require separate qualification.
+The active request checks row limits before copying a reply. The two User checks share account-control values. Computer decisions use admitted Computers only.
+
+| Issued view | Contents and limits |
+| --- | --- |
+| `$scan.GetDomainEvaluation().Collection` | Accepted pages and coverage. |
+| `$scan.GetDomainEvaluation().Checks` | Decisions by check. |
+| `[ADAnalyzer.Assessment.Reports]::ForDomainScan($scan)` | The issued evaluation, with no new collection or evaluation. |
+| `GetGroups()` on the Domain report | Verified unambiguous group GUIDs and distinguished names in collection order. Check family coverage. Inventory alone cannot establish membership. |
+| `GetGpos()` on the Domain report | Verified directory object GUIDs, policy GUIDs and distinguished names from the selected domain’s policy container. Inventory reads no policy files and cannot establish links or effective policy. |
+
+The bundled `Get-ADUser` binding cannot attest this bounded paging contract. Native Domain paging and durable recovery require separate qualification.
 
 The package includes an internal LDAP paging adapter. The synthetic fixture compiles it with a raw provider and uses the packaged scan worker. There is no production connection setting. A successful page alone leaves reader visibility unverified.
 
@@ -350,7 +465,15 @@ $report.GetFindingsByObject()
 
 Use only the summary and object views when presenting these results. The original scan, report wrapper, evaluation and raw guidance can contain identifiers withheld from these views. Keep them private. Protect the visible findings and identifiers too.
 
-Check assessment status and population coverage separately. Inspect `$summary.Families` for missed identities and `$summary.Checks` for missed check positions. A blank expected count means the denominator is unknown. Zero means the approved population was empty. `Unknown` includes uncertain answers for withheld identities. `WithheldObjects` counts positions by family, so a disputed identity seen in both families counts twice. A visible object can be missing from the approved roster and still appear in the report. `FindingsBySeverity` counts findings only. `Affected` previews up to five visible objects with findings or uncertainty.
+Read evaluation status and population coverage separately.
+
+| Summary field | Meaning |
+| --- | --- |
+| `$summary.Families` and `$summary.Checks` | Missed identities and check positions. A blank expected count means unknown. Zero means the approved population was empty. |
+| `Unknown` | Includes uncertain answers for withheld identities. |
+| `WithheldObjects` | Counts positions by family. One disputed identity across two families counts twice. A visible object can still appear when missing from the approved roster. |
+| `FindingsBySeverity` | Counts findings only. |
+| `Affected` | Previews up to five visible objects with findings or uncertainty. |
 
 For bulk inspection, stream `$report.GetObjects()` once. It includes visible objects with no findings. Repeated single-object lookups each search from the start of the report. To inspect a single object, set `$objectGuid` to its directory GUID and reuse the report.
 
@@ -380,7 +503,16 @@ $assessment = (New-ADAnalyzer -WorkerProfile $population -UseScanWorker).Assessm
 $populationPlan = $assessment.Plan()
 ```
 
-The provider must qualify the selected reader, subject and fields for each request. This controlled route also requires an independent, consistent roster for complete coverage. The roster is never a query filter. A normally terminal response with a missing or substituted identity leaves coverage `Limited` with reason `PopulationRosterMismatch`. Missing or inconsistent roster proof yields `PopulationCoverageUnverified`. Reconcile the expected population before using the totals. In the Domain report, a visible enabled user's explicit clear bit yields `ScopedNonfinding` with reason `PasswordNeverExpiresClear`. The set bit normally yields a finding. A later denied page leaves both decisions usable and the population `Limited`. Keep the family reason and review the affected scope before drawing a wider conclusion. `GetObservationId()` on the decision identifies the observation within its batch. Missing, ambiguous or unverified evidence yields no decisive reference. An omitted account has no issued result. Recheck its visibility before making any claim about it.
+The provider must qualify the reader, subject and fields for each request. Use a consistent independent roster for coverage. The roster stays outside query filters.
+
+| Observation | Report |
+| --- | --- |
+| Terminal response omitted or substituted an identity | `Limited` with `PopulationRosterMismatch`. Reconcile the population before using totals. |
+| Missing or inconsistent roster proof | `PopulationCoverageUnverified`. |
+| Visible enabled user with an explicitly clear bit | `ScopedNonfinding` with `PasswordNeverExpiresClear`. A set bit normally produces a finding. |
+| Denied later page | Keep decisive earlier results and the family reason. Aggregate coverage stays `Limited`. |
+
+`GetObservationId()` identifies a decisive observation within its batch. Missing, ambiguous or unverified evidence supplies no decisive reference. An omitted account has no issued result.
 
 **Controlled population recheck (synthetic Windows worker).** This path uses the same bounded OU scan and the configured Password never expires check. The test provider supplies independent visibility and view provenance. Use the issued finding and its observation in `Documents.PreparePopulation` and the keyed `Documents.PrepareOrigin`. Protect both outputs. Independent approval must identify the exact local files and digests, version, configured check, evaluation, finding, subject, observation interval and validity. The package never supplies its own approval.
 
@@ -399,20 +531,20 @@ A collection-wide entry leaves `CheckId` and `RowOrdinal` empty. Later entries d
 
 ### Evaluate a catalog of supplied observations
 
-Use the packaged factory after loading the module or the Class script as shown above. Set `$PackageRoot` to the unpacked package directory. The following example uses only synthetic evidence. Each enabled rule in the selected profile runs for each supplied object of its family. You do not need to select a rule or target again for each account.
+This second offline example uses the whole worked policy file. Load the Class script or manifest and set `$PackageRoot` to the unpacked directory. The profile selects Users and Computers. Here it receives just one synthetic User observation.
 
 ```powershell
 $part = Import-PowerShellDataFile -LiteralPath (
     Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1'
 )
-$profile = @{
+$catalogProfile = @{
     ProfileId = 'example-v1'
     ScopeId = 'example.invalid'
     ReaderViewId = 'reviewed'
     Families = @('User', 'Computer')
     Rules = $part.Rules
 }
-$assessment = (New-ADAnalyzer -CatalogProfile $profile).Assessment
+$assessment = (New-ADAnalyzer -CatalogProfile $catalogProfile).Assessment
 $plan = $assessment.Plan()
 $observation = @{
     Family = 'User'
@@ -435,15 +567,21 @@ $detail = $report.InspectObject('User', 'example-user')
 $detail.Decisions | Format-Table CheckId, Outcome, Reason, EvidenceId -Wrap
 ```
 
-Use the exact family and subject ID from the authorized catalog. The detail includes all issued decisions for that pair, even when none is a finding. Check `ActiveExceptions` alongside the underlying findings and `DimensionGaps` for missing positions. Severity totals include findings with active exceptions. The labels come from the profile.
+Expect a password-expiry finding and incomplete policy evidence. The example supplies neither resultant policy nor a Computer observation. Supplied rows alone leave `PopulationCoverage` Limited.
 
-`InventoryOnly` means that the family had no active checks and the report retained a qualified observation. A null detail supplies no answer. Neither establishes compliance. `FamilyPopulation` describes the entire family when that evidence is available. For bulk review, read `Evaluation.Decisions` once. Each single-object lookup searches the issued report in memory without another scan.
+Inspect the exact family and subject ID to see all issued decisions for the pair. `ActiveExceptions` links annotations to findings, which still count toward severity totals. Severity labels come from the profile. `DimensionGaps` identifies missing positions.
 
-Expect a password-expiry finding and incomplete policy evidence. The example supplies neither resultant policy nor a computer observation. `PopulationCoverage` stays `Limited` because supplied rows alone cannot prove discovery. A scoped nonfinding applies only to the specific rule, subject and observed dimensions. Reporting uses the issued result. To inspect the phases separately, call `$assessment.Collect($plan, $rows)` followed by `$assessment.Evaluate($plan, $evidence)` on the same owner.
+`InventoryOnly` identifies a qualified observation for a family with no active checks. A null detail gives no answer. Neither establishes compliance. `FamilyPopulation` describes the whole family when available. Read `Evaluation.Decisions` once for a bulk review. Each individual lookup searches the issued report again without another scan.
 
-The files under `profiles/Catalog-*.psd1` contain 86 legacy templates, 171 playbook templates and 11 worked policy templates. They overlap and include diagnostics and review observations. For a custom selection, use unique configured check IDs and supply the approved parameters and bindings before planning. The examples are not policy recommendations. A selected rule with unresolved bindings stops planning. The three held templates stay disabled. The separate backup role requires explicit selection. The evidence importer must establish source, subject, field visibility, observation interval and applicable policy before marking an observation qualified. Supply stable setting or assignment positions in `Dimensions` for rules that declare `each`. Missing evidence stays unknown. Never include credentials or secret values.
+For explicit phases, use `$evidence = $assessment.Collect($plan, @($observation))` and pass the captured evidence to `$assessment.Evaluate($plan, $evidence)` on the same owner. This in-memory path performs no discovery, publication, remediation or automatic recheck.
 
-This input route accepts normalized observations in memory. It performs no directory or file discovery, publication, remediation or automatic recheck. The separate bounded Domain route supports reviewed account checks for Users and Computers and direct assessment of Groups with the supported Group checks. It also supports more than three catalog checks, including distinct expiry settings on the same user observations. Use a unique configured ID for each declaration. With more than three declarations, the collector reserves space per active check in the requested family before each page. An estimated 512 MiB allocation ceiling applies by default and a smaller explicit limit takes precedence. Check family coverage for `AllocationBudgetExhausted` and retain earlier admitted results. It refuses unsupported selections before acquisition. Other catalog rules require a qualified source of the corresponding facts. A successful example does not qualify a native provider or establish effective policy.
+**Custom selections.** The files under `profiles/Catalog-*.psd1` contain 86 legacy, 171 playbook and 11 worked policy templates. Some overlap. Use a unique configured check ID for each declaration. Supply approved parameters and bindings before planning. Unresolved rule bindings stop planning. Keep the three held templates disabled. The separate backup role requires explicit selection. Sample values illustrate the format.
+
+**Evidence.** Before marking an observation qualified, its importer must establish source, subject, field visibility, observation interval and applicable policy. Use stable setting or assignment positions in `Dimensions` for rules that declare `each`. Missing evidence stays unknown. Never include credentials or secret values.
+
+**Domain worker limits.** The [bounded Domain route](#inspect-a-bounded-multi-check-domain-plan) supports reviewed checks for Users, Computers and Groups. It accepts more than three supported catalog checks, including distinct expiry settings on the same observations. The three-entry limit applies to the earlier non-catalog format.
+
+With more than three declarations the collector reserves space for each active check in the requested family before every page. The default estimated ceiling is 512 MiB and a smaller explicit limit takes precedence. On `AllocationBudgetExhausted`, check family coverage and retain earlier admitted results. Unsupported selections are refused before acquisition. Other catalog rules require a qualified source for their facts. This example cannot qualify a native provider or establish effective policy.
 
 Inspect `Evaluation.DimensionGaps` alongside observed decisions. For example, two selected audit subcategories with Success and Failure require four positions per observed controller. Three distinct approved positions leave one missing and set `Evaluation.Status` to `Limited`. The report keeps the three observed decisions and their original totals. A returned position with unreadable facts still gets its own `Unknown` decision.
 
@@ -451,7 +589,7 @@ The check counts its configured audit flags and subcategories, channels, protoco
 
 #### Read the selected families in pages
 
-A trusted host can supply a normalized page reader separately from the data profile. Bind it once when creating the analyzer. The example below reuses the synthetic profile and observation above. The reader supplies a second user on a later page. Neither the profile nor the Plan contains an account list.
+Reuse `$catalogProfile` and `$observation` from [the supplied observations example](#evaluate-a-catalog-of-supplied-observations). This synthetic reader supplies a second user on a later page. The host binds the reader separately from the data profile. The Plan contains no account list.
 
 ```powershell
 $readPage = {
@@ -477,7 +615,7 @@ $readPage = {
     }
     return $request.Complete(@($peer))
 }.GetNewClosure()
-$paged = (New-ADAnalyzer -CatalogProfile $profile -PageSource $readPage).Assessment
+$paged = (New-ADAnalyzer -CatalogProfile $catalogProfile -PageSource $readPage).Assessment
 $intent = $paged.Plan()
 $scan = $paged.Scan($intent)
 $summary = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($scan)
@@ -485,13 +623,25 @@ $summary.Totals
 $summary.Evaluation.Evidence.FamilyStatus
 ```
 
-Expect three page calls and 20 user decisions, including one expiry finding and one explicit clear. The other 18 lack policy evidence. The split route uses `$paged.Collect($intent)` and `$paged.Evaluate($intent, $evidence)`. Only collection calls the reader. Every fresh scan starts at the first page. Never execute code from a profile. Use an independently authorized reader that honors the request scope, reader view, family, required facts and cancellation token.
+Expect three page calls and 20 User decisions. One account has an expiry finding and the other an explicit clear. The other 18 decisions lack policy evidence.
 
-Each request accepts up to 256 rows. Leave `MaximumPageAttempts` out of the profile to follow each family's continuations until its terminal reply. A short page can have a continuation. Scan uses one collection ID and needs no estimate of the population. On the issued plan, `UsesAutomaticPaging()` returns true and `MaximumPageAttempts` reads zero in this mode.
+For split execution use `$evidence = $paged.Collect($intent)` followed by `$paged.Evaluate($intent, $evidence)`. Only collection calls the reader. Each fresh scan starts on the first page. Keep executable code outside profiles. The independently approved reader must honor scope, reader view, family, required facts and cancellation.
 
-To impose an explicit total request limit, set `MaximumPageAttempts` to a positive 32-bit integer allowing at least one request per selected family. An explicit zero is invalid. A family stopped by this limit reports `PageAttemptLimitExceeded`. Cancellation, deadlines, repeated cursors, consecutive empty pages and memory limits still apply. Without an independent roster the scanner bounds per-family cursor history separately using the same effective byte limit as retained rows. If a public observation counter would overflow, the scanner rejects that page and reports `ObservationCountExceeded`. Scan reconciles duplicates and policy conflicts before evaluating batches. It retains the evidence needed for replay and the ordered results. Memory use still grows with the workload.
+**Page limits.** Each request accepts up to 256 rows. A short page can have a continuation. Scan uses one collection ID and requires no population estimate.
 
-At the start of each paged collection the scanner reserves up to a quarter of available headroom for its retained-data estimate. On Windows it checks available physical and commit memory. On modern .NET it also respects the runtime memory allowance less managed heap usage. The lower available figure governs. The plan ceiling defaults to 2,147,483,647 bytes. Set a smaller positive `MaximumRetainedBytes` to cap the estimate. Direct array input, 32-bit hosts and the fallback when memory information is unavailable retain a 512 MiB ceiling.
+| Profile setting | Behavior |
+| --- | --- |
+| Omit `MaximumPageAttempts` | Follow continuations to each family's terminal reply. `UsesAutomaticPaging()` is true. The issued plan shows zero for the omitted setting. |
+| Specify `MaximumPageAttempts` | Use a positive 32-bit integer allowing at least one request per selected family. Explicit zero is invalid. A family stopped by this limit reports `PageAttemptLimitExceeded`. |
+
+Both modes enforce cancellation, configured deadlines, repeated-cursor, consecutive-empty-page and memory limits. Without an independent roster, each family's cursor history has its own bound using the same effective byte limit as retained rows. A page that would overflow a public observation counter is refused with `ObservationCountExceeded`. Scan reconciles duplicates and policy conflicts before evaluation. Memory use grows with retained evidence and ordered results.
+
+**Memory.** At the start of a paged collection, the scanner reserves up to one quarter of available headroom for its estimate. Windows checks available physical and commit memory. Modern .NET also checks the runtime allowance less managed heap usage. The lower available figure governs.
+
+| Input | Estimated ceiling |
+| --- | --- |
+| Paged catalog with available memory information on a 64-bit host | The Plan ceiling defaults to 2,147,483,647 bytes. Set a smaller positive `MaximumRetainedBytes` to reduce it. |
+| Direct array, 32-bit host or unavailable memory information | Up to 512 MiB, or the smaller configured limit |
 
 Inspect `$scan.Evidence.RetainedByteLimit` and `$scan.Evidence.EstimatedBytes` for the effective budget and charges. These estimates exclude some host and transient allocations. When a whole page cannot fit, `FamilyStatus` reports `AllocationBudgetExhausted` and earlier admitted pages remain available. Also check for denials, incomplete continuations and exhausted attempts. A terminal page alone cannot establish complete population visibility. `Evaluation.Status` describes evaluation of admitted data. Check `PopulationCoverage` separately.
 
@@ -515,15 +665,27 @@ An unlisted check has no independent position proof. For such checks the existin
 
 #### Check population coverage
 
-`PopulationCoverage` answers whether every authorized identity was observed. `Status` describes the evaluation of the rows that arrived. A complete population can still have findings or unknown decisions. A missing object has no invented result. Keep earlier findings when a later page is denied.
+Answer three questions separately.
+
+1. **Which identities were observed?** `PopulationCoverage` compares qualified encounters with the independent roster. An omitted object receives no invented result.
+2. **Which rule positions were present?** [Position coverage](#check-for-missing-rule-contexts) can expose a gap even for an observed object.
+3. **Which answers are supported?** `Status` describes the evaluation of admitted data. A complete population can still contain unknown decisions and findings. Earlier findings survive a later page denial.
 
 For normalized input, a trusted host may bind an independent reference with `-PopulationBindings` and `-PopulationSource` alongside `-PageSource`. The binding maps each selected family to an approved `SourceId` and a separate `AuthorityId`. Before the first page read, the independent supplier seals its own snapshot for each bound family using the current collection ID, exact profile, family, scope, reader view, source, authority, cohort, validity interval and unique subject IDs. The page reader uses `ContinueFrom` and `CompleteFrom` with the source and cohort it observed. Keep the reference outside the reader, Plan and search filters.
 
-For the full profile at the start of this guide, use `$report.Evaluation.Plan.ActiveChecksFor('Group')` to see which checks the profile enabled for an enrolled family, including checks waiting for approval. An empty list means inventory only. A verified empty group population can still have enabled checks. A dependency or exclusion marker from the reader cannot satisfy a group’s own coverage requirement.
+For the [full profile](#scan-all-object-classes-and-review-findings-by-object), `$report.Evaluation.Plan.ActiveChecksFor('Group')` lists enabled checks, including those awaiting approval. An empty list means inventory only. A verified empty population can still have enabled checks. A dependency or exclusion marker cannot satisfy the Group family's own coverage requirement.
 
-Inspect `$scan.Evidence.Population` for each family's coverage reason and counts. `AdmittedRows` counts direct observations, including repeated positions. `RepeatedRows` includes contradictory repeats. `Observed` counts distinct identities with at least one qualified encounter. A later dispute is visible in `IdentityConflicts` and limits coverage. The disputed position stays unknown. An identity seen only in unqualified rows cannot satisfy the reference. A missing field on a qualified identity can leave a check unknown even when coverage is complete.
+Inspect the reason and counts for each family in `$scan.Evidence.Population`.
 
-Compare `Expected`, `Matched`, `Missing` and `Unexpected` to distinguish omitted identities from replacements. These counts are unavailable without a trusted reference. A missing denominator means the reference could not be qualified. Check the reader, source, snapshot and scope before relying on a result. Existing page callbacks without independent evidence and supplied arrays remain Limited. The host must establish independence and visibility. Two callbacks alone cannot prove either. This controlled interface does not establish native directory coverage.
+| Measure | Meaning |
+| --- | --- |
+| `AdmittedRows` | Direct observations, including repeated positions. |
+| `RepeatedRows` | Repeats, including contradictory ones. |
+| `Observed` | Distinct identities with at least one qualified encounter. Unqualified rows alone cannot satisfy the reference. |
+| `IdentityConflicts` | Disputes limit coverage and leave the disputed position unknown. |
+| `Expected`, `Matched`, `Missing` and `Unexpected` | Compare identities to separate omission from replacement. Without a trusted reference these counts are unavailable. |
+
+When the denominator is unknown, verify the reader, source, snapshot and scope. Supplied arrays and page callbacks without independent evidence stay Limited. Two callbacks alone cannot establish independence or visibility. Native directory coverage remains separately qualified.
 
 #### Run the paged catalog in a managed worker
 
@@ -551,7 +713,7 @@ Set `MembershipAuthority` to the same three source identifiers when the page rea
 
 The `Membership` map uses the same request, subject, reader, time and visibility checks as policy evidence. Supply `PrimaryComplete`, `PrimaryId` (a GUID or explicit null), direct `Ranges` and dependency `Nodes`. Each group supplies `Id`, `Sid`, `Visible` and parent `Ranges`. Each range supplies `Start`, `Ids` and `Terminal`. A terminal empty range explicitly closes an empty list. The bounds are 4,096 groups, 8,192 ranges and 16,384 edges per observation.
 
-Only reachable, unambiguous groups contribute to the distinct count. Conflicting group identifiers across admitted pages invalidate dependent paths. The primary link counts toward the edge budget. A direct or independently reachable group can still establish a role when a different branch is unreadable or disputed. A role that depends entirely on the disputed group stays unknown. A negative requires closure. When the request includes both the graph and policy assignments, an incomplete graph also blocks group and default resolution. Dependency groups do not automatically become assessed subjects. Missing proof never triggers another lookup.
+Count only reachable, unambiguous groups. Across admitted pages, conflicting identifiers invalidate dependent paths. An independent path can still establish a role. A role depending entirely on a disputed group stays unknown. A negative result requires closure. Dependency groups remain outside assessed subjects unless independently selected. Missing proof triggers no extra lookup.
 
 A non-null primary link counts toward the edge limit even if it also appears in a range. When a request asks for both membership and policy, a group assignment or domain default requires both a complete membership graph and the policy reader’s `MembershipComplete` attestation. A qualified direct assignment or constructed result remains usable independently.
 
@@ -562,10 +724,10 @@ After loading the Class script or importing the packaged manifest, set `$Package
 ```powershell
 $catalogFile = Join-Path $PackageRoot 'profiles/Catalog-ResultantPolicy-01.psd1'
 $catalog = Import-PowerShellDataFile -LiteralPath $catalogFile
-$profile = New-ADAnalyzerDomainProfile -ProfileId 'contoso' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -Templates @(
+$catalogProfile = New-ADAnalyzerDomainProfile -ProfileId 'contoso' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -Templates @(
     $catalog.Rules | Where-Object id -CEQ 'account.expiry.flag'
 )
-$assessment = (New-ADAnalyzer -CatalogProfile $profile).Assessment
+$assessment = (New-ADAnalyzer -CatalogProfile $catalogProfile).Assessment
 $plan = $assessment.Plan()
 $observation = @{
     Family = 'User'
@@ -678,7 +840,7 @@ Inspect `Evaluation.ActiveExceptions` alongside the original findings. An item l
 
 ### Run a scan on the packaged worker
 
-In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan:
+In the Windows manifest route, set `ADPS_LoadDefaultDrive=0` before import. Pass a native hashtable or ordered dictionary as `-WorkerProfile`. A single-check worker profile accepts at most 12 scalar fields, keys up to 32 characters, and strings up to 4,096 characters. This example reads the approved local profile file from the preceding Plan example as data and creates a worker-issued Plan.
 
 ```powershell
 $env:ADPS_LoadDefaultDrive = '0'
@@ -698,6 +860,10 @@ For background execution, use `$worker.Start($workerPlan, $approvedReaderCredent
 The process admits one worker scan at a time. The slot remains charged until resource settlement, including while cleanup is held or pending. From the owning caller, `Shutdown(operation, timeout)` requests cancellation when work is still active and waits up to the supplied `TimeSpan` from zero through 30 seconds. Check `Settled` after it returns. Dispose the operation only after settlement. A worker callback cannot wait on or dispose its own operation. An available result describes the observed evidence even if cleanup remains unsettled.
 
 ### Coordinate scans on a shared Windows host
+
+For a provisioned synthetic client, go straight to [foreground scans](#run-a-shared-foreground-scan-on-the-synthetic-host), [saved reports](#read-a-shared-report) or the [owner-only pilot](#run-the-owner-only-foreground-pilot). This section describes the trusted broker host.
+
+#### Register the coordinator
 
 Run the coordinator from a trusted operator process under a dedicated Windows identity. An administrator provisions the fixed local NTFS path returned by `[ADAnalyzer.Assessment.ScanCoordinator]::StoragePath` with a protected owner-only ACL granting full control to that identity. Keep this directory and use the same coordinator identity across operational restarts. The journal contains operation identity and status only. Provider credentials and checkpoint evidence stay with their existing owners.
 
@@ -729,6 +895,8 @@ $progress = $client.Cancel($approvedRequestId)
 
 Only one coordinated scan or checkpoint step can run at a time across Windows operators and stores. A competing start receives Busy before opening a store or invoking a provider. Cancel and client exit preserve that charge until the worker confirms settlement and the coordinator records it durably. Repeating the same request reads its reserved or terminal state. A broker restart keeps unresolved work charged and makes no new dispatch for it. Ordinary and scheduling-enabled journals retain up to 16,384 terminal receipts and refuse new work when full. Preserve an unresolved journal for investigation. Broker-owned output can be read through `GetScanResult` or `GetCheckpointProgress` for the latest settled operation. Dispose the coordinator only after its locally owned work settles.
 
+#### Choose the journal mode
+
 For a **new manual-only journal**, the broker can call `InitializeIssuedStorage()` in place of `InitializeStorage()`. This choice requires fresh storage. It cannot convert an existing journal or accept scheduled work. Preserve existing stores, including unresolved reservations, under their original owner.
 
 With that journal, call `StartNew(routeId, recordId)` on the client. The callback must retain the offered request ID before returning. Throw from the callback if recording fails. Only confirmation on that same authenticated connection can start the scan. If the reply is lost, use `Status` with the retained ID. Never resubmit a scan on the strength of `Unknown`. An ID can have been retired. The original `Start` method can look up a retained request in this mode but cannot create one.
@@ -741,6 +909,8 @@ Use `StartNew` and retain the offered ID as above. The broker rechecks permissio
 
 For an approved catalog route, the restricted broker can call `RegisterCatalog` before listening. Supply the operator SID, definition, page and population readers and approved bindings. Registration freezes the inputs without reading the population. A new approval revision is required when the profile or scope changes, even if someone later restores the same settings.
 
+#### Manage shared profiles and approvals
+
 **Shared catalog controls for a trusted fixture host.** Use a separate restricted coordinator with one `RegisterSharedCatalog` route. Give it a route ID, a bounded list of eligible Windows client SIDs, a distinct approved directory reader SID, the definition, both readers and the approved bindings. The list sets pipe access only. The host must independently approve the profile revision, scope, reader and registration intent and supply a fresh complete direct roster for `S-1-5-32-544`. Keep the owner-only route if that authority is unavailable. Changing the client list requires a listener restart. Removing approval takes effect on the next authorization check.
 
 Before registration, build `CatalogApproval` from the trusted host's separately approved broker SID, route ID, revision, reader SID, profile definition and source bindings. In the `CreateRestricted` callback, select the current approval and call its `Bind` method with the issued request and a fresh direct roster. Return no grant when approval is unavailable. Use `GetApprovedIntent` only to inspect the registration. Copying that value into the approval would let a registration confirm itself.
@@ -752,6 +922,8 @@ An authorized client calls `SelectProfileRevision` with the route ID, expected r
 A currently approved peer can use `StatusWithCleanup`, `Cancel` and `ReadSummary` for this shared route. The original operator remains on the receipt. An expired authorization wait denies that request. Each shared lookup has a one-second limit and continues to count against the five concurrent lookups until it returns. If shutdown times out, retain the coordinator and retry disposal after the reader recovers. This controlled route uses synthetic membership evidence. It grants no access to raw storage or private Resume and does not qualify native group lookup, elevation behavior or a managed installation. The owner-only foreground pilot stays separate.
 
 The listener admits one shared registration and up to 64 distinct operator SIDs. Recheck direct membership on each request. To add an operator or switch profiles, drain active work, finish disposing the listener, then register the authorized profile and complete roster on the same host store. A 65th entry prevents registration.
+
+#### Check earlier requests
 
 For a settled request from an earlier revision of the same profile, `Status` and `StatusWithCleanup` can return the terminal state while the receipt is retained. This requires current authorization and fresh `ReceiptStatus` and `ReceiptDisclose` grants bound to the original approval in the protected history. A different profile cannot read that receipt. This lookup does not restore a report, restart a scan or authorize cancellation.
 
@@ -767,6 +939,8 @@ Use `GetCatalogCapture(routeId, revision, requestId)` before a later operation s
 
 The broker can retain the returned report and call `Read()` to inspect the original check positions, reasons, references and gaps. Dispose the XML reader after use. Reading does not refresh facts or reevaluate rules. Keep this object inside the trusted broker. It can outlive the latest-result slot. The in-memory pilot reserves the requested buffer, up to 16 MiB per capture. Retaining earlier reports increases memory use. Broker restart loses these reports.
 
+#### Confirm cleanup and settlement
+
 To inspect live worker cleanup, the request owner can call `$client.StatusWithCleanup($approvedRequestId)`. Its `CleanupState` can be `NotStarted`, `Running`, `Pending` or `Complete`. Its `ReadOutstanding` flag stays true from an admitted worker read until its callback returns or throws, including while cancellation is pending. A blank value means there is no live observation. The flag describes the local callback only. It cannot confirm that a remote system has stopped. A worker with pending cleanup can still have a result. Even after cleanup completes, wait for `Settled` to confirm durable completion. A client on an older broker may receive `Denied` for this request. Never start another scan to recover a missing status.
 
 Coordinator disposal waits up to six seconds for the coordination lock and shutdown work together. After a timeout, preserve the coordinator and its storage. Resolve the delay, then retry disposal on the same instance. A timeout does not confirm release of the slot or the storage lease.
@@ -778,6 +952,8 @@ While the coordinator records a finished scan, the owner can still call Status, 
 A slow lookup of an older receipt or one client holding an incomplete request leaves other connections available for the active owner. Use `Status` or `Cancel` with the original request ID. The broker can read an issued result without waiting for that lookup. If the journal is busy, unrelated lookups can return `Unavailable` and competing starts can return `Busy` or `Unavailable`. Four simultaneous connections can occupy the listener until an operation completes or times out. A connection timeout leaves the outcome uncertain. Check the original ID before attempting any new work.
 
 The supported managed configuration directs operators through the coordinator and keeps provider credentials with the broker. Existing direct, standalone and legacy routes have their own supported behavior. Native AD and physical SYSVOL settlement, service installation and production credentials require separate qualification.
+
+#### Track a scheduled occurrence
 
 An already running coordinator also offers a broker-owned entry for one scheduled scan occurrence. The trusted broker supplies an independently approved ordinary scan route, stable occurrence GUID, and nominal UTC due time. Reissue the same selection after a lost response or broker restart. Each occurrence has one fixed deadline four hours after its due time.
 
@@ -798,7 +974,9 @@ The trusted broker can call `$coordinator.CancelScheduledScan($occurrence)` for 
 
 ### Run a shared foreground scan on the synthetic host
 
-Use a fresh Windows shell in the unpacked client directory. The fixture host registers one shared catalog, calls `EnableSharedForeground` with that route ID before listening and provisions the returned binding as `ADAnalyzer.foreground` in the unpacked client root alongside `bin`. The host controls the profile, scope, reader and approval revision. Do not create a binding from an untrusted profile.
+Use a fresh Windows shell in the unpacked client directory. The broker and client must use the same package. The fixture host registers one shared catalog, calls `EnableSharedForeground` for that route before listening and provisions the returned binding as `ADAnalyzer.foreground` beside `bin`. The host controls the profile, scope, reader and approval revision. Refresh the binding on upgrade. Never derive it from an untrusted profile.
+
+Choose the command for your shell and desired output. Each command requests a scan.
 
 ```text
 powershell.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Verbose -Profile synthetic
@@ -807,17 +985,20 @@ pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1
 
 With `-Shared -Detail`, match the profile revision and collection ID to the scan. Population counts distinguish expected objects from the ones observed. A decision names its check, outcome and evidence. An `InventoryRow` records one position in a family with no enabled checks. Several positions can belong to the same object and share an evidence reference. For dimensional observations, `InventoryPosition` gives the one-based row number within this collection's inventory output. Use it only within that collection. Inventory rows carry no verdict. A disputed, unqualified or unbound position withholds its subject and evidence reference.
 
-Keep the `RecoveryId` from the offer. Only a matching `ScanId` confirms the start. If the reply is lost after the offer, the client attempts one status check. Give the original ID to the broker operator for `StatusWithCleanup`. Do not resubmit an uncertain start.
+#### Confirm the start and handle interruptions
 
-The default wait for the host slot is 1,800 seconds. Use `-WaitSeconds 0` to return Busy immediately if occupied. Only one waiter can attach. Exit 4 means Busy or the wait expired. Exit 5 with `Cancelled before confirmation.` means the client withdrew before confirming a start. If the approved revision changes while waiting, review the new profile and run a fresh command.
+The broker checks approval and requires a fresh acknowledgment from the connected client before reserving the scan.
 
-Use the broker and shared client from the same package. Refresh the shared binding when upgrading. The broker now requires a fresh acknowledgment from the connected client after checking approval and before reserving the scan. A lost offer does not authorize a retry.
+| What you see | What to do |
+| --- | --- |
+| `RecoveryId` | Keep the offered ID. Only a matching `ScanId` confirms launch. If the client loses confirmation after accepting the offer, it attempts one status check. For any uncertainty, ask the broker operator to check `StatusWithCleanup` with the original ID. Do not resubmit. |
+| Busy or exit 4 | One waiter can attach. The default wait is 30 minutes (1,800 seconds). `-WaitSeconds 0` returns Busy immediately if occupied. |
+| Revision changed while waiting | Review the new profile and run a fresh command after the refusal. Even restored contents under a new approval revision require a new command. |
+| `Cancelled before confirmation.` and exit 5 | The client withdrew before confirming the start. |
+| Cancellation before decisions were issued | Exit 5 follows settlement. All selected families remain unassessed even if a page arrived. In `-Detail` each `Unassessed` line gives a family and active check count. Zero means inventory only. |
+| Ctrl+C during detail output or a closed output consumer | Display stops with exit 1. The issued result survives. Ctrl+C takes effect at the next line boundary, so a stalled write must return first. Check the original ID. |
 
-If a shared scan is cancelled before it issues decisions, the command returns exit 5 after settlement. All selected families remain unassessed, even if a page has already arrived. With `-Detail`, each `Unassessed` line gives the family and its active check count. Zero identifies an inventory-only family. Check the current profile before starting over. Restoring a previous profile's contents under a new approval revision requires a new command.
-
-Once `-Detail` starts printing report lines, Ctrl+C stops further detail and returns exit 1 at the next line boundary. An output writer reporting a closed consumer also ends display with exit 1. Neither case changes the issued result. Check the original request ID. Do not resubmit. A stalled write must return before the client can stop.
-
-Foreground scans use the [owner pilot's exit codes and severity thresholds](#run-the-owner-only-foreground-pilot). Closing an attached foreground terminal requests cancellation. Losing approval ends that operator's access. A currently approved peer can still monitor and cancel the exact scan. The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery have separate requirements.
+Closing an attached foreground terminal requests cancellation. Losing approval ends that operator's access. An approved peer can still monitor and cancel the exact scan. See [foreground exit codes and thresholds](#run-the-owner-only-foreground-pilot). The synthetic host uses two disposable Windows clients. Managed membership, production installation and private recovery require separate qualification.
 
 #### Save a shared report
 
@@ -827,13 +1008,17 @@ On a synthetic Windows host where the broker has approved a private report store
 pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Detail -Save
 ```
 
-Match the request ID on the foreground `Save=Published` line to the confirmed ID. A published report can have Limited coverage (exit 2). If the scan completes but saving fails, exit 1 takes priority over coverage and severity. A display error can also return exit 1 after publication. Keep the ID even when the command fails.
+Match the ID on `Save=Published` to the confirmed scan ID. Keep it even on failure. A published report can have Limited coverage (exit 2). A failed save takes precedence over coverage and severity (exit 1). A display error can also cause exit 1 after publication.
 
 For a missing or uncertain receipt, the trusted broker can call `ReconcileReport(requestId)`. Check both the publication outcome and the current file state. `Published/OriginalBytes` confirms the original content. A missing, changed or unverified file cannot support that claim. Reconciliation can repair settlement metadata and does not start a scan or grant report access.
 
 **Broker setup.** Choose a private directory owned by the broker, separate from the journal at `ScanCoordinator.StoragePath`. Compare `InspectReportStore` with the independently approved store identity. After registering the shared route and before listening, call `EnableReportStore` with the store, approved identity, stable profile partition ID, approval and two positive byte limits. Keep the partition ID across revisions. Separate profiles need separate IDs even if their names match.
 
-The host limit counts saved catalog bytes across the store. The profile limit counts that partition's saved catalog bytes across revisions and cannot exceed the host limit. Both must have room. Reaching a limit preserves earlier reports. Allow separate disk space for recovery metadata and Windows. A cancelled scan with no issued decisions has no report to publish.
+Both limits must have room for a new report. A refusal preserves earlier reports.
+
+* The host limit counts saved catalog bytes across the store. Leave separate space for recovery metadata and Windows.
+* The profile limit counts that partition across revisions and cannot exceed the host limit.
+* Cancellation before any issued decision leaves no report to publish.
 
 Shared Save uses the existing report format when the report fits in the capture buffer. Above 16 MiB, or a smaller configured capture limit, the broker streams XML and an object index into one protected file. The whole file, including the index, counts toward both disk limits. An in-memory capture can return `CaptureLimitExceeded` while the separate Save succeeds. This workflow is for the synthetic Windows host. Production storage requires separate qualification.
 
@@ -849,7 +1034,7 @@ pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1
 
 Exit 0 with a matching `ScanId` confirms launch. The broker continues after the terminal closes. Check status and cleanup by that ID before reading the report. A scan can fail or be cancelled after launch, and a successful scan can still fail to save. The broker keeps the slot until settlement.
 
-If only `RecoveryId` appears, the start is uncertain. Give that ID to the broker operator to check the original request. Do not resubmit. An approved peer can check or cancel a running scan.
+If only `RecoveryId` appears, follow the [lost-reply procedure](#confirm-the-start-and-handle-interruptions). An approved peer can check or cancel running work.
 
 ### Read a shared report
 
@@ -865,11 +1050,11 @@ To inspect one object, supply both `-Family` and `-Subject`. Use the original id
 pwsh.exe -NoProfile -NonInteractive -File ".\bin\Invoke-ADAnalyzerForeground.ps1" -Shared -Profile synthetic -Report 12345678-1234-4321-9876-123456789abc -Family User -Subject u1
 ```
 
-The header still gives totals and coverage for the whole catalog. The selected object's rows and their child rows keep their original index numbers. An unknown pair returns exit 1 without disclosing a report. For indexed reports the broker verifies the digest of the entire pinned file before selecting rows from that same file. Large reports can take time to open.
+Use a separate command for each read. The broker checks access before and during transfer. After a profile edit it also requires approval for the original revision. An unknown family and subject pair returns exit 1 without disclosing the report.
 
-Both commands read the recorded answers without starting a scan or evaluating any rule again. The broker checks the connected operator's access before disclosure and during transfer. After a profile edit it also requires approval for the original revision. Use a separate command for each read.
+**Confirm transfer.** Require exit 0 and a final `ReportTransfer=Complete` line with the same request ID. On exit 1 the report was unavailable or transfer stopped. Discard incomplete output. Check the registration and permissions before requesting that ID again.
 
-Use the output only after exit 0 and a final `ReportTransfer=Complete` line with the same request ID. That line confirms transfer. Check the header for the original coverage, which can still be Limited. Exit 1 means the report was unavailable or the read was interrupted. Discard incomplete output and check the registration and permissions before requesting the same ID again.
+**Read coverage separately.** The header describes the whole catalog. Original coverage can still be Limited. The selected object and child rows keep their original index numbers. For indexed reports, the broker verifies the digest of the entire pinned file before selecting rows from that file. Large reports can take time to open. Both commands display recorded answers with no new scan or rule evaluation.
 
 ### Run the owner-only foreground pilot
 
@@ -889,6 +1074,8 @@ Use `-Verbose` to see when the foreground client has loaded and whether it encou
 The broker allows one active scan and one attached waiter. The default slot wait is 1,800 seconds. Set `-WaitSeconds 0` for an immediate decision. A profile or approval change requires a fresh selection. The command prints the offered request ID before confirming the start. Keep that ID. For a lost reply, use the original owner's `StatusWithCleanup` with that ID. Never assume the work failed to start.
 
 Ctrl+C requests cancellation. Losing the foreground client also requests cancellation. Work retains its slot through cleanup and durable settlement. A cancelled run before evaluation has no verified decisions to display. An already issued result cannot be withdrawn. The pilot does not save reports, run in the background, grant group access or resume private checkpoints.
+
+#### Interpret foreground exit codes
 
 | Exit | Meaning |
 | --- | --- |
@@ -1010,7 +1197,7 @@ The foreground authorized reader accepts one exact `ACCOUNT.DISABLED_STATE` user
 
 Direct C# callers use `Analyzer.CreateAuthorizedReader` for the computer rule. The same approval requirement applies to both the direct and packaged Scan. An independently qualified typed observation can be evaluated without new directory acquisition.
 
-Supply the approval as a native hashtable or ordered dictionary with exactly the four entries shown below. Its `Profile` is a separately approved native hashtable or ordered dictionary. That nested profile accepts at most 12 fields, keys up to 32 characters, and strings up to 4,096 characters. The two approval times are `DateTimeOffset` values, and the approved `TimeSpan` must be positive and at most 30 seconds. With those approved inputs available, inspect the inert Plan:
+Supply the approval as a native hashtable or ordered dictionary with exactly the four entries shown below. Its `Profile` is a separately approved native hashtable or ordered dictionary. That nested profile accepts at most 12 fields, keys up to 32 characters, and strings up to 4,096 characters. The two approval times are `DateTimeOffset` values, and the approved `TimeSpan` must be positive and at most 30 seconds. Use those approved inputs to inspect the inert Plan.
 
 ```powershell
 $directoryReadApproval = @{
@@ -1032,7 +1219,7 @@ Use `[ADAnalyzer.Assessment.Documents]::Prepare($scan, $approvedSubjectGuid, $ar
 
 The `next-logon-recorded-v1` format preserves the issued decision for the selected account without retaining the password timestamp. It supports cold opening and recorded reporting. If current status is needed, explicitly request a comparable next-logon observation. Offline reevaluation, comparison, and linked fresh recheck remain outside this format's scope.
 
-In a fresh process, obtain an independently approved read-only seekable local `FileStream` positioned at zero, and use the exact approved path, SHA-256, ID, and version:
+Use a fresh process and the independently approved path, SHA-256, ID and version. The following example borrows a read-only seekable local `FileStream` positioned at zero.
 
 ```powershell
 . ./bin/ADAnalyzer.ps1
@@ -1052,7 +1239,7 @@ finally {
 }
 ```
 
-The input is a concrete local read-only seekable `FileStream` with at most 64 KiB of UTF-8 JSON. The caller retains ownership of the borrowed handle and disposes it when finished. The original bytes and recorded decision stay available through the admitted record, including an approved UTF-8 BOM if one was present. To request offline reevaluation explicitly, supply a fresh approved handle and the independently approved decision context:
+The caller owns the borrowed handle and disposes it after use. The concrete local `FileStream` accepts up to 64 KiB of UTF-8 JSON. The admitted record preserves the original bytes, including an approved UTF-8 BOM if present, and the recorded decision. Explicit offline reevaluation requires a fresh approved handle and an independently approved decision context.
 
 ```powershell
 $decision = @{
@@ -1088,7 +1275,14 @@ $comparison = $reference.Compare(
 $comparison
 ```
 
-Here `$reference` and `$candidate` are the two admitted evidence records, and `$approvedProfile` is the independently approved typed profile. It requires a newer candidate and comparable subject, source, rule, and evidence. `Limited` signals insufficient facts or coverage. `Incomparable` signals a conflict or a mismatch such as a non-newer observation, a different rule, or an incompatible subject or source. The password-expiry comparison can report changes to the enabled and password-expiry flags. The named disabled-state comparison uses the issued enabled flag, reports `EnabledChanged`, and leaves `PasswordNeverExpiresChanged` unset.
+Here `$reference` and `$candidate` are separately admitted records. `$approvedProfile` is the independently approved typed profile. Compare requires a newer candidate and comparable subject, source, rule and evidence.
+
+| Result or field | Interpretation |
+| --- | --- |
+| `Limited` | Facts or coverage are insufficient. |
+| `Incomparable` | A conflict or mismatch prevents comparison. Examples include a candidate that is no newer, a different rule or an incompatible subject or source. |
+| Password expiry | The comparison can report changes to enabled state and the password-expiry flag. |
+| Named disabled state | The issued enabled flag drives `EnabledChanged`. `PasswordNeverExpiresChanged` remains unset. |
 
 On Windows you can instead compare two exact approved local account files in a fresh Class session. Obtain both paths, byte lengths, digests, IDs, versions and observation times independently of the files you are about to read. Each input must be an ordinary file on a fixed local drive, at most 64 KiB. The caller must also supply the approved profile and decision context. The comparison accepts no credentials.
 
@@ -1139,7 +1333,7 @@ The controlled packaged fixtures qualify this path using the actual Windows admi
 
 ## General reporting and operator safety
 
-The general assessment routes retain their existing profiles, raw collection and output options, and legacy launcher modes. Use distinct destinations for new reports and saved inputs. For a general assessment snapshot, use a new destination and `CreateOnly` to refuse collisions:
+The general assessment routes retain their existing profiles, raw collection and output options, and legacy launcher modes. Use distinct destinations for new reports and saved inputs. For a general assessment snapshot, use a new destination and `CreateOnly` to refuse collisions.
 
 ```powershell
 $destination = Join-Path $PWD.Path 'review.json'
@@ -1148,7 +1342,7 @@ Export-ADAnalyzerAssessment -Assessment $snapshot -Path $destination -Format Jso
 
 Add `-WhatIf` to check the proposed output without publishing. Recognized secret-bearing preference and evidence projections use Boolean presence. Unreadable or insufficient observations cannot establish absence or compliance.
 
-The package GPO reader accepts copied policy folders for offline parsing. Use a local copy you are authorized to inspect:
+The package GPO reader accepts copied policy folders for offline parsing. Use a local copy you are authorized to inspect.
 
 ```powershell
 $policy = Read-ADAnalyzerGpo -Path $copiedPolicyRoot
@@ -1160,7 +1354,7 @@ Parsed settings describe configured policy. Scope, link applicability, and effec
 
 If a collected GPO report cannot be read, the general assessment shows an unreadable `GPO.READ` check and retains the affected GPO identity. The legacy Group Policy view shows an unreadable finding and a warning. Those diagnostics use a bounded reason, keeping provider exception detail out of the warning and exported findings. Ask the policy owner to verify the approved report source and the selected reader's access before interpreting the gap.
 
-On Windows, check one independently approved local copied Preferences XML file for stored credential presence. In a fresh process, disable the default directory drive before importing the manifest. Supply the exact path and the SHA-256 from the approved evidence record:
+On Windows, check one independently approved local copied Preferences XML file for stored credential presence. In a fresh process, disable the default directory drive before importing the manifest. Supply the exact path and the SHA-256 from the approved evidence record.
 
 ```powershell
 $env:ADPS_LoadDefaultDrive = '0'
@@ -1189,7 +1383,17 @@ The record is a hashtable with these nine fields.
 
 `Provenance` reports the actual local read interval, version comparison and any qualification gap. An observed value remains `Present` even when versions disagree. A version gap, read outside the approved interval or incomplete coverage makes an otherwise negative result `Unknown`. This check trusts the supplied observations for that single copy. It does not query a directory or open an additional policy file.
 
-The prerequisites command reports platform and package availability. Network checks require an explicit `-Online` request. The script's legacy `assess` and `report` modes collect. `plan` and `remediate` collect before producing a plan and can write it to an explicit output path. Neither applies an AD change. Legacy script exit `1` marks failure. Exit `2` covers a Partial result or failing or unreadable prerequisite checks. With `-FailOnFindings`, exit `3` indicates an unsuppressed Fail or Invalid finding after the earlier checks. The module function returns or throws without exiting its caller.
+### Distinguish legacy commands from recorded reporting
+
+Legacy `assess` and `report` collect data. For stored decisions only, choose [recorded reporting](#view-an-approved-recorded-report). Legacy `plan` and `remediate` also collect before producing a plan. They can write that plan to an explicit path. Neither applies an AD change. The prerequisites command checks platform and package availability. Network checks require explicit `-Online`.
+
+| Legacy script exit | Meaning |
+| --- | --- |
+| 1 | Failure |
+| 2 | Partial result or failed or unreadable prerequisites |
+| 3 | With `-FailOnFindings`, an unsuppressed Fail or Invalid finding after the earlier checks |
+
+The module function returns or throws without exiting the caller.
 
 Review a plan, its exact targets, and its proposed effects before any Apply. Apply requires an approved plan and journal destination. Undo uses guarded journal evidence. Both retain their own approval, scope, and postcondition checks. Preserve the reservation and journal after an uncertain operation. Reconcile the outcome before retrying or starting Undo. Report generation, evidence preparation, and Preview do not authorize effects. Protected artifact Save and durable recovery retain separate qualification.
 
@@ -1197,27 +1401,33 @@ Review a plan, its exact targets, and its proposed effects before any Apply. App
 
 The [pinned historical hardening playbook](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L8-L182) defines the A82 source inventory. Its 18 topics and 155 subordinate entries include six Change Control exclusions, leaving 17 topics in scope. Topic counts describe the source. Repeated entries can share one actual check. Inspect the selected profile and issued results to determine which checks ran.
 
-**Typed** refers to the explicit bounded account route above. The unpacked Class and Windows manifest routes are exercised with synthetic directory replies. **General** refers to the general assessment and its directory policy evaluation, using the selected provider and profile or qualified supplied observations. A GPO-only row can be exercised on a copied policy with the local parser and policy evaluator. Optional host and ACL inputs require explicit collection and independently appropriate permissions. Existing fixtures qualify particular configured checks and partial evidence paths. Native visibility, effective state, and broader coverage require their own proof.
+Read each row according to the evidence source.
+
+* **Typed** covers the bounded account route. The Class and manifest fixtures use synthetic replies.
+* **General** covers the selected provider and profile or qualified supplied observations. Optional host and ACL inputs require explicit collection and appropriate permissions. A copied GPO supports local parsing and evaluation of stored settings.
+* **External** identifies evidence that must come from the responsible owner. Some catalog rules can evaluate supplied facts without collecting them or qualifying the operational process.
+
+Fixtures establish the predicates and partial paths they exercise. Native visibility, effective state and broader coverage remain separate.
 
 | Pinned topic | Shipped read-only coverage | Responsible follow-up and evidence limit |
 | --- | --- | --- |
-| [AD Recycle Bin](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L17-L18) | **Partial.** General `DOMAIN.RECYCLE_BIN` reports optional-feature configuration from the observed inventory. | The forest owner should verify unique feature identity, exact forest authority, enabled scope and coverage. The legacy observation cannot establish the selected-forest determination. |
-| [DC system-state backup](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L19-L24) | **External.** No packaged backup or restore qualification. | The backup owner should verify policy assignment, freshness, retention, coverage and a controlled restore for the selected DCs. |
+| [AD Recycle Bin](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L17-L18) | **Partial.** General `DOMAIN.RECYCLE_BIN` reports optional-feature configuration from the observed inventory. The selected-forest template remains held. | The forest owner should verify unique feature identity, exact forest authority, enabled scope and coverage. The legacy observation cannot establish the selected-forest determination. |
+| [DC system-state backup](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L19-L24) | **External.** Catalog checks accept supplied backup evidence. Operational backup and restore qualification remains external. | The backup owner should verify policy assignment, freshness, retention, coverage and a controlled restore for the selected DCs. |
 | [Password complexity](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L25-L26) | **Partial.** General `PASSWORD.COMPLEXITY` evaluates observed resultant/default policy metadata. `GPO.Account.PasswordComplexity` describes the configured policy value where the relevant stored setting qualifies. | The policy owner should verify actual applicability and precedence before interpreting a subject-specific result. Neither observation inspects password contents. |
-| [DSRM password rotation](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L27) | **External.** No packaged rotation or DSRM freshness check. | The recovery owner should confirm approved per-DC rotation and recovery readiness in its authorized records. |
-| [KRBTGT rotation](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L28-L29) | **External.** General `ACCOUNT.PASSWORD_AGE` can report eligible observed account age. No dedicated KRBTGT rotation verification. | The directory owner should verify the actual managed identity, separately approved rotation history and replication evidence. |
+| [DSRM password rotation](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L27) | **External.** A catalog template can evaluate supplied rotation timing. Current per-DC history requires independent evidence. | The recovery owner should confirm approved per-DC rotation and recovery readiness in its authorized records. |
+| [KRBTGT rotation](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L28-L29) | **External.** General `ACCOUNT.PASSWORD_AGE` can report eligible observed account age. Catalog templates accept supplied rotation-stage, replication and policy facts. They cannot verify the rotation process independently. | The directory owner should verify the actual managed identity, separately approved rotation history and replication evidence. |
 | [Privileged account separation](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L30-L51) | **Partial.** General `ACCOUNT.CLASSIFICATION` and observed privileged membership help review scope. Approved ACL collection can feed `ACL.DELEGATED_CONTROL` and `ACL.REPLICATION_RIGHTS`. | The identity owner should verify role separation, membership paths, delegation and effective access. Classification and direct ACE observations have narrower scope. |
 | [Built-in operator groups](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L52-L56) | **Partial.** General directory group and privileged-membership observations support inventory. Exact empty-group proof is planned. | The identity owner should validate each canonical group and complete membership visibility, including nested membership when applicable. |
 | [Daily-use accounts in privileged groups](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L57-L63) | **Partial.** General `ACCOUNT.CLASSIFICATION` and membership evidence can support review. There is no complete packaged daily-use separation check. | The identity owner should bind approved account roles to observed memberships and record unresolved classifications. |
 | [Built-in Administrator hardening](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L64-L74) | **Partial.** Typed `ACCOUNT.DISABLED_STATE` and `ACCOUNT.NONDELEGABLE_REQUIRED` are exact-user opt-ins after independent subject selection. | The directory owner should independently bind the canonical built-in account and verify the other applicable controls. A named-account verdict cannot identify that account on its own. |
 | [Domain controller hardening](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L75-L124) | **Partial.** General host opt-in can evaluate configured `HOST.SERVICE`, `HOST.REGISTRY`, `HOST.AUDIT_POLICY`, `HOST.TLS_CERTIFICATE`, and `HOST.CERTIFICATE_REVOCATION` checks where observations and expectations qualify. | The DC and PKI owners should verify host identity, requested fields, actual service or policy state, and the scope of telemetry. Patching, PKI lifecycle, and migrations have external owners. The historical NTLM credential-rotation entry remains unresolved. |
-| [Account hygiene and cleanup](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L125-L136) | **Partial.** Default typed `ACCOUNT.PASSWORD_NEVER_EXPIRES`; exact-user `ACCOUNT.DISABLED_STATE` and `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING` opt-ins. The exact `COMPUTER.DISABLED_STATE` computer route uses the separately approved foreground reader, with synthetic qualification and held native transport. General `ACCOUNT.INACTIVE`, `COMPUTER.INACTIVE`, `ACCOUNT.PASSWORD_AGE`, and `PASSWORD.LOCKOUT_THRESHOLD`, `PASSWORD.LOCKOUT_DURATION`, and `PASSWORD.LOCKOUT_RESET` cover observed metadata. | The identity owner should verify the selected subject, applicability and complete comparable evidence. Inactivity is approximate. Exact-subject resultant lockout, management thresholds and cleanup approval remain separate. |
+| [Account hygiene and cleanup](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L125-L136) | **Partial.** Default typed `ACCOUNT.PASSWORD_NEVER_EXPIRES`. Exact-user `ACCOUNT.DISABLED_STATE` and `ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING` opt-ins. The exact `COMPUTER.DISABLED_STATE` computer route uses the separately approved foreground reader, with synthetic qualification and held native transport. General `ACCOUNT.INACTIVE`, `COMPUTER.INACTIVE`, `ACCOUNT.PASSWORD_AGE`, and `PASSWORD.LOCKOUT_THRESHOLD`, `PASSWORD.LOCKOUT_DURATION`, and `PASSWORD.LOCKOUT_RESET` cover observed metadata. | The identity owner should verify the selected subject, applicability and complete comparable evidence. Inactivity is approximate. Exact-subject resultant lockout, management thresholds and cleanup approval remain separate. |
 | [Insecure account and directory attributes](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L137-L154) | **Partial.** The four scoped typed opt-ins cover password-not-required, reversible-storage, DES-only and preauthentication flags. General `ACCOUNT.PASSWORD_NOT_REQUIRED`, `ACCOUNT.REVERSIBLE_ENCRYPTION`, `KERBEROS.DES_ONLY`, `KERBEROS.PREAUTH_NOT_REQUIRED`, `DOMAIN.MACHINE_ACCOUNT_QUOTA`, and `SIDHISTORY.PRIVILEGED` cover supplied or collected attributes. | The directory owner should verify configured versus effective behavior, exact principal membership, and delegated join rights separately from the quota. |
 | [Service-account and SPN exposure](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L155-L161) | **Partial.** General `SERVICE_ACCOUNT.MANAGED_IDENTITY`, `SPN.DUPLICATE`, `KERBEROS.ENCRYPTION_METADATA`, and `GMSA.RETRIEVAL_PRINCIPALS` evaluate observed metadata. | The service owner should verify ownership, required principals, dependencies and runtime compatibility before any proposed change. Encryption metadata cannot establish key strength or negotiated state. |
 | [Group Policy validation](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L162-L167) | **Partial.** Copied policies support configured read-only `GPO.Preferences.CPassword` Boolean presence and other parsed policy checks. General collection adds `GPO.READ` and `GPO.VERSION_CONSISTENCY` where applicable. | The GPO owner should check actual artifact, reader visibility, unparsed inventory, links, and applicability. An unreadable policy or unqualified source leaves absence unverified. A legacy verdict with no version witness has no independent source qualification. |
 | [Legacy protocols](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L168-L174) | **Partial.** General host opt-in `HOST.REGISTRY`, `HOST.SERVICE`, and `HOST.TLS_CERTIFICATE` can support configured observations where the profile and host evidence match. | The host owner should verify negotiated protocol availability and the traffic scope separately. Configured values and certificate observations cannot establish which protocols are used. |
 | [Weak ciphers](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L175-L178) | **Partial.** Scoped typed `KERBEROS.DES_ONLY` opt-in and general `KERBEROS.ENCRYPTION_METADATA`, plus configured registry evidence where selected. | The protocol and service owners should independently verify actual negotiation and applicable policy. AD attributes and host registry values provide different observations. |
-| [DNS](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L179-L182) | **External.** Directory source naming and host discovery cannot establish resolver configuration or correctness. No packaged DNS posture check. | The DNS owner should verify resolver settings, intended name servers and observed resolution from the selected host scope. |
+| [DNS](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L179-L182) | **External.** Directory source naming and host discovery cannot establish resolver configuration or correctness. Catalog rules can evaluate supplied DNS observations. Native resolver behavior remains unqualified. | The DNS owner should verify resolver settings, intended name servers and observed resolution from the selected host scope. |
 | [Change Control](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L10-L16) | **Excluded.** The topic and six entries remain traceable. | Use the organization's approval, change, and rollback process. The engine does not assess that process. |
 
 AdminSDHolder DACL inheritance remains a separate post-D38 candidate outside the A82 count. It needs independently qualified selected-domain object identity and a readable DACL protection fact.
@@ -1235,5 +1445,7 @@ AdminSDHolder DACL inheritance remains a separate post-D38 candidate outside the
 ## Verification and reference
 
 The standard Windows workflow verifies the selected runtime and package without RSAT. Its synthetic fixtures exercise the Class and manifest routes, directory and policy projections, offline artifacts, and the recorded launcher in a fresh process. Verify a proposed package's exact revision in its own run. Native reader visibility, live SYSVOL provenance, and effectful operations require independently qualified evidence.
+
+The shipped `bin/` directory contains PowerShell entry points and five C# compilation inputs. Edit the grouped C# sources in `src/`, then run `pwsh -File src/Build-TypeBundles.ps1` to refresh the shipped bundles.
 
 Detailed reference for the verified predecessor remains available for [constructors](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#constructor-api), [profiles](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#profiles-and-assessment-coverage), [baseline imports](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#baseline-imports), [fresh recheck](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#explicit-fresh-recheck-of-one-approved-finding), [reservations](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#account-remediation-reservations), and [validation](https://github.com/cybrSpace/adAnalyzer/blob/331eec289b5c0f07a0d37d09dec34b9e593070d1/README.md#validation).
