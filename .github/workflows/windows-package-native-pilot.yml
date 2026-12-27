@@ -1,0 +1,448 @@
+name: Windows native coordinator pilot
+run-name: Windows native coordinator pilot
+
+on:
+  push:
+    branches: [ci-pilot-windows-concurrency-3a9bf28-20261227]
+    paths: [.github/workflows/windows-package-native-pilot.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  sample:
+    name: Package pilot (${{ matrix.arm }})
+    runs-on: windows-2025
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [Owner, History]
+    env:
+      PILOT_ARM: ${{ matrix.arm }}
+      PILOT_BASE: 3a9bf28f7db686b102704cd415095b8af4355c9d
+      PILOT_CANDIDATE: 8d228c3f67092c14ae47d6ce84cb007724fe75cf
+      PILOT_TREE: e3f94c2d8fa5ade2806427b5f2df9b0691f3da5e
+      PILOT_PATCH_SHA256: 09327ab86f41c769938ffdbe836d110008c4d0a4cb437025d3444d0dc47b120f
+      PILOT_EXPECTED_RUNTIME: '5.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 3a9bf28f7db686b102704cd415095b8af4355c9d
+          persist-credentials: false
+      - name: Verify the checked-out revision and RSAT-free runner
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -cne $env:PILOT_BASE) {
+              throw 'The test checkout does not match the event commit'
+          }
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0) {
+              throw 'Could not read the test checkout tree'
+          }
+          Write-Host "TEST_COMMIT=$commit"
+          Write-Host "TEST_TREE=$tree"
+          $featureNames = @('RSAT-AD-Tools', 'RSAT-AD-PowerShell', 'GPMC')
+          $features = @(Get-WindowsFeature -Name $featureNames)
+          foreach ($name in $featureNames) {
+              $feature = @($features | Where-Object Name -EQ $name)
+              if ($feature.Count -ne 1 -or $feature[0].Installed) {
+                  throw "Windows feature is installed or its state is unknown: $name"
+              }
+              Write-Host "WINDOWS_FEATURE=$name INSTALL_STATE=$($feature[0].InstallState)"
+          }
+      - name: Freeze and verify the test-only package candidate
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patch = @'
+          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
+          '@
+          $patchPath = Join-Path $env:RUNNER_TEMP 'pilot-test-fixtures.patch'
+          $packed = [IO.MemoryStream]::new([Convert]::FromBase64String($patch))
+          $archive = [IO.Compression.GzipStream]::new($packed, [IO.Compression.CompressionMode]::Decompress)
+          $decoded = [IO.MemoryStream]::new()
+          try {
+              $archive.CopyTo($decoded)
+              [IO.File]::WriteAllBytes($patchPath, $decoded.ToArray())
+          }
+          finally {
+              $archive.Dispose()
+              $packed.Dispose()
+              $decoded.Dispose()
+          }
+          if ((Get-FileHash -LiteralPath $patchPath -Algorithm SHA256).Hash -ine $env:PILOT_PATCH_SHA256) {
+              throw 'Pilot fixture delta differs from the pinned bytes.'
+          }
+          git config --local core.autocrlf false
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git apply --cached --binary $patchPath
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tree = git write-tree
+          if ($LASTEXITCODE -ne 0 -or $tree -cne $env:PILOT_TREE) { throw 'Unexpected test candidate tree.' }
+          $paths = @(git diff --cached --name-only)
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -eq 0 -or @($paths -cnotlike 'tests/*').Count) {
+              throw 'Pilot candidate changed paths outside tests.'
+          }
+          $env:GIT_AUTHOR_NAME = 'ADAnalyzer CI pilot'
+          $env:GIT_AUTHOR_EMAIL = 'ci-pilot@example.invalid'
+          $env:GIT_COMMITTER_NAME = 'ADAnalyzer CI pilot'
+          $env:GIT_COMMITTER_EMAIL = 'ci-pilot@example.invalid'
+          $env:GIT_AUTHOR_DATE = '2026-12-27T04:07:00Z'
+          $env:GIT_COMMITTER_DATE = '2026-12-27T04:07:00Z'
+          $commit = git -c commit.gpgSign=false commit-tree $tree -p $env:PILOT_BASE -m 'Freeze isolated package-shard test fixtures'
+          if ($LASTEXITCODE -ne 0 -or $commit -cne $env:PILOT_CANDIDATE) { throw 'Unexpected pilot commit.' }
+          git checkout --quiet --force --detach $commit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Write-Host "PILOT_TEST_COMMIT=$commit"
+          Write-Host "PILOT_TEST_TREE=$tree"
+      - name: Select pinned test engine
+        shell: powershell
+        env:
+          TEST_VERSION: '5.1'
+          TEST_ARCHIVE_SHA256: ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          if ($env:TEST_VERSION -eq '5.1') {
+              # Windows services the 5.1 build; the suite asserts 5.1/Desktop/x64.
+              $engine = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
+          }
+          else {
+              [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+              $directory = Join-Path $env:RUNNER_TEMP ('powershell-' + $env:TEST_VERSION)
+              $archive = $directory + '.zip'
+              $url = 'https://github.com/PowerShell/PowerShell/releases/download/v{0}/PowerShell-{0}-win-x64.zip' -f $env:TEST_VERSION
+              Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+              $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+              if ($actualHash -ne $env:TEST_ARCHIVE_SHA256) {
+                  throw 'PowerShell archive SHA256 mismatch'
+              }
+              Expand-Archive -LiteralPath $archive -DestinationPath $directory
+              $engine = Join-Path $directory 'pwsh.exe'
+          }
+          if (-not (Test-Path -LiteralPath $engine -PathType Leaf)) {
+              throw 'Selected PowerShell executable is missing'
+          }
+          'ADANALYZER_TEST_POWERSHELL=' + $engine | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Save optional pinned development tools
+        # The runner shell only downloads packages. Every check below executes
+        # in the selected engine, including Pester/PSScriptAnalyzer on 5.1.
+        shell: pwsh
+        run: ./etc/Install-DevelopmentTools.ps1 -Confirm:$false
+      - name: Select Python and verify Windows process containment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python -CommandType Application -ErrorAction Stop |
+              Select-Object -First 1).Source
+          & $python -B -c 'import platform, sys; print(sys.executable); print(platform.python_version()); assert sys.version_info >= (3, 10)'
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+          $evidenceTests = @(
+              'test_windows_regression_adoption.py'
+              'test_windows_suite_pilot.py'
+              'test_windows_same_runner_pilot.py'
+          )
+          foreach ($fixture in $evidenceTests) {
+              & $python -B (Join-Path './tests' $fixture)
+              if ($LASTEXITCODE -ne 0) {
+                  exit $LASTEXITCODE
+              }
+          }
+          & $python -B ./tests/test_windows_pilot_job.py --verify-windows
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+          'ADANALYZER_TEST_PYTHON=' + $python | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Run exact package phase and verify its witnesses
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or
+              $PSVersionTable.PSVersion.Minor -ne 1 -or -not [Environment]::Is64BitProcess) {
+              throw 'Expected Windows PowerShell 5.1 Desktop x64.'
+          }
+          $driver = @'
+          """Launch one isolated, exact native package witness on a disposable Windows worker."""
+          
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          import zipfile
+          from pathlib import Path, PurePosixPath
+          
+          root = Path.cwd()
+          sys.path.insert(0, str(root / "tests"))
+          import windows_suite_pilot as evidence
+          import windows_suite_runner as runner
+          from windows_pilot_job import PreparedJob
+          
+          PACKAGE_PATHS = ("ADEnvironment.psd1", "README.md", "bin", "lib", "profiles")
+          INVENTORY = "2EB02C4DC564FB9581C5255891488579BF907ECF31CC9DCE16F0AB63BC9828A3"
+          
+          
+          def verify_extract(source, tree, temp):
+              archive_path = temp / "native-pilot-package.zip"
+              package = temp / "native package"
+              subprocess.run(["git", "-C", str(source), "archive", "--format=zip", f"--output={archive_path}",
+                              tree, "--", *PACKAGE_PATHS], check=True, timeout=60)
+              expected = {}
+              files = runner.git_at(source, "ls-tree", "-r", "--full-tree", tree, "--", *PACKAGE_PATHS).splitlines()
+              for row in files:
+                  found = re.fullmatch(r'100(?:644|755) blob ([0-9a-f]{40})\t([^"\\\t]+)', row)
+                  evidence.require(found is not None, "pilot archive source has an unsupported path or type")
+                  blob, name = found.groups()
+                  evidence.require(name not in expected, "duplicate package source file")
+                  expected[name] = blob
+              with zipfile.ZipFile(archive_path) as archive:
+                  found_files = set()
+                  for member in archive.infolist():
+                      name = PurePosixPath(member.filename)
+                      evidence.require(not name.is_absolute() and ".." not in name.parts and
+                                       "\\" not in member.filename, "pilot archive contains an unsafe path")
+                      if not member.is_dir():
+                          evidence.require(member.filename not in found_files, "pilot archive repeats a file")
+                          found_files.add(member.filename)
+                  evidence.require(found_files == set(expected) and len(found_files) == 93, "archive differs from Git inventory")
+                  archive.extractall(package)
+              rows = []
+              for name in sorted(expected):
+                  path = package / name
+                  blob = runner.git_at(source, "hash-object", "--no-filters", "--", str(path))
+                  evidence.require(blob == expected[name], "native witness package bytes differ from Git")
+                  rows.append(name + "\t" + evidence.hash_file(path).upper())
+              inventory = hashlib.sha256(("\n".join(rows) + "\n").encode()).hexdigest().upper()
+              evidence.require(inventory == INVENTORY, "native witness package inventory differs from PR #35")
+              return package, inventory
+          
+          
+          def main():
+              arm = os.environ["PILOT_ARM"]
+              commit = os.environ["PILOT_CANDIDATE"]
+              tree = os.environ["PILOT_TREE"]
+              engine = os.environ["ADANALYZER_TEST_POWERSHELL"]
+              options = {"Owner": "-OwnerForegroundOnly", "History": "-ReceiptHistoryOnly"}
+              runner.assert_checkout(root, commit, tree)
+              digest = evidence.find_tool_digest(root)
+              clock = time.perf_counter_ns
+              start = clock()
+              output = Path(os.environ["RUNNER_TEMP"]) / "package-shard-pilot"
+              output.mkdir()
+              out, err = output / "stdout.log", output / "stderr.log"
+              with runner.private_work_directory() as folder:
+                  source = folder / "source"
+                  temp = folder / "temp"
+                  temp.mkdir()
+                  runner.prepare_directory(root, source, commit, tree, digest)
+                  package, inventory = verify_extract(source, tree, temp)
+                  owned = folder / "owned-coordinator-fixture"
+                  argv = [engine, "-NoLogo", "-NoProfile", "-NonInteractive", "-File",
+                          str(source / "tests" / "PackagedScanCoordinatorFixture.ps1"), "-PackageRoot", str(package),
+                          "-FixtureRoot", str(owned), "-HostedIdentityFixture", options[arm]]
+                  environment = runner.suite_environment(source, temp)
+                  with PreparedJob(argv, source, environment, out, err) as job:
+                      try:
+                          deadline = clock() + runner.PHASE_TIMEOUT * 1_000_000_000
+                          job.resume()
+                          accounting = runner.wait_for_jobs({arm: job}, clock, deadline)[arm]["jobAccounting"]
+                      except BaseException:
+                          runner.stop_failed_jobs({arm: job})
+                          raise
+                  runner.assert_checkout(source, commit, tree)
+                  evidence.require(evidence.find_tool_digest(source) == digest, "private tools changed")
+              runner.assert_checkout(root, commit, tree)
+              evidence.require(evidence.find_tool_digest(root) == digest, "pilot tools changed")
+              stdout, stderr = evidence.lines(out), evidence.lines(err)
+              evidence.require(not any(re.match(r"^(FAIL|SKIP)\b", row) for row in [*stdout, *stderr]),
+                               "a standalone coordinator scenario did not pass")
+              markers = [row for row in stdout if row.startswith(("PASS ", "Protected receipt boundary ",
+                                                                 "COORDINATOR_", "PACKAGE_"))]
+              owner = "PASS isolated owner foreground shard completed its real client and broker cleanup"
+              history = "PASS isolated physical receipt history shard completed owned cleanup"
+              expected, opposite = (owner, history) if arm == "Owner" else (history, owner)
+              evidence.require(markers.count(expected) == 1 and opposite not in markers,
+                               "standalone coordinator cleanup receipt is missing, duplicate or out of scope")
+              data = {"arm": arm, "commit": commit, "tree": tree, "inventory": inventory,
+                      "run": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                      "toolSha256": digest, "engineSha256": evidence.hash_file(Path(engine)),
+                      "image": [os.environ["ImageOS"], os.environ["ImageVersion"]],
+                      "seconds": (clock() - start) / 1_000_000_000, "accounting": accounting, "witnesses": markers}
+              (output / "receipt.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+              print("NATIVE_COORDINATOR_PILOT_RECEIPT=" + json.dumps(data, separators=(",", ":")), flush=True)
+          
+          
+          if __name__ == "__main__":
+              main()
+          '@
+          $driverPath = Join-Path $env:RUNNER_TEMP 'windows-package-shard-driver.py'
+          [IO.File]::WriteAllText($driverPath, $driver, [Text.UTF8Encoding]::new($false))
+          & $env:ADANALYZER_TEST_PYTHON -B $driverPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain package phase transcripts and receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-shard-pilot-${{ github.run_attempt }}-${{ matrix.arm }}
+          path: ${{ runner.temp }}/package-shard-pilot/
+          if-no-files-found: ignore
+          retention-days: 7
