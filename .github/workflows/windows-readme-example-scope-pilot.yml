@@ -1,0 +1,154 @@
+name: Validate prose and executable README test scope
+on:
+  push:
+    branches: [ci-pilot-windows-concurrency-3a9bf28-20261227]
+    paths: [.github/workflows/windows-readme-example-scope-pilot.yml]
+permissions:
+  contents: read
+jobs:
+  test-scope:
+    name: Execute exact README-only classifier against isolated revisions
+    runs-on: ubuntu-latest
+    outputs:
+      readme_only: ${{ steps.scope.outputs.readme_only }}
+      example_only: ${{ steps.scope.outputs.example_only }}
+      mixed_only: ${{ steps.scope.outputs.mixed_only }}
+    steps:
+      - id: scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          classifier="$RUNNER_TEMP/readme-scope.sh"
+          cat > "$classifier" <<'EXACT_SCOPE'
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo 'The checkout does not match the event commit.' >&2
+            exit 1
+          fi
+
+          base=''
+          sha='^[0-9a-f]{40}$'
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_BASE" =~ $sha && "$PR_HEAD" =~ $sha &&
+                "$(git show -s --format=%P "$GITHUB_SHA")" == "$PR_BASE $PR_HEAD" ]]; then
+            base="$PR_BASE"
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$PUSH_BEFORE" =~ $sha ]] &&
+               git merge-base --is-ancestor "$PUSH_BEFORE" "$GITHUB_SHA" 2>/dev/null; then
+            base="$PUSH_BEFORE"
+          fi
+
+          # A single modification to the existing regular README is eligible. Changes to
+          # a launcher, the workflow, file modes, or any other path run the full matrix.
+          pattern=$'^:100644 100644 [0-9a-f]{40} [0-9a-f]{40} M\tREADME\\.md$'
+          if [[ -n "$base" ]] &&
+             change=$(git diff-tree --no-commit-id --no-renames --raw --no-abbrev -r "$base" "$GITHUB_SHA") &&
+             [[ "$change" =~ $pattern ]] &&
+             python3 - "$base" "$GITHUB_SHA" <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          def operator_inputs(revision):
+              text = subprocess.check_output(["git", "show", f"{revision}:README.md"]).decode("utf-8-sig")
+              lines = text.splitlines()
+              markers = tuple((line, lines[index + 1:index + 2]) for index, line in enumerate(lines)
+                              if line.startswith("<!-- mixed-account-"))
+              factories = (
+                  "New-ADAnalyzer -UseScanWorker -WorkerProfile $workerProfile",
+                  "New-ADAnalyzer -DirectoryProfile $selectedProfile -DirectoryReadApproval $directoryReadApproval",
+              )
+              launches = tuple(line for line in lines
+                               if "pwsh.exe" in line and "Invoke-ADAnalyzerForeground.ps1" in line)
+              fences = []
+              in_plan = False
+              opening = None
+              for line in lines:
+                  if opening is None:
+                      if line.startswith("## "):
+                          in_plan = line == "## Plan a bounded account assessment"
+                      fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+                      if fence:
+                          opening = fence.group(1)
+                          block = [in_plan, line]
+                  else:
+                      block.append(line)
+                      if re.fullmatch(r" {0,3}" + re.escape(opening[0]) + f"{{{len(opening)},}}[ \t]*", line):
+                          fences.append(block)
+                          opening = None
+              if opening is not None:
+                  raise ValueError("unclosed README code fence")
+              return fences, markers, launches, tuple(command in text for command in factories)
+
+          # Package fixtures read these operator inputs directly from the shipped README.
+          try:
+              unchanged = operator_inputs(sys.argv[1]) == operator_inputs(sys.argv[2])
+          except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError):
+              unchanged = False
+          sys.exit(0 if unchanged else 1)
+          PY
+          then
+            printf 'README prose-only diff at %s against %s. Windows testing is inapplicable.\n' "$GITHUB_SHA" "$base"
+            echo 'readme_only=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'readme_only=false' >> "$GITHUB_OUTPUT"
+          fi
+          EXACT_SCOPE
+          test_repo=$(mktemp -d "$RUNNER_TEMP/readme-scope.XXXXXXXX")
+          git init -q "$test_repo"
+          cd "$test_repo"
+          git config user.name 'Local CI fixture'
+          git config user.email 'ci-fixture@example.invalid'
+          printf 'Existing documentation\n\n```powershell\nGet-Item .\n```\n' > README.md
+          printf 'This represents test code\n' > test.py
+          git add README.md test.py
+          git commit -qm 'Base'
+          base=$(git rev-parse HEAD)
+          printf '\nDocumentation edit only\n' >> README.md
+          git commit -qam 'Documentation edit'
+          readme=$(git rev-parse HEAD)
+          printf '\n```powershell\nGet-ChildItem .\n```\n' >> README.md
+          git commit -qam 'Changed a published PowerShell example'
+          example=$(git rev-parse HEAD)
+          printf 'A code change\n' > test.py
+          git commit -qam 'Also update code'
+          mixed=$(git rev-parse HEAD)
+          for kind in readme example mixed; do
+            if [[ "$kind" == readme ]]; then
+              target="$readme"
+              want=true
+            elif [[ "$kind" == example ]]; then
+              target="$example"
+              want=false
+            else
+              target="$mixed"
+              want=false
+            fi
+            git checkout --quiet --detach "$target"
+            result="$RUNNER_TEMP/$kind-scope"
+            GITHUB_SHA="$target" GITHUB_EVENT_NAME=push PR_BASE= PR_HEAD= PUSH_BEFORE="$base" \
+              GITHUB_OUTPUT="$result" bash "$classifier"
+            [[ "$(cat "$result")" == "readme_only=$want" ]]
+            printf '%s_only=%s\n' "$kind" "$want" >> "$GITHUB_OUTPUT"
+          done
+
+  readme_proof:
+    name: README-only expensive job must be skipped
+    needs: test-scope
+    if: ${{ !cancelled() && (needs.test-scope.result != 'success' || needs.test-scope.outputs.readme_only != 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1
+  mixed_proof:
+    name: Mixed changes keep the same execution condition
+    needs: test-scope
+    if: ${{ !cancelled() && (needs.test-scope.result != 'success' || needs.test-scope.outputs.mixed_only != 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Mixed code and documentation changes remained eligible for required tests.'
+
+  example_proof:
+    name: Changed executable README examples keep test eligibility
+    needs: test-scope
+    if: ${{ !cancelled() && (needs.test-scope.result != 'success' || needs.test-scope.outputs.example_only != 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'The published PowerShell example change remained eligible for tests.'
