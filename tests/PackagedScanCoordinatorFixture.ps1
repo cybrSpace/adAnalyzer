@@ -7044,6 +7044,21 @@ try {
             New-CoordinatorDirectory $directory @() $account.Sid
             $compilerDirectories[$account.Sid.Value] = $directory
         }
+
+        # Build only the API fixture clients' common types. Do not prime the broker, CLI or either SID's cold control.
+        $build = {
+            param($Root)
+            $ErrorActionPreference = 'Stop'
+            $env:PSModulePath = Join-Path $PSHOME 'Modules'
+            $env:PSModuleAnalysisCachePath = Join-Path $env:TEMP 'build-analysis'
+            $env:ADPS_LoadDefaultDrive = '0'
+            . (Join-Path $Root 'bin/AssessmentHost.ps1')
+            $PSDefaultParameterValues = @{ 'Add-Type:OutputAssembly' = Join-Path $Root 'CoordinatorTests.dll' }
+            Initialize-ADAnalyzerAssessmentTypes
+        }
+        $output = @(& $engine -NoLogo -NoProfile -NonInteractive -Command $build -Args $assets)
+        Assert-CoordinatorFixture ($LASTEXITCODE -eq 0 -and $output.Count -eq 0 -and
+            [IO.File]::Exists((Join-Path $assets 'CoordinatorTests.dll'))) 'The Desktop client fixture build failed.'
     }
 
     $env:ADPS_LoadDefaultDrive = '0'
@@ -7344,6 +7359,9 @@ function Invoke-CoordinatorUserReply {
     Assert-CoordinatorFixture ($lostId -ne $abandoned -and $null -ne $coordinator.GetScanResult($lostId) -and
         $null -eq $coordinator.GetScanResult($abandoned)) 'Lost reply lost the exact result or rebound a refused ID.'
     Assert-CoordinatorClientExit (Start-CoordinatorClient $a IssuedPeer $pathA $pathB $issuedRoute.Id $lostId $abandoned)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        'PASS Desktop coordinator retained two cold client identities and loaded the common build in a fresh API process'
+    }
     Assert-SyntheticTrace $issuedTrace
     $coordinator.Dispose()
     $coordinator = $null

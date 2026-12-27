@@ -59,7 +59,19 @@ Assert-ClientFixture $peerDenied 'The peer marker did not refuse this distinct W
 $phaseFile = Join-Path $PrivateRoot ('phase-' + $Role + '-' + $Request.ToString('N'))
 [IO.File]::WriteAllText($phaseFile, 'loading packaged types')
 . (Join-Path $PSScriptRoot 'bin/ADAnalyzer.ps1')
+$clientTypes = $null
+if ($PSVersionTable.PSEdition -eq 'Desktop' -and $Role -cnotin 'IssuedReject', 'IssuedPeer') {
+    # The owner publishes one read-only build per fixture. Each client still starts in a new process.
+    $path = Join-Path $PSScriptRoot 'CoordinatorTests.dll'
+    $clientTypes = [Reflection.Assembly]::LoadFrom($path)
+    Assert-ClientFixture ($clientTypes.Location -ieq $path) 'Unexpected Desktop client assembly location.'
+}
 Initialize-ADAnalyzerAssessmentTypes
+if ($null -ne $clientTypes) {
+    Assert-ClientFixture ($clientTypes -eq [ADAnalyzer.Assessment.ScanCoordinatorClient].Assembly) (
+        'The Desktop client did not use the fixture build.'
+    )
+}
 $client = [ADAnalyzer.Assessment.ScanCoordinatorClient]::new($CoordinatorSid)
 [IO.File]::WriteAllText($phaseFile, 'running coordinator requests')
 
