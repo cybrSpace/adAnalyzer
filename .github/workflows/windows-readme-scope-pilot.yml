@@ -10,8 +10,8 @@ jobs:
     name: Execute exact README-only classifier against isolated revisions
     runs-on: ubuntu-latest
     outputs:
-      readme_only: ${{ steps.scope.outputs.readme_only }
-      mixed_only: ${{ steps.scope.outputs.mixed_only }
+      readme_only: ${{ steps.scope.outputs.readme_only }}
+      mixed_only: ${{ steps.scope.outputs.mixed_only }}
     steps:
       - id: scope
         shell: bash
