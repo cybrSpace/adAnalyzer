@@ -2483,8 +2483,75 @@ function Assert-SharedSaveCharge($Broker, $Job, $Client, [guid]$Request, [string
     }
 }
 
+# New-SharedDetailCase has two decisions and one inventory-only Computer.
+# Freeze these rows independently of both the capture and the transfer renderer.
+function Assert-SharedDecisionPair([string[]]$Rows, [string]$Boundary) {
+    $expected = @(
+        'Decision Index=1 Family=User Subject=u1 Check=account.expiry.flag Rule=account.expiry.flag Version=1 Kind=decision Outcome=Finding Reason=ConditionMet Severity=Review Evidence=e1'
+        'Decision Index=2 Family=User Subject=u2 Check=account.expiry.flag Rule=account.expiry.flag Version=1 Kind=decision Outcome=ScopedNonfinding Reason=ConditionNotMet Severity=Review Evidence=e2'
+    )
+    function Test-ExactPair([string[]]$Candidate) {
+        return $Candidate.Count -eq 2 -and
+            [string]::Equals($Candidate[0], $expected[0], [StringComparison]::Ordinal) -and
+            [string]::Equals($Candidate[1], $expected[1], [StringComparison]::Ordinal)
+    }
+    Assert-CoordinatorFixture (Test-ExactPair $Rows) "Wrong ordered positions at $Boundary."
+
+    # Change detached strings only. Each negative preserves the original totals.
+    $positive = 'Outcome=Finding Reason=ConditionMet'
+    $negative = 'Outcome=ScopedNonfinding Reason=ConditionNotMet'
+    $swap = $Rows.Clone()
+    $swap[0] = $Rows[0].Replace($positive, $negative)
+    $swap[1] = $Rows[1].Replace($negative, $positive)
+    $wrong = $Rows.Clone()
+    $wrong[1] = $Rows[1].Replace('Check=account.expiry.flag ', 'Check=other ')
+    Assert-CoordinatorFixture (-not (Test-ExactPair $swap) -and -not (Test-ExactPair $wrong) -and
+        $swap[0].Contains($negative) -and $swap[1].Contains($positive) -and $wrong[1].Contains('Check=other ') -and
+        (Test-ExactPair $Rows)) "A detached control failed at $Boundary."
+}
+
+function Assert-SharedIssuePair($Issued) {
+    $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($Issued)
+    $computer = $report.InspectObject('Computer', 'pc=1')
+    Assert-CoordinatorFixture ($Issued.Plan.ProfileId -ceq 'synthetic' -and $Issued.Plan.ScopeId -ceq 'approved' -and
+        $Issued.Plan.ReaderViewId -ceq 'reader' -and $Issued.Status -ceq 'Complete' -and
+        $Issued.PopulationCoverage -ceq 'Complete' -and $Issued.ActiveExceptions.Count -eq 0 -and
+        $Issued.DimensionGaps.Count -eq 0 -and $Issued.Decisions.Count -eq 2 -and
+        $null -ne $computer -and $computer.InventoryOnly -and @($computer.Decisions).Count -eq 0) (
+        'Wrong issued scope, inventory or exceptions.'
+    )
+    $rows = foreach ($i in 0,1) {
+        $d = $Issued.Decisions[$i]
+        Assert-CoordinatorFixture ($d.Dimensions.Count -eq 0 -and $null -eq $d.Policy) 'Unexpected decision context.'
+        'Decision Index={0} Family={1} Subject={2} Check={3} Rule={4} Version={5} Kind={6} Outcome={7} Reason={8} Severity={9} Evidence={10}' -f
+            ($i + 1), $d.Family, $d.SubjectId, $d.CheckId, $d.RuleId, $d.DefinitionVersion, $d.Kind, $d.Outcome, $d.Reason, $d.Severity, $d.EvidenceId
+    }
+    Assert-SharedDecisionPair $rows 'issuance'
+}
+
+function Assert-SharedPeerPair([string]$Text, $Capture) {
+    $lines = @($Text -split '\r?\n' | Where-Object { $_ })
+    $header = $lines[0].Split(' ')
+    foreach ($token in 'Catalog','Version=1','Profile=synthetic','Scope=approved','ReaderView=reader',
+        'Status=Complete','Coverage=Complete','Decisions=2','Exceptions=0','Gaps=0',
+        "Route=$($Capture.RouteId)","Request=$($Capture.RequestId)","Operation=$($Capture.OperationId)",
+        "Revision=$($Capture.Revision)","Collection=$($Capture.CollectionId)","Evaluation=$($Capture.EvaluationId)") {
+        Assert-CoordinatorFixture (@($header -ceq $token).Count -eq 1) 'Wrong protected report binding.'
+    }
+    Assert-CoordinatorFixture ($lines[-1] -ceq "ReportTransfer=Complete Request=$($Capture.RequestId)" -and
+        @($lines -clike 'Inventory *').Count -eq 1 -and
+        $lines -ccontains 'Inventory Index=1 Family=Computer Subject=pc~003D1 Evidence=e3' -and
+        @($lines -cmatch '^(Dimension|Exception|Gap|Policy) ').Count -eq 0) 'Wrong protected inventory or extra positions.'
+    $suffix = ' GuidanceDisclosure=Withheld'
+    $rows = foreach ($line in ($lines -clike 'Decision *')) {
+        Assert-CoordinatorFixture ($line.EndsWith($suffix, [StringComparison]::Ordinal)) 'Wrong guidance disclosure.'
+        $line.Substring(0, $line.Length - $suffix.Length)
+    }
+    Assert-SharedDecisionPair $rows 'peer reopen'
+}
+
 function Get-ExpectedReportRows($Capture) {
-    # The first issued answer is the oracle. Never read the store or reuse the CLI renderer here.
+    # Byte fidelity is separate from the independent decision pair. Never read the store or reuse the CLI renderer here.
     $reader = $Capture.Read()
     $document = [Xml.XmlDocument]::new()
     $document.XmlResolver = $null
@@ -2560,7 +2627,8 @@ function Receive-ReportSignal($Root, $Name, $Limit, $Child = $null) {
     [IO.File]::ReadAllText($path, [Text.Encoding]::ASCII)
 }
 
-function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, $Request, $Capture, [switch]$Observe) {
+function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, $Request, $Capture,
+    [switch]$Observe, [switch]$CheckPositions) {
     $fresh = Join-Path $Root 'recovery-child'
     $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -RecoverSaved -FixtureRoot "{1}" -PackageRoot "{2}"' -f
         $PSCommandPath, $fresh, $PackageRoot
@@ -2668,6 +2736,10 @@ function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, 
         'The disposable reader registration changed before recovery completed.'
     )
     [IO.File]::Delete($config)
+    if ($CheckPositions) {
+        Assert-CoordinatorFixture ($phase -ceq 'complete' -and -not $Observe) 'Expected a completed peer read.'
+        Assert-SharedPeerPair $actual $Capture
+    }
 }
 
 function New-ReportClock($Broker, [DateTimeOffset]$At) {
@@ -3160,6 +3232,7 @@ function Test-SharedSave {
             if ($first) {
                 $savedApproval = $approval
                 $savedCapture = $broker.GetCatalogCapture($route, $revision, $id)
+                Assert-SharedIssuePair $result
                 $copy = $savedCapture.GetType().GetMethod('Copy', [Reflection.BindingFlags]'NonPublic,Instance')
                 $exact = $copy.Invoke($savedCapture, $null)
                 $payload = [IO.File]::ReadAllBytes((Join-Path $root ($prefix + '.catalog')))
@@ -3265,7 +3338,7 @@ function Test-SharedSave {
     try { $initialTicket = $readTicket.Invoke($null, [object[]]@($stream, 4096, $true)) }
     finally { $stream.Dispose() }
     [IO.File]::Delete($ticketPath)
-    Assert-RestartedReport $root $custody $partition $route $revision $lostRequest $savedCapture
+    Assert-RestartedReport $root $custody $partition $route $revision $lostRequest $savedCapture -CheckPositions
     $null = Get-PublicationFixtureIdentity $store $ticketName
     $stream = [IO.File]::OpenRead($ticketPath)
     try { $restoredTicket = $readTicket.Invoke($null, [object[]]@($stream, 4096, $true)) }
@@ -7626,6 +7699,8 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged same-label report partition retained its exact report and quota refusal through original expiry'
     'PASS fresh packaged broker reconciled the lost reply twice by exact request without restarting work'
     'PASS packaged report reopened the first exact publication for a different approved peer after broker restart'
+    'PASS packaged two-user issue matched independent positions and rejected swapped verdicts and a changed check'
+    'PASS packaged approved peer reopened those positions after restart and rejected swapped verdicts and a changed check'
     'PASS packaged report denied an excluded peer and enforced revocation before and during disclosure without dispatch'
     'PASS packaged report required the current and original approvals across edition turnover and refused an unrelated profile'
     'PASS observed broker transfer reopened one report without managed collection, reevaluation, path resolution or publication'

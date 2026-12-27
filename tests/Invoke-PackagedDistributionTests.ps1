@@ -1113,6 +1113,8 @@ try {
                         'PASS packaged same-label report partition retained its exact report and quota refusal through original expiry'
                         'PASS fresh packaged broker reconciled the lost reply twice by exact request without restarting work'
                         'PASS packaged report reopened the first exact publication for a different approved peer after broker restart'
+                        'PASS packaged two-user issue matched independent positions and rejected swapped verdicts and a changed check'
+                        'PASS packaged approved peer reopened those positions after restart and rejected swapped verdicts and a changed check'
                         'PASS packaged report denied an excluded peer and enforced revocation before and during disclosure without dispatch'
                         'PASS packaged report required the current and original approvals across edition turnover and refused an unrelated profile'
                         'PASS observed broker transfer reopened one report without managed collection, reevaluation, path resolution or publication'
