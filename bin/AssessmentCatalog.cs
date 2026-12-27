@@ -1816,6 +1816,7 @@ namespace ADAnalyzer.Assessment
         internal string Failure = "PopulationCoverageUnverified";
         // A failed capture can leave a charge but must never retain its index.
         internal long CapturePeak;
+        internal bool InventoryExpired;
         private int consumed;
 
         public CatalogPlan Plan { get; private set; }
@@ -2023,7 +2024,8 @@ namespace ADAnalyzer.Assessment
                 throw CatalogInput.Invalid();
             From = (DateTimeOffset)from;
             Until = (DateTimeOffset)until;
-            InventoryExpired = plan != null && plan.Domain != null && now >= plan.Domain.Inventory.ExpiresUtc;
+            request.InventoryExpired |= plan != null && plan.Domain != null && now >= plan.Domain.Inventory.ExpiresUtc;
+            InventoryExpired = request.InventoryExpired;
 
             long charge = 2048L + 48L * subjects.Length;
             if (charge > available)
@@ -2536,7 +2538,8 @@ namespace ADAnalyzer.Assessment
                         continue;
                     }
                     var request = new CatalogPopulationRequest(plan, family, CollectionId,
-                        RetainedByteLimit - EstimatedBytes - snapshotBytes, cancellation, deadline);
+                        RetainedByteLimit - EstimatedBytes - snapshotBytes, cancellation, deadline)
+                        { InventoryExpired = this.InventoryExpired };
                     if (deadline.Expired)
                         break;
                     // Keep permission failure outside the adapter that turns unavailable evidence into a gap.
@@ -2548,6 +2551,8 @@ namespace ADAnalyzer.Assessment
                             break;
                     }
                     var reference = PopulationSnapshot.Read(request, populationSource);
+                    // The engine observed the approval expiry even if the host discarded its roster receipt.
+                    InventoryExpired |= request.InventoryExpired;
                     // Scratch was live even if the callback returned a stale
                     // receipt, threw after capture or exceeded its deadline.
                     EstimatedCollectionPeakBytes = Math.Max(EstimatedCollectionPeakBytes,
@@ -2556,8 +2561,6 @@ namespace ADAnalyzer.Assessment
                         break;
                     if (reference != null)
                     {
-                        // Retain the admission boundary even if the position proof is discarded.
-                        InventoryExpired |= reference.InventoryExpired;
                         references.Add(family, reference);
                         long retained = 2048L + (reference.Positions == null ? 0L : reference.Positions.Bytes);
                         EstimatedBytes += retained;

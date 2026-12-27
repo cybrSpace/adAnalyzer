@@ -830,6 +830,7 @@ try {
                 "PASS catalog independent population closure via $case"
                 "PASS catalog population cohorts and qualified identities via $case"
                 "PASS catalog mixed roster and direct group coverage via $case"
+                "PASS inventory expiry across five collection and receipt controls via $case"
                 "PASS catalog position approval isolation, 51 evaluations via $case"
                 "PASS catalog independent positions after approval expiry via $case"
                 "PASS catalog field selection at expiry and continuation via $case"

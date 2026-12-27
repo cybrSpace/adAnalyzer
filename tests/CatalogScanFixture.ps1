@@ -3655,6 +3655,7 @@ foreach ($rule in $templates) {
     $tls = 'playbook.legacy.tls10.11'
     $trace = [Collections.Generic.List[string]]::new()
     $collections = [Collections.Generic.HashSet[guid]]::new()
+    $verifiedCollections = [Collections.Generic.HashSet[guid]]::new()
     $selectorFailures = [Collections.Generic.List[string]]::new()
     $expiredChecks = 0
     $checked = 0
@@ -3884,6 +3885,82 @@ foreach ($rule in $templates) {
             }.GetNewClosure()
             $state.Fresh = $false
         }
+        if ($mode -ceq 'expired-before-seal') {
+            # Only this disposable Plan's inventory pin crosses the boundary. Both roster windows stay current.
+            $pair = $options.Clone()
+            $pair.CatalogProfile = $definition.Clone()
+            $pair.CatalogProfile.Families = @('Domain', 'ServiceEndpoint')
+            $pair.PopulationBindings = $options.PopulationBindings.Clone()
+            $pair.PopulationBindings.Domain = @{ SourceId = 'fixture-domain'; AuthorityId = 'domain-contexts' }
+            $clock = @{ Arm = ''; Pin = $null; Sealed = $false }
+            $events = [Collections.Generic.List[string]]::new()
+            $pair.PopulationSource = {
+                param($request)
+                $events.Add('proof/' + $request.Family)
+                if ($request.Family -ceq 'ServiceEndpoint') { return (& $issuer $request) }
+                $now = [datetimeoffset]::UtcNow
+                $receipt = $request.Seal(@{
+                    CollectionId = $request.CollectionId; ProfileId = 'position-approval'; Family = 'Domain'
+                    ScopeId = 'test.invalid'; ReaderViewId = 'reader'; SourceId = 'fixture-domain'
+                    AuthorityId = 'domain-contexts'; CohortId = 'fixture'; SubjectIds = [string[]]@()
+                    ValidFrom = $now.AddMinutes(-1); ValidUntil = $now.AddMinutes(5)
+                })
+                $clock.Sealed = $true
+                if ($clock.Arm -cne 'forward') { $null = $setExpiry.Invoke($clock.Pin, [object[]]@($expiry)) }
+                if ($clock.Arm -ceq 'discarded') { return $null }
+                if ($clock.Arm -ceq 'thrown') { throw 'Synthetic failure after sealing.' }
+                return $receipt
+            }.GetNewClosure()
+            $pair.PageSource = {
+                param($request)
+                $events.Add('page/' + $request.Family)
+                if ($request.Family -ceq 'Domain') { return $request.CompleteFrom(@(), 'fixture-domain', 'fixture') }
+                return (& $pages $request)
+            }.GetNewClosure()
+            $paired = (New-ADAnalyzer @pair).Assessment
+            $intent = $paired.Plan()
+            if ($events.Count) { throw 'Pair planning read a family.' }
+            $pairDomain = $intent.GetType().GetField('Domain', $flags).GetValue($intent)
+            $clock.Pin = $pairDomain.GetType().GetField('Inventory', $flags).GetValue($pairDomain)
+            foreach ($arm in 'forward','rewind','discarded','thrown','fresh') {
+                $clock.Arm = $arm
+                $clock.Sealed = $false
+                $state.Authorized = $state.Fresh = $arm -ceq 'fresh'
+                $state.Reads = 0
+                $trace.Clear()
+                $events.Clear()
+                $at = if ($state.Fresh) { $expiry } else { [datetimeoffset]::MinValue }
+                $null = $setExpiry.Invoke($clock.Pin, [object[]]@($at))
+                $capture = $paired.Collect($intent)
+                $null = $setExpiry.Invoke($clock.Pin, [object[]]@($expiry))
+                $answer = $paired.Evaluate($intent, $capture)
+                if (!$verifiedCollections.Add($capture.CollectionId) -or $capture.CollectionId -eq [guid]::Empty) {
+                    throw 'Replay of an earlier collection.'
+                }
+                $expectedPopulation = if ($arm -cin 'discarded','thrown') { 'Limited' } else { 'Complete' }
+                if (!$clock.Sealed -or ($events -join '|') -cne 'proof/Domain|proof/ServiceEndpoint|page/Domain|page/ServiceEndpoint|page/ServiceEndpoint' -or
+                    ($trace -join '|') -cne 'proof|read/|read/second' -or $effects.Count -or
+                    $answer.PopulationCoverage -cne $expectedPopulation -or $answer.Decisions.Count -ne 4 -or
+                    $answer.Decisions[3].Outcome -cne 'Finding' -or $answer.Decisions[3].EvidenceId -cne 'observed-TLS1.1') {
+                    throw "Unexpected approval boundary calls or peer result for $arm."
+                }
+                if ($answer.PositionCoverage[$peer].Reason -cne 'Complete' -or $answer.PositionCoverage[$peer].Matched -ne 2) {
+                    $selectorFailures.Add("$arm/independent-context")
+                }
+                if ($state.Fresh) {
+                    if ($answer.Status -cne 'Complete' -or $answer.ActiveExceptions.Count -ne 1 -or $state.Reads -ne 2) {
+                        throw 'An earlier collection changed a fresh admission.'
+                    }
+                }
+                elseif ($state.Reads -or $answer.ActiveExceptions.Count -or $answer.Status -cne 'Limited' -or
+                    $answer.BlockedChecks[$configured] -cne 'InventoryExpired' -or
+                    $answer.PositionCoverage[$configured].Reason -cne 'InventoryExpired' -or
+                    $answer.Decisions[0].Reason -cne 'InventoryExpired' -or $answer.Decisions[2].Reason -cne 'InventoryExpired') {
+                    $selectorFailures.Add("$arm/approval-revived")
+                }
+            }
+            $state.Fresh = $false
+        }
         # Mutating the caller's approval map cannot change the bound plan.
         $inventory.ExpiresUtc = [datetimeoffset]::UtcNow.AddDays(1)
         $inventory.Checks.Clear()
@@ -4030,9 +4107,11 @@ foreach ($rule in $templates) {
     }
     if ($selectorFailures.Count) { throw "Unsafe catalog projection or replay via $Loader ($($selectorFailures -join '; '))." }
     if ($expiredChecks -ne 9) { throw 'Incomplete expiry control.' }
+    if ($verifiedCollections.Count -ne 5) { throw 'Missing expiry boundary collection.' }
+    Write-Host "PASS inventory expiry across five collection and receipt controls via $Loader"
     Write-Host "PASS catalog field selection at expiry and continuation via $Loader"
     Write-Host "PASS catalog independent positions after approval expiry via $Loader"
-    if ($checked -ne 51 -or $collections.Count -ne 47 -or $effects.Count) { throw 'Incomplete position approval controls.' }
+    if ($checked -ne 51 -or $collections.Count -ne (47 + 5) -or $effects.Count) { throw 'Incomplete position approval controls.' }
     Write-Host "PASS catalog position approval isolation, 51 evaluations via $Loader"
 } $lookup $Loader
 
