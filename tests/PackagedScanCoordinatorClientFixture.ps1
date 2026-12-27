@@ -5,9 +5,9 @@ param(
         'DomainAttestationRejected', 'ReceiptUnavailable', 'DomainStart', 'DomainSettling', 'DomainSettlingPeer',
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
-        'JournalMissing', 'JournalReceipt',
+        'JournalMissing', 'JournalReceipt', 'IndexedStore', 'RevokedReport', 'RevokedObject',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer', 'ConflictPeer',
-        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
+        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'QuotaPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -167,6 +167,34 @@ function Wait-ClientSignal([string]$Name, [string]$SignalRoot = $phaseFile, [int
     }
 }
 
+function Assert-UnavailableReport {
+    $registration = Join-Path $PSScriptRoot 'ADAnalyzer.foreground'
+    $priorOutput = [Console]::Out
+    $priorError = [Console]::Error
+    $display = [IO.StringWriter]::new()
+    $diagnostic = [IO.StringWriter]::new()
+    try {
+        [Console]::SetOut($display)
+        [Console]::SetError($diagnostic)
+        $code = if ($Role -ceq 'RevokedObject') {
+            [ADAnalyzer.Assessment.ForegroundPilot]::ReadSharedObject($registration, 'synthetic', $Request, 'User', 'u1')
+        }
+        else {
+            [ADAnalyzer.Assessment.ForegroundPilot]::ReadSharedReport($registration, 'synthetic', $Request)
+        }
+        Assert-ClientFixture ($code -eq 1 -and $display.ToString().Length -eq 0 -and
+            $diagnostic.ToString() -ceq ('Saved report unavailable.' + [Environment]::NewLine)) (
+            'Expected an unavailable report with no disclosed bytes.'
+        )
+    }
+    finally {
+        [Console]::SetOut($priorOutput)
+        [Console]::SetError($priorError)
+        $display.Dispose()
+        $diagnostic.Dispose()
+    }
+}
+
 function Assert-HeldControl($View, [bool]$Cancelled) {
     $phase = if ($Cancelled) { 'Cancelling' } else { 'Collecting' }
     Assert-ClientFixture ($View.Phase -ceq $phase -and $View.DirectoryReadAttempts -eq 2 -and
@@ -176,7 +204,7 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 }
 
 try {
-    if ($Role -cin 'JournalMissing', 'JournalReceipt', 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
+    if ($Role -cin 'JournalMissing', 'JournalReceipt', 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'QuotaPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
@@ -457,6 +485,36 @@ public sealed class CoordinatorOutputFixture : StringWriter
             $terminal = Wait-ClientSettlement $Request
             Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and -not $terminal.ResultAvailable -and
                 $null -eq $client.ReadSummary($Route, $Request)) 'Peer saw a result for cancelled foreground work.'
+        }
+        'IndexedStore' {
+            # The parent verified this publication. Neither operator may read past the broker.
+            $root = [IO.Path]::Combine([IO.Path]::GetDirectoryName($PSScriptRoot), 'limited-indexed')
+            $name = 'report-' + $ForeignRequest.ToString('N') + '-' + $Request.ToString('N') + '.catalog'
+            $listDenied = $fileDenied = $false
+            try { $null = [IO.Directory]::GetFileSystemEntries($root) }
+            catch { $listDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
+            try { [IO.File]::OpenRead([IO.Path]::Combine($root, $name)).Dispose() }
+            catch { $fileDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
+            Assert-ClientFixture ($listDenied -and $fileDenied) 'Expected private report directory and indexed file.'
+        }
+        { $_ -cin 'RevokedReport','RevokedObject' } {
+            Assert-UnavailableReport
+        }
+        'QuotaPeer' {
+            $view = $client.StatusWithCleanup($Request)
+            $summary = $client.ReadSummary($Route, $Request)
+            Assert-ClientFixture ($view.Phase -ceq 'Completed' -and $view.Settled -and $view.ResultAvailable -and
+                -not $view.CancellationRequested -and $view.DirectoryReadAttempts -eq 0 -and
+                $null -ne $summary -and $summary.RequestId -eq $Request -and $summary.RouteId -eq $Route -and
+                $summary.EvaluationStatus -ceq 'Complete' -and $summary.PopulationCoverage -ceq 'Complete' -and
+                $summary.Decisions -eq 2 -and $summary.Findings -eq 1 -and $summary.Unknown -eq 0 -and
+                $summary.Diagnostics -eq 0 -and $summary.ActiveExceptions -eq 0 -and
+                $summary.BlockedChecks -eq 0 -and $summary.DimensionGaps -eq 0) (
+                'The peer lost the exact completed business result after quota refusal.'
+            )
+            # Only the broker can reconcile Save. Unavailability alone proves no cause.
+            Assert-UnavailableReport
+            [IO.File]::WriteAllText($phaseFile + '.checked', '')
         }
         'BackgroundSlot' {
             # Load before either barrier. Use the same ordinary account, listener and approved profile throughout.

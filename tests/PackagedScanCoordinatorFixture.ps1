@@ -3130,6 +3130,16 @@ function Test-SharedSave {
                     ($payloadBytes + $otherBytes + $bytes.LongLength) -le $hostLimit) (
                     'Detached Save changed the complete result or exhausted the host instead of this profile.'
                 )
+                $peer = Start-CoordinatorClient $b QuotaPeer $pathB $pathA $route $id $revision
+                Wait-ControlSignal $peer checked 60000
+                Assert-CoordinatorClientExit $peer
+                $peerCalls = @($roster.Calls.ToArray() -clike 'B.*')
+                Assert-CoordinatorFixture (($peerCalls -join '|') -ceq
+                    'B.Lookup|B.Status|B.Disclose|B.Summary|B.Disclose|B.ReportLookup|B.ReportRead' -and
+                    [object]::ReferenceEquals($result, $broker.GetCatalogResult($id)) -and
+                    $broker.ReconcileReport($id) -ceq 'Failed/Unverified') (
+                    'The quota peer did not reach the original listener or changed its Save outcome.'
+                )
             }
             else {
                 Assert-CoordinatorFixture ($lines -ccontains $context -and
@@ -3517,7 +3527,25 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
         if ($Oversized) {
             Assert-CoordinatorFixture ($broker.ReconcileReport($id) -ceq 'Published/OriginalBytes') 'Indexed report was not settled.'
             Assert-IndexedReportFile $store $partition $id
+            Assert-CoordinatorClientExit (Start-CoordinatorClient $a IndexedStore $pathA $pathB $job.Id $id $partition)
+            Assert-CoordinatorClientExit (Start-CoordinatorClient $b IndexedStore $pathB $pathA $job.Id $id $partition)
             Assert-SavedObjectClient $job $roster $id $issued $evaluation -Oversized
+
+            # A busy reader could also return no bytes. Require a fresh lookup and no grant to read or disclose.
+            $roster.DirectMembers = [string[]]@($a.Sid.Value)
+            $slot = $broker.GetType().GetField('readingReport', [Reflection.BindingFlags]'NonPublic,Instance')
+            foreach ($kind in 'RevokedReport','RevokedObject') {
+                $watch = [Diagnostics.Stopwatch]::StartNew()
+                while ($slot.GetValue($broker) -ne 0 -and $watch.ElapsedMilliseconds -lt 5000) {
+                    [Threading.Thread]::Sleep(10)
+                }
+                Assert-CoordinatorFixture ($slot.GetValue($broker) -eq 0) 'A saved read retained the slot.'
+                $before = $roster.Calls.Count
+                Assert-CoordinatorClientExit (Start-CoordinatorClient $b $kind $pathB $pathA $job.Id $id $partition)
+                $calls = @($roster.Calls.ToArray() | Select-Object -Skip $before)
+                Assert-CoordinatorFixture (($calls -join '|') -ceq 'B.ReportLookup') 'Wrong revoked approval boundary.'
+            }
+            Assert-IndexedReportFile $store $partition $id
         }
         elseif ($Readme -and -not $Background) {
             $lines = @($scan.Output.Result -split '\r?\n' | Where-Object { $_ -and $_ -cnotlike 'Status=*' })
@@ -7583,6 +7611,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged shared Save recovered the exact original by request on two fresh listeners without dispatch'
     'PASS packaged shared Save retained complete results and the original bytes through one-byte and full-profile quota refusals'
     'PASS packaged background preserved a complete scan and earlier reports when its profile quota refused Save'
+    'PASS packaged peer read the completed background summary and received no report after a profile quota refusal'
     'PASS packaged shared Save retained one charged result and receipt after client loss between report commit and journal settlement'
     'PASS packaged report retirement preserved a published result while its terminal journal was held'
     'PASS packaged report expiry enforced seven and thirty days across revision changes and refused further disclosure while pinned'
@@ -7608,6 +7637,7 @@ function Invoke-CoordinatorUserReply {
     }
     'PASS packaged peer reopened a Limited report without losing the exception link, underlying finding or missing subject count'
     'PASS packaged CLI selected exact object rows and links from small and oversized indexed reports'
+    'PASS packaged indexed report refused raw access for both operators and refused both reads after peer revocation'
     'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
     'PASS packaged README shared CLI without Verbose saved Limited detail, detached and reopened by confirmed ID'
 
