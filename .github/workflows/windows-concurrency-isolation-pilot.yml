@@ -1,0 +1,226 @@
+name: Windows 5.1 concurrency pilot
+run-name: Windows 5.1 concurrency at 3a9bf28
+
+on:
+  push:
+    branches: [ci-pilot-windows-concurrency-3a9bf28-20261227]
+    paths: [.github/workflows/windows-concurrency-isolation-pilot.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  sample:
+    name: Pilot (${{ matrix.arm }})
+    runs-on: windows-2025
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [baseline, package, gpo-operations-auxiliary, other]
+    env:
+      PILOT_COMMIT: c1e0f71c8288785c156e2eae6af6a5a5c0cd12be
+      PILOT_TREE: 1adf0c3b51f3ffe2c7c15a754d985e6da2ca17cf
+      PILOT_ARM: ${{ matrix.arm }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: c1e0f71c8288785c156e2eae6af6a5a5c0cd12be
+          persist-credentials: false
+      - name: Verify the checked-out revision and RSAT-free runner
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -cne $env:PILOT_COMMIT) {
+              throw 'The test checkout does not match the event commit'
+          }
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0) {
+              throw 'Could not read the test checkout tree'
+          }
+          Write-Host "TEST_COMMIT=$commit"
+          Write-Host "TEST_TREE=$tree"
+          $featureNames = @('RSAT-AD-Tools', 'RSAT-AD-PowerShell', 'GPMC')
+          $features = @(Get-WindowsFeature -Name $featureNames)
+          foreach ($name in $featureNames) {
+              $feature = @($features | Where-Object Name -EQ $name)
+              if ($feature.Count -ne 1 -or $feature[0].Installed) {
+                  throw "Windows feature is installed or its state is unknown: $name"
+              }
+              Write-Host "WINDOWS_FEATURE=$name INSTALL_STATE=$($feature[0].InstallState)"
+          }
+      - name: Select pinned test engine
+        shell: powershell
+        env:
+          TEST_VERSION: '5.1'
+          TEST_ARCHIVE_SHA256: ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          if ($env:TEST_VERSION -eq '5.1') {
+              # Windows services the 5.1 build; the suite asserts 5.1/Desktop/x64.
+              $engine = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
+          }
+          else {
+              [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+              $directory = Join-Path $env:RUNNER_TEMP ('powershell-' + $env:TEST_VERSION)
+              $archive = $directory + '.zip'
+              $url = 'https://github.com/PowerShell/PowerShell/releases/download/v{0}/PowerShell-{0}-win-x64.zip' -f $env:TEST_VERSION
+              Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+              $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+              if ($actualHash -ne $env:TEST_ARCHIVE_SHA256) {
+                  throw 'PowerShell archive SHA256 mismatch'
+              }
+              Expand-Archive -LiteralPath $archive -DestinationPath $directory
+              $engine = Join-Path $directory 'pwsh.exe'
+          }
+          if (-not (Test-Path -LiteralPath $engine -PathType Leaf)) {
+              throw 'Selected PowerShell executable is missing'
+          }
+          'ADANALYZER_TEST_POWERSHELL=' + $engine | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Save optional pinned development tools
+        # The runner shell only downloads packages. Every check below executes
+        # in the selected engine, including Pester/PSScriptAnalyzer on 5.1.
+        shell: pwsh
+        run: ./etc/Install-DevelopmentTools.ps1 -Confirm:$false
+      - name: Select Python and verify Windows process containment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python -CommandType Application -ErrorAction Stop |
+              Select-Object -First 1).Source
+          & $python -B -c 'import platform, sys; print(sys.executable); print(platform.python_version()); assert sys.version_info >= (3, 10)'
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+          $evidenceTests = @(
+              'test_windows_regression_adoption.py'
+              'test_windows_suite_pilot.py'
+              'test_windows_same_runner_pilot.py'
+          )
+          foreach ($fixture in $evidenceTests) {
+              & $python -B (Join-Path './tests' $fixture)
+              if ($LASTEXITCODE -ne 0) {
+                  exit $LASTEXITCODE
+              }
+          }
+          & $python -B ./tests/test_windows_pilot_job.py --verify-windows
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+          'ADANALYZER_TEST_PYTHON=' + $python | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Run exact 5.1 pilot arm and verify its witnesses
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or
+              $PSVersionTable.PSVersion.Minor -ne 1 -or -not [Environment]::Is64BitProcess) {
+              throw 'Expected Windows PowerShell 5.1 Desktop x64.'
+          }
+          $driver = @'
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+          from pathlib import Path
+          
+          root = Path.cwd()
+          sys.path.insert(0, str(root / "tests"))
+          import windows_regression_ci as standard
+          import windows_suite_pilot as evidence
+          import windows_suite_runner as runner
+          from windows_pilot_job import PreparedJob
+          
+          arm = os.environ["PILOT_ARM"]
+          engine = os.environ["ADANALYZER_TEST_POWERSHELL"]
+          target = os.environ["PILOT_COMMIT"]
+          tree = os.environ["PILOT_TREE"]
+          runner.assert_checkout(root, target, tree)
+          tools_sha = evidence.find_tool_digest(root)
+          clock = time.perf_counter_ns
+          output = Path(os.environ["RUNNER_TEMP"]) / "concurrency-pilot"
+          output.mkdir()
+          suites = {}
+          package_name = "Invoke-PackagedDistributionTests.ps1"
+          start = clock()
+          start_wall = time.time()
+          
+          if arm in {"baseline", "gpo-operations-auxiliary"}:
+              groups = standard.GROUPS if arm == "baseline" else ("OpsGpoAuxiliary",)
+              phase = runner.run_groups(output, groups, "5.1", target, tree, engine, tools_sha, root, clock,
+                                        minimum_counts=True)
+              if arm == "baseline":
+                  standard.verify_completion(phase)
+              for group in groups:
+                  path = output / group
+                  suites.update(evidence.results(evidence.lines(path / "stdout.log"), evidence.lines(path / "stderr.log"),
+                                                 group, tree, minimum_counts=True))
+          else:
+              plans = {"package": (package_name,),
+                       "other": tuple(s for s in evidence.SERIAL if s != package_name and s not in evidence.FIRST)}
+              with runner.private_work_directory() as folder:
+                  source = folder / "source"
+                  temp = folder / "temp"
+                  temp.mkdir()
+                  runner.prepare_directory(root, source, target, tree, tools_sha)
+                  environment = runner.suite_environment(source, temp)
+                  deadline = clock() + runner.PHASE_TIMEOUT * 1_000_000_000
+                  for suite in plans[arm]:
+                      logs = output / suite
+                      logs.mkdir()
+                      out, err = logs / "stdout.log", logs / "stderr.log"
+                      fixture = "Invoke-TestSuite.ps1" if suite == "Quality" else suite
+                      argv = [engine, "-NoLogo", "-NoProfile", "-NonInteractive", "-File",
+                              str(source / "tests" / fixture), "-RepositoryRoot", str(source)]
+                      if suite == "Quality":
+                          argv.extend(["-Mode", "Quality", "-ExpectedVersion", "5.1", "-ReportSuiteEvidence"])
+                      elapsed = clock()
+                      with PreparedJob(argv, source, environment, out, err) as job:
+                          try:
+                              job.resume()
+                              runner.wait_for_jobs({suite: job}, clock, deadline)
+                          except BaseException:
+                              runner.stop_failed_jobs({suite: job})
+                              raise
+                      lines, errors = evidence.lines(out), evidence.lines(err)
+                      evidence.require(not any(re.match(r"^(FAIL|SKIP)\b", text) for text in [*lines, *errors]),
+                                       f"{suite} contained an unsuccessful scenario")
+                      evidence.PLAN["sample"] = (suite,)
+                      if suite != "Quality":
+                          lines = [f"PILOT_SUITE_BEGIN {suite}", *lines, f"PILOT_SUITE_END {suite} 0"]
+                      suites.update(evidence.results(lines, errors, "sample", tree, minimum_counts=True))
+                      print(f"PILOT_SUITE_SECONDS {suite} {(clock() - elapsed) / 1_000_000_000:.3f}", flush=True)
+                  runner.assert_checkout(source, target, tree)
+                  evidence.require(evidence.find_tool_digest(source) == tools_sha, "private tool inventory changed")
+          
+          runner.assert_checkout(root, target, tree)
+          evidence.require(evidence.find_tool_digest(root) == tools_sha, "pilot tool inventory changed")
+          record = {
+              "arm": arm, "commit": target, "tree": tree, "run": os.environ["GITHUB_RUN_ID"],
+              "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "image": [os.environ["ImageOS"], os.environ["ImageVersion"]],
+              "runner": os.environ["RUNNER_NAME"], "engineSha256": evidence.hash_file(Path(engine)),
+              "toolsSha256": tools_sha, "preflight": [18, 13, 10, 5],
+              "started": start_wall, "finished": time.time(), "seconds": (clock() - start) / 1_000_000_000,
+              "suites": {name: {"witnesses": len(rows),
+                                "sha256": hashlib.sha256(json.dumps(rows, ensure_ascii=True).encode()).hexdigest()}
+                         for name, rows in suites.items()},
+          }
+          (output / "receipt.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+          print("CONCURRENCY_PILOT_RECEIPT=" + json.dumps(record, separators=(",", ":")), flush=True)
+          '@
+          $driverPath = Join-Path $env:RUNNER_TEMP 'windows-pilot-driver.py'
+          [IO.File]::WriteAllText($driverPath, $driver, [Text.UTF8Encoding]::new($false))
+          & $env:ADANALYZER_TEST_PYTHON -B $driverPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain pilot transcripts and receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-pilot-${{ github.run_attempt }}-${{ matrix.arm }}
+          path: ${{ runner.temp }}/concurrency-pilot/
+          if-no-files-found: ignore
+          retention-days: 7
