@@ -1,0 +1,87 @@
+name: Verify retained package worker receipts
+on:
+  push:
+    branches: [ci-pilot-windows-concurrency-3a9bf28-20261227]
+    paths: [.github/workflows/windows-package-receipt-retry-pilot.yml]
+permissions:
+  contents: read
+jobs:
+  first:
+    name: First package worker
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        role: [first]
+    outputs: &worker_receipt
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
+      attempt: ${{ steps.summary.outputs.attempt }}
+    steps: &worker_steps
+      - name: Produce a bounded receipt
+        id: summary
+        shell: bash
+        env:
+          ROLE: ${{ matrix.role }}
+        run: |
+          set -euo pipefail
+          if [[ "$ROLE" == retry && "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+            echo 'Expected first-attempt fixture failure.' >&2
+            exit 1
+          fi
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/pilot"
+          printf '%s %s %s\n' "$ROLE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/pilot/receipt.txt"
+      - name: Retain the producer receipt
+        id: archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pilot-${{ matrix.role }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pilot
+          if-no-files-found: error
+  retry:
+    name: Retried package worker
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        role: [retry]
+    outputs: *worker_receipt
+    steps: *worker_steps
+  join:
+    name: Verify both effective package workers
+    needs: [first, retry]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify producer and immutable artifact eligibility
+        shell: bash
+        env:
+          FIRST_STATUS: ${{ needs.first.result }}
+          RETRY_STATUS: ${{ needs.retry.result }}
+          FIRST_ID: ${{ needs.first.outputs.artifact_id }}
+          RETRY_ID: ${{ needs.retry.outputs.artifact_id }}
+          FIRST_ATTEMPT: ${{ needs.first.outputs.attempt }}
+          RETRY_ATTEMPT: ${{ needs.retry.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$FIRST_STATUS" != success || "$RETRY_STATUS" != success ]]; then
+            echo 'Expected join failure on the first attempt.' >&2
+            exit 1
+          fi
+          [[ "$FIRST_ID" =~ ^[1-9][0-9]*$ && "$RETRY_ID" =~ ^[1-9][0-9]*$ && "$FIRST_ID" != "$RETRY_ID" ]]
+          [[ "$FIRST_ATTEMPT" == 1 && "$RETRY_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" && "$RETRY_ATTEMPT" != 1 ]]
+      - uses: actions/download-artifact@9000827ccba6bdab643e8a6f2b72d43f7d47b13c3 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.first.outputs.artifact_id }}
+          path: ${{ runner.temp }}/first-receipt
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8a6f2b72d43f7d47b13c3 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.retry.outputs.artifact_id }}
+          path: ${{ runner.temp }}/retry-receipt
+          digest-mismatch: error
+      - name: Bind original and retried role evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(cat "$RUNNER_TEMP/first-receipt/receipt.txt")" == "first $GITHUB_RUN_ID 1" ]]
+          [[ "$(cat "$RUNNER_TEMP/retry-receipt/receipt.txt")" == "retry $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" ]]
+          echo 'Retained first-attempt and verified retried role receipts both qualified.'
