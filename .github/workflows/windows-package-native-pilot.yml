@@ -325,6 +325,7 @@ jobs:
           import json
           import os
           import re
+          import stat
           import subprocess
           import sys
           import time
@@ -339,6 +340,31 @@ jobs:
           
           PACKAGE_PATHS = ("ADEnvironment.psd1", "README.md", "bin", "lib", "profiles")
           INVENTORY = "2EB02C4DC564FB9581C5255891488579BF907ECF31CC9DCE16F0AB63BC9828A3"
+          
+          
+          def require_ordinary_directory(directory):
+              evidence.require(directory.is_absolute(), "native pilot directory is not absolute")
+              for ancestor in (directory, *directory.parents):
+                  metadata = ancestor.lstat()
+                  evidence.require(stat.S_ISDIR(metadata.st_mode) and
+                                   not getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                                   "native pilot requires ordinary directory ancestors")
+          
+          
+          def require_hosted_windows():
+              evidence.require(
+                  os.name == "nt" and sys.maxsize > 2**32 and os.environ.get("GITHUB_ACTIONS") == "true" and
+                  os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and os.environ.get("RUNNER_OS") == "Windows" and
+                  os.environ.get("GITHUB_REPOSITORY", "").lower() == "cybrspace/adanalyzer" and
+                  os.environ.get("GITHUB_EVENT_NAME") == "push",
+                  "native pilot requires the disposable GitHub-hosted Windows job",
+              )
+              for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
+                  evidence.require(re.fullmatch(r"[1-9][0-9]*", os.environ.get(key, "")),
+                                   "native pilot requires an exact workflow run and attempt")
+              temporary = Path(os.environ["RUNNER_TEMP"])
+              require_ordinary_directory(temporary)
+              return temporary
           
           
           def verify_extract(source, tree, temp):
@@ -377,6 +403,7 @@ jobs:
           
           
           def main():
+              runner_temp = require_hosted_windows()
               arm = os.environ["PILOT_ARM"]
               commit = os.environ["PILOT_CANDIDATE"]
               tree = os.environ["PILOT_TREE"]
@@ -386,20 +413,27 @@ jobs:
               digest = evidence.find_tool_digest(root)
               clock = time.perf_counter_ns
               start = clock()
-              output = Path(os.environ["RUNNER_TEMP"]) / "package-shard-pilot"
+              output = runner_temp / "package-shard-pilot"
               output.mkdir()
               out, err = output / "stdout.log", output / "stderr.log"
               with runner.private_work_directory() as folder:
                   source = folder / "source"
                   temp = folder / "temp"
                   temp.mkdir()
+                  environment = runner.suite_environment(source, temp)
+                  child_temp = Path(environment["RUNNER_TEMP"])
+                  require_ordinary_directory(child_temp)
+                  evidence.require(child_temp == temp and folder.parent == runner_temp,
+                                   "native pilot child temporary directory is outside the owned workspace")
                   runner.prepare_directory(root, source, commit, tree, digest)
-                  package, inventory = verify_extract(source, tree, temp)
-                  owned = folder / "owned-coordinator-fixture"
+                  package, inventory = verify_extract(source, tree, child_temp)
+                  require_ordinary_directory(package)
+                  owned = child_temp / "owned-coordinator-fixture"
+                  evidence.require(package.parent == child_temp and package != owned and not os.path.lexists(owned),
+                                   "native pilot requires a fresh fixture root beside the verified package")
                   argv = [engine, "-NoLogo", "-NoProfile", "-NonInteractive", "-File",
                           str(source / "tests" / "PackagedScanCoordinatorFixture.ps1"), "-PackageRoot", str(package),
                           "-FixtureRoot", str(owned), "-HostedIdentityFixture", options[arm]]
-                  environment = runner.suite_environment(source, temp)
                   with PreparedJob(argv, source, environment, out, err) as job:
                       try:
                           deadline = clock() + runner.PHASE_TIMEOUT * 1_000_000_000
