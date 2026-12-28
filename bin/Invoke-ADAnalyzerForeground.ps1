@@ -59,7 +59,7 @@ try {
         Microsoft.PowerShell.Utility\Add-Type @client
     }
     else {
-        . (Join-Path $PSScriptRoot 'AssessmentHost.ps1')
+        . ([IO.Path]::Combine($PSScriptRoot, 'AssessmentHost.ps1'))
         Initialize-ADAnalyzerAssessmentTypes
     }
     $loaded = $true

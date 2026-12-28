@@ -53,7 +53,7 @@ Copy-Item -LiteralPath $Distribution -Destination $copy -Recurse
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $hostPath = Join-Path $copy 'bin/AssessmentHost.ps1'
 $hostText = [IO.File]::ReadAllText($hostPath, $utf8)
-$line = "            Join-Path `$PSScriptRoot 'DomainAssessment.cs'`n"
+$line = "            [IO.Path]::Combine(`$PSScriptRoot, 'DomainAssessment.cs')`n"
 if (!$hostText.Contains($line)) { throw 'Missing DomainAssessment loader control.' }
 [IO.File]::WriteAllText($hostPath, $hostText.Replace($line, ''), $utf8)
 $source = Join-Path $copy 'bin/DomainAssessment.cs'

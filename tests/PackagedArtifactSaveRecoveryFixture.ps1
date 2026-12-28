@@ -114,11 +114,11 @@ function New-FixturePackage {
 
     $hostPath = Join-Path $bin 'AssessmentHost.ps1'
     $source = [IO.File]::ReadAllText($hostPath)
-    $anchor = 'Join-Path $PSScriptRoot ''AssessmentDocuments.cs'''
+    $anchor = '[IO.Path]::Combine($PSScriptRoot, ''AssessmentDocuments.cs'')'
     Assert-Fixture ([regex]::Matches($source, [regex]::Escape($anchor)).Count -eq 1) 'The Class loader did not identify the artifact Save source.'
     $source = $source.Replace($anchor, $anchor + $eol +
-        '            Join-Path $PSScriptRoot ''SaveRecoveryFixtureBoundary.cs''' + $eol +
-        '            Join-Path $PSScriptRoot ''ProtectedSavePrimitiveProbe.cs''')
+        '            [IO.Path]::Combine($PSScriptRoot, ''SaveRecoveryFixtureBoundary.cs'')' + $eol +
+        '            [IO.Path]::Combine($PSScriptRoot, ''ProtectedSavePrimitiveProbe.cs'')')
     [IO.File]::WriteAllText($hostPath, $source, $encoding)
 }
 

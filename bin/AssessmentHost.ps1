@@ -1,19 +1,20 @@
 # This host adapter keeps credentials and command lookup outside the typed assessment engine.
 function Initialize-ADAnalyzerAssessmentTypes {
     $ErrorActionPreference = 'Stop'
+    # These are fixed local files. Keep provider discovery out of a fresh display process.
     $compile = @{
         LiteralPath = @(
-            Join-Path $PSScriptRoot 'AssessmentEngine.cs'
-            Join-Path $PSScriptRoot 'AssessmentCatalog.cs'
-            Join-Path $PSScriptRoot 'AssessmentRules.cs'
-            Join-Path $PSScriptRoot 'DomainAssessment.cs'
-            Join-Path $PSScriptRoot 'AssessmentEvidence.cs'
-            Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
-            Join-Path $PSScriptRoot 'AssessmentProgress.cs'
-            Join-Path $PSScriptRoot 'AssessmentCoordinator.cs'
-            Join-Path $PSScriptRoot 'LocalFileAdmission.cs'
-            Join-Path $PSScriptRoot 'CheckpointProfile.cs'
-            Join-Path $PSScriptRoot 'ForegroundClient.cs'
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentEngine.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentCatalog.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentRules.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'DomainAssessment.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentEvidence.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentDocuments.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentProgress.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentCoordinator.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'LocalFileAdmission.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'CheckpointProfile.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'ForegroundClient.cs')
         )
         ErrorAction = 'Stop'
     }

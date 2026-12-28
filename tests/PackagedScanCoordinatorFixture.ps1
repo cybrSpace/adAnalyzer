@@ -8267,10 +8267,12 @@ function Invoke-CoordinatorUserReply {
         # These three cases exercise display and console behavior. The real direct and cmd clients still start cold.
         $displayFixture += @(
             ('$expectedClientHash = "{0}"' -f $desktopClientTypesHash)
-            '$clientPath = Join-Path $PSScriptRoot "CoordinatorTests.dll"'
+            '$clientPath = [IO.Path]::Combine($PSScriptRoot, "CoordinatorTests.dll")'
             '$file = [IO.File]::OpenRead($clientPath)'
             'try {'
-            '    $clientHash = (Microsoft.PowerShell.Utility\Get-FileHash -InputStream $file -Algorithm SHA256).Hash'
+            '    $sha = [Security.Cryptography.SHA256]::Create()'
+            '    try { $clientHash = [BitConverter]::ToString($sha.ComputeHash($file)).Replace("-", "") }'
+            '    finally { $sha.Dispose() }'
             '    if ($clientHash -cne $expectedClientHash) { throw "Unexpected Desktop display client assembly hash." }'
             '    $clientTypes = [Reflection.Assembly]::LoadFrom($clientPath)'
             '    $analyzer = "ADAnalyzer.Assessment.Analyzer" -as [type]'
@@ -8284,10 +8286,10 @@ function Invoke-CoordinatorUserReply {
         )
     }
     $displayFixture += @(
-        '[void][Reflection.Assembly]::LoadFrom((Join-Path $PSScriptRoot "ForegroundClientFixture.exe"))'
+        '[void][Reflection.Assembly]::LoadFrom(([IO.Path]::Combine($PSScriptRoot, "ForegroundClientFixture.exe")))'
         '[ForegroundDisplayGate]::Attach($OutputCase)'
         '[void]$PSBoundParameters.Remove("OutputCase")'
-        '& (Join-Path $PSScriptRoot "bin\Invoke-ADAnalyzerForeground.ps1") @PSBoundParameters'
+        '& ([IO.Path]::Combine($PSScriptRoot, "bin", "Invoke-ADAnalyzerForeground.ps1")) @PSBoundParameters'
         'exit $LASTEXITCODE'
     )
     [IO.File]::WriteAllLines((Join-Path $assets 'ForegroundDisplayFixture.ps1'), [string[]]$displayFixture)
