@@ -409,6 +409,33 @@ try {
         }
     }
 
+    # A fresh -File client must load without the broker, even when the shell switch uses mixed case.
+    $clientRoot = Join-Path $temporaryRoot 'standalone foreground'
+    $clientBin = [IO.Directory]::CreateDirectory((Join-Path $clientRoot 'bin')).FullName
+    foreach ($part in 'Invoke-ADAnalyzerForeground.ps1', 'ForegroundClient.cs') {
+        [IO.File]::Copy((Join-Path $packages.Class.Path "bin/$part"), (Join-Path $clientBin $part))
+    }
+    [IO.File]::WriteAllText((Join-Path $clientRoot 'ADAnalyzer.foreground'), 'invalid')
+    $entry = Join-Path $clientBin 'Invoke-ADAnalyzerForeground.ps1'
+    # Reject the wait value before any connection. A loader failure alone also returns 1.
+    $start = [Diagnostics.ProcessStartInfo]::new($engine,
+        ('-NoLogo -NoProfile -NonInteractive -fIlE "{0}" -Shared -Verbose -Profile synthetic -WaitSeconds invalid' -f $entry))
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $child.StandardOutput.ReadToEndAsync()
+        $stderr = $child.StandardError.ReadToEndAsync()
+        $child.WaitForExit()
+        if ($child.ExitCode -ne 1 -or $stdout.Result.Trim() -cnotlike '*Foreground client loaded*' -or
+            $stderr.Result.Trim() -cne 'Shared scan unavailable. Check the approved profile, access and options.') {
+            throw 'The standalone foreground client did not reach the expected validation refusal.'
+        }
+    }
+    finally { $child.Dispose() }
+    Write-Host 'COLD_CLIENT=StandaloneMixedCaseFile'
+
     foreach ($case in @('Class', 'Command')) {
         $package = $packages[$case].Path
         $inventory = $packages[$case].Inventory

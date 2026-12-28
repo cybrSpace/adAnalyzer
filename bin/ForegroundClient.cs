@@ -17,7 +17,7 @@ using System.Security.AccessControl;
 
 namespace ADAnalyzer.Assessment
 {
-    internal static class CoordinatorPipe
+    internal static partial class CoordinatorPipe
     {
         internal const int RequestLength = 34;
         internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary, Edit, Report }
@@ -44,88 +44,12 @@ namespace ADAnalyzer.Assessment
 
         private const int FrameLimit = 4096;
         internal const int TimeoutMilliseconds = 5000;
-        private const uint Duplex = 0x00000003;
-        private const uint FirstInstance = 0x00080000;
-        private const uint Overlapped = 0x40000000;
-        private const uint RejectRemote = 0x00000008;
         private const int KernelObject = 6;
         private const uint OwnerSecurity = 0x00000001;
         private const int CancelOperationNotFound = 1168;
         // GenericWrite includes FILE_CREATE_PIPE_INSTANCE. Request and grant individual rights instead.
         private const PipeAccessRights ClientRights = PipeAccessRights.ReadData | PipeAccessRights.WriteData |
             PipeAccessRights.ReadAttributes | PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize;
-
-        // One history reader, one slow peer and concurrent Status and Cancel connections.
-        internal const int Instances = 4;
-
-        internal static NamedPipeServerStream CreateServer(SecurityIdentifier owner, IEnumerable<string> operatorSids,
-            bool first, int instances = Instances)
-        {
-            RequireWindows();
-            if (owner == null)
-                throw new ArgumentNullException("owner");
-            if (operatorSids == null)
-                throw new ArgumentNullException("operatorSids");
-            RequireProcessIdentity();
-            using (var current = WindowsIdentity.GetCurrent())
-            {
-                if (!owner.Equals(current.User))
-                    throw new UnauthorizedAccessException("The listener requires the approved coordinator identity.");
-            }
-
-            var dacl = new RawAcl(2, 1);
-            dacl.InsertAce(0, Allow(owner, (int)PipeAccessRights.FullControl));
-            var operators = new HashSet<SecurityIdentifier>();
-            foreach (var value in operatorSids)
-            {
-                if (string.IsNullOrEmpty(value))
-                    throw new ArgumentException("A canonical operator account SID is required.", "operatorSids");
-                var sid = new SecurityIdentifier(value);
-                if (!sid.IsAccountSid() || sid.Value != value || !operators.Add(sid))
-                    throw new ArgumentException("Select distinct canonical operator account SIDs.", "operatorSids");
-                if (!sid.Equals(owner))
-                    dacl.InsertAce(dacl.Count, Allow(sid, (int)ClientRights));
-            }
-            if (operators.Count == 0)
-                throw new ArgumentException("At least one approved operator SID is required.", "operatorSids");
-
-            var descriptor = new RawSecurityDescriptor(
-                ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected, owner, null, null, dacl);
-            var binary = new byte[descriptor.BinaryLength];
-            descriptor.GetBinaryForm(binary, 0);
-            var pinned = GCHandle.Alloc(binary, GCHandleType.Pinned);
-            try
-            {
-                var attributes = new SecurityAttributes
-                {
-                    Length = Marshal.SizeOf(typeof(SecurityAttributes)),
-                    Descriptor = pinned.AddrOfPinnedObject()
-                };
-                var handle = CreateNamedPipeW(@"\\.\pipe\" + Name, Duplex | Overlapped |
-                    (first ? FirstInstance : 0u), RejectRemote, (uint)instances, FrameLimit, FrameLimit, TimeoutMilliseconds, ref attributes);
-                if (handle.IsInvalid)
-                {
-                    int error = Marshal.GetLastWin32Error();
-                    handle.Dispose();
-                    throw new IOException("The local coordinator listener could not be created.", new Win32Exception(error));
-                }
-
-                try
-                {
-                    RequireOwner(handle, owner);
-                    return new NamedPipeServerStream(PipeDirection.InOut, true, false, handle);
-                }
-                catch
-                {
-                    handle.Dispose();
-                    throw;
-                }
-            }
-            finally
-            {
-                pinned.Free();
-            }
-        }
 
         internal static NamedPipeClientStream Connect(SecurityIdentifier expectedOwner)
         {
@@ -155,41 +79,6 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        // Call after reading the request. Windows exposes the token of the last message read by this endpoint.
-        internal static SecurityIdentifier GetClientSid(NamedPipeServerStream pipe)
-        {
-            RequireWindows();
-            if (pipe == null)
-                throw new ArgumentNullException("pipe");
-            RequireProcessIdentity();
-            if (!ImpersonateNamedPipeClient(pipe.SafePipeHandle))
-            {
-                int error = Marshal.GetLastWin32Error();
-                throw new UnauthorizedAccessException("The coordinator could not identify the local caller.",
-                    new Win32Exception(error));
-            }
-
-            try
-            {
-                using (var identity = WindowsIdentity.GetCurrent(true))
-                {
-                    if (identity == null || identity.ImpersonationLevel != TokenImpersonationLevel.Identification ||
-                        identity.User == null || identity.User.IsWellKnown(WellKnownSidType.AnonymousSid))
-                        throw new UnauthorizedAccessException("The coordinator requires the caller's Windows account SID.");
-                    return identity.User;
-                }
-            }
-            finally
-            {
-                if (!RevertToSelf())
-                {
-                    // Processing must never continue under an unexpected client token.
-                    int error = Marshal.GetLastWin32Error();
-                    Environment.FailFast("The coordinator could not restore its process identity.", new Win32Exception(error));
-                }
-            }
-        }
-
         internal static async Task<byte[]> ReadFrame(PipeStream pipe, int length, CancellationToken stopping)
         {
             RequireFrame(pipe, length);
@@ -208,22 +97,6 @@ namespace ADAnalyzer.Assessment
                 }
             }
             return bytes;
-        }
-
-        // Only the explicitly attached foreground exchange treats EOF as withdrawal.
-        internal static Task<int> WatchForeground(PipeStream pipe, byte[] signal, CancellationToken stopping)
-        {
-            return Read(pipe, pipe.SafePipeHandle, signal, 0, stopping);
-        }
-
-        internal static async Task WaitForPeerClose(PipeStream pipe, CancellationToken stopping)
-        {
-            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping))
-            {
-                deadline.CancelAfter(TimeoutMilliseconds);
-                if (await Read(pipe, pipe.SafePipeHandle, new byte[1], 0, deadline.Token).ConfigureAwait(false) != 0)
-                    throw new IOException("The coordinator received unexpected data after the request.");
-            }
         }
 
         private static async Task<int> Read(PipeStream pipe, SafePipeHandle handle, byte[] bytes, int position,
@@ -312,20 +185,6 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static CommonAce Allow(SecurityIdentifier sid, int rights)
-        {
-            return new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, rights, sid, false, null);
-        }
-
-        private static void RequireProcessIdentity()
-        {
-            using (var impersonating = WindowsIdentity.GetCurrent(true))
-            {
-                if (impersonating != null)
-                    throw new UnauthorizedAccessException("The coordinator requires its Windows process identity.");
-            }
-        }
-
         private static void RequireWindows()
         {
             if (Environment.OSVersion.Platform != PlatformID.Win32NT)
@@ -341,32 +200,12 @@ namespace ADAnalyzer.Assessment
                 throw new ArgumentOutOfRangeException("length");
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct SecurityAttributes
-        {
-            public int Length;
-            public IntPtr Descriptor;
-            public int InheritHandle;
-        }
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-        private static extern SafePipeHandle CreateNamedPipeW(string name, uint openMode, uint pipeMode,
-            uint instances, uint outBuffer, uint inBuffer, uint timeout, ref SecurityAttributes attributes);
-
         [DllImport("advapi32.dll", ExactSpelling = true)]
         private static extern uint GetSecurityInfo(SafePipeHandle handle, int objectType, uint securityInfo,
             out IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, ref IntPtr descriptor);
 
         [DllImport("kernel32.dll", ExactSpelling = true)]
         private static extern IntPtr LocalFree(IntPtr memory);
-
-        [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool ImpersonateNamedPipeClient(SafePipeHandle pipe);
-
-        [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool RevertToSelf();
 
         [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -481,7 +320,7 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    public static class ForegroundPilot
+    public static partial class ForegroundPilot
     {
         internal const string PilotKind = "ADAnalyzer.SyntheticForeground.1";
         internal const string SharedKind = "ADAnalyzer.SharedForeground.2";
@@ -511,35 +350,6 @@ namespace ADAnalyzer.Assessment
             if (!SaveOutcomes.Contains(outcome, StringComparer.Ordinal))
                 outcome = "Unresolved";
             return "Save=" + outcome + " Request=" + request.ToString("D");
-        }
-
-        private static byte[] Encode(int kind, string text)
-        {
-            if (text.Length > ReportLimit || text.Any(c => c < ' ' || c > '~'))
-                throw new IOException("Invalid foreground output.");
-            var frame = new byte[3 + text.Length];
-            frame[0] = (byte)kind;
-            frame[1] = (byte)text.Length;
-            frame[2] = (byte)(text.Length >> 8);
-            Encoding.ASCII.GetBytes(text, 0, text.Length, frame, 3);
-            return frame;
-        }
-
-        internal static Task Send(PipeStream pipe, int kind, string text, CancellationToken stopping)
-        {
-            return CoordinatorPipe.WriteFrame(pipe, Encode(kind, text), stopping);
-        }
-
-        internal static async Task SendReport(PipeStream pipe, int kind, string text, Action disclose,
-            CancellationToken stopping)
-        {
-            var frame = Encode(kind, text);
-            try
-            {
-                disclose();
-                await CoordinatorPipe.WriteFrame(pipe, frame, stopping).ConfigureAwait(false);
-            }
-            finally { Array.Clear(frame, 0, frame.Length); }
         }
 
         public static int Run(string registration, string profile, string seconds, bool detail, string failOn)
