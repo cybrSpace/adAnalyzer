@@ -476,6 +476,81 @@ namespace ADAnalyzer.Assessment
         public SavedEvaluation Evaluation { get; private set; }
     }
 
+    // Admission is complete before selection. No path, credential or new source is accepted here.
+    public sealed class AccountSelection
+    {
+        internal readonly SavedAccountEvidence Evidence;
+        internal readonly Profile Profile;
+        internal readonly string Version;
+        internal readonly Guid Subject;
+        internal readonly DateTimeOffset Observation;
+        internal readonly bool Reader, Terminal;
+
+        public AccountSelection(SavedAccountEvidence evidence, Profile approvedProfile, string approvedRuleVersion,
+            Guid approvedSubject, DateTimeOffset approvedObservation, object approvedReaderView, object approvedTerminalCoverage)
+        {
+            if (evidence == null) throw new ArgumentNullException("evidence");
+            // A shell can coerce a nonempty string such as "false" to true before binding a Boolean parameter.
+            if (!(approvedReaderView is bool) || !(approvedTerminalCoverage is bool))
+                throw new ArgumentException("Supply Boolean reader and coverage approvals.");
+            Evidence = evidence;
+            Profile = approvedProfile;
+            Version = approvedRuleVersion;
+            Subject = approvedSubject;
+            Observation = approvedObservation;
+            Reader = (bool)approvedReaderView;
+            Terminal = (bool)approvedTerminalCoverage;
+        }
+    }
+
+    public sealed class AccountBatch
+    {
+        public string Execution { get; private set; }
+        public string Coverage { get; private set; }
+        public int Findings { get; private set; }
+        public int Unknown { get; private set; }
+        public IList<OpenedAccountEvidence> Positions { get; private set; }
+
+        private AccountBatch() { }
+
+        public static AccountBatch Evaluate(AccountSelection[] selection)
+        {
+            if (selection == null || selection.Length == 0)
+                throw new ArgumentException("Select at least one admitted original.", "selection");
+            var inputs = (AccountSelection[])selection.Clone();
+            var originals = new HashSet<Tuple<string, string>>();
+            var gaps = new string[inputs.Length];
+            bool supported = true;
+            // No rule call or new evaluation ID until every original has been classified.
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                var input = inputs[i];
+                if (input == null || !originals.Add(Tuple.Create(input.Evidence.ArtifactId, input.Evidence.ArtifactVersion)))
+                    throw new ArgumentException("Select distinct admitted artifact versions.", "selection");
+                if (!input.Evidence.Preflight(input, out gaps[i]))
+                    supported = false;
+            }
+            if (!supported)
+                return new AccountBatch { Execution = "UnsupportedImplementation", Coverage = "Limited",
+                    Positions = Array.AsReadOnly(new OpenedAccountEvidence[0]) };
+
+            var rows = new OpenedAccountEvidence[inputs.Length];
+            var batch = new AccountBatch { Execution = "Completed", Coverage = "Complete", Positions = Array.AsReadOnly(rows) };
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                var input = inputs[i];
+                var result = gaps[i] == null
+                    ? input.Evidence.EvaluateQualified(input.Profile, input.Terminal)
+                    : new SavedEvaluation(input.Evidence, null, "NotEvaluated", "Unknown", gaps[i], "Limited");
+                rows[i] = new OpenedAccountEvidence(input.Evidence, result);
+                if (result.Coverage == "Limited") batch.Coverage = "Limited";
+                if (result.Outcome == "Finding") batch.Findings++;
+                if (result.Outcome == "Unknown") batch.Unknown++;
+            }
+            return batch;
+        }
+    }
+
     public sealed class SavedAccountEvidence
     {
         private const string PasswordExpiryRule = "ACCOUNT.PASSWORD_NEVER_EXPIRES";
@@ -592,21 +667,50 @@ namespace ADAnalyzer.Assessment
         public SavedEvaluation Evaluate(Profile approvedProfile, string approvedRuleVersion, Guid approvedSubject,
             DateTimeOffset approvedObservation, bool approvedReaderView, bool approvedTerminalCoverage)
         {
-            string localRuleVersion = ColdRuleVersion(RuleId);
-            if (localRuleVersion == null || RuleVersion != localRuleVersion || approvedRuleVersion != localRuleVersion)
+            if (!HasEvaluator(approvedRuleVersion))
                 return new SavedEvaluation(this, null, "UnsupportedImplementation", "Unknown",
                     "CompatibleAccountRuleUnavailable", "Limited");
 
-            // An admitted file authorizes viewing the record. A separately qualified context authorizes reevaluation.
+            var gap = EvidenceGap(approvedProfile, approvedSubject, approvedObservation, approvedReaderView);
+            return gap == null ? EvaluateQualified(approvedProfile, approvedTerminalCoverage)
+                : NewEvaluation("Unknown", gap, "Limited");
+        }
+
+        private bool HasEvaluator(string approvedRuleVersion)
+        {
+            string version = ColdRuleVersion(RuleId);
+            return version != null && version == RuleVersion && version == approvedRuleVersion;
+        }
+
+        internal bool Preflight(AccountSelection input, out string gap)
+        {
+            gap = null;
+            // An unknown evidence contract cannot establish answerability. An approved
+            // original with a known missing fact needs no executable rule.
+            var contract = ColdRuleVersion(RuleId);
+            if (PopulationRun.HasValue || contract == null || contract != RuleVersion)
+                return false;
+            gap = EvidenceGap(input.Profile, input.Subject, input.Observation, input.Reader);
+            return HasEvaluator(input.Version) || gap == "DecisiveAccountFactUnavailable";
+        }
+
+        private string EvidenceGap(Profile approvedProfile, Guid approvedSubject,
+            DateTimeOffset approvedObservation, bool approvedReaderView)
+        {
             bool disabledState = RuleId == DisabledStateRule;
             if (!MatchesApproval(approvedProfile, approvedSubject, approvedObservation) ||
                 (disabledState && approvedProfile.SubjectGuid != ObjectGuid) || !approvedReaderView || !readerViewVerified)
-                return NewEvaluation("Unknown", "IndependentDecisionProvenanceUnavailable", "Limited");
+                return "IndependentDecisionProvenanceUnavailable";
             if (eligible != true)
-                return NewEvaluation("Unknown", "SubjectEligibilityUnverified", "Limited");
+                return "SubjectEligibilityUnverified";
             if (!enabled.HasValue || (disabledState ? flagSet.HasValue : !flagSet.HasValue))
-                return NewEvaluation("Unknown", "DecisiveAccountFactUnavailable", "Limited");
+                return "DecisiveAccountFactUnavailable";
+            return null;
+        }
 
+        internal SavedEvaluation EvaluateQualified(Profile approvedProfile, bool approvedTerminalCoverage)
+        {
+            bool disabledState = RuleId == DisabledStateRule;
             bool terminal = approvedTerminalCoverage && terminalCoverageVerified;
             // Disabled state comes from the issued Enabled fact. Its saved flag slot belongs to password expiry.
             bool observedFlag = disabledState ? !enabled.Value : flagSet.Value;

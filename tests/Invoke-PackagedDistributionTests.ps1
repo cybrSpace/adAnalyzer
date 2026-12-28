@@ -646,7 +646,15 @@ try {
                         }).Count -ne 1) {
                     throw ('The distinct cold positions after ' + $case + ' did not execute.')
                 }
+                if ($windows -and $scopeCase -ceq 'PreparedEvidencePackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq ('PASS cold batch preflight after ' + $case + ' via Class with separate rule and ID observer')
+                        }).Count -ne 1) {
+                    throw ('Missing cold batch preflight after ' + $case)
+                }
                 if ($scopeCase -ceq 'PreparedDisabledEvidencePackaged') {
+                    if (@($childOutput -ceq ('PASS cold batch two checks and two subjects with independent recorded identities after ' + $case)).Count -ne 1) {
+                        throw ('Missing cold batch positions after ' + $case)
+                    }
                     Write-Host "PASS cold positions after $case with separately approved originals"
                 }
                 if ($scopeCase -ceq 'PasswordExpiryPackaged' -and @($childOutput | Where-Object {

@@ -1266,6 +1266,10 @@ finally {
 
 The versions supported for explicit offline reevaluation are `1` for Password never expires and `disabled-state-v1` for named disabled-state. An unavailable or unqualified fact remains Unknown. Reporting uses the issued decision already on the result.
 
+To reevaluate several already admitted account originals together, create an `ADAnalyzer.Assessment.AccountSelection` for each one. Pass the admitted evidence, typed approved profile, approved local rule version, subject GUID, observation time, reader qualification and terminal coverage in that order. Use Boolean values for the last two arguments. Text, numbers and null are rejected. Pass the selections to `[ADAnalyzer.Assessment.AccountBatch]::Evaluate($selections)`. Each artifact ID and version pair must be distinct. The method uses the admitted bytes without reopening any file.
+
+Check `Execution` first. If a required implementation is unavailable, `UnsupportedImplementation` returns no positions. A known missing decisive fact needs no rule. That position stays `Unknown` with execution `NotEvaluated`, no new evaluation ID and Limited coverage. For a completed batch, inspect `Coverage`, `Findings` and `Unknown`, then pass each item in `Positions` to `[ADAnalyzer.Assessment.Reports]::ForOpened($position)`. The original observations keep their own times and scope. The batch cannot establish population coverage or reevaluate a shared broker report.
+
 Typed Compare takes two separately admitted originals, an independently approved shared context, and the approved timestamp for each.
 
 ```powershell

@@ -157,12 +157,15 @@ function Invoke-PreparedAccountEvidenceFixture {
             foreach ($kind in 'Class','Observer') {
                 $pairOutput = @(& $engine @pairArguments -PairMode $kind)
                 $marker = "PASS paired original admission via $kind"
-                Assert-AccountFixture ($LASTEXITCODE -eq 0 -and @($pairOutput | Where-Object { $_ -ceq $marker }).Count -eq 1) (
-                    'The fresh comparison did not verify both admitted originals and refusals.'
+                $batchMarker = "PASS selected originals preflight and missing decisive fact via $kind"
+                Assert-AccountFixture ($LASTEXITCODE -eq 0 -and @($pairOutput | Where-Object { $_ -ceq $marker }).Count -eq 1 -and
+                    @($pairOutput | Where-Object { $_ -ceq $batchMarker }).Count -eq 1) (
+                    'The fresh consumer did not verify the comparison and separate batch.'
                 )
             }
             $Fixture.ObservedAt = $observed
             'PASS unpacked ' + $Loader + ' prepared originals compared cold via Class with separate attempt observer'
+            'PASS cold batch preflight after ' + $Loader + ' via Class with separate rule and ID observer'
         }
 
         Reset-AssessmentFixtureObserver
@@ -268,7 +271,7 @@ function Invoke-PreparedAccountEvidenceFixture {
     'PASS unpacked package prepared account evidence and borrowed cold admission'
 }
 
-function Invoke-PreparedDisabledEvidenceFixture([string]$RepositoryRoot, [hashtable]$Fixture) {
+function Invoke-PreparedDisabledEvidenceFixture([string]$RepositoryRoot, [hashtable]$Fixture, [string]$Loader) {
     $subject = [guid]'01234567-89ab-4def-8080-28292a5cff00'
     $other = [guid]'12345678-90ab-4cde-8790-123456789abc'
     $observed = [datetimeoffset]'2030-04-01T12:00:00+00:00'
@@ -409,15 +412,18 @@ function Invoke-PreparedDisabledEvidenceFixture([string]$RepositoryRoot, [hashta
             (($approvedDigests.ToArray() + $alternateDigests.ToArray()) -join ',')
         )
         $output = @(& $engine @arguments)
+        $batchMarker = 'PASS cold batch two checks and two subjects with independent recorded identities'
         $matrix = 'PASS cold separate originals, two checks for one subject and one check for two subjects'
         $witness = 'PASS cold disabled-state explicit Evaluate and Open, six single selections and version refusal'
         Assert-AccountFixture ($LASTEXITCODE -eq 0 -and
+            @($output | Where-Object { $_ -ceq $batchMarker }).Count -eq 1 -and
             @($output | Where-Object { $_ -ceq $matrix }).Count -eq 1 -and
             @($output | Where-Object { $_ -ceq $witness }).Count -eq 1 -and
             @($output | Where-Object { $_ -ceq 'PASS cold disabled-state borrowed Open and Report' }).Count -eq 1) (
             'A fresh Class consumer did not prove the named cold evidence contract.'
         )
         $witness
+        $batchMarker + ' after ' + $Loader
         $matrix
         'PASS unpacked package prepared disabled-state evidence and borrowed Open-to-Report'
     }

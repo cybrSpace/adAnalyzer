@@ -414,7 +414,7 @@ if ($Case -ceq 'PreparedEvidencePackaged') {
 
 if ($Case -ceq 'PreparedDisabledEvidencePackaged') {
     . (Join-Path $PSScriptRoot 'PreparedAccountEvidenceFixture.ps1')
-    Invoke-PreparedDisabledEvidenceFixture $RepositoryRoot $script:AssessmentFixtureState
+    Invoke-PreparedDisabledEvidenceFixture $RepositoryRoot $script:AssessmentFixtureState $Loader
     return
 }
 

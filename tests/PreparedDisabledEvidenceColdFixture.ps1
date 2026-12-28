@@ -273,6 +273,51 @@ Assert-DisabledEvidence ($wrongVersion.Evidence.Recorded.Outcome -ceq 'Finding' 
     'An unqualified stored version or conflicting password flag changed the recorded result or received a definite decision.'
 )
 
+# An explicit selection groups independent observations without turning them into one collection.
+$disabled = [ADAnalyzer.Assessment.AccountSelection]::new($admitted.Disabled, $typed, 'disabled-state-v1',
+    $subject, $observed, $true, $true)
+$expiry = [ADAnalyzer.Assessment.AccountSelection]::new($first, $expiryProfile, '1', $subject, $issuedAt, $true, $true)
+$gap = [ADAnalyzer.Assessment.AccountSelection]::new($expiryRecords.Peer, $expiryProfile, '1', $peer, $issuedAt, $true, $true)
+$unknownContract = [ADAnalyzer.Assessment.AccountSelection]::new($wrongVersion.Evidence, $typed, 'disabled-state-v1',
+    $subject, $observed, $true, $true)
+$blocked = [ADAnalyzer.Assessment.AccountBatch]::Evaluate(@($expiry, $unknownContract))
+Assert-DisabledEvidence ($blocked.Execution -ceq 'UnsupportedImplementation' -and $blocked.Positions.Count -eq 0) (
+    'An unknown retained contract allowed a partial decision.'
+)
+$rejected = $null
+try { $null = [ADAnalyzer.Assessment.AccountBatch]::Evaluate(@($disabled, $unknownContract)) }
+catch { $rejected = $_.Exception.GetBaseException() }
+Assert-DisabledEvidence ($rejected -is [ArgumentException] -and $rejected.ParamName -ceq 'selection') (
+    'A conflicting artifact version was counted twice.'
+)
+$inputs = [ADAnalyzer.Assessment.AccountSelection[]]@($disabled, $expiry, $gap)
+$batch = [ADAnalyzer.Assessment.AccountBatch]::Evaluate($inputs)
+$inputs[0] = $gap
+Assert-DisabledEvidence ($batch.Execution -ceq 'Completed' -and $batch.Coverage -ceq 'Limited' -and
+    $batch.Findings -eq 1 -and $batch.Unknown -eq 1 -and $batch.Positions.Count -eq 3) 'Wrong cold batch totals.'
+$ids = [Collections.Generic.HashSet[string]]::new()
+$originals = @($admitted.Disabled, $first, $expiryRecords.Peer)
+$reasons = @('AccountDisabledSet', 'PasswordNeverExpiresClear', 'DecisiveAccountFactUnavailable')
+$outcomes = @('Finding', 'ScopedNonfinding', 'Unknown')
+foreach ($i in 0..2) {
+    $position = $batch.Positions[$i]
+    $report = [ADAnalyzer.Assessment.Reports]::ForOpened($position)
+    $original = $originals[$i]
+    Assert-DisabledEvidence ([object]::ReferenceEquals($position.Evidence, $original) -and
+        $report.EvidenceSha256 -ceq $original.Sha256 -and $report.ObjectGuid -eq $original.ObjectGuid -and
+        $report.ObservedAt.EqualsExact($original.ObservedAt) -and $report.EvaluationId -cne $original.Recorded.EvaluationId -and
+        $report.Reason -ceq $reasons[$i] -and $report.Outcome -ceq $outcomes[$i]) 'Batch position changed.'
+    if ($i -eq 2) {
+        Assert-DisabledEvidence ($report.Execution -ceq 'NotEvaluated' -and $null -eq $report.EvaluationId -and
+            $report.Coverage -ceq 'Limited') 'A missing fact acquired a new evaluation identity.'
+    }
+    else {
+        Assert-DisabledEvidence ($report.Execution -ceq 'Reevaluated' -and $report.EvaluationId -and
+            $ids.Add($report.EvaluationId) -and $report.Coverage -ceq 'Complete') 'Wrong batch evaluation identity.'
+    }
+}
+'PASS cold batch two checks and two subjects with independent recorded identities'
+
 $compared = $admitted.Disabled.Compare(
     $admitted.Enabled, $typed, 'disabled-state-v1', $subject, $observed, $observed.AddMinutes(1), $true, $true
 )
