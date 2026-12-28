@@ -167,6 +167,19 @@ $unproven = $owner.Compare($original, $clear, $profile, '1', $subject, $false, $
 Assert-AccountComparison ($unproven.Status -ceq 'Limited' -and $unproven.Reason -ceq 'ReaderViewUnverified' -and
     $null -eq $unproven.EnabledChanged) 'An unqualified reader was trusted.'
 Assert-PairSettlement $setPath $clearPath 2 1
+$nonterminalPair = $owner.Compare($original, $clear, $profile, '1', $subject, $true, $false)
+Assert-AccountComparison ($nonterminalPair.Status -ceq 'Limited' -and $nonterminalPair.Reason -ceq 'PageIncomplete' -and
+    $null -eq $nonterminalPair.PasswordNeverExpiresChanged) 'An incomplete pair was trusted.'
+Assert-PairSettlement $setPath $clearPath 2 1
+Assert-BooleanApprovals 'LocalAccountComparer.Compare' {
+    param($view, $coverage)
+    $owner.Compare($original, $clear, $profile, '1', $subject, $view, $coverage)
+}
+Assert-AccountComparison ($reservation.GetValue($owner) -eq 0) 'Rejected approval retained a pair reservation.'
+if ($observed) {
+    Assert-AccountComparison ($probe::Opens.Count -eq 0 -and $probe::Reads.Count -eq 0 -and
+        $probe::Decisions -eq 0 -and $probe::Denied.Count -eq 0) 'Malformed approvals reached pair admission or comparison.'
+}
 
 $badPath = Join-Path $temporary 'late.json'
 $body = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($clearPath))
@@ -233,19 +246,9 @@ if ($observed) {
 $first = [ADAnalyzer.Assessment.AccountSelection]::new($prior, $profile, '1', $subject, $earlier, $true, $true)
 $last = [ADAnalyzer.Assessment.AccountSelection]::new($laterClear, $profile, '1', $subject, $later, $true, $true)
 $missing = [ADAnalyzer.Assessment.AccountSelection]::new($laterGap, $profile, '1', $subject, $later, $true, $true)
-foreach ($bad in 'false', 'true', 0, 1, $null) {
-    foreach ($readerSlot in $true, $false) {
-        $reader = $terminal = $true
-        if ($readerSlot) { $reader = $bad } else { $terminal = $bad }
-        $refused = $false
-        try { $null = [ADAnalyzer.Assessment.AccountSelection]::new($laterClear, $profile, '1', $subject, $later, $reader, $terminal) }
-        catch {
-            $cause = $_.Exception.GetBaseException()
-            if ($cause -isnot [ArgumentException] -or $cause.Message -cne 'Supply Boolean reader and coverage approvals.') { throw }
-            $refused = $true
-        }
-        Assert-AccountComparison $refused 'A non-Boolean approval was admitted.'
-    }
+Assert-BooleanApprovals 'AccountSelection' {
+    param($view, $coverage)
+    [ADAnalyzer.Assessment.AccountSelection]::new($laterClear, $profile, '1', $subject, $later, $view, $coverage)
 }
 $wrong = [guid]'22222222-2222-4222-8222-222222222222'
 foreach ($invalid in @(

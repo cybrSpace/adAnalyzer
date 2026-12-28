@@ -1245,6 +1245,8 @@ finally {
 
 The caller owns the borrowed handle and disposes it after use. The concrete local `FileStream` accepts up to 64 KiB of UTF-8 JSON. The admitted record preserves the original bytes, including an approved UTF-8 BOM if present, and the recorded decision. Explicit offline reevaluation requires a fresh approved handle and an independently approved decision context.
 
+For reevaluation and comparison, supply Boolean values (`$true` or `$false`) for reader and coverage approvals. Text such as `'false'`, numbers and nulls are rejected before reading the selected files. A Boolean `$false` withholds the corresponding approval.
+
 ```powershell
 $decision = @{
     ApprovedProfile          = $approvedProfileData

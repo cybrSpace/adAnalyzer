@@ -354,6 +354,13 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        internal static void RequireApprovals(object approvedReaderView, object approvedTerminalCoverage)
+        {
+            // A shell can coerce a nonempty string such as "false" to true before binding a Boolean parameter.
+            if (!(approvedReaderView is bool) || !(approvedTerminalCoverage is bool))
+                throw new ArgumentException("Supply Boolean reader and coverage approvals.");
+        }
+
         public static OpenedAccountEvidence Open(FileStream input, string sourcePath, string sha256,
             string artifactId, string artifactVersion)
         {
@@ -362,9 +369,10 @@ namespace ADAnalyzer.Assessment
 
         public static OpenedAccountEvidence Open(FileStream input, string sourcePath, string sha256,
             string artifactId, string artifactVersion, Profile approvedProfile, string approvedRuleVersion,
-            Guid approvedSubject, DateTimeOffset approvedObservation, bool approvedReaderView,
-            bool approvedTerminalCoverage)
+            Guid approvedSubject, DateTimeOffset approvedObservation, object approvedReaderView,
+            object approvedTerminalCoverage)
         {
+            RequireApprovals(approvedReaderView, approvedTerminalCoverage);
             var evidence = Read(input, sourcePath, sha256, artifactId, artifactVersion);
             var evaluation = evidence.Evaluate(approvedProfile, approvedRuleVersion, approvedSubject,
                 approvedObservation, approvedReaderView, approvedTerminalCoverage);
@@ -490,9 +498,7 @@ namespace ADAnalyzer.Assessment
             Guid approvedSubject, DateTimeOffset approvedObservation, object approvedReaderView, object approvedTerminalCoverage)
         {
             if (evidence == null) throw new ArgumentNullException("evidence");
-            // A shell can coerce a nonempty string such as "false" to true before binding a Boolean parameter.
-            if (!(approvedReaderView is bool) || !(approvedTerminalCoverage is bool))
-                throw new ArgumentException("Supply Boolean reader and coverage approvals.");
+            Documents.RequireApprovals(approvedReaderView, approvedTerminalCoverage);
             Evidence = evidence;
             Profile = approvedProfile;
             Version = approvedRuleVersion;
@@ -665,14 +671,15 @@ namespace ADAnalyzer.Assessment
         }
 
         public SavedEvaluation Evaluate(Profile approvedProfile, string approvedRuleVersion, Guid approvedSubject,
-            DateTimeOffset approvedObservation, bool approvedReaderView, bool approvedTerminalCoverage)
+            DateTimeOffset approvedObservation, object approvedReaderView, object approvedTerminalCoverage)
         {
+            Documents.RequireApprovals(approvedReaderView, approvedTerminalCoverage);
             if (!HasEvaluator(approvedRuleVersion))
                 return new SavedEvaluation(this, null, "UnsupportedImplementation", "Unknown",
                     "CompatibleAccountRuleUnavailable", "Limited");
 
-            var gap = EvidenceGap(approvedProfile, approvedSubject, approvedObservation, approvedReaderView);
-            return gap == null ? EvaluateQualified(approvedProfile, approvedTerminalCoverage)
+            var gap = EvidenceGap(approvedProfile, approvedSubject, approvedObservation, (bool)approvedReaderView);
+            return gap == null ? EvaluateQualified(approvedProfile, (bool)approvedTerminalCoverage)
                 : NewEvaluation("Unknown", gap, "Limited");
         }
 
@@ -740,9 +747,10 @@ namespace ADAnalyzer.Assessment
 
         public AccountEvidenceComparison Compare(SavedAccountEvidence candidate, Profile approvedProfile,
             string approvedRuleVersion, Guid approvedSubject, DateTimeOffset approvedReferenceObservation,
-            DateTimeOffset approvedCandidateObservation, bool bothReaderViewsQualified,
-            bool bothTerminalCoveragesQualified)
+            DateTimeOffset approvedCandidateObservation, object bothReaderViewsQualified,
+            object bothTerminalCoveragesQualified)
         {
+            Documents.RequireApprovals(bothReaderViewsQualified, bothTerminalCoveragesQualified);
             if (candidate == null)
                 throw new ArgumentNullException("candidate");
             if (ArtifactId == candidate.ArtifactId && ArtifactVersion == candidate.ArtifactVersion &&
@@ -764,9 +772,9 @@ namespace ADAnalyzer.Assessment
                 return new AccountEvidenceComparison(this, candidate, "Incomparable", "CandidateObservationNotNewer");
 
             // Admission binds bytes. The comparison still requires independent qualification for both records.
-            if (!bothReaderViewsQualified || !readerViewVerified || !candidate.readerViewVerified)
+            if (!(bool)bothReaderViewsQualified || !readerViewVerified || !candidate.readerViewVerified)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "ReaderViewUnverified");
-            if (!bothTerminalCoveragesQualified || !terminalCoverageVerified || !candidate.terminalCoverageVerified)
+            if (!(bool)bothTerminalCoveragesQualified || !terminalCoverageVerified || !candidate.terminalCoverageVerified)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "PageIncomplete");
             if (eligible != true || candidate.eligible != true)
                 return new AccountEvidenceComparison(this, candidate, "Limited", "SubjectEligibilityUnverified");
@@ -993,8 +1001,9 @@ namespace ADAnalyzer.Assessment
 
         public AccountEvidenceComparison Compare(LocalAccountOriginal reference, LocalAccountOriginal candidate,
             Profile approvedProfile, string approvedRuleVersion, Guid approvedSubject,
-            bool bothReaderViewsQualified, bool bothTerminalCoveragesQualified)
+            object bothReaderViewsQualified, object bothTerminalCoveragesQualified)
         {
+            Documents.RequireApprovals(bothReaderViewsQualified, bothTerminalCoveragesQualified);
             if (reference == null || candidate == null ||
                 StringComparer.OrdinalIgnoreCase.Equals(reference.Path, candidate.Path))
                 throw new ArgumentException("Select two independently approved local originals.");

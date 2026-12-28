@@ -110,9 +110,9 @@ function Open-ADAnalyzerAccountEvidence {
         [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
         [datetimeoffset]$ApprovedObservation,
         [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
-        [bool]$ApprovedReaderView,
+        [object]$ApprovedReaderView,
         [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
-        [bool]$ApprovedTerminalCoverage
+        [object]$ApprovedTerminalCoverage
     )
 
     Initialize-ADAnalyzerAssessmentTypes
