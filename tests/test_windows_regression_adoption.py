@@ -78,25 +78,19 @@ class EventContextTests(unittest.TestCase):
                     self.assert_identity(context, "pull_request")
                     self.assertEqual((context["pr"], context["base"], context["head"]), (10, BASE, HEAD))
 
-        # The temporary package deferral must be explicit, exact and reversible.
-        candidate = pull_request()
-        candidate.update(action="synchronize", number=36)
-        pr = candidate["pull_request"]
-        pr["draft"] = True
-        pr["base"]["sha"] = "ff5bf15c4b4bf81586fefda2db96187921f1a0b6"
-        pr["head"].update(ref="fix/remediation-uncertain-effects", repo={"full_name": "cybrSpace/adAnalyzer"})
-        with patch.object(ci.evidence, "git", return_value="changed input") as read_tree:
-            self.assertFalse(ci.catalog_development(candidate, "cybrSpace/adAnalyzer", COMMIT))
-            read_tree.assert_called_once_with("ls-tree", "-r", COMMIT)
-            pr["draft"] = False
-            self.assertFalse(ci.catalog_development(candidate, "cybrSpace/adAnalyzer", COMMIT))
-            read_tree.assert_called_once()
-        for scope, deferred in (("Full", []), ("CatalogDevelopment", list(ci.DEFERRED))):
-            log = ["PACKAGE_CHECK_SCOPE=" + scope] + ["PACKAGE_DEFERRED=" + s for s in deferred]
-            ci.verify_package_scope(log, scope)
-            for bad in (log[1:], log + log, log + ["PACKAGE_DEFERRED=Recovery"], log[:-1]):
-                with self.subTest(scope=scope, bad=bad), self.assertRaises(BAD):
-                    ci.verify_package_scope(bad, scope)
+        # The former draft override cannot suppress checks, even in a stale environment.
+        draft = pull_request()
+        draft.update(action="synchronize", number=36)
+        draft["pull_request"]["draft"] = True
+        context = self.context(draft, environment={"GITHUB_REF": "refs/pull/36/merge",
+                                                   "ADANALYZER_PACKAGE_SCOPE": "CatalogDevelopment"})
+        self.assertEqual((context["packageScope"], context["deferred"]), ("Full", []))
+        full = ["PACKAGE_CHECK_SCOPE=Full"]
+        ci.verify_package_scope(full)
+        for log in ([], full * 2, ["PACKAGE_CHECK_SCOPE=CatalogDevelopment"],
+                    full + ["PACKAGE_DEFERRED=ManagedInstaller"], full + ["PACKAGE_DEFERRED="]):
+            with self.subTest(log=log), self.assertRaises(BAD):
+                ci.verify_package_scope(log)
 
     def test_empty_fork_payload_uses_trusted_merge_ref_and_header(self):
         context = self.context({})
