@@ -132,6 +132,52 @@ function Invoke-Test([string]$Name, [scriptblock]$Body) {
     }
 }
 
+function Invoke-XmlFixtureBatch {
+    param([string]$Fixture, [string]$Name, [Collections.IDictionary]$Cases, [string]$Label = $Name)
+
+    # Only pure cases sharing the same loader and writer. The child resets case state.
+    $engine = (Get-Process -Id $PID).Path
+    $batch = & {
+        $ErrorActionPreference = 'Continue'
+        $PSNativeCommandUseErrorActionPreference = $false
+        $lines = @(& $engine -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot $Fixture) -Batch 2>&1)
+        [pscustomobject]@{ Lines = $lines; ExitCode = $LASTEXITCODE }
+    }
+
+    # No credit for a missing, duplicate, reordered or extra receipt, or a contradictory exit.
+    $results = @{}
+    $failed = $false
+    if ($batch.Lines.Count -eq $Cases.Count) {
+        $index = 0
+        foreach ($case in $Cases.Keys) {
+            $expected = "PASS $Label $case"
+            if ($null -ne $Cases[$case]) {
+                $expected += ' ' + $Cases[$case]
+            }
+            $line = $batch.Lines[$index++]
+            if ($line -is [string] -and $line -ceq $expected) {
+                $results.Add($case, $null)
+            }
+            elseif ($line -is [string] -and $line -clike "FAIL $Label ${case}: *") {
+                $results.Add($case, $line)
+                $failed = $true
+            }
+        }
+    }
+    $missing = @($Cases.Keys | Where-Object { -not $results.ContainsKey($_) })
+    $complete = $missing.Count -eq 0 -and $batch.ExitCode -eq [int]$failed
+    foreach ($case in $Cases.Keys) {
+        Invoke-Test ("${Name}: $case") {
+            if (-not $complete) {
+                throw "$Fixture returned $($batch.Lines.Count)/$($Cases.Count) lines, exit $($batch.ExitCode). Invalid receipts: $($missing -join ', ')."
+            }
+            if ($results[$case]) {
+                throw $results[$case]
+            }
+        }
+    }
+}
+
 function Assert-AssessmentCoverageExport {
     param(
         [string]$Name,
@@ -3282,13 +3328,15 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         Assert-Equal 0 $script:Reads
     }
 
+    Invoke-XmlFixtureBatch 'DtdProjectionFixture.ps1' 'DTD presence boundary' ([ordered]@{
+        Document = $null
+        Element = $null
+        Text = $null
+        Malformed = $null
+        SafeData = $null
+        Export = $null
+    }) 'DTD projection'
     foreach ($case in @(
-            'Document',
-            'Element',
-            'Text',
-            'Malformed',
-            'SafeData',
-            'Export',
             'WhatIf',
             'Controls',
             'NoExpansion'
@@ -3308,32 +3356,18 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         }
     }
 
-    foreach ($case in @(
-            'Owner',
-            'Unsupported',
-            'Parity',
-            'Defaults',
-            'Namespace',
-            'RootSecret',
-            'Document',
-            'Isolation',
-            'DocumentDefaults',
-            'SchemaIsolation'
-        )) {
-        Invoke-Test ('XML node boundary: ' + $case) {
-            $executable = (Get-Process -Id $PID).Path
-            $output = & $executable -NoLogo -NoProfile -NonInteractive -File (
-                Join-Path $PSScriptRoot 'XmlNodeBoundaryFixture.ps1'
-            ) -Case $case 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                foreach ($line in $output) {
-                    Write-Host ('Fixture output: ' + [string]$line)
-                }
-                throw ($output -join [Environment]::NewLine)
-            }
-            Assert-True (($output -join ' ') -like ('*PASS XML node boundary ' + $case + '*')) 'Fresh process did not execute selected case.'
-        }
-    }
+    Invoke-XmlFixtureBatch 'XmlNodeBoundaryFixture.ps1' 'XML node boundary' ([ordered]@{
+        Owner = $null
+        Unsupported = $null
+        Parity = $null
+        Defaults = $null
+        Namespace = $null
+        RootSecret = $null
+        Document = $null
+        Isolation = $null
+        DocumentDefaults = $null
+        SchemaIsolation = $null
+    })
     $nativeCases = [ordered]@{
         Parity = 18
         LocalName = 4
@@ -3416,29 +3450,7 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         Collisions = 8
         DtdConsumer = 4
     }
-    foreach ($case in $consumerCases.Keys) {
-        Invoke-Test ('XML consumer projection: ' + $case) {
-            $executable = (Get-Process -Id $PID).Path
-            $arguments = @(
-                '-NoLogo'
-                '-NoProfile'
-                '-NonInteractive'
-                '-File'
-                (Join-Path $PSScriptRoot 'XmlConsumerProjectionFixture.ps1')
-                '-Case'
-                $case
-            )
-            $output = & $executable @arguments 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                foreach ($line in $output) {
-                    Write-Host ('Fixture output: ' + [string]$line)
-                }
-                throw 'Fresh XML consumer fixture failed.'
-            }
-            $marker = 'PASS XML consumer projection ' + $case + ' ' + $consumerCases[$case]
-            Assert-True (($output -join ' ') -like ('*' + $marker + '*')) 'Fresh process did not execute every selected consumer scenario.'
-        }
-    }
+    Invoke-XmlFixtureBatch 'XmlConsumerProjectionFixture.ps1' 'XML consumer projection' $consumerCases
 
     $dictionaryCases = [ordered]@{
         Lookup = 72

@@ -143,7 +143,7 @@ $baseline = Microsoft.PowerShell.Management\Get-Content -LiteralPath (
 $selectedCases = @($Case)
 if ($Case -eq 'InMemory') {
     # The in-memory cases own their inputs and share the analyzer and frozen baseline.
-    $selectedCases = @('Parity', 'Types', 'Merge', 'Serialization')
+    $selectedCases = @('Parity', 'Types', 'Merge', 'Isolation', 'Serialization')
 }
 switch ($selectedCases) {
     'Construction' {

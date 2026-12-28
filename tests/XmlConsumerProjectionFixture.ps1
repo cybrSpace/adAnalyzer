@@ -1,16 +1,16 @@
-﻿[CmdletBinding()]
+﻿[CmdletBinding(DefaultParameterSetName = 'Single')]
 param(
+    [Parameter(ParameterSetName = 'Single')]
     [ValidateSet('RecordBaseline', 'Probe', 'Parity', 'Strings',
         'UnsupportedSafe', 'UnsupportedExport', 'ContextSafe', 'ContextExport',
         'DirectDefaults', 'NamedDefaults', 'DefaultExport', 'Collisions', 'DtdConsumer')]
-    [string]$Case = 'Parity'
+    [string]$Case = 'Parity',
+    [Parameter(Mandatory, ParameterSetName = 'InMemory')][switch]$Batch
 )
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repositoryRoot 'bin/ADAnalyzer.ps1')
 $script:Marker = 'CONSUMER_PAYLOAD_075'
-$script:Sink = [Collections.Generic.List[object]]::new()
-$script:Scenarios = 0
 
 function Assert-Consumer($Condition, [string]$Message) {
     if (-not $Condition) {
@@ -305,7 +305,9 @@ function Assert-ConsumerString([Xml.XmlNode]$Node, [string]$Expected) {
     $script:Scenarios++
 }
 
-try {
+function Invoke-ConsumerCase([string]$Case) {
+    $script:Sink = [Collections.Generic.List[object]]::new()
+    $script:Scenarios = 0
     if ($Case -in @('RecordBaseline', 'Probe')) {
         $body = (Get-Command ConvertTo-ADAnalyzerSafeData).ScriptBlock.ToString()
         Assert-Consumer ($body.Contains('return Protect-ADAnalyzerSecretText $InputObject.PSBase.OuterXml')) 'Capture accepted consumer behavior before the helper-first correction.'
@@ -569,8 +571,24 @@ try {
     Assert-Consumer ($script:Scenarios -eq $expectedScenarios[$Case]) 'Required XML consumer scenarios were not all executed.'
     Write-Host ('PASS XML consumer projection ' + $Case + ' ' + $script:Scenarios)
 }
-catch {
-    $message = $_.Exception.Message.Replace($script:Marker, '[fixture]')
-    Write-Host ('FAIL XML consumer projection ' + $Case + ': ' + $message)
-    exit 1
+
+$selectedCases = if ($Batch) {
+    'Parity', 'Strings', 'UnsupportedSafe', 'UnsupportedExport',
+    'ContextSafe', 'ContextExport', 'DirectDefaults', 'NamedDefaults', 'DefaultExport', 'Collisions', 'DtdConsumer'
 }
+else {
+    $Case
+}
+
+$failed = $false
+foreach ($selectedCase in $selectedCases) {
+    try {
+        Invoke-ConsumerCase $selectedCase
+    }
+    catch {
+        $failed = $true
+        $message = $_.Exception.Message.Replace($script:Marker, '[fixture]') -replace '[\r\n]+', ' '
+        Write-Host ('FAIL XML consumer projection ' + $selectedCase + ': ' + $message)
+    }
+}
+if ($failed) { exit 1 }

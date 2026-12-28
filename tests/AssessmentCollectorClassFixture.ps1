@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Native', 'Construction', 'Direct', 'Isolation', 'Composition', 'HostRegistryCoverage', 'HostRegistryReturnCodes', 'GpoVersionCoverage')]
+    [ValidateSet('Native', 'Construction', 'Direct', 'Isolation', 'Composition', 'HostRegistryCoverage', 'HostRegistryReturnCodes', 'HostRegistryBatch', 'GpoVersionCoverage')]
     [string]$Case,
     [Parameter(Mandatory)][string]$RepositoryRoot,
     [ValidateSet('Both', 'Class', 'ManifestCommand')][string]$GpoVersionRoute = 'Both'
@@ -2901,7 +2901,7 @@ if ($Case -eq 'GpoVersionCoverage') {
     }
 }
 
-if ($Case -in 'Composition', 'HostRegistryCoverage', 'HostRegistryReturnCodes') {
+if ($Case -in 'Composition', 'HostRegistryCoverage', 'HostRegistryReturnCodes', 'HostRegistryBatch') {
     Install-AssessmentCompositionMocks $RepositoryRoot
     foreach ($name in @(
             'Get-ADAnalyzerAssessment',
@@ -2918,10 +2918,19 @@ if ($Case -in 'Composition', 'HostRegistryCoverage', 'HostRegistryReturnCodes') 
     $compositionCollector = [ADAnalyzerAssessmentCollector]::new()
 }
 
-if ($Case -eq 'HostRegistryCoverage') {
+if ($Case -in 'HostRegistryCoverage', 'HostRegistryBatch') {
     Test-Fixture 'a failed planned non-timeout registry read makes host coverage partial' {
         Invoke-AssessmentCompositionFixture PSDrive $compositionCollector -CimRegistryDenied
     }
+}
+
+if ($Case -eq 'HostRegistryBatch') {
+    'PASS assessment collector HostRegistryCoverage ' + $script:passed
+    # Keep the loaded classes but give the return-code cases fresh mocks, traces and collector.
+    $script:passed = 0
+    Install-AssessmentCompositionMocks $RepositoryRoot
+    $compositionCollector = [ADAnalyzerAssessmentCollector]::new()
+    $Case = 'HostRegistryReturnCodes'
 }
 
 if ($Case -eq 'HostRegistryReturnCodes') {

@@ -1622,13 +1622,30 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
     if (-not $Interrupt) { $process.StandardInput.Close() }
     if ($SharedPhase) {
         $child.Loaded = $process.StandardOutput.ReadLineAsync()
-        Assert-CoordinatorFixture ($child.Loaded.Wait(60000) -and
+        $loadBudget = 60000
+        if ($DisplayCase -and $PSVersionTable.PSEdition -eq 'Desktop') {
+            # Account for the wrapper and real launcher within the original startup deadline.
+            $loadWait = [Diagnostics.Stopwatch]::StartNew()
+            Assert-CoordinatorFixture ($child.Loaded.Wait($loadBudget) -and
+                $child.Loaded.Result -cmatch '^DisplaySetup hashMs=[0-9]+ loadMs=[0-9]+ bindMs=[0-9]+ attachMs=[0-9]+$') (
+                "Missing display setup timings for $SharedPhase."
+            )
+            $setupMs = $watch.ElapsedMilliseconds
+            $setup = $child.Loaded.Result
+            $child.Loaded = $process.StandardOutput.ReadLineAsync()
+            $loadBudget -= [int]$loadWait.ElapsedMilliseconds
+        }
+        Assert-CoordinatorFixture ($loadBudget -gt 0 -and $child.Loaded.Wait($loadBudget) -and
             $child.Loaded.Result -clike '*Foreground client loaded*') "Shared startup failed for $SharedPhase."
         $startupMs = $watch.ElapsedMilliseconds
         $child.First = $process.StandardOutput.ReadLineAsync()
         Assert-CoordinatorFixture ($child.First.Wait(10000)) "No shared foreground response for $SharedPhase."
         Write-Host ("Shared foreground {0} startupMs={1} firstOutputMs={2}" -f
             $SharedPhase, $startupMs, ($watch.ElapsedMilliseconds - $startupMs))
+        if ($DisplayCase -and $PSVersionTable.PSEdition -eq 'Desktop') {
+            Write-Host ("{0} case={1} throughSetupMs={2} launcherMs={3}" -f
+                $setup, $DisplayCase, $setupMs, ($startupMs - $setupMs))
+        }
     }
     elseif ($ObserveRequest) {
         $child.First = $process.StandardOutput.ReadLineAsync()
@@ -8266,6 +8283,7 @@ function Invoke-CoordinatorUserReply {
     if ($PSVersionTable.PSEdition -eq 'Desktop') {
         # These three cases exercise display and console behavior. The real direct and cmd clients still start cold.
         $displayFixture += @(
+            '$clock = [Diagnostics.Stopwatch]::StartNew()'
             ('$expectedClientHash = "{0}"' -f $desktopClientTypesHash)
             '$clientPath = [IO.Path]::Combine($PSScriptRoot, "CoordinatorTests.dll")'
             '$file = [IO.File]::OpenRead($clientPath)'
@@ -8274,7 +8292,9 @@ function Invoke-CoordinatorUserReply {
             '    try { $clientHash = [BitConverter]::ToString($sha.ComputeHash($file)).Replace("-", "") }'
             '    finally { $sha.Dispose() }'
             '    if ($clientHash -cne $expectedClientHash) { throw "Unexpected Desktop display client assembly hash." }'
+            '    $hashMs = $clock.ElapsedMilliseconds'
             '    $clientTypes = [Reflection.Assembly]::LoadFrom($clientPath)'
+            '    $loadedMs = $clock.ElapsedMilliseconds'
             '    $analyzer = "ADAnalyzer.Assessment.Analyzer" -as [type]'
             '    $pilot = "ADAnalyzer.Assessment.ForegroundPilot" -as [type]'
             '    if ($clientTypes.Location -ine $clientPath -or $null -eq $analyzer -or $null -eq $pilot -or'
@@ -8283,11 +8303,21 @@ function Invoke-CoordinatorUserReply {
             '    }'
             '}'
             'finally { $file.Dispose() }'
+            '$boundMs = $clock.ElapsedMilliseconds'
         )
     }
     $displayFixture += @(
         '[void][Reflection.Assembly]::LoadFrom(([IO.Path]::Combine($PSScriptRoot, "ForegroundClientFixture.exe")))'
         '[ForegroundDisplayGate]::Attach($OutputCase)'
+    )
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $displayFixture += @(
+            '[Console]::Out.WriteLine(("DisplaySetup hashMs={0} loadMs={1} bindMs={2} attachMs={3}" -f'
+            '    $hashMs, ($loadedMs - $hashMs), ($boundMs - $loadedMs), ($clock.ElapsedMilliseconds - $boundMs)))'
+            '[Console]::Out.Flush()'
+        )
+    }
+    $displayFixture += @(
         '[void]$PSBoundParameters.Remove("OutputCase")'
         '& ([IO.Path]::Combine($PSScriptRoot, "bin", "Invoke-ADAnalyzerForeground.ps1")) @PSBoundParameters'
         'exit $LASTEXITCODE'
