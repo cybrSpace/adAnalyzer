@@ -670,15 +670,9 @@ namespace ADAnalyzer.Assessment
                         if (header[0] < ReportPart || (header[0] > ReportDenied && header[0] != ReportValidating) ||
                             size < 1 || size > ReportLimit)
                             break;
-                        var body = Read(client, size);
-                        string text;
-                        try
-                        {
-                            if (body.Any(b => b < ' ' || b > '~'))
-                                break;
-                            text = Encoding.ASCII.GetString(body);
-                        }
-                        finally { Array.Clear(body, 0, body.Length); }
+                        string text = ReadText(client, size);
+                        if (text == null)
+                            break;
                         if (header[0] == ReportValidating)
                         {
                             if (received || text != "Validating" || ++validations > ValidationFrames)
@@ -798,8 +792,8 @@ namespace ADAnalyzer.Assessment
                         if (size < 1 || size > 4093 || (header[0] > (shared ? Ready : Line) &&
                             !(background && header[0] == Detach)))
                             throw new InvalidDataException("Malformed foreground frame.");
-                        string line = Encoding.ASCII.GetString(Read(client, size));
-                        if (line.Any(c => c < ' ' || c > '~'))
+                        string line = ReadText(client, size);
+                        if (line == null)
                             throw new InvalidDataException("Unexpected foreground text.");
                         if (shared && header[0] == Unresolved)
                             throw new IOException("Start not confirmed.");
@@ -961,6 +955,19 @@ namespace ADAnalyzer.Assessment
         private static void Write(PipeStream pipe, byte[] bytes)
         {
             CoordinatorPipe.WriteFrame(pipe, bytes, CancellationToken.None).GetAwaiter().GetResult();
+        }
+
+        private static string ReadText(PipeStream pipe, int length)
+        {
+            var bytes = Read(pipe, length);
+            try
+            {
+                // ASCII decoding replaces high bytes with a printable question mark.
+                if (bytes.Any(b => b < ' ' || b > '~'))
+                    return null;
+                return Encoding.ASCII.GetString(bytes);
+            }
+            finally { Array.Clear(bytes, 0, bytes.Length); }
         }
 
         private static byte[] Read(PipeStream pipe, int length)

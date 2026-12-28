@@ -1836,6 +1836,9 @@ function Test-ForegroundPilot {
         $roster.IntentA = $broker.GetApprovedIntent($left.Id)
         $broker.EnableCatalogCapture($left.Id, 1)
         $binding = $broker.EnableForegroundPilot($left.Id)
+        [IO.File]::WriteAllBytes($config, $binding)
+        [ScanCoordinatorFixtureState]::VerifyMalformedReply([ADAnalyzer.Assessment.ForegroundPilot], $ownerSid, $config)
+        Write-Host 'Foreground rejected a malformed success reply before display.'
         $stale = [Text.Encoding]::UTF8.GetString($binding).Replace($roster.Revision.ToString('D'), [guid]::NewGuid().ToString('D'))
         [IO.File]::WriteAllBytes($config, [Text.Encoding]::UTF8.GetBytes($stale))
         $broker.StartListening()

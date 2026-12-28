@@ -22,6 +22,60 @@ public static class ScanCoordinatorFixtureState
     public static string ExpectedModulePath { get; set; }
     public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 
+    // Use the packaged client against one owner-only peer before the real broker starts.
+    public static void VerifyMalformedReply(Type pilot, System.Security.Principal.SecurityIdentifier owner, string registration)
+    {
+        var transport = pilot.Assembly.GetType("ADAnalyzer.Assessment.CoordinatorPipe", true);
+        var create = transport.GetMethod("CreateServer", BindingFlags.NonPublic | BindingFlags.Static);
+        var run = (Func<string, string, string, bool, string, int>)pilot.GetMethod("Run").CreateDelegate(
+            typeof(Func<string, string, string, bool, string, int>));
+        using (var peer = (System.IO.Pipes.NamedPipeServerStream)create.Invoke(null,
+            new object[] { owner, new[] { owner.Value }, true, 1 }))
+        using (var deadline = new CancellationTokenSource(5000))
+        using (deadline.Token.Register(peer.Dispose))
+        {
+            var reply = SendMalformedReply(peer, deadline.Token);
+            try
+            {
+                try
+                {
+                    run(registration, "synthetic", "0", false, null);
+                    throw new InvalidOperationException("A non-ASCII foreground reply passed as printable text.");
+                }
+                catch (System.IO.InvalidDataException error)
+                {
+                    if (error.Message != "Unexpected foreground text.") throw;
+                }
+            }
+            catch (Exception primary)
+            {
+                // Unblock an unconnected peer without losing the client failure.
+                deadline.Cancel();
+                try { reply.GetAwaiter().GetResult(); }
+                catch (Exception cleanup) { primary.Data["PeerFailure"] = cleanup; }
+                throw;
+            }
+            reply.GetAwaiter().GetResult();
+        }
+    }
+
+    private static async Task SendMalformedReply(System.IO.Pipes.NamedPipeServerStream peer, CancellationToken token)
+    {
+        await peer.WaitForConnectionAsync(token).ConfigureAwait(false);
+        var issue = new byte[72];
+        for (int offset = 0; offset < issue.Length; )
+        {
+            int read = await peer.ReadAsync(issue, offset, issue.Length - offset, token).ConfigureAwait(false);
+            if (read == 0) throw new System.IO.EndOfStreamException();
+            offset += read;
+        }
+        if (issue[0] != 4 || issue[1] != 5)
+            throw new InvalidOperationException("Expected a foreground Issue.");
+        // A success frame whose final byte would become a printable '?' after lossy decoding.
+        var frame = new byte[] { 0, 2, 0, 0x7e, 0xff };
+        await peer.WriteAsync(frame, 0, frame.Length, token).ConfigureAwait(false);
+    }
+
     // Use only a new, unattached session. Its stopped clock never belongs to a listener.
     public static void VerifyForegroundWait(Type coordinator)
     {
