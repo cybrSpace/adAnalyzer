@@ -2890,9 +2890,9 @@ function New-ReportClock($Broker, [DateTimeOffset]$At) {
     $clock
 }
 
-function Assert-RetainedFiles($Retention, [guid]$Retired = [guid]::Empty) {
+function Assert-RetainedFiles($Retention, [guid]$Retired = [guid]::Empty, [guid]$Partition = $Retention.Partition) {
     if ($Retired -ne [guid]::Empty) {
-        $key = 'report-' + $Retention.Partition.ToString('N') + '-' + $Retired.ToString('N')
+        $key = 'report-' + $Partition.ToString('N') + '-' + $Retired.ToString('N')
         $old = $Retention.Remaining.Count
         $Retention.Remaining = @($Retention.Remaining | Where-Object { -not $_.StartsWith($key + '.', [StringComparison]::Ordinal) })
         Assert-CoordinatorFixture ($old - $Retention.Remaining.Count -eq 7) 'Expected one settled publication.'
@@ -3066,6 +3066,131 @@ function Assert-ReportTurnover($Store, $Custody, $Partition, $History, $Editions
     [IO.File]::Delete($config)
 }
 
+function Test-DormantCharge($Store, $Custody, $History, $Editions, $Route, $Revision, $Retention, [ValidateSet('Refuse','Retire','Reclaimed')]$Trial) {
+    # Keep the same host limit and approved edition across both refusals, retirement and the next Save.
+    $reclaimed = $Trial -ceq 'Reclaimed'
+    $retire = $Trial -ceq 'Retire'
+    $active = if ($retire) { $Retention.OtherPartition } else { $Retention.Partition }
+    $sample = New-SharedDetailCase
+    $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
+    $job.Id = $Route
+    $roster = New-OperatorRoster $job $job
+    $roster.ReaderSid = 'S-1-5-21-1-2-3-1190'
+    $roster.Revision = $Revision
+    $roster.Approval = $Editions[2]
+    $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($Revision, $roster.Callback)
+    $script:pilotDrained = $false
+    $config = Join-Path $assets 'ADAnalyzer.foreground'
+    $phase = 'dormant charge ' + $Retention.Trials.Count
+    $failure = $null
+    try {
+        $null = $broker.RegisterSharedCatalog($Route, [string[]]@($a.Sid.Value,$b.Sid.Value), $roster.ReaderSid,
+            $sample.Definition, $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+        $roster.IntentA = $roster.IntentB = $broker.GetApprovedIntent($Route)
+        $broker.EnableProfileEdits($History, $Editions)
+        $limit = [long]$Retention.HostLimit
+        $broker.EnableReportStore($Store, $Custody, $active, $Editions[2], $limit, $limit, 60)
+        $clock = New-ReportClock $broker $Retention.DormantDue
+        if ($retire) {
+            $roster.Mode = 'Removed'
+            $broker.StartListening()
+            Assert-CoordinatorFixture ($clock.Reads -gt 0 -and $job.Order.Count -eq 0 -and
+                $roster.Dispatches.Count -eq 0 -and $roster.Calls.Count -eq 0) 'Retirement required a scan or operator grant.'
+            Assert-RetainedFiles $Retention $Retention.OtherRequest $active
+            return
+        }
+        $broker.EnableCatalogCapture($Route, 64KB)
+        $binding = $broker.EnableSharedForeground($Route)
+        $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        try { $stream.Write($binding, 0, $binding.Length) }
+        finally { $stream.Dispose() }
+        $broker.StartListening()
+        Assert-CoordinatorFixture ($clock.Reads -gt 0 -and $job.Order.Count -eq 0 -and
+            $roster.Dispatches.Count -eq 0 -and $broker.SelectedProfileRevision -eq $Revision) 'Wrong maintenance start.'
+        Assert-RetainedFiles $Retention
+        $client = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Detail -Save' -SharedPhase $phase
+        $id = Read-SharedStart $client $phase
+        Assert-ForegroundExit $client ([int](-not $reclaimed)) $phase 15000
+        Wait-SharedCatalogDrain $broker
+        $result = $broker.GetCatalogResult($id)
+        $evaluation = Assert-CatalogCapture $broker $result $id $job
+        $status = $broker.GetCatalogProgress($id)
+        $recording = $broker.GetCatalogCapture($Route, $Revision, $id)
+        $bytes = $recording.GetType().GetMethod('Copy', [Reflection.BindingFlags]'NonPublic,Instance').Invoke($recording, $null)
+        $calls = $roster.Calls.ToArray()
+        Assert-CoordinatorFixture ($status.Settled -and $status.Phase -ceq 'Completed' -and $status.Admissions -eq 1 -and
+            $status.CleanupState -ceq 'Complete' -and $status.DirectoryReadAttempts -eq 0 -and
+            $result.Status -ceq 'Complete' -and $recording.Status -ceq 'Captured' -and $recording.RequestId -eq $id -and
+            $recording.EvaluationId -eq $evaluation -and $recording.CollectionId -eq $result.Evidence.CollectionId -and
+            ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch' -and $calls -cnotcontains 'Unexpected' -and
+            ($job.Order.ToArray() -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/' -and
+            @($calls -ceq 'A.SaveReserve').Count -eq (1 + [int]$reclaimed) -and
+            @($calls -ceq 'A.SaveStage').Count -eq [int]$reclaimed) 'Unexpected scan or Save dispatch.'
+        # In all three trials the incoming bytes fit this partition but cannot coexist with the dormant file.
+        $needed = $bytes.LongLength
+        Assert-CoordinatorFixture ($needed -gt 0 -and $needed -le $limit -and
+            $needed + $Retention.DormantBytes -gt $limit) 'Quota control did not isolate the dormant host charge.'
+        $prefix = 'report-' + $active.ToString('N') + '-' + $id.ToString('N')
+        $suffixes = if ($reclaimed) { 'choice','intent','owned','prepared','catalog','done','settled' }
+                    else { 'choice','failed' }
+        $names = @($suffixes | ForEach-Object { $prefix + '.' + $_ })
+        $files = @(Get-PublicationFixtureFiles $Retention.Root ($Retention.Remaining + $names))
+        $catalog = $choice = $failed = $other = 0L
+        foreach ($file in $files) {
+            switch ($file.Extension) {
+                '.catalog' { $catalog += $file.Length }
+                '.choice'  { $choice += $file.Length }
+                '.failed'  { $failed += $file.Length }
+                default    { $other += $file.Length }
+            }
+            if ($file.Name -cnotin $names) { continue }
+            Assert-CoordinatorFixture ($file.Length -gt 0 -and -not $Retention.Original.ContainsKey($file.Name)) 'Reused report receipt.'
+            $Retention.Original[$file.Name] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file.FullName))
+        }
+        $Retention.Remaining += $names
+        $outcome = if ($reclaimed) { 'Published' } else { 'Failed' }
+        Assert-CoordinatorFixture (($client.Output.Result -split '\r?\n') -ccontains
+            ('Save={0} Request={1:D}' -f $outcome, $id)) 'Missing exact CLI Save outcome.'
+        if ($reclaimed) {
+            Assert-CoordinatorFixture ($catalog -eq $needed) 'Unexpected catalog charge after reclamation.'
+            Assert-CoordinatorFixture ($broker.ReconcileReport($id) -ceq 'Published/OriginalBytes' -and
+                $Retention.Original[$prefix + '.catalog'] -ceq [Convert]::ToBase64String($bytes)) 'Next Save lost its issued bytes.'
+        }
+        else {
+            Assert-CoordinatorFixture ($catalog -eq $Retention.DormantBytes) 'An expired file lost its charge.'
+            Assert-CoordinatorFixture ($broker.ReconcileReport($id) -ceq 'Failed/Unverified' -and
+                $client.Error.Result.TrimEnd() -ceq 'Assessment settled. Report save was not confirmed. Check the original request ID.') (
+                'Host quota refusal was not preserved separately from the completed scan.'
+            )
+        }
+        Assert-RetainedFiles $Retention
+        $Retention.Trials.Add($id)
+        $receipt = Get-IssuedReceiptName $broker $Route $a.Sid.Value $roster.IntentA $id
+        Assert-CoordinatorFixture ($null -ne $receipt) 'Missing dormant-trial settlement.'
+        $script:foregroundReceipts += $receipt
+        $journalBytes = [IO.FileInfo]::new([IO.Path]::Combine($storagePath, $receipt)).Length
+        Write-Host ('Dormant trial {0} bytes catalog={1} choice={2} failed={3} otherStore={4} newJournal={5} remainingStage=0' -f
+            $Retention.Trials.Count, $catalog, $choice, $failed, $other, $journalBytes)
+    }
+    catch { $failure = $_; throw }
+    finally {
+        try {
+            try { Close-ForegroundClients }
+            finally { $broker.Dispose() }
+            $script:pilotDrained = $true
+        }
+        catch {
+            if ($null -eq $failure) { throw }
+            [Console]::Error.WriteLine('Dormant report cleanup is unverified.')
+        }
+    }
+    Assert-CoordinatorFixture (([IO.File]::GetAttributes($config) -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) -ceq [Convert]::ToBase64String($binding)) (
+        'Dormant report binding changed.'
+    )
+    [IO.File]::Delete($config)
+}
+
 function Test-ReportHistory($store, $custody, $partition, $route, $revision, $approval, $savedCapture, $Retention) {
     $sample = New-SharedDetailCase
     $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
@@ -3154,6 +3279,15 @@ function Test-ReportHistory($store, $custody, $partition, $route, $revision, $ap
             }
         }
         finally { $broker.Dispose(); $script:pilotDrained = $true }
+    }
+    $expected = $retention.Remaining
+    Assert-CoordinatorFixture ($expected.Count -eq 16 -and @($expected -clike '*.failed').Count -eq 4 -and
+        @($expected -clike '*.catalog').Count -eq 1) (
+        'Retirement must preserve the lease, four quota refusals and the second partition publication.'
+    )
+    # Only the clock moves to the other partition's cutoff. Do not reactivate it until both refusals settle.
+    foreach ($trial in 'Refuse','Refuse','Retire','Reclaimed') {
+        Test-DormantCharge $store $custody $history $editions $route $latest $Retention $trial
     }
     Assert-OrdinaryDirectory $historyRoot
     $edits = @('profile.origin', ('profile-' + $revision.ToString('N') + '.next'), ('profile-' + $middle.ToString('N') + '.next'))
@@ -3492,16 +3626,19 @@ function Test-SharedSave {
         Root = $root; Partition = $partition; Short = $lostRequest; Evaluation = $evaluation
         OtherPartition = $otherPartition; OtherRequest = $otherRequest; OtherRefusal = $otherRefusal
         Original = $beforeRead; Remaining = $expected; DefaultDue = $savedCapture.CompletedAt.AddDays(30)
+        DormantDue = $otherCapture.CompletedAt.AddDays(60); DormantBytes = $otherBytes
+        HostLimit = $otherBytes + ($otherBytes -shr 1); Trials = [Collections.Generic.List[guid]]::new()
     }
     Test-ReportHistory $store $custody $partition $route $revision $savedApproval $savedCapture $retention
     $expected = $retention.Remaining
-    Assert-CoordinatorFixture ($expected.Count -eq 16 -and @($expected -clike '*.failed').Count -eq 4 -and
-        @($expected -clike '*.catalog').Count -eq 1) (
-        'Retirement must preserve the lease, four quota refusals and the second partition publication.'
+    Assert-CoordinatorFixture ($retention.Trials.Count -eq 3 -and $expected.Count -eq 20 -and
+        @($expected -clike '*.failed').Count -eq 6 -and @($expected -clike '*.catalog').Count -eq 1) (
+        'Expected six retained refusal pairs, one new publication and the original lease.'
     )
-    $pair = Get-IssuedFixturePair ($ids[0]) ($ids[1]) ($ids[2]) $otherRequest $otherRefusal $quotaRequest $lostRequest
-    Assert-CoordinatorFixture ($ids.Count -eq 7 -and $foregroundReceipts.Count -eq 7 -and
-        @($foregroundReceipts | Sort-Object -Unique).Count -eq 7 -and
+    $extra = $retention.Trials
+    $pair = Get-IssuedFixturePair ($ids[0]) ($ids[1]) ($ids[2]) $otherRequest $otherRefusal $quotaRequest $lostRequest ($extra[0]) ($extra[1]) ($extra[2])
+    Assert-CoordinatorFixture ($ids.Count -eq 7 -and $foregroundReceipts.Count -eq 10 -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq 10 -and
         @($foregroundReceipts | Where-Object { $_ -cnotin $pair.Names }).Count -eq 0) 'Wrong Save scan receipts.'
     # Reuse the authorized capture. The isolated publication controls cannot dispatch scans.
     Test-CatalogPublicationFaults $savedCapture $savedApproval $root
@@ -8030,6 +8167,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged report expiry enforced seven and thirty days across revision changes and refused further disclosure while pinned'
     'PASS packaged broker startup removed only the due settled report in its approved partition and preserved quota refusals'
     'PASS packaged same-label report partition retained its exact report and quota refusal through original expiry'
+    'PASS packaged dormant report stayed charged through two host quota refusals and the next Save succeeded after authorized retirement'
     'PASS fresh packaged broker reconciled the lost reply twice by exact request without restarting work'
     'PASS packaged report reopened the first exact publication for a different approved peer after broker restart'
     'PASS packaged two-user issue matched independent positions and rejected swapped verdicts and a changed check'
