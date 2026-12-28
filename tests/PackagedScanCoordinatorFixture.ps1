@@ -1856,14 +1856,25 @@ function Test-ForegroundPilot {
         $heldClock = [Diagnostics.Stopwatch]::StartNew()
         $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
         $phase = 'immediate busy'
+        # A client can exit before the broker releases its attachment and waiter.
+        Wait-ForegroundAttachments $broker 1 0
         $busy = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 0'
         Assert-ForegroundPilotExit $busy 4 'immediate busy'
+        Wait-ForegroundAttachments $broker 1 0
         $phase = 'bounded wait'
+        $beforeWait = $roster.Calls.Count
+        $launchClock = [Diagnostics.Stopwatch]::StartNew()
         $timeout = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 1' -ObserveRequest
         Assert-CoordinatorFixture ($timeout.First.Wait(30000)) 'The bounded client stalled before its first line.'
         $busyClock = [Diagnostics.Stopwatch]::StartNew()
         $timeout.Output = $timeout.Process.StandardOutput.ReadToEndAsync()
-        Assert-CoordinatorFixture ($timeout.First.Result -ceq 'Waiting') 'The bounded client did not wait on the held slot.'
+        if ($timeout.First.Result -cne 'Waiting') {
+            # Never include arbitrary client output or an issued request ID in diagnostics.
+            $offers = @($roster.Calls.ToArray() | Select-Object -Skip $beforeWait | Where-Object { $_ -ceq 'A.Offer' })
+            throw ('Expected Waiting on the held slot. Busy={0}, EOF={1}, offers={2}, launchMs={3}, exited={4}.' -f
+                ($timeout.First.Result -ceq 'Busy'), ($null -eq $timeout.First.Result), $offers.Count,
+                $launchClock.ElapsedMilliseconds, $timeout.Process.HasExited)
+        }
         Assert-ForegroundPilotExit $timeout 4 'bounded busy' -ExitMilliseconds 5000
         Write-Host ("Foreground bounded wait through exit and drain {0} ms, page held {1} ms." -f
             $busyClock.ElapsedMilliseconds, $heldClock.ElapsedMilliseconds)
@@ -1887,6 +1898,7 @@ function Test-ForegroundPilot {
             'Foreground wait changed the active journal charge.'
         )
         # The next client must wait on the original attachment until this slot settles.
+        Wait-ForegroundAttachments $broker 1 0
         $phase = 'cmd admission'
         $command = Start-ForegroundPilotClient $a $pathA '-Profile synthetic' -FromCmd -ObserveRequest
         Assert-CoordinatorFixture ($command.First.Wait(30000) -and $command.First.Result -ceq 'Waiting') (
