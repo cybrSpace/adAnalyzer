@@ -569,10 +569,15 @@ function Invoke-ConsumerCase([string]$Case) {
         DtdConsumer = 4
     }
     Assert-Consumer ($script:Scenarios -eq $expectedScenarios[$Case]) 'Required XML consumer scenarios were not all executed.'
-    Write-Host ('PASS XML consumer projection ' + $Case + ' ' + $script:Scenarios)
+    if (-not $Batch) { Write-Host ('PASS XML consumer projection ' + $Case + ' ' + $script:Scenarios) }
 }
 
 $selectedCases = if ($Batch) {
+    # Calibrate the typed NoTypeInformation warning before the host formats it (PowerShell 7.7).
+    $csvWarning = @([pscustomobject]@{ Value = 1 } | ConvertTo-Csv -NoTypeInformation 3>&1 |
+            Where-Object { $_ -is [Management.Automation.WarningRecord] })
+    Assert-Consumer ($csvWarning.Count -le 1) 'Unexpected CSV diagnostic count.'
+    $csvExports = @{ DefaultExport = 8; Collisions = 2 }
     'Parity', 'Strings', 'UnsupportedSafe', 'UnsupportedExport',
     'ContextSafe', 'ContextExport', 'DirectDefaults', 'NamedDefaults', 'DefaultExport', 'Collisions', 'DtdConsumer'
 }
@@ -583,7 +588,18 @@ else {
 $failed = $false
 foreach ($selectedCase in $selectedCases) {
     try {
-        Invoke-ConsumerCase $selectedCase
+        if (-not $Batch) {
+            Invoke-ConsumerCase $selectedCase
+            continue
+        }
+        $messages = @(Invoke-ConsumerCase $selectedCase 3>&1)
+        $expected = $csvWarning.Count * [int]$csvExports[$selectedCase]
+        Assert-Consumer ($messages.Count -eq $expected) 'Unexpected XML consumer diagnostic count.'
+        foreach ($message in $messages) {
+            Assert-Consumer ($message -is [Management.Automation.WarningRecord] -and
+                $message.Message -ceq $csvWarning[0].Message) 'Unexpected XML consumer diagnostic.'
+        }
+        Write-Host ('PASS XML consumer projection ' + $selectedCase + ' ' + $script:Scenarios)
     }
     catch {
         $failed = $true

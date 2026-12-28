@@ -1627,7 +1627,7 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
             # Account for the wrapper and real launcher within the original startup deadline.
             $loadWait = [Diagnostics.Stopwatch]::StartNew()
             Assert-CoordinatorFixture ($child.Loaded.Wait($loadBudget) -and
-                $child.Loaded.Result -cmatch '^DisplaySetup hashMs=[0-9]+ loadMs=[0-9]+ bindMs=[0-9]+ attachMs=[0-9]+$') (
+                $child.Loaded.Result -cmatch '^DisplaySetup hashMs=[0-9]+ loadMs=[0-9]+ bindMs=[0-9]+ attachMs=[0-9]+ utilityMs=[0-9]+$') (
                 "Missing display setup timings for $SharedPhase."
             )
             $setupMs = $watch.ElapsedMilliseconds
@@ -5017,10 +5017,6 @@ function Test-SharedForeground {
             'The provisional User page did not precede the held Computer page.'
         )
         $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
-        $waiting = Start-ForegroundPilotClient $b $pathB '-Profile synthetic' -FromCmd -SharedPhase 'restore while waiting'
-        Assert-CoordinatorFixture ($waiting.First.Result -ceq 'Waiting') 'Missing wait before profile restoration.'
-        $waiting.Output = $waiting.Process.StandardOutput.ReadToEndAsync()
-
         # The trusted fixture stages an edit and restores the original definition
         # under a new revision. Make it current at the slot's disclosure fence.
         $edited = $sample.Definition.Clone()
@@ -5037,8 +5033,18 @@ function Test-SharedForeground {
             $roster.RestoredIntent -cne $intent8 -and $roster.RestoredOffers -eq 0) (
             'Restored contents did not retain an independent approval revision.'
         )
+        # Prepare the independent peer before polling starts. Keep the holder charged
+        # and the original approval current until the second client actually waits.
+        $control = Start-CoordinatorClient $b OutputPeer $pathB $pathA $job.Id ([guid]::NewGuid()) ([guid]::NewGuid()) -FreshCache
+        Wait-ControlSignal $control ready 45000
+        $restorePriorCalls = $roster.Calls.Count
+        $waiting = Start-ForegroundPilotClient $b $pathB '-Profile synthetic' -FromCmd -SharedPhase 'restore while waiting'
+        Assert-CoordinatorFixture ($waiting.First.Result -ceq 'Waiting') 'Missing wait before profile restoration.'
+        $waiting.Output = $waiting.Process.StandardOutput.ReadToEndAsync()
+
         $roster.Mode = 'RestoreAtOffer'
-        $control = Start-CoordinatorClient $b ForegroundPeer $pathB $pathA $job.Id $cancelledId ([guid]::NewGuid())
+        [IO.File]::WriteAllText($control.PhaseFile + '.other', $cancelledId.ToString('D'))
+        Send-ControlSignal $control inspect
         Wait-ControlSignal $control cancelled 45000
         $watch.Restart()
         while (-not $job.Pages.Calls.ToArray()[-1].CancellationToken.IsCancellationRequested) {
@@ -5070,8 +5076,19 @@ function Test-SharedForeground {
             $null -eq $broker.GetCatalogResult($cancelledId) -and -not $job.Pages.TimedOut) (
             'Cancellation lost unassessed scope or exposed provisional decisions.'
         )
-        Assert-CoordinatorFixture ($roster.RestoredOffers -eq 1 -and $waiting.Output.Result.Length -eq 0 -and
-            $waiting.Error.Result.Trim() -ceq $refusal -and $job.Order.Count -eq 18 -and
+        $restoreCalls = @($roster.Calls.ToArray() | Select-Object -Skip $restorePriorCalls)
+        $offers = @($restoreCalls -ceq 'B.Offer').Count
+        $disclosures = @($restoreCalls -ceq 'B.DiscloseOffer').Count
+        $confirms = @($restoreCalls -ceq 'B.Confirm').Count
+        Write-Host ("Restored waiter offers={0} disclosures={1} restored={2} confirms={3} dispatches={4}" -f
+            $offers, $disclosures, $roster.RestoredOffers, $confirms, ($roster.Dispatches.Count - $priorDispatches))
+        Assert-CoordinatorFixture ($offers -gt 0 -and $disclosures -eq 1 -and $roster.RestoredOffers -eq 1) (
+            'The waiting client did not reach the restored approval exactly once.'
+        )
+        Assert-CoordinatorFixture ($waiting.Output.Result.Length -eq 0 -and $waiting.Error.Result.Trim() -ceq $refusal) (
+            'The restored profile did not produce the expected refusal.'
+        )
+        Assert-CoordinatorFixture ($confirms -eq 0 -and $job.Order.Count -eq 18 -and
             $roster.Dispatches.Count -eq ($priorDispatches + 1) -and $roster.Dispatches.ToArray()[-1] -ceq 'A.Dispatch' -and
             $roster.Calls.ToArray() -cnotcontains 'Unexpected') (
             'A restored profile admitted a stale waiter or repeated acquisition.'
@@ -8312,8 +8329,14 @@ function Invoke-CoordinatorUserReply {
     )
     if ($PSVersionTable.PSEdition -eq 'Desktop') {
         $displayFixture += @(
-            '[Console]::Out.WriteLine(("DisplaySetup hashMs={0} loadMs={1} bindMs={2} attachMs={3}" -f'
-            '    $hashMs, ($loadedMs - $hashMs), ($boundMs - $loadedMs), ($clock.ElapsedMilliseconds - $boundMs)))'
+            '$attachedMs = $clock.ElapsedMilliseconds'
+            # The nested launcher skips the direct client's qualified Add-Type. Resolve
+            # its built-in Write-Verbose provider explicitly inside the timed cold process.
+            'Microsoft.PowerShell.Core\Import-Module Microsoft.PowerShell.Utility -Verbose:$false -ErrorAction Stop'
+            '$PSModuleAutoLoadingPreference = "ModuleQualified"'
+            '[Console]::Out.WriteLine(("DisplaySetup hashMs={0} loadMs={1} bindMs={2} attachMs={3} utilityMs={4}" -f'
+            '    $hashMs, ($loadedMs - $hashMs), ($boundMs - $loadedMs), ($attachedMs - $boundMs),'
+            '    ($clock.ElapsedMilliseconds - $attachedMs)))'
             '[Console]::Out.Flush()'
         )
     }
