@@ -1817,9 +1817,9 @@ function Test-ForegroundPilot {
     $left = New-CatalogWorkerCase $definition $bindings @{ User = [string[]]@('u1') } $data
     $left.Id = [guid]::NewGuid()
     $left.Pages.HoldAt = 1
-    # This one barrier spans three serial cold shells, their stream and job drains, and the Busy exchange.
+    # Keep the original page held across zero wait, expired approval, polling and cmd admission.
     $defaultHold = $left.Pages.HoldSeconds
-    $left.Pages.HoldSeconds = 3 * 30 + $defaultHold
+    $left.Pages.HoldSeconds = 4 * 30 + $defaultHold
     $left.Pages.Entered = [Threading.ManualResetEventSlim]::new()
     $left.Pages.Release = [Threading.ManualResetEventSlim]::new()
     $left.Proofs.HoldAt = 2
@@ -1861,10 +1861,29 @@ function Test-ForegroundPilot {
         $busy = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 0'
         Assert-ForegroundPilotExit $busy 4 'immediate busy'
         Wait-ForegroundAttachments $broker 1 0
+        # The deadline starts before approval. Prove expiry without a poll separately from Waiting then Busy.
+        $phase = 'expiry during approval'
+        $beforeExpiry = $roster.Calls.Count
+        $roster.Mode = 'ExpireOfferA'
+        try {
+            $expired = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 1' -ObserveRequest
+            Assert-CoordinatorFixture ($expired.First.Wait(30000)) 'No decision after the slow approval.'
+            $expired.Output = $expired.Process.StandardOutput.ReadToEndAsync()
+            Assert-ForegroundPilotExit $expired 4 'expired approval' -ExitMilliseconds 5000
+            Wait-ForegroundAttachments $broker 1 0
+        }
+        finally { $roster.Mode = 'Allow' }
+        $expiryOffers = @($roster.Calls.ToArray() | Select-Object -Skip $beforeExpiry | Where-Object { $_ -ceq 'A.Offer' })
+        Assert-CoordinatorFixture ($roster.OfferDelayMs -ge 1000 -and $expiryOffers.Count -eq 1 -and
+            $expired.First.Result -ceq 'Busy' -and $expired.Output.Result.Length -eq 0) (
+            'Expired approval did not return only Busy without polling.'
+        )
+        Write-Host ('Foreground expiry before polling, approvalMs={0}.' -f $roster.OfferDelayMs)
+
         $phase = 'bounded wait'
         $beforeWait = $roster.Calls.Count
         $launchClock = [Diagnostics.Stopwatch]::StartNew()
-        $timeout = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 1' -ObserveRequest
+        $timeout = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 3' -ObserveRequest
         Assert-CoordinatorFixture ($timeout.First.Wait(30000)) 'The bounded client stalled before its first line.'
         $busyClock = [Diagnostics.Stopwatch]::StartNew()
         $timeout.Output = $timeout.Process.StandardOutput.ReadToEndAsync()
@@ -1878,7 +1897,7 @@ function Test-ForegroundPilot {
         Assert-ForegroundPilotExit $timeout 4 'bounded busy' -ExitMilliseconds 5000
         Write-Host ("Foreground bounded wait through exit and drain {0} ms, page held {1} ms." -f
             $busyClock.ElapsedMilliseconds, $heldClock.ElapsedMilliseconds)
-        Assert-CoordinatorFixture ($timeout.Output.Result.Contains('Busy') -and -not $busy.Output.Result.Contains('Waiting')) (
+        Assert-CoordinatorFixture ($timeout.Output.Result.TrimEnd() -ceq 'Busy' -and $busy.Output.Result.TrimEnd() -ceq 'Busy') (
             'The bounded wait did not exercise expiry separately from immediate Busy.'
         )
         if ($held.Process.HasExited) {
@@ -1909,7 +1928,7 @@ function Test-ForegroundPilot {
             -not $held.Process.HasExited -and $roster.Dispatches.Count -eq 1 -and $left.Order.Count -eq 2) (
             'The waiting command did not preserve the initial page barrier.'
         )
-        Write-Host ("Foreground held page across three cold clients {0} ms." -f $heldClock.ElapsedMilliseconds)
+        Write-Host ("Foreground held page across four cold clients {0} ms." -f $heldClock.ElapsedMilliseconds)
         $left.Pages.Release.Set()
         $expected = @('Coverage=Complete Evaluation=Complete', 'Findings=1', 'Severity=Review Count=1', 'Family=User Subject=u1')
         $phase = 'detail and severity'
@@ -1997,7 +2016,7 @@ function Test-ForegroundPilot {
         $pilotFailure = $_
         [Console]::Error.WriteLine(('Foreground phase {0}, line {1}, {2}.' -f $phase,
                 $_.InvocationInfo.ScriptLineNumber, $_.Exception.GetType().Name))
-        if ($phase -in 'immediate busy', 'bounded wait', 'cmd admission') {
+        if ($phase -in 'immediate busy', 'expiry during approval', 'bounded wait', 'cmd admission') {
             [Console]::Error.WriteLine(('Held {0} ms, page timeout={1}, second proof entered={2}, dispatches={3}.' -f
                     $heldClock.ElapsedMilliseconds, $left.Pages.TimedOut, $left.Proofs.Entered.IsSet, $roster.Dispatches.Count))
         }

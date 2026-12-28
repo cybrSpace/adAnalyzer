@@ -303,6 +303,7 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
     public ManualResetEventSlim Held, Release;
     public CountdownEvent Drained;
     public int ChangedOffers, RestoredOffers;
+    public long OfferDelayMs;
     public Guid RestoredRevision;
     public string RestoredIntent;
     public int DisclosureLimit, Disclosures;
@@ -365,6 +366,15 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
         if (primary && mode == "RevokeDetachA" && purpose == "Background" &&
             Interlocked.Increment(ref Disclosures) == 2)
             return default(TGrant);
+        if (primary && mode == "ExpireOfferA" && purpose == "Offer")
+        {
+            // Model a valid approval that consumes the entire one-second client budget.
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            long remaining;
+            while ((remaining = 1000 - timer.ElapsedMilliseconds) > 0)
+                Thread.Sleep((int)remaining);
+            Interlocked.Exchange(ref OfferDelayMs, timer.ElapsedMilliseconds);
+        }
         bool held = (primary && mode == "HoldDetachA" && purpose == "Disclose" &&
             Interlocked.Increment(ref Disclosures) == 2) ||
             (!primary && mode == "HoldLookupB" && purpose == "ReportLookup") ||
