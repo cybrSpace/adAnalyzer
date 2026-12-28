@@ -40,6 +40,11 @@ ASSESSMENT_SPLIT = ("OpsGpoAuxiliaryWithAssessment", "RemainingWithoutAssessment
 ASSESSMENT = "Invoke-AssessmentTests.ps1"
 PLAN[ASSESSMENT_SPLIT[0]] = (*FIRST, ASSESSMENT)
 PLAN[ASSESSMENT_SPLIT[1]] = tuple(suite for suite in PLAN["Remaining"] if suite != ASSESSMENT)
+
+# Preserve the serial order within each group. Distribution and Quality bookend the serial plan.
+DISTRIBUTION_SPLIT = ("RegressionOnly", "DistributionAndQuality")
+PLAN[DISTRIBUTION_SPLIT[0]] = SERIAL[1:-1]
+PLAN[DISTRIBUTION_SPLIT[1]] = (SERIAL[0], SERIAL[-1])
 COUNTS = {
     "Invoke-RegressionTests.ps1": "47 entry-point/profile tests passed; 0 failed",
     "Invoke-ClassContractTests.ps1": "80 class-contract tests passed; 0 failed",

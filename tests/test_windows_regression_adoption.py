@@ -203,9 +203,6 @@ class CompletionTests(unittest.TestCase):
         balanced_first = (*FIRST, moved)
         balanced_remaining = tuple(suite for suite in REMAINING if suite != moved)
         groups = ci.evidence.ASSESSMENT_SPLIT
-        self.assertEqual(ci.standard_groups("5.1"), groups)
-        for version in ("7.6.10", "7.7.0"):
-            self.assertEqual(ci.standard_groups(version), ci.GROUPS)
         value = completion()
         for sample, group, suites in zip(value["samples"], groups, (balanced_first, balanced_remaining)):
             sample.update(group=group, suiteIds=list(suites))
@@ -217,6 +214,28 @@ class CompletionTests(unittest.TestCase):
         value["samples"][1]["suiteIds"].append(moved)
         with self.assertRaises(BAD):
             ci.verify_completion(value, groups)
+
+        groups = ("RegressionOnly", "DistributionAndQuality")
+        for version in ("5.1", "7.6.10", "7.7.0"):
+            self.assertEqual(ci.standard_groups(version), groups)
+        regression, distribution = SERIAL[1:-1], (SERIAL[0], SERIAL[-1])
+        value = completion()
+        for sample, group, suites in zip(value["samples"], groups, (regression, distribution)):
+            sample.update(group=group, suiteIds=list(suites))
+        self.assertEqual(ci.verify_completion(value, groups), list(regression + distribution))
+        for previous in (ci.GROUPS, ci.evidence.ASSESSMENT_SPLIT):
+            with self.assertRaises(BAD):
+                ci.verify_completion(value, previous)
+        for index, suites in enumerate((regression, distribution)):
+            for invalid in (suites[:-1], suites + suites[:1], suites[::-1]):
+                broken = copy.deepcopy(value)
+                broken["samples"][index]["suiteIds"] = list(invalid)
+                with self.subTest(index=index, invalid=invalid), self.assertRaises(BAD):
+                    ci.verify_completion(broken, groups)
+            broken = copy.deepcopy(value)
+            broken["samples"][index]["exitCode"] = 1
+            with self.assertRaises(BAD):
+                ci.verify_completion(broken, groups)
 
     def test_empty_missing_duplicate_or_reordered_group_rejected(self):
         value = completion()
@@ -266,7 +285,7 @@ class CompletionTests(unittest.TestCase):
 
 class RawReplayTests(unittest.TestCase):
     def test_stdout_stderr_artifacts_remain_raw_and_actions_commands_are_suppressed(self):
-        for groups in (ci.GROUPS, ci.evidence.ASSESSMENT_SPLIT):
+        for groups in (ci.GROUPS, ci.evidence.ASSESSMENT_SPLIT, ci.evidence.DISTRIBUTION_SPLIT):
             with self.subTest(groups=groups):
                 self.assert_safe_replay(groups)
 

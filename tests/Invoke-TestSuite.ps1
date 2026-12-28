@@ -4,7 +4,8 @@ param(
     [string]$ExpectedVersion,
     [ValidateSet('Regression', 'Quality', 'All')][string]$Mode = 'Regression',
     [ValidateSet('All', 'OpsGpoAuxiliary', 'Remaining',
-        'OpsGpoAuxiliaryWithAssessment', 'RemainingWithoutAssessment')][string]$SuiteGroup = 'All',
+        'OpsGpoAuxiliaryWithAssessment', 'RemainingWithoutAssessment',
+        'RegressionOnly', 'DistributionAndQuality')][string]$SuiteGroup = 'All',
     [switch]$ReportSuiteEvidence
 )
 $ErrorActionPreference = 'Stop'
@@ -46,7 +47,7 @@ if ($ExpectedVersion) {
     }
 }
 
-$firstWindowsGroup = $SuiteGroup -in 'OpsGpoAuxiliary', 'OpsGpoAuxiliaryWithAssessment'
+$firstWindowsGroup = $SuiteGroup -in 'OpsGpoAuxiliary', 'OpsGpoAuxiliaryWithAssessment', 'RegressionOnly'
 if ($Mode -in 'Regression', 'All') {
     # Class/static state must not leak between independent suites.
     $suites = @(
@@ -62,10 +63,13 @@ if ($Mode -in 'Regression', 'All') {
         'Invoke-HostAnalysisTests.ps1'
         'Invoke-AuxiliaryTests.ps1'
     )
-    if ($Mode -eq 'All') {
-        # Package verification uses the committed tree from this Git checkout.
+    if ($Mode -eq 'All' -and $SuiteGroup -ne 'RegressionOnly') {
+        # Keep the longest suite alongside Quality, which runs in its own child below.
         $suites = @('Invoke-PackagedDistributionTests.ps1') + $suites
-        if ($SuiteGroup -ne 'All') {
+        if ($SuiteGroup -eq 'DistributionAndQuality') {
+            $suites = @($suites[0])
+        }
+        elseif ($SuiteGroup -ne 'All') {
             $opsGpoAuxiliary = @(
                 'Invoke-GpoReaderTests.ps1'
                 'Invoke-OperationsTests.ps1'

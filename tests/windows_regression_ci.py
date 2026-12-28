@@ -16,10 +16,12 @@ import windows_suite_runner as runner
 
 GROUPS = ("OpsGpoAuxiliary", "Remaining")
 ASSESSMENT_BALANCED_SCHEDULE = "assessment-balanced-v1"
+DISTRIBUTION_SCHEDULE = "distribution-balanced-v1"
 
 
 def standard_groups(version):
-    return evidence.ASSESSMENT_SPLIT if version == "5.1" else GROUPS
+    evidence.require(version in evidence.RUNTIMES, "unrecognized Windows runtime")
+    return evidence.DISTRIBUTION_SPLIT
 
 
 # Temporary draft-only exception. Remove before review and require a full run on that commit.
@@ -44,7 +46,7 @@ def catalog_development(event, repository, commit):
         if path in editable and metadata.startswith("100644 blob "):
             line = "100644 blob\t" + path
         entries.append(line)
-    return hashlib.sha256("\n".join(entries).encode()).hexdigest() == "6d4e8312505c10c31e5d9466c245a2e50025dfa565d289e4788d01e3b0f2f8ab"
+    return hashlib.sha256("\n".join(entries).encode()).hexdigest() == "b88e9e0f3b96d688b5886cd5c436e82dd74fba37749bc4f95bd1587e9f0e8834"
 
 
 def verify_package_scope(transcript, scope):
@@ -102,7 +104,8 @@ def event_context():
 
 
 def verify_completion(result, groups=GROUPS):
-    evidence.require(groups in (GROUPS, evidence.ASSESSMENT_SPLIT), "unrecognized completion plan")
+    evidence.require(groups in (GROUPS, evidence.ASSESSMENT_SPLIT, evidence.DISTRIBUTION_SPLIT),
+                     "unrecognized completion plan")
     samples = result["samples"]
     evidence.require(tuple(row["group"] for row in samples) == groups, "missing or duplicate suite group")
     evidence.require(all(tuple(row["suiteIds"]) == evidence.PLAN[row["group"]] for row in samples),
@@ -185,8 +188,7 @@ def run(args):
                      "selected engine or pinned tools changed during tests")
     receipt = {"context": context, "version": args.version, "engineSha256": engine_sha,
                "toolsSha256": tools_sha, "suiteIds": suites, "result": result}
-    if groups == evidence.ASSESSMENT_SPLIT:
-        receipt["suiteSchedule"] = ASSESSMENT_BALANCED_SCHEDULE
+    receipt["suiteSchedule"] = DISTRIBUTION_SCHEDULE
     evidence.write_json(args.output / "receipt.json", receipt)
     print("STANDARD_WINDOWS_RECEIPT=" + json.dumps(receipt, separators=(",", ":")), flush=True)
     return receipt
