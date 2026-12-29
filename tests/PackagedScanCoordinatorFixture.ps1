@@ -1359,6 +1359,25 @@ function Wait-SharedCatalogDrain($Broker) {
     throw 'Shared catalog retained an unsettled reservation.'
 }
 
+function Invoke-HeldCancellation($Child, $Roster) {
+    # The trigger and both approval stages share the original 4.5-second deadline.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $Child.Process.StandardInput.WriteLine('cancel')
+    $Child.Process.StandardInput.Flush()
+    $remaining = 4500 - $watch.ElapsedMilliseconds
+    $held = $remaining -gt 0 -and $Roster.Held.Wait([int]$remaining)
+    $elapsed = $watch.ElapsedMilliseconds
+    $calls = $Roster.Calls.ToArray() -join '|'
+    if (-not $held -or $elapsed -gt 4500 -or $calls -cne 'A.Lookup|A.Cancel') {
+        $returned = [IO.File]::Exists($Child.PhaseFile + '.bounded')
+        $exited = $Child.Process.HasExited
+        if ($exited) { Assert-CoordinatorClientExit $Child }
+        throw ('Shared Cancel barrier failed at {0} ms. Calls=[{1}] held={2} returned={3} exited={4}' -f
+            $elapsed, $calls, $held, $returned, $exited)
+    }
+    Write-Host "Shared Cancel barrier calls=$calls elapsedMs=$elapsed"
+}
+
 function Test-SharedCatalog {
     $sample = New-OperatorCatalog
     $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings @{ User = [string[]]@('u1') } $sample.Data
@@ -1438,8 +1457,7 @@ function Test-SharedCatalog {
         $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
         [IO.File]::WriteAllText($peer.PhaseFile + '.other', $id.ToString('D'))
         $roster.Mode = 'HoldCancelA'
-        Send-ControlSignal $first stall
-        Assert-CoordinatorFixture ($roster.Held.Wait(4500)) 'The operator lookup never reached the barrier.'
+        Invoke-HeldCancellation $first $roster
         Send-ControlSignal $peer inspect
         Wait-ControlSignal $peer observed 4500
         Wait-ControlSignal $first bounded 4500
@@ -1540,6 +1558,10 @@ function Test-SharedCatalog {
     finally {
         $roster.Release.Set()
         $job.Pages.Release.Set()
+        if ($null -ne $first) {
+            try { $first.Process.StandardInput.Close() }
+            catch [IO.IOException] { [Console]::Error.WriteLine('Shared starter input cleanup failed.') }
+        }
         if ($null -ne $failure) {
             try {
                 Wait-SharedCatalogDrain $broker
@@ -6742,7 +6764,7 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
     if ($FreshCache -or $ClientRole -ceq 'ForegroundPeer') { $cache += '-' + $Request.ToString('N') }
     $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $Root $cache
     $process = [Diagnostics.Process]::Start($startup)
-    $process.StandardInput.Close()
+    if ($ClientRole -cne 'SharedStarter') { $process.StandardInput.Close() }
     $entryRecord = [pscustomobject]@{
         Process = $process
         Role = $ClientRole

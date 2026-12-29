@@ -317,10 +317,19 @@ try {
             Assert-ClientFixture ($state.Calls -eq 2 -and $id -ne $withdrawn -and $id -ne [guid]::Empty -and
                 $initial.Phase -cin 'Preparing', 'Collecting') 'Shared start lost its new operation.'
             [IO.File]::WriteAllText($phaseFile + '.issued', $id.ToString('D'))
-            [IO.File]::WriteAllText($phaseFile + '.started', '')
 
-            Wait-ClientSignal stall
-            Assert-EmptyReply ($client.Cancel($id)) Denied
+            # Arm the single release before reporting readiness. EOF must never request cancellation.
+            $control = [IO.StreamReader]::new([Console]::OpenStandardInput())
+            try {
+                $release = $control.ReadLineAsync()
+                Assert-ClientFixture (-not $release.IsCompleted) 'Premature shared cancellation signal.'
+                [IO.File]::WriteAllText($phaseFile + '.started', '')
+                Assert-ClientFixture ($release.Wait(55000) -and $release.Result -ceq 'cancel') (
+                    'Missing shared cancellation signal.'
+                )
+                Assert-EmptyReply ($client.Cancel($id)) Denied
+            }
+            finally { $control.Dispose() }
             [IO.File]::WriteAllText($phaseFile + '.bounded', '')
             Wait-ClientSignal revoked
             foreach ($target in $id, $withdrawn) {
