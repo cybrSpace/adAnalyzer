@@ -166,6 +166,68 @@ function Test-ReadmeAuthorizedReaderPlan([hashtable]$SelectedProfile, [string]$E
     )
 }
 
+function Test-ReadmeOfflineExample([string]$Root, [string]$Readme, [hashtable]$Fixture) {
+    # Compare the published example to reviewed code. Never execute Markdown.
+    $example = {
+        . ./bin/ADAnalyzer.ps1
+        $part = Import-PowerShellDataFile -LiteralPath './profiles/Catalog-ResultantPolicy-01.psd1'
+        $catalogProfile = @{
+            ProfileId = 'example'
+            ScopeId = 'example.invalid'
+            ReaderViewId = 'reviewed'
+            Families = @('User')
+            Rules = @($part.Rules | Where-Object id -CEQ 'account.expiry.flag')
+        }
+        $assessment = (New-ADAnalyzer -CatalogProfile $catalogProfile).Assessment
+        $plan = $assessment.Plan()
+        $examples = foreach ($name in 'demo-one', 'demo-two', 'demo-three') {
+            $facts = @{ enabled = $true }
+            if ($name -cne 'demo-three') {
+                $facts.passwordNeverExpires = ($name -ceq 'demo-one')
+            }
+            @{
+                Family = 'User'
+                SubjectId = $name
+                EvidenceId = "evidence-$name"
+                ScopeId = 'example.invalid'
+                ReaderViewId = 'reviewed'
+                Qualified = $true
+                Facts = $facts
+            }
+        }
+        $result = $assessment.Scan($plan, [object[]]$examples)
+        $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+        $report.Evaluation | Format-List Status, PopulationCoverage
+        $report.FindingsByObject
+        $report.Evaluation.Decisions | Format-Table SubjectId, CheckId, Outcome, Reason, EvidenceId -Wrap
+        $report.InspectObject('User', 'demo-two').Decisions
+    }
+    $first = [regex]::Match($Readme, '(?ms)^```powershell\r?\n(.*?)\r?\n```\r?$')
+    $reviewed = ($example.ToString() -replace '(?m)^        ', '').Trim()
+    Assert-AccountFixture ($first.Success -and
+        $first.Groups[1].Value.Replace("`r", '') -ceq $reviewed.Replace("`r", '')) (
+        'The first packaged example changed. Review the example and its expected results.'
+    )
+    Push-Location -LiteralPath $Root
+    try { $null = . $example }
+    finally { Pop-Location }
+
+    $evaluation = $report.Evaluation
+    $checks = @($evaluation.Decisions)
+    Assert-AccountFixture ($Fixture.AmbientAttempts.Count -eq 0 -and $Fixture.Trace.Count -eq 0 -and
+        $evaluation.Status -ceq 'Limited' -and $evaluation.PopulationCoverage -ceq 'Limited' -and
+        $report.FindingsByObject.Count -eq 1 -and $report.FindingsByObject[0].SubjectId -ceq 'demo-one' -and
+        $checks.Count -eq 3 -and ($checks.SubjectId -join '/') -ceq 'demo-one/demo-two/demo-three' -and
+        ($checks.Outcome -join '/') -ceq 'Finding/ScopedNonfinding/Unknown' -and
+        ($checks.Reason -join '/') -ceq 'ConditionMet/ConditionNotMet/InsufficientEvidence' -and
+        $checks[0].EvidenceId -ceq 'evidence-demo-one' -and $checks[1].EvidenceId -ceq 'evidence-demo-two' -and
+        $null -eq $checks[2].EvidenceId -and
+        [object]::ReferenceEquals(@($report.InspectObject('User', 'demo-two').Decisions)[0], $checks[1])) (
+        'The offline example changed the issued results or attempted acquisition.'
+    )
+    Write-Host 'PASS unpacked README offline example with finding, explicit clear and missing evidence'
+}
+
 function Invoke-ReadmePlanFixture([string]$RepositoryRoot, [string]$Scratch, [hashtable]$Fixture, [switch]$WorkerRoute) {
     $readme = [IO.File]::ReadAllText((Join-Path $RepositoryRoot 'README.md'))
     Assert-AccountFixture ($readme.Contains('New-ADAnalyzer -UseScanWorker -WorkerProfile $workerProfile') -and
@@ -295,5 +357,6 @@ function Invoke-ReadmePlanFixture([string]$RepositoryRoot, [string]$Scratch, [ha
     }
     else {
         Write-Host 'PASS unpacked README Class worker opt-in refusals 2 without acquisition'
+        Test-ReadmeOfflineExample $RepositoryRoot $readme $Fixture
     }
 }

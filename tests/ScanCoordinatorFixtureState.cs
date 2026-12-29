@@ -22,6 +22,60 @@ public static class ScanCoordinatorFixtureState
     public static string ExpectedModulePath { get; set; }
     public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 
+    // Use the packaged client against one owner-only peer before the real broker starts.
+    public static void VerifyMalformedReply(Type pilot, System.Security.Principal.SecurityIdentifier owner, string registration)
+    {
+        var transport = pilot.Assembly.GetType("ADAnalyzer.Assessment.CoordinatorPipe", true);
+        var create = transport.GetMethod("CreateServer", BindingFlags.NonPublic | BindingFlags.Static);
+        var run = (Func<string, string, string, bool, string, int>)pilot.GetMethod("Run").CreateDelegate(
+            typeof(Func<string, string, string, bool, string, int>));
+        using (var peer = (System.IO.Pipes.NamedPipeServerStream)create.Invoke(null,
+            new object[] { owner, new[] { owner.Value }, true, 1 }))
+        using (var deadline = new CancellationTokenSource(5000))
+        using (deadline.Token.Register(peer.Dispose))
+        {
+            var reply = SendMalformedReply(peer, deadline.Token);
+            try
+            {
+                try
+                {
+                    run(registration, "synthetic", "0", false, null);
+                    throw new InvalidOperationException("A non-ASCII foreground reply passed as printable text.");
+                }
+                catch (System.IO.InvalidDataException error)
+                {
+                    if (error.Message != "Unexpected foreground text.") throw;
+                }
+            }
+            catch (Exception primary)
+            {
+                // Unblock an unconnected peer without losing the client failure.
+                deadline.Cancel();
+                try { reply.GetAwaiter().GetResult(); }
+                catch (Exception cleanup) { primary.Data["PeerFailure"] = cleanup; }
+                throw;
+            }
+            reply.GetAwaiter().GetResult();
+        }
+    }
+
+    private static async Task SendMalformedReply(System.IO.Pipes.NamedPipeServerStream peer, CancellationToken token)
+    {
+        await peer.WaitForConnectionAsync(token).ConfigureAwait(false);
+        var issue = new byte[72];
+        for (int offset = 0; offset < issue.Length; )
+        {
+            int read = await peer.ReadAsync(issue, offset, issue.Length - offset, token).ConfigureAwait(false);
+            if (read == 0) throw new System.IO.EndOfStreamException();
+            offset += read;
+        }
+        if (issue[0] != 4 || issue[1] != 5)
+            throw new InvalidOperationException("Expected a foreground Issue.");
+        // A success frame whose final byte would become a printable '?' after lossy decoding.
+        var frame = new byte[] { 0, 2, 0, 0x7e, 0xff };
+        await peer.WriteAsync(frame, 0, frame.Length, token).ConfigureAwait(false);
+    }
+
     // Use only a new, unattached session. Its stopped clock never belongs to a listener.
     public static void VerifyForegroundWait(Type coordinator)
     {
@@ -262,7 +316,9 @@ public sealed class InterruptedStartReply
 public sealed class SyntheticReportClock
 {
     private long ticks;
-    public int Reads;
+    public int Reads, HoldAt, HoldSeconds;
+    public ManualResetEventSlim Held, Release;
+    public volatile bool TimedOut;
     public Func<DateTimeOffset> Callback { get { return Read; } }
 
     public void Set(DateTimeOffset value)
@@ -272,8 +328,18 @@ public sealed class SyntheticReportClock
 
     private DateTimeOffset Read()
     {
-        Interlocked.Increment(ref Reads);
-        return new DateTimeOffset(Interlocked.Read(ref ticks), TimeSpan.Zero);
+        // Freeze this validation sample. A later disclosure must sample again under the file pin.
+        long sampled = Interlocked.Read(ref ticks);
+        if (Interlocked.Increment(ref Reads) == HoldAt)
+        {
+            Held.Set();
+            if (!Release.Wait(TimeSpan.FromSeconds(HoldSeconds)))
+            {
+                TimedOut = true;
+                throw new InvalidOperationException("The validation barrier was not released.");
+            }
+        }
+        return new DateTimeOffset(sampled, TimeSpan.Zero);
     }
 }
 
@@ -291,6 +357,7 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
     public ManualResetEventSlim Held, Release;
     public CountdownEvent Drained;
     public int ChangedOffers, RestoredOffers;
+    public long OfferDelayMs;
     public Guid RestoredRevision;
     public string RestoredIntent;
     public int DisclosureLimit, Disclosures;
@@ -353,8 +420,18 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
         if (primary && mode == "RevokeDetachA" && purpose == "Background" &&
             Interlocked.Increment(ref Disclosures) == 2)
             return default(TGrant);
+        if (primary && mode == "ExpireOfferA" && purpose == "Offer")
+        {
+            // Model a valid approval that consumes the entire one-second client budget.
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            long remaining;
+            while ((remaining = 1000 - timer.ElapsedMilliseconds) > 0)
+                Thread.Sleep((int)remaining);
+            Interlocked.Exchange(ref OfferDelayMs, timer.ElapsedMilliseconds);
+        }
         bool held = (primary && mode == "HoldDetachA" && purpose == "Disclose" &&
             Interlocked.Increment(ref Disclosures) == 2) ||
+            (!primary && mode == "HoldLookupB" && purpose == "ReportLookup") ||
             (!primary && mode == "HoldCaptureB" && purpose == "Capture") ||
             primary && ((mode == "HoldStatusA" && purpose == "Status") ||
             (mode == "HoldCancelA" && purpose == "Cancel") ||

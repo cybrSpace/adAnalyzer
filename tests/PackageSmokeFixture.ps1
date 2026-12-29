@@ -164,14 +164,8 @@ if ($Stage -cne 'Smoke') {
         Missing = 'follow-up [no visible account].json'
         Unreadable = 'follow-up [denied].json'
     }
-    if ($Stage -ceq 'CollectLinked') {
-        . (Join-Path $PSScriptRoot 'PackageLinkedAssessmentCollect.ps1')
-        $phase = 'collection'
-    }
-    else {
-        . (Join-Path $PSScriptRoot 'PackageLinkedAssessmentCompare.ps1')
-        $phase = 'comparison'
-    }
+    . (Join-Path $PSScriptRoot 'PackageLinkedAssessmentFixture.ps1') -LinkedStage $Stage
+    $phase = if ($Stage -ceq 'CollectLinked') { 'collection' } else { 'comparison' }
     $effects = if ($null -ne $commandScope) {
         & $commandScope { $script:PackageEffectAttempts.Count }
     }

@@ -10,8 +10,8 @@ function Test-ADAnalyzerMacFileAlias {
     }
 
     if (-not ('ADAnalyzer.MacFileIdentity' -as [type])) {
-        $null = Microsoft.PowerShell.Utility\Add-Type -Path (
-            Join-Path $PSScriptRoot 'ADFileIdentity.cs'
+        $null = Microsoft.PowerShell.Utility\Add-Type -TypeDefinition (
+            "#define ADANALYZER_FILE_IDENTITY`n" + [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RuntimeSupport.cs'))
         ) -ErrorAction Stop
     }
     return [ADAnalyzer.MacFileIdentity]::IsSameEntry($Source, $Destination)
@@ -48,8 +48,8 @@ function Test-ADAnalyzerSavedReportParentAlias {
 
     # Windows uses the same case comparison here as for the full destination path.
     if (-not ('ADAnalyzer.WindowsDirectoryIdentity' -as [type])) {
-        $null = Microsoft.PowerShell.Utility\Add-Type -Path (
-            Join-Path $PSScriptRoot 'ADFileIdentity.cs'
+        $null = Microsoft.PowerShell.Utility\Add-Type -TypeDefinition (
+            "#define ADANALYZER_FILE_IDENTITY`n" + [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RuntimeSupport.cs'))
         ) -ErrorAction Stop
     }
     if ($windows) {
@@ -132,8 +132,8 @@ function ConvertTo-ADAnalyzerJsonText {
         # A CLR decoder remains valid when another Windows PowerShell runspace
         # dot-sources these file helpers and is later disposed.
         if (-not ('ADAnalyzer.JsonTextDecoder' -as [type])) {
-            $null = Microsoft.PowerShell.Utility\Add-Type -Path (
-                Join-Path $PSScriptRoot 'ADJsonTextDecoder.cs'
+            $null = Microsoft.PowerShell.Utility\Add-Type -TypeDefinition (
+                "#define ADANALYZER_JSON_TEXT`n" + [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RuntimeSupport.cs'))
             ) -ErrorAction Stop
         }
         $text = [ADAnalyzer.JsonTextDecoder]::Decode($Bytes)

@@ -83,6 +83,14 @@ try {
     $hash = (Get-FileHash -LiteralPath $assembly.Location -Algorithm SHA256).Hash
 
     # Compile the internal adapter and its checks in the same assembly only on this disposable copy.
+    $encoding = [Text.UTF8Encoding]::new($false)
+    # Guard both the transport imports and the adapter in this disposable copy.
+    $evidenceSource = Join-Path $copy 'bin/AssessmentEvidence.cs'
+    $evidenceText = [IO.File]::ReadAllText($evidenceSource)
+    if ([regex]::Matches($evidenceText, '(?m)^[ \t]*#if[ \t]+ADANALYZER_PAGING_FIXTURE[ \t]*\r?$').Count -ne 2) {
+        throw 'Rebind the paging fixture to the guarded adapter source.'
+    }
+    [IO.File]::WriteAllText($evidenceSource, ("#define ADANALYZER_PAGING_FIXTURE`n" + $evidenceText), $encoding)
     $source = Join-Path $copy 'bin/AssessmentHost.ps1'
     $hostText = [IO.File]::ReadAllText($source)
     $marker = '    Microsoft.PowerShell.Utility\Add-Type @compile'
@@ -95,10 +103,7 @@ try {
     if (-not [IO.File]::Exists($protocol)) {
         throw [IO.FileNotFoundException]::new('The paging fixture requires its selected protocol reference.', $protocol)
     }
-    $compile.LiteralPath += @(
-        Join-Path $PSScriptRoot 'DomainPaging.cs'
-        Join-Path $fixture 'DomainPagingCases.cs'
-    )
+    $compile.LiteralPath += Join-Path $fixture 'DomainPagingCases.cs'
     if ($PSVersionTable.PSEdition -ceq 'Core') {
         $compile.ReferencedAssemblies = @([IO.Directory]::EnumerateFiles((Join-Path $PSHOME 'ref'), '*.dll'))
         $compile.ReferencedAssemblies += [Management.Automation.PowerShell].Assembly.Location
@@ -106,7 +111,6 @@ try {
     $compile.ReferencedAssemblies += $protocol
     Microsoft.PowerShell.Utility\Add-Type @compile
 '@
-    $encoding = [Text.UTF8Encoding]::new($false)
     $rawProvider = @'
 
 function Open-ADAnalyzerPopulationSession {

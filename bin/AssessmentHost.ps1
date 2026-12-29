@@ -1,63 +1,83 @@
 # This host adapter keeps credentials and command lookup outside the typed assessment engine.
 function Initialize-ADAnalyzerAssessmentTypes {
-    if ('ADAnalyzer.Assessment.Analyzer' -as [type]) {
-        return
-    }
-
+    $ErrorActionPreference = 'Stop'
+    # These are fixed local files. Keep provider discovery out of a fresh display process.
     $compile = @{
         LiteralPath = @(
-            Join-Path $PSScriptRoot 'AssessmentModel.cs'
-            Join-Path $PSScriptRoot 'DomainAssessment.cs'
-            Join-Path $PSScriptRoot 'RulePredicate.cs'
-            Join-Path $PSScriptRoot 'CatalogMembership.cs'
-            Join-Path $PSScriptRoot 'CatalogPolicy.cs'
-            Join-Path $PSScriptRoot 'CatalogProfile.cs'
-            Join-Path $PSScriptRoot 'CatalogRecording.cs'
-            Join-Path $PSScriptRoot 'CatalogPublication.cs'
-            Join-Path $PSScriptRoot 'DomainProfile.cs'
-            Join-Path $PSScriptRoot 'DomainDefaults.cs'
-            Join-Path $PSScriptRoot 'DomainInventory.cs'
-            Join-Path $PSScriptRoot 'DomainEvidence.cs'
-            Join-Path $PSScriptRoot 'DomainRoles.cs'
-            Join-Path $PSScriptRoot 'AssessmentOperations.cs'
-            Join-Path $PSScriptRoot 'AssessmentDocuments.cs'
-            Join-Path $PSScriptRoot 'ArtifactSave.cs'
-            Join-Path $PSScriptRoot 'LocalFileAdmission.cs'
-            Join-Path $PSScriptRoot 'CopiedPreferenceInput.cs'
-            Join-Path $PSScriptRoot 'AssessmentReports.cs'
-            Join-Path $PSScriptRoot 'AssessmentRecheck.cs'
-            Join-Path $PSScriptRoot 'AssessmentWorker.cs'
-            Join-Path $PSScriptRoot 'CheckpointProfile.cs'
-            Join-Path $PSScriptRoot 'CheckpointStore.cs'
-            Join-Path $PSScriptRoot 'CheckpointRetentionTicket.cs'
-            Join-Path $PSScriptRoot 'CheckpointRetentionCursor.cs'
-            Join-Path $PSScriptRoot 'CheckpointRetention.cs'
-            Join-Path $PSScriptRoot 'CheckpointScanPlan.cs'
-            Join-Path $PSScriptRoot 'CheckpointWorkReceipt.cs'
-            Join-Path $PSScriptRoot 'CheckpointProgressRecord.cs'
-            Join-Path $PSScriptRoot 'CheckpointProgressStore.cs'
-            Join-Path $PSScriptRoot 'CheckpointSession.cs'
-            Join-Path $PSScriptRoot 'CheckpointStep.cs'
-            Join-Path $PSScriptRoot 'AuthorizedDirectoryReader.cs'
-            Join-Path $PSScriptRoot 'AccountReadPair.cs'
-            Join-Path $PSScriptRoot 'ScanCoordinator.cs'
-            Join-Path $PSScriptRoot 'ForegroundPilot.cs'
-            Join-Path $PSScriptRoot 'ForegroundClient.cs'
-            Join-Path $PSScriptRoot 'CoordinatorJournal.cs'
-            Join-Path $PSScriptRoot 'CoordinatorPipe.cs'
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentEngine.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentCatalog.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentRules.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'DomainAssessment.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentEvidence.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentDocuments.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentProgress.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'AssessmentCoordinator.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'LocalFileAdmission.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'CheckpointProfile.cs')
+            [IO.Path]::Combine($PSScriptRoot, 'ForegroundClient.cs')
         )
         ErrorAction = 'Stop'
     }
-    if ($PSVersionTable.PSEdition -eq 'Desktop') {
-        $compile.ReferencedAssemblies = @(
-            'System.dll'
-            'System.Core.dll'
-            'System.Xml.dll'
-            'System.Runtime.Serialization.dll'
-            [Management.Automation.PowerShell].Assembly.Location
-        )
+
+    # The same assembly can be visible to several runspaces, or precompiled on Desktop.
+    # Identify it by ordered source bytes, independent of the extraction directory.
+    $gate = [string]::Intern('ADAnalyzer.Assessment.Compile')
+    $leases = [Collections.Generic.List[IO.FileStream]]::new()
+    $stamp = $null
+    $hash = [Security.Cryptography.SHA256]::Create()
+    [Threading.Monitor]::Enter($gate)
+    try {
+        $parts = foreach ($path in $compile.LiteralPath) {
+            $source = [IO.File]::OpenRead($path)
+            $leases.Add($source)
+            [BitConverter]::ToString($hash.ComputeHash($source))
+        }
+        $digest = $hash.ComputeHash([Text.Encoding]::ASCII.GetBytes(($parts -join '|')))
+        $name = 'Generation_' + [BitConverter]::ToString($digest).Replace('-', '')
+        $type = 'ADAnalyzer.Assessment.Analyzer' -as [type]
+        if (-not $type) {
+            # Include the stamp in the assembly itself. Keep the package read-only.
+            $path = [IO.Path]::Combine([IO.Path]::GetTempPath(), ([guid]::NewGuid().ToString('N') + '.cs'))
+            $text = "namespace ADAnalyzer.Assessment { internal static class $name {} }"
+            $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $stamp = $path
+            try {
+                $bytes = [Text.Encoding]::ASCII.GetBytes($text)
+                $file.Write($bytes, 0, $bytes.Length)
+            }
+            finally {
+                $file.Dispose()
+            }
+            $leases.Add([IO.File]::OpenRead($stamp))
+            if ([IO.File]::ReadAllText($stamp) -cne $text) {
+                throw 'The assessment compiler input changed.'
+            }
+            $compile.LiteralPath += $stamp
+            if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                $compile.ReferencedAssemblies = @(
+                    'System.dll'
+                    'System.Core.dll'
+                    'System.Xml.dll'
+                    'System.Runtime.Serialization.dll'
+                    [Management.Automation.PowerShell].Assembly.Location
+                )
+            }
+            Microsoft.PowerShell.Utility\Add-Type @compile
+            $type = 'ADAnalyzer.Assessment.Analyzer' -as [type]
+            if (-not $type -and $PSDefaultParameterValues['Add-Type:OutputAssembly']) {
+                return
+            }
+        }
+        if (-not $type -or -not $type.Assembly.GetType("ADAnalyzer.Assessment.$name", $false)) {
+            throw 'The loaded ADAnalyzer engine does not match this package. Start a fresh PowerShell process.'
+        }
     }
-    Microsoft.PowerShell.Utility\Add-Type @compile
+    finally {
+        [Threading.Monitor]::Exit($gate)
+        $hash.Dispose()
+        foreach ($lease in $leases) { $lease.Dispose() }
+        if ($stamp) { [IO.File]::Delete($stamp) }
+    }
 }
 
 function Read-ADAnalyzerAccountEvidence {
@@ -91,9 +111,9 @@ function Open-ADAnalyzerAccountEvidence {
         [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
         [datetimeoffset]$ApprovedObservation,
         [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
-        [bool]$ApprovedReaderView,
+        [object]$ApprovedReaderView,
         [Parameter(Mandatory, ParameterSetName = 'Reevaluate')]
-        [bool]$ApprovedTerminalCoverage
+        [object]$ApprovedTerminalCoverage
     )
 
     Initialize-ADAnalyzerAssessmentTypes
@@ -198,6 +218,16 @@ function New-ADAnalyzer {
         [Parameter(Mandatory, ParameterSetName = 'Catalog')]
         [object]$CatalogProfile,
 
+        [Parameter(Mandatory, ParameterSetName = 'Inventory')]
+        [object]$InventorySelection,
+
+        [Parameter(Mandatory, ParameterSetName = 'Inventory')]
+        [scriptblock]$CurrentApproval,
+
+        [Parameter(Mandatory, ParameterSetName = 'Inventory')]
+        [scriptblock]$RecordSource,
+
+        [Parameter(ParameterSetName = 'Inventory')]
         [Parameter(ParameterSetName = 'Worker')]
         [Parameter(ParameterSetName = 'Catalog')]
         [ValidateNotNull()]
@@ -236,6 +266,16 @@ function New-ADAnalyzer {
         [object]$DirectoryReadApproval
     )
 
+    if ($PSCmdlet.ParameterSetName -eq 'Inventory') {
+        if ([object]::ReferenceEquals($CurrentApproval, $RecordSource)) {
+            throw 'Supply the current approval independently of the inventory observation.'
+        }
+        Initialize-ADAnalyzerAssessmentTypes
+        return [ADAnalyzer.Assessment.InventoryReview]::new(
+            $InventorySelection, $ApprovedInventory,
+            [Func[ADAnalyzer.Assessment.InventoryRequest, object]]$CurrentApproval,
+            [Func[ADAnalyzer.Assessment.InventoryRequest, object]]$RecordSource)
+    }
     if ($PSCmdlet.ParameterSetName -eq 'Catalog') {
         Initialize-ADAnalyzerAssessmentTypes
         if ($PSBoundParameters.ContainsKey('ApprovedInventory')) {

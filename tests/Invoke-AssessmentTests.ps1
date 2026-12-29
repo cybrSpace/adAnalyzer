@@ -4159,12 +4159,12 @@ finally {
     Set-Item Function:script:Test-ADAnalyzerGpoPolicy $originalOptionalGpoPolicy
 }
 
-function Invoke-AssessmentInMemoryFixture([string]$Fixture) {
+function Invoke-AssessmentFixtureBatch([string]$Fixture, [string[]]$Arguments = @('-Case', 'InMemory')) {
     $executable = (Get-Process -Id $PID).Path
     # Capture native stderr before checking the child exit code on 5.1.
     $ErrorActionPreference = 'Continue'
     $PSNativeCommandUseErrorActionPreference = $false
-    $output = @(& $executable -NoLogo -NoProfile -NonInteractive -File $Fixture -Case InMemory 2>&1)
+    $output = @(& $executable -NoLogo -NoProfile -NonInteractive -File $Fixture @Arguments 2>&1)
     $exitCode = $LASTEXITCODE
     if ($exitCode -ne 0) {
         foreach ($line in $output) {
@@ -4177,8 +4177,17 @@ function Invoke-AssessmentInMemoryFixture([string]$Fixture) {
     }
 }
 
+function Assert-AssessmentBatch($Batch, [string]$Prefix, [string[]]$Expected) {
+    Assert-Equal 0 $Batch.ExitCode
+    $receipts = $Batch.Output
+    Assert-Equal $Expected.Count $receipts.Count
+    for ($i = 0; $i -lt $Expected.Count; $i++) {
+        Assert-True ($receipts[$i] -is [string] -and $receipts[$i] -ceq ($Prefix + $Expected[$i])) ('Missing or out-of-order fixture receipt for ' + $Expected[$i])
+    }
+}
+
 $profileFixture = Join-Path $PSScriptRoot 'ProfileClassFixture.ps1'
-$profileInMemoryCases = @('Parity', 'Types', 'Merge', 'Serialization')
+$profileInMemoryCases = @('Parity', 'Types', 'Merge', 'Isolation', 'Serialization')
 foreach ($case in @(
         'Construction',
         'Parity',
@@ -4193,13 +4202,11 @@ foreach ($case in @(
         'NativeValues'
     )) {
     if ($case -ceq $profileInMemoryCases[0]) {
-        $profileBatch = Invoke-AssessmentInMemoryFixture $profileFixture
+        $profileBatch = Invoke-AssessmentFixtureBatch $profileFixture
     }
     Test-Assessment ('constructor profile API: ' + $case) {
         if ($case -in $profileInMemoryCases) {
-            Assert-Equal 0 $profileBatch.ExitCode
-            $marker = 'PASS profile class ' + $case
-            Assert-Equal 1 @($profileBatch.Output | Where-Object { $_ -is [string] -and $_ -ceq $marker }).Count
+            Assert-AssessmentBatch $profileBatch 'PASS profile class ' $profileInMemoryCases
             return
         }
         $executable = (Get-Process -Id $PID).Path
@@ -4229,7 +4236,7 @@ $checkFactoryCases = [ordered]@{
 }
 $checkFactoryFixture = Join-Path $PSScriptRoot 'CheckFactoryFixture.ps1'
 $checkFactoryInMemoryCases = @('Creation', 'Suppression')
-$checkFactoryBatch = Invoke-AssessmentInMemoryFixture $checkFactoryFixture
+$checkFactoryBatch = Invoke-AssessmentFixtureBatch $checkFactoryFixture
 foreach ($case in $checkFactoryCases.Keys) {
     Test-Assessment ('check factory API: ' + $case) {
         $marker = 'PASS check factory ' + $case + ' ' + $checkFactoryCases[$case]
@@ -4367,8 +4374,19 @@ $assessmentCollectorCases = [ordered]@{
     HostRegistryCoverage = 1
     HostRegistryReturnCodes = 13
 }
+$registryCases = @('HostRegistryCoverage', 'HostRegistryReturnCodes')
 foreach ($case in $assessmentCollectorCases.Keys) {
+    if ($case -ceq $registryCases[0]) {
+        $registryBatch = Invoke-AssessmentFixtureBatch (Join-Path $PSScriptRoot 'AssessmentCollectorClassFixture.ps1') @(
+            '-Case', 'HostRegistryBatch', '-RepositoryRoot', $RepositoryRoot
+        )
+        $registryReceipts = @(foreach ($name in $registryCases) { $name + ' ' + $assessmentCollectorCases[$name] })
+    }
     Test-Assessment ('assessment collector API: ' + $case) {
+        if ($case -cin $registryCases) {
+            Assert-AssessmentBatch $registryBatch 'PASS assessment collector ' $registryReceipts
+            return
+        }
         $executable = (Get-Process -Id $PID).Path
         $arguments = @(
             '-NoLogo'

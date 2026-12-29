@@ -317,6 +317,45 @@ try {
             ArtifactId      = 'selected-opaque-artifact'
             ArtifactVersion = 'version-one'
         }
+        # Bypass the fixture helper's Boolean parameters so the real binder sees each untrusted value.
+        $typed = [ADAnalyzer.Assessment.Profile]::new($profileData)
+        $reevaluation = @{
+            ApprovedProfile = $profileData; ApprovedRuleVersion = '1'
+            ApprovedSubject = $subject; ApprovedObservation = $observed
+        }
+        foreach ($bad in 'false', 'true', 0, 1, -1, $null, ([psobject]::AsPSObject('false'))) {
+            foreach ($slot in 'reader', 'terminal', 'both') {
+                $reader = $terminal = $true
+                if ($slot -ne 'terminal') { $reader = $bad }
+                if ($slot -ne 'reader') { $terminal = $bad }
+                foreach ($route in 'Evaluate', 'DirectOpen', 'CommandOpen') {
+                    $refused = $false
+                    try {
+                        $null = switch ($route) {
+                            'Evaluate' { $directOpened.Evidence.Evaluate($typed, '1', $subject, $observed, $reader, $terminal) }
+                            'DirectOpen' {
+                                [ADAnalyzer.Assessment.Documents]::Open(
+                                    $refusedStream, $file, $openHash, 'selected-opaque-artifact', 'version-one',
+                                    $typed, '1', $subject, $observed, $reader, $terminal)
+                            }
+                            'CommandOpen' {
+                                & $openCommand @recordedSelection @reevaluation -ApprovedReaderView $reader -ApprovedTerminalCoverage $terminal
+                            }
+                        }
+                    }
+                    catch {
+                        $cause = $_.Exception.GetBaseException()
+                        $bound = $route -eq 'CommandOpen' -and $_.FullyQualifiedErrorId -like 'ParameterArgument*,Open-ADAnalyzerAccountEvidence'
+                        if (-not $bound -and ($cause -isnot [ArgumentException] -or
+                            $cause.Message -cne 'Supply Boolean reader and coverage approvals.')) { throw }
+                        $refused = $true
+                    }
+                    Assert-ColdEvidence ($refused -and $refusedStream.CanRead -and $refusedStream.Position -eq 0) (
+                        "$route accepted a non-Boolean $slot approval or touched the borrowed handle."
+                    )
+                }
+            }
+        }
         $bindingId = $null
         try {
             $null = & $openCommand @recordedSelection -ApprovedSubject $subject
@@ -343,6 +382,21 @@ try {
     }
     finally {
         $refusedStream.Dispose()
+    }
+
+    $pipelineYes = [psobject]::AsPSObject($true) | Write-Output
+    $pipelineNo = [psobject]::AsPSObject($false) | Write-Output
+    $recordedSelection.SourcePath = $file
+    $recordedSelection.InputStream = [IO.File]::OpenRead($file)
+    try {
+        $pipelineOpen = & $openCommand @recordedSelection @reevaluation -ApprovedReaderView $pipelineYes -ApprovedTerminalCoverage $pipelineNo
+        $pipelineDecision = $pipelineOpen.Evidence.Evaluate($typed, '1', $subject, $observed, $pipelineNo, $pipelineYes)
+        Assert-ColdEvidence ($pipelineOpen.Evaluation.Reason -ceq 'PageIncomplete' -and
+            $pipelineDecision.Reason -ceq 'IndependentDecisionProvenanceUnavailable' -and
+            $recordedSelection.InputStream.CanRead) 'Pipelined Boolean approvals changed the decision or stream ownership.'
+    }
+    finally {
+        $recordedSelection.InputStream.Dispose()
     }
 
     $wrongContext = @(

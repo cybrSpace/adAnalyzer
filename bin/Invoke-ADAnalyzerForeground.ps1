@@ -44,15 +44,13 @@ try {
     }
     # Only a fresh, single-use shell can load the client without the rest of the broker.
     $arguments = [Environment]::GetCommandLineArgs()
-    $file = [Array]::IndexOf($arguments, '-File')
-    if ($file -gt 0 -and $file + 1 -lt $arguments.Length -and
-        $arguments -contains '-NoProfile' -and $arguments -notcontains '-NoExit' -and
+    $file = 1
+    while ($file -lt $arguments.Length -and $arguments[$file] -ne '-File') { $file++ }
+    if ($file + 1 -lt $arguments.Length -and
+        $arguments[0..($file - 1)] -contains '-NoProfile' -and $arguments -notcontains '-NoExit' -and
         [IO.Path]::GetFullPath($arguments[$file + 1]) -eq $PSCommandPath) {
         $client = @{
-            LiteralPath = @(
-                Join-Path $PSScriptRoot 'CoordinatorPipe.cs'
-                Join-Path $PSScriptRoot 'ForegroundClient.cs'
-            )
+            LiteralPath = [IO.Path]::Combine($PSScriptRoot, 'ForegroundClient.cs')
             ErrorAction = 'Stop'
         }
         if ($PSVersionTable.PSEdition -eq 'Desktop') {
@@ -61,7 +59,7 @@ try {
         Microsoft.PowerShell.Utility\Add-Type @client
     }
     else {
-        . (Join-Path $PSScriptRoot 'AssessmentHost.ps1')
+        . ([IO.Path]::Combine($PSScriptRoot, 'AssessmentHost.ps1'))
         Initialize-ADAnalyzerAssessmentTypes
     }
     $loaded = $true

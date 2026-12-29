@@ -1,22 +1,227 @@
+using Microsoft.Win32.SafeHandles;
 using System;
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
 using System.Management.Automation;
+using System.Runtime.InteropServices;
 using System.Security;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 
 namespace ADAnalyzer.Assessment
 {
     using Command = CoordinatorPipe.Command;
+
+    // Keep listener-only code out of the single-use foreground client compilation.
+    internal static partial class CoordinatorPipe
+    {
+        private const uint Duplex = 0x00000003;
+        private const uint FirstInstance = 0x00080000;
+        private const uint Overlapped = 0x40000000;
+        private const uint RejectRemote = 0x00000008;
+
+        // One history reader, one slow peer and concurrent Status and Cancel connections.
+        internal const int Instances = 4;
+
+        internal static NamedPipeServerStream CreateServer(SecurityIdentifier owner, IEnumerable<string> operatorSids,
+            bool first, int instances = Instances)
+        {
+            RequireWindows();
+            if (owner == null)
+                throw new ArgumentNullException("owner");
+            if (operatorSids == null)
+                throw new ArgumentNullException("operatorSids");
+            RequireProcessIdentity();
+            using (var current = WindowsIdentity.GetCurrent())
+            {
+                if (!owner.Equals(current.User))
+                    throw new UnauthorizedAccessException("The listener requires the approved coordinator identity.");
+            }
+
+            var dacl = new RawAcl(2, 1);
+            dacl.InsertAce(0, Allow(owner, (int)PipeAccessRights.FullControl));
+            var operators = new HashSet<SecurityIdentifier>();
+            foreach (var value in operatorSids)
+            {
+                if (string.IsNullOrEmpty(value))
+                    throw new ArgumentException("A canonical operator account SID is required.", "operatorSids");
+                var sid = new SecurityIdentifier(value);
+                if (!sid.IsAccountSid() || sid.Value != value || !operators.Add(sid))
+                    throw new ArgumentException("Select distinct canonical operator account SIDs.", "operatorSids");
+                if (!sid.Equals(owner))
+                    dacl.InsertAce(dacl.Count, Allow(sid, (int)ClientRights));
+            }
+            if (operators.Count == 0)
+                throw new ArgumentException("At least one approved operator SID is required.", "operatorSids");
+
+            var descriptor = new RawSecurityDescriptor(
+                ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected, owner, null, null, dacl);
+            var binary = new byte[descriptor.BinaryLength];
+            descriptor.GetBinaryForm(binary, 0);
+            var pinned = GCHandle.Alloc(binary, GCHandleType.Pinned);
+            try
+            {
+                var attributes = new SecurityAttributes
+                {
+                    Length = Marshal.SizeOf(typeof(SecurityAttributes)),
+                    Descriptor = pinned.AddrOfPinnedObject()
+                };
+                var handle = CreateNamedPipeW(@"\\.\pipe\" + Name, Duplex | Overlapped |
+                    (first ? FirstInstance : 0u), RejectRemote, (uint)instances, FrameLimit, FrameLimit, TimeoutMilliseconds, ref attributes);
+                if (handle.IsInvalid)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    handle.Dispose();
+                    throw new IOException("The local coordinator listener could not be created.", new Win32Exception(error));
+                }
+
+                try
+                {
+                    RequireOwner(handle, owner);
+                    return new NamedPipeServerStream(PipeDirection.InOut, true, false, handle);
+                }
+                catch
+                {
+                    handle.Dispose();
+                    throw;
+                }
+            }
+            finally
+            {
+                pinned.Free();
+            }
+        }
+
+        // Call after reading the request. Windows exposes the token of the last message read by this endpoint.
+        internal static SecurityIdentifier GetClientSid(NamedPipeServerStream pipe)
+        {
+            RequireWindows();
+            if (pipe == null)
+                throw new ArgumentNullException("pipe");
+            RequireProcessIdentity();
+            if (!ImpersonateNamedPipeClient(pipe.SafePipeHandle))
+            {
+                int error = Marshal.GetLastWin32Error();
+                throw new UnauthorizedAccessException("The coordinator could not identify the local caller.",
+                    new Win32Exception(error));
+            }
+
+            try
+            {
+                using (var identity = WindowsIdentity.GetCurrent(true))
+                {
+                    if (identity == null || identity.ImpersonationLevel != TokenImpersonationLevel.Identification ||
+                        identity.User == null || identity.User.IsWellKnown(WellKnownSidType.AnonymousSid))
+                        throw new UnauthorizedAccessException("The coordinator requires the caller's Windows account SID.");
+                    return identity.User;
+                }
+            }
+            finally
+            {
+                if (!RevertToSelf())
+                {
+                    // Processing must never continue under an unexpected client token.
+                    int error = Marshal.GetLastWin32Error();
+                    Environment.FailFast("The coordinator could not restore its process identity.", new Win32Exception(error));
+                }
+            }
+        }
+
+        // Only the explicitly attached foreground exchange treats EOF as withdrawal.
+        internal static Task<int> WatchForeground(PipeStream pipe, byte[] signal, CancellationToken stopping)
+        {
+            return Read(pipe, pipe.SafePipeHandle, signal, 0, stopping);
+        }
+
+        internal static async Task WaitForPeerClose(PipeStream pipe, CancellationToken stopping)
+        {
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping))
+            {
+                deadline.CancelAfter(TimeoutMilliseconds);
+                if (await Read(pipe, pipe.SafePipeHandle, new byte[1], 0, deadline.Token).ConfigureAwait(false) != 0)
+                    throw new IOException("The coordinator received unexpected data after the request.");
+            }
+        }
+
+        private static CommonAce Allow(SecurityIdentifier sid, int rights)
+        {
+            return new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, rights, sid, false, null);
+        }
+
+        private static void RequireProcessIdentity()
+        {
+            using (var impersonating = WindowsIdentity.GetCurrent(true))
+            {
+                if (impersonating != null)
+                    throw new UnauthorizedAccessException("The coordinator requires its Windows process identity.");
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SecurityAttributes
+        {
+            public int Length;
+            public IntPtr Descriptor;
+            public int InheritHandle;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafePipeHandle CreateNamedPipeW(string name, uint openMode, uint pipeMode,
+            uint instances, uint outBuffer, uint inBuffer, uint timeout, ref SecurityAttributes attributes);
+
+
+        [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ImpersonateNamedPipeClient(SafePipeHandle pipe);
+
+        [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool RevertToSelf();
+    }
+
+    public static partial class ForegroundPilot
+    {
+        private static byte[] Encode(int kind, string text)
+        {
+            if (text.Length > ReportLimit || text.Any(c => c < ' ' || c > '~'))
+                throw new IOException("Invalid foreground output.");
+            var frame = new byte[3 + text.Length];
+            frame[0] = (byte)kind;
+            frame[1] = (byte)text.Length;
+            frame[2] = (byte)(text.Length >> 8);
+            Encoding.ASCII.GetBytes(text, 0, text.Length, frame, 3);
+            return frame;
+        }
+
+        internal static Task Send(PipeStream pipe, int kind, string text, CancellationToken stopping)
+        {
+            return CoordinatorPipe.WriteFrame(pipe, Encode(kind, text), stopping);
+        }
+
+        internal static async Task SendReport(PipeStream pipe, int kind, string text, Action disclose,
+            CancellationToken stopping)
+        {
+            var frame = Encode(kind, text);
+            try
+            {
+                disclose();
+                await CoordinatorPipe.WriteFrame(pipe, frame, stopping).ConfigureAwait(false);
+            }
+            finally { Array.Clear(frame, 0, frame.Length); }
+        }
+    }
 
     public sealed class OperatorGrant
     {
@@ -315,6 +520,7 @@ namespace ADAnalyzer.Assessment
         internal const int OfferLength = 18;
         private int issuing;
         private int readingReport;
+        private int answeringReportBusy;
         private Task turnover;
         private bool Retiring { get { return turnover != null && turnover.Status != TaskStatus.RanToCompletion; } }
         private enum ScheduleAction { Queue, Advance, Observe, Cancel }
@@ -635,7 +841,8 @@ namespace ADAnalyzer.Assessment
         }
 
         // Only the server calls this reader. Never run it while holding the journal or active-control lock.
-        private bool Approved(Route route, string caller, string purpose, CatalogApproval prior = null)
+        private bool Approved(Route route, string caller, string purpose, CatalogApproval prior = null,
+            CancellationToken busyDeadline = default(CancellationToken))
         {
             if (!route.Admits(caller))
                 return false;
@@ -656,7 +863,8 @@ namespace ADAnalyzer.Assessment
                     () => ReadApproval(new OperatorRequest(caller, prior.Route, prior.Revision, prior.Intent,
                         "Receipt" + purpose, prior.Reader, brokerSid)));
             }
-            bool allowed = route.Shared ? approvals.Check(() => ReadApproval(request)) : ReadApproval(request);
+            bool allowed = route.Shared ? approvals.Check(() => ReadApproval(request), null, busyDeadline) :
+                ReadApproval(request);
             return allowed && (!admission || CurrentEdition);
         }
 
@@ -691,37 +899,47 @@ namespace ADAnalyzer.Assessment
             private readonly BlockingCollection<Action> work = new BlockingCollection<Action>(Capacity);
             private readonly List<Task> readers = new List<Task>();
             private int outstanding;
+            private bool checkingBusy;
 
-            internal bool Check(Func<bool> read, Func<bool> second = null)
+            internal bool Check(Func<bool> read, Func<bool> second = null,
+                CancellationToken busyDeadline = default(CancellationToken))
             {
                 var elapsed = Stopwatch.StartNew();
                 var answer = new TaskCompletionSource<bool>();
                 lock (readers)
                 {
-                    if (work.IsAddingCompleted || outstanding == Capacity)
+                    if (work.IsAddingCompleted || outstanding == Capacity ||
+                        (busyDeadline.CanBeCanceled && (checkingBusy || busyDeadline.IsCancellationRequested)))
                         return false;
                     if (readers.Count == outstanding)
                         readers.Add(Task.Factory.StartNew(Consume, CancellationToken.None,
                             TaskCreationOptions.LongRunning, TaskScheduler.Default));
+                    // A stalled competing lookup keeps its charge after the peer times out.
+                    if (busyDeadline.CanBeCanceled)
+                        checkingBusy = true;
                     outstanding++;
                     work.Add(() =>
                     {
                         bool allowed = false;
                         try
                         {
-                            allowed = elapsed.ElapsedMilliseconds < Budget && read() &&
+                            allowed = elapsed.ElapsedMilliseconds < Budget && !busyDeadline.IsCancellationRequested && read() &&
                                 (second == null || (elapsed.ElapsedMilliseconds < Budget && second()));
                         }
                         finally
                         {
                             lock (readers)
+                            {
+                                if (busyDeadline.CanBeCanceled)
+                                    checkingBusy = false;
                                 outstanding--;
+                            }
                             answer.TrySetResult(allowed);
                         }
                     });
                 }
                 var remaining = Budget - (int)Math.Min(Budget, elapsed.ElapsedMilliseconds);
-                return remaining > 0 && answer.Task.Wait(remaining) &&
+                return remaining > 0 && answer.Task.Wait(remaining, busyDeadline) &&
                     elapsed.ElapsedMilliseconds < Budget && answer.Task.Result;
             }
 
@@ -1238,10 +1456,25 @@ namespace ADAnalyzer.Assessment
                         frame[1] == (byte)Command.Report)
                     {
                         // Charge one listener through the binding read, storage, output and peer close.
-                        if (Interlocked.CompareExchange(ref readingReport, 1, 0) != 0)
+                        report = Interlocked.CompareExchange(ref readingReport, 1, 0) == 0;
+                        if (!report)
+                        {
+                            if (frame[0] == ForegroundPilot.ReportVersion ||
+                                Interlocked.CompareExchange(ref answeringReportBusy, 1, 0) != 0)
+                                continue;
+                            try
+                            {
+                                using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token))
+                                {
+                                    deadline.CancelAfter(3000);
+                                    await ServeSavedReport(listener, frame, caller, false, deadline.Token).ConfigureAwait(false);
+                                    await CoordinatorPipe.WaitForPeerClose(listener, deadline.Token).ConfigureAwait(false);
+                                }
+                            }
+                            finally { Interlocked.Exchange(ref answeringReportBusy, 0); }
                             continue;
-                        report = true;
-                        await ServeSavedReport(listener, frame, caller).ConfigureAwait(false);
+                        }
+                        await ServeSavedReport(listener, frame, caller, true, stopping.Token).ConfigureAwait(false);
                     }
                     else if (frame[0] == 5 && frame[1] == (byte)Command.Edit)
                     {
@@ -2462,6 +2695,1603 @@ namespace ADAnalyzer.Assessment
         public CoordinatorProgress Cancel(Guid request)
         {
             return Send(Command.Cancel, Guid.Empty, request);
+        }
+    }
+
+    public sealed partial class ScanCoordinator
+    {
+        private Route pilotRoute;
+        private byte[] pilotBinding;
+        private int attachedClients;
+        private int foregroundWaiter;
+        private Func<PipeStream, int, string, CancellationToken, Task> sendStarted = ForegroundPilot.Send;
+
+        // The fixture host provisions one read-only binding beside its trusted client.
+        // Rotating the registration also invalidates a restored copy of an old profile.
+        public byte[] EnableForegroundPilot(Guid routeId)
+        {
+            return EnableForeground(routeId, false);
+        }
+
+        public byte[] EnableSharedForeground(Guid routeId)
+        {
+            return EnableForeground(routeId, true);
+        }
+
+        private byte[] EnableForeground(Guid routeId, bool shared)
+        {
+            lock (gate)
+            {
+                Route route;
+                if (closing || server != null || pilotRoute != null || operatorReader == null ||
+                    !routes.TryGetValue(routeId, out route) || route.PilotPlan == null || route.Shared != shared)
+                    throw new InvalidOperationException("Select one restricted catalog before listening.");
+
+                byte[] binding;
+                using (var identity = WindowsIdentity.GetCurrent())
+                {
+                    var plan = route.PilotPlan;
+                    string registration = String.Join("\n", shared ? ForegroundPilot.SharedKind : ForegroundPilot.PilotKind,
+                        identity.User.Value, routeId.ToString("D"), operatorRevision.ToString("D"),
+                        Guid.NewGuid().ToString("D"), plan.ProfileId, plan.ScopeId, Convert.ToBase64String(route.Intent));
+                    if (shared)
+                        registration += "\n" + route.ReaderSid;
+                    binding = Encoding.UTF8.GetBytes(registration);
+                }
+                using (var hash = SHA256.Create())
+                    pilotBinding = hash.ComputeHash(binding);
+                pilotRoute = route;
+                return binding;
+            }
+        }
+
+        private async Task ServeSavedReport(NamedPipeServerStream pipe, byte[] frame, string caller,
+            bool ownsTransfer, CancellationToken token)
+        {
+            var binding = await CoordinatorPipe.ReadFrame(pipe, 32, token).ConfigureAwait(false);
+            Guid route = ParseGuid(frame, 2), request = ParseGuid(frame, 18);
+            bool complete = false;
+            try
+            {
+                if (CoordinatorPipe.GetClientSid(pipe).Value != caller || request == Guid.Empty ||
+                    sharedRoute == null || pilotRoute != sharedRoute || route != sharedRoute.Id ||
+                    !sharedRoute.Admits(caller) || !pilotBinding.SequenceEqual(binding))
+                    throw new UnauthorizedAccessException();
+
+                string family = null, subject = null;
+                if (frame[0] == ForegroundPilot.ObjectReportVersion)
+                {
+                    family = await ForegroundPilot.ReadObjectSelector(pipe, 128, token).ConfigureAwait(false);
+                    subject = await ForegroundPilot.ReadObjectSelector(pipe, 256, token).ConfigureAwait(false);
+                    if (CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                        throw new UnauthorizedAccessException();
+                }
+
+                if (!ownsTransfer)
+                {
+                    // Disclose only route contention, never whether this report or object exists.
+                    if (reportStore == null || route != reportApproval.Route ||
+                        !MayReadReport(caller, reportApproval, "ReportLookup", token) ||
+                        CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                        throw new UnauthorizedAccessException();
+                    complete = true;
+                    await ForegroundPilot.Send(pipe, ForegroundPilot.ReportDenied,
+                        ForegroundPilot.ReportBusyText, token).ConfigureAwait(false);
+                    return;
+                }
+
+                // Version 6 readers expect the first row immediately and cannot acknowledge progress.
+                using (var saved = frame[0] == ForegroundPilot.ReportVersion ? OpenSavedCatalog(route, request, caller) :
+                    await ValidateReport(pipe, route, request, caller, family, subject).ConfigureAwait(false))
+                {
+                    Action disclose = saved.RequireDisclosure;
+                    foreach (string row in PilotReport.SelectedRows(saved.Reader, family, subject))
+                    {
+                        // The escaped row contains only printable ASCII, so every byte boundary is valid UTF-8.
+                        for (int start = 0; start < row.Length; start += ForegroundPilot.ReportLimit)
+                        {
+                            int length = Math.Min(row.Length - start, ForegroundPilot.ReportLimit);
+                            byte kind = start + length == row.Length ? ForegroundPilot.ReportRow : ForegroundPilot.ReportPart;
+                            await ForegroundPilot.SendReport(pipe, kind, row.Substring(start, length), disclose, token)
+                                .ConfigureAwait(false);
+                            var ack = await CoordinatorPipe.ReadFrame(pipe, 1, token).ConfigureAwait(false);
+                            if (ack[0] != 1 || CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                                throw new UnauthorizedAccessException();
+                        }
+                    }
+                    await ForegroundPilot.SendReport(pipe, ForegroundPilot.ReportDone,
+                        ForegroundPilot.Trailer(request), disclose, token).ConfigureAwait(false);
+                    complete = true;
+                }
+            }
+            catch (Exception error)
+            {
+                if (!IsJournalFailure(error) && !(error is ArgumentException) && !(error is FormatException) &&
+                    !(error is InvalidOperationException) && !(error is XmlException) && !(error is OverflowException) &&
+                    !(error is System.Security.SecurityException))
+                    throw;
+            }
+            // Neither membership nor a report's existence is a separate public answer.
+            if (!complete)
+                await ForegroundPilot.Send(pipe, ForegroundPilot.ReportDenied, ForegroundPilot.Unavailable, token)
+                    .ConfigureAwait(false);
+        }
+
+        // A full-file integrity check can outlast a frame. Keep the reader slot charged
+        // until the open settles, even if the peer disconnects before the first row.
+        private async Task<SavedCatalog> ValidateReport(NamedPipeServerStream pipe, Guid route,
+            Guid request, string caller, string family, string subject)
+        {
+            var token = stopping.Token;
+            var opening = Task.Run(() => OpenReportSelection(route, request, caller, family, subject));
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo interrupted = null;
+            try
+            {
+                for (int i = 0; !opening.IsCompleted; i++)
+                {
+                    if (await Task.WhenAny(opening, Task.Delay(2000, token)).ConfigureAwait(false) == opening)
+                        break;
+                    token.ThrowIfCancellationRequested();
+                    if (i >= ForegroundPilot.ValidationFrames)
+                        throw new IOException("Report verification exceeded its deadline.");
+                    await ForegroundPilot.Send(pipe, ForegroundPilot.ReportValidating, "Validating", token).ConfigureAwait(false);
+                    var ack = await CoordinatorPipe.ReadFrame(pipe, 1, token).ConfigureAwait(false);
+                    if (ack[0] != 1 || CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                        throw new UnauthorizedAccessException();
+                }
+            }
+            catch (Exception error)
+            {
+                interrupted = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error);
+            }
+            var saved = await opening.ConfigureAwait(false);
+            if (interrupted == null)
+                return saved;
+            saved.Dispose();
+            interrupted.Throw();
+            throw new InvalidOperationException();
+        }
+
+        // The worker owns the durable Save choice. The authenticated listener owns launch acceptance.
+        private sealed class BackgroundLaunch
+        {
+            internal Task<byte[]> Answer;
+            internal readonly TaskCompletionSource<bool> Selected = new TaskCompletionSource<bool>();
+            internal readonly TaskCompletionSource<bool> Accepted = new TaskCompletionSource<bool>();
+        }
+
+        private sealed class ForegroundSession
+        {
+            internal readonly Stopwatch Clock = Stopwatch.StartNew();
+            internal int WaitSeconds;
+            internal Guid RequestId;
+            internal bool Shared;
+            internal bool Save;
+            internal BackgroundLaunch Background;
+            internal CatalogPublication Publication;
+            internal string SaveOutcome = "Unresolved";
+            internal volatile bool Revoked;
+            internal bool WithdrawalClaimed;
+            internal readonly byte[] Signal = new byte[1];
+            internal readonly TaskCompletionSource<Task> Watcher = new TaskCompletionSource<Task>();
+
+            internal bool PrepareReport(Func<bool> select)
+            {
+                if (Background == null)
+                    return CanDispatch(select);
+                if (Detached || !select())
+                    return false;
+                Background.Selected.SetResult(true);
+                // Gate even a catalog that would issue without making any provider calls.
+                return Background.Accepted.Task.GetAwaiter().GetResult();
+            }
+
+            // Confirmation and permission checks can both overlap a disconnect.
+            // Join the cancellation decision before the worker can enter cleanup.
+            internal bool CanDispatch(Func<bool> approve)
+            {
+                if (Background != null)
+                    return Background.Accepted.Task.GetAwaiter().GetResult() && approve();
+                var watcher = Watcher.Task.GetAwaiter().GetResult();
+                if (!Detached)
+                {
+                    bool allowed = approve();
+                    if (!Detached)
+                        return allowed;
+                }
+                watcher.GetAwaiter().GetResult();
+                return false;
+            }
+
+            internal Task<int> Withdrawal;
+            internal ScanOperation Operation { get; private set; }
+
+            internal void Attach(ScanOperation operation)
+            {
+                Operation = operation;
+                // Shared cancellation requires a current grant outside the admission lock.
+                if (Shared)
+                    return;
+                // A blocked status reply or approval callback must not delay a disconnect.
+                Withdrawal.ContinueWith(_ => operation.RequestCancellation(), CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+
+            // Zero means one immediate offer, still subject to the normal confirmation timeout.
+            internal bool Expired { get { return WaitSeconds > 0 && Clock.ElapsedMilliseconds >= 1000L * WaitSeconds; } }
+            internal bool Detached { get { return Background == null ? Withdrawal.IsCompleted : Background.Answer.IsCompleted; } }
+        }
+
+        private async Task ServeForeground(NamedPipeServerStream pipe, byte[] frame, string caller)
+        {
+            var session = new ForegroundSession();
+            var token = stopping.Token;
+            var route = pilotRoute;
+            var options = await CoordinatorPipe.ReadFrame(pipe, ForegroundPilot.OptionsLength, token).ConfigureAwait(false);
+            session.WaitSeconds = BitConverter.ToInt32(options, 32);
+            bool detail = (options[36] & ForegroundPilot.DetailOption) != 0;
+            session.Shared = (options[36] & ForegroundPilot.SharedOption) != 0;
+            session.Save = (options[36] & ForegroundPilot.SaveOption) != 0;
+            if ((options[36] & ForegroundPilot.BackgroundOption) != 0)
+                session.Background = new BackgroundLaunch();
+            string threshold = PilotReport.Threshold(options[37]);
+            if (route == null || route.Id != ParseGuid(frame, 2) || route.Shared != session.Shared ||
+                !route.Admits(caller) || (route.Shared && CoordinatorPipe.GetClientSid(pipe).Value != caller) ||
+                session.WaitSeconds < 0 || (options[36] & ~ForegroundPilot.KnownOptions) != 0 ||
+                (session.Background != null && (!session.Shared || !session.Save || detail || options[37] != 0)) ||
+                (session.Save && !session.Shared) || (options[37] != 0 && threshold == null))
+            {
+                await ForegroundPilot.Send(pipe, 1, "Foreground request refused.", token).ConfigureAwait(false);
+                return;
+            }
+            if (operatorRevision != ParseGuid(frame, 18) || !pilotBinding.SequenceEqual(options.Take(32)) ||
+                !Approved(route, caller, "Offer"))
+            {
+                await ForegroundPilot.Send(pipe, 1, "Check the current profile and approval before running again.", token).ConfigureAwait(false);
+                return;
+            }
+            if (session.Save && !CanSaveReport(route.Id, caller))
+            {
+                await ForegroundPilot.Send(pipe, 1, "Report saving is unavailable for this shared profile.", token)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            // One scan and one waiting attachment. Keep the ordinary control listeners available.
+            int count = Interlocked.Increment(ref attachedClients);
+            try
+            {
+                if (count > 2 || Interlocked.CompareExchange(ref foregroundWaiter, 1, 0) != 0)
+                {
+                    await ForegroundPilot.Send(pipe, 4, "Busy", token).ConfigureAwait(false);
+                    return;
+                }
+                using (var watch = CancellationTokenSource.CreateLinkedTokenSource(token))
+                {
+                    try
+                    {
+                        try
+                        {
+                            if (!await AdmitForeground(pipe, session, route, caller, watch.Token).ConfigureAwait(false))
+                                return;
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref foregroundWaiter, 0);
+                        }
+                        if (route.Shared)
+                        {
+                            bool confirmed = session.Background == null ? MayObserve(session, route, caller, "Disclose") :
+                                await ConfirmBackground(pipe, session, route, caller, watch.Token).ConfigureAwait(false);
+                            if (!confirmed)
+                            {
+                                await ForegroundPilot.Send(pipe, ForegroundPilot.Unresolved, "Start unconfirmed.", token)
+                                    .ConfigureAwait(false);
+                                return;
+                            }
+                            await sendStarted(pipe, ForegroundPilot.Started, session.RequestId.ToString("D"), token)
+                                .ConfigureAwait(false);
+                            if (session.Background != null)
+                                return;
+                        }
+                        await ObserveForeground(pipe, session, route, caller, detail, threshold).ConfigureAwait(false);
+                    }
+                    catch (IOException)
+                    {
+                        if (route.Shared && session.Operation != null)
+                            WithdrawShared(session, route, caller);
+                        throw;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (!token.IsCancellationRequested && route.Shared && session.Operation != null)
+                            WithdrawShared(session, route, caller);
+                        throw;
+                    }
+                    finally
+                    {
+                        // Only this session's operation may be cancelled. WorkerEnded still owns settlement.
+                        if (!route.Shared && session.Operation != null)
+                            session.Operation.RequestCancellation();
+                        if (session.Background != null)
+                            session.Background.Accepted.TrySetResult(false);
+                        watch.Cancel();
+                        if (session.Background != null && session.Background.Answer != null)
+                            DrainWithdrawal(session.Background.Answer);
+                        if (session.Withdrawal != null)
+                            DrainWithdrawal(session.Watcher.Task.Status == TaskStatus.RanToCompletion ?
+                                session.Watcher.Task.Result : session.Withdrawal);
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref attachedClients);
+            }
+        }
+
+        private async Task<bool> ConfirmBackground(NamedPipeServerStream pipe, ForegroundSession session,
+            Route route, string caller, CancellationToken token)
+        {
+            var launch = session.Background;
+            // The bounded answer read started before reservation. Failure or silence releases no work.
+            var first = await Task.WhenAny(launch.Selected.Task, launch.Answer, session.Operation.Completion)
+                .ConfigureAwait(false);
+            if (first != launch.Selected.Task || session.Operation.CancellationRequested ||
+                !MayObserve(session, route, caller, "Disclose") || launch.Answer.IsCompleted)
+                return false;
+            Guid nonce = Guid.NewGuid();
+            await ForegroundPilot.Send(pipe, ForegroundPilot.Detach,
+                session.RequestId.ToString("D") + " " + nonce.ToString("D"), token).ConfigureAwait(false);
+            var answer = await launch.Answer.ConfigureAwait(false);
+            if (new Guid(answer) != nonce || CoordinatorPipe.GetClientSid(pipe).Value != caller ||
+                !Approved(route, caller, "Background") || !MayObserve(session, route, caller, "Disclose") ||
+                closing || faulted || !CurrentEdition || session.Operation.CancellationRequested)
+                return false;
+            // After this point a lost Started reply can only be reconciled by the original ID.
+            launch.Accepted.SetResult(true);
+            return true;
+        }
+
+        private bool MayObserve(ForegroundSession session, Route route, string caller, string purpose)
+        {
+            if (!session.Revoked && Approved(route, caller, purpose) && !session.Revoked)
+                return true;
+            // Refusing further output ends this attachment, not another operator's control of the scan.
+            session.Revoked = true;
+            return false;
+        }
+
+        private async Task WatchSharedWithdrawal(NamedPipeServerStream pipe, ForegroundSession session,
+            Route route, string caller)
+        {
+            try
+            {
+                int count = await session.Withdrawal.ConfigureAwait(false);
+                if (count != 0 && (session.Signal[0] != 0 || CoordinatorPipe.GetClientSid(pipe).Value != caller))
+                {
+                    session.Revoked = true;
+                    return;
+                }
+            }
+            catch (IOException)
+            {
+                // A broken pipe may report a read error instead of EOF.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                session.Revoked = true;
+                return;
+            }
+            WithdrawShared(session, route, caller);
+        }
+
+        private void WithdrawShared(ForegroundSession session, Route route, string caller)
+        {
+            // A background launch either fails the preparation gate or belongs to the broker.
+            if (session.Background != null)
+                return;
+            // A failed write and the pipe reader can observe the same terminal loss.
+            lock (session)
+            {
+                if (session.WithdrawalClaimed || session.Operation.Completion.IsCompleted)
+                    return;
+                session.WithdrawalClaimed = true;
+                if (MayObserve(session, route, caller, "Cancel"))
+                    session.Operation.RequestCancellation();
+            }
+        }
+
+        private static void DrainWithdrawal(Task read)
+        {
+            // Do not disconnect and reuse this pipe while its old read is still pending.
+            try { read.GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+        }
+
+        private async Task<bool> AdmitForeground(NamedPipeServerStream pipe, ForegroundSession session,
+            Route selected, string caller, CancellationToken token)
+        {
+            bool refused = false;
+            while (!session.Expired)
+            {
+                if (!Approved(selected, caller, "Offer") ||
+                    (session.Background != null && !Approved(selected, caller, "Background")))
+                {
+                    refused = true;
+                    break;
+                }
+                if (Interlocked.CompareExchange(ref issuing, 1, 0) == 0)
+                {
+                    try
+                    {
+                        Guid generation, id;
+                        Route route;
+                        var phase = PrepareOffer(selected.Id, caller, out route, out generation, out id, true);
+                        if (phase == CoordinatorPhase.Unknown && id != Guid.Empty && route == selected)
+                        {
+                            if (!Approved(route, caller, "DiscloseOffer"))
+                            {
+                                refused = true;
+                                break;
+                            }
+                            if (session.Expired)
+                                break;
+                            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+                            {
+                                deadline.CancelAfter(CoordinatorPipe.TimeoutMilliseconds);
+                                await ForegroundPilot.Send(pipe, ForegroundPilot.Offer, id.ToString("D"), deadline.Token)
+                                    .ConfigureAwait(false);
+                                var answer = await CoordinatorPipe.ReadFrame(pipe, 16, deadline.Token).ConfigureAwait(false);
+                                if (ParseGuid(answer, 0) != id || CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                                    break;
+
+                                if (!route.Shared)
+                                    session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
+                                if (!Approved(route, caller, "Confirm") || !Approved(route, caller, "Admit"))
+                                {
+                                    refused = true;
+                                    break;
+                                }
+                                if (route.Shared)
+                                {
+                                    // An earlier echo cannot prove the client survived the approval callbacks.
+                                    // Require a fresh response on this pipe under the original offer deadline.
+                                    if (session.Expired)
+                                        break;
+                                    Guid challenge = Guid.NewGuid();
+                                    await ForegroundPilot.Send(pipe, ForegroundPilot.Ready,
+                                        id.ToString("D") + " " + challenge.ToString("D"), deadline.Token).ConfigureAwait(false);
+                                    var echo = await CoordinatorPipe.ReadFrame(pipe, 16, deadline.Token).ConfigureAwait(false);
+                                    if (ParseGuid(echo, 0) != challenge || CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                                    {
+                                        refused = true;
+                                        break;
+                                    }
+                                    if (session.Background != null)
+                                        session.Background.Answer = CoordinatorPipe.ReadFrame(pipe, 16, token);
+                                    else
+                                        session.Withdrawal = CoordinatorPipe.WatchForeground(pipe, session.Signal, token);
+                                }
+                                if (session.Expired || session.Detached)
+                                    break;
+                                session.RequestId = id;
+                                CoordinatorProgress status;
+                                try { status = ConfirmOffer(route, id, caller, generation, deadline.Token, session); }
+                                finally
+                                {
+                                    if (route.Shared && session.Background == null && session.Operation != null)
+                                        session.Watcher.SetResult(WatchSharedWithdrawal(pipe, session, route, caller));
+                                }
+                                if (session.Operation != null)
+                                    return true;
+                                if (status.State == CoordinatorPhase.Busy)
+                                {
+                                    await ForegroundPilot.Send(pipe, 4, "Busy", token).ConfigureAwait(false);
+                                    return false;
+                                }
+                                if (route.Shared && status.State != CoordinatorPhase.Unresolved)
+                                {
+                                    await ForegroundPilot.Send(pipe, 1, "Admission refused. Check the selected profile.", token)
+                                        .ConfigureAwait(false);
+                                    return false;
+                                }
+                                await ForegroundPilot.Send(pipe, route.Shared ? ForegroundPilot.Unresolved : (byte)1,
+                                    "Admission uncertain. Check the original request ID.", token)
+                                    .ConfigureAwait(false);
+                                return false;
+                            }
+                        }
+                        if (phase != CoordinatorPhase.Busy)
+                            break;
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref issuing, 0);
+                    }
+                }
+                if (session.WaitSeconds == 0 || session.Expired)
+                {
+                    await ForegroundPilot.Send(pipe, 4, "Busy", token).ConfigureAwait(false);
+                    return false;
+                }
+                await ForegroundPilot.Send(pipe, ForegroundPilot.Wait, "Waiting", token).ConfigureAwait(false);
+                var response = await CoordinatorPipe.ReadFrame(pipe, 1, token).ConfigureAwait(false);
+                if (response[0] != 1 || CoordinatorPipe.GetClientSid(pipe).Value != caller)
+                    return false;
+            }
+            bool expired = session.Expired && !(session.Shared && refused);
+            await ForegroundPilot.Send(pipe, expired ? 4 : 1,
+                expired ? "Busy" : "Profile or approval unavailable. Check the selection and run again.", token)
+                .ConfigureAwait(false);
+            return false;
+        }
+
+        private async Task ObserveForeground(NamedPipeServerStream pipe, ForegroundSession session,
+            Route route, string caller, bool detail, string threshold)
+        {
+            var token = stopping.Token;
+            var operation = session.Operation;
+            while (true)
+            {
+                bool released;
+                lock (controls)
+                    released = activeWork == null || activeWork.Operation != operation;
+                if (released || faulted)
+                    break;
+                if (!MayObserve(session, route, caller, "Status") || !MayObserve(session, route, caller, "Disclose"))
+                {
+                    await ForegroundPilot.Send(pipe, 1, "Approval unavailable. Check the original request ID.", token)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                var view = operation.Snapshot();
+                string phase = view.Settled ? "Settling" : view.Phase;
+                await ForegroundPilot.Send(pipe, ForegroundPilot.Progress, phase, token).ConfigureAwait(false);
+                await Task.Delay(150, token).ConfigureAwait(false);
+            }
+
+            if (!MayObserve(session, route, caller, "Disclose"))
+            {
+                await ForegroundPilot.Send(pipe, 1, "Result access refused.", token).ConfigureAwait(false);
+                return;
+            }
+
+            // Hold the exact admitted operation across turnover. The latest-result slot can already differ.
+            var issued = operation.GetAvailableCatalogResult();
+            var state = operation.Snapshot();
+            // A display interruption or journal failure cannot undo a committed report.
+            if (session.Save && state.Settled)
+            {
+                if (!MayObserve(session, route, caller, "Disclose"))
+                    throw new UnauthorizedAccessException("Report access is no longer approved.");
+                await ForegroundPilot.Send(pipe, ForegroundPilot.Line,
+                    ForegroundPilot.SaveReceipt(session.SaveOutcome, session.RequestId), token).ConfigureAwait(false);
+            }
+            bool unassessed = route.Shared && state.Settled && !faulted && state.Phase == "Cancelled" && issued == null;
+            if (issued != null || (unassessed && detail))
+            {
+                var lines = unassessed ? PilotReport.Unassessed(route.PilotPlan) :
+                    PilotReport.Lines(issued, detail, route.Shared ? (Guid?)operatorRevision : null);
+                foreach (var line in lines)
+                {
+                    if (!MayObserve(session, route, caller, "Disclose"))
+                    {
+                        await ForegroundPilot.Send(pipe, 1, "Report interrupted. Access is no longer approved.", token)
+                            .ConfigureAwait(false);
+                        return;
+                    }
+                    await ForegroundPilot.Send(pipe, ForegroundPilot.Line, line, token).ConfigureAwait(false);
+                }
+            }
+            if (route.Shared && (!state.Settled || faulted || state.Phase != "Completed" || issued == null) &&
+                !MayObserve(session, route, caller, "Disclose"))
+                throw new UnauthorizedAccessException("Result access is no longer approved.");
+            if (!state.Settled || faulted)
+                await ForegroundPilot.Send(pipe, 1, "Settlement unresolved. Check the original request ID.", token).ConfigureAwait(false);
+            else if (state.Phase == "Cancelled")
+                await ForegroundPilot.Send(pipe, 5, unassessed ?
+                    "Cancelled. No decisions issued. All selected families remain unassessed." :
+                    "Cancelled. Remaining scope unassessed.", token).ConfigureAwait(false);
+            else if (state.Phase != "Completed" || issued == null)
+                await ForegroundPilot.Send(pipe, 1, "Assessment failed.", token).ConfigureAwait(false);
+            else
+            {
+                int exit = PilotReport.ExitCode(issued, threshold);
+                if (!MayObserve(session, route, caller, "Disclose"))
+                    throw new UnauthorizedAccessException("Report access is no longer approved.");
+                if (session.Save && session.SaveOutcome != "Published")
+                {
+                    await ForegroundPilot.Send(pipe, 1,
+                        "Assessment settled. Report save was not confirmed. Check the original request ID.", token)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                await ForegroundPilot.Send(pipe, exit, exit == 1 ? "Cannot rank an issued severity." : "Settled", token)
+                    .ConfigureAwait(false);
+            }
+        }
+    }
+
+    internal static partial class PilotReport
+    {
+        internal static int ExitCode(CatalogResult issued, string failOn)
+        {
+            if (issued == null)
+                return 1;
+            if (issued.PopulationCoverage != "Complete" || issued.Status != "Complete")
+                return 2;
+            if (failOn == null)
+                return 0;
+            int floor = Rank(failOn);
+            if (floor < 0)
+                return 1;
+            bool breach = false;
+            foreach (var decision in issued.Decisions)
+            {
+                if (decision.Outcome != "Finding")
+                    continue;
+                int rank = Rank(decision.Severity);
+                if (rank < 0)
+                    return 1;
+                breach |= rank >= floor;
+            }
+            return breach ? 3 : 0;
+        }
+
+        private static string Number(long? value)
+        {
+            return value.HasValue ? value.Value.ToString(CultureInfo.InvariantCulture) : "~missing";
+        }
+
+        // Escape each unsafe UTF-16 code unit, including the escape prefix itself.
+        private static string Token(string value)
+        {
+            if (value == null)
+                return "~missing";
+            StringBuilder escaped = null;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')
+                {
+                    if (escaped != null)
+                        escaped.Append(c);
+                    continue;
+                }
+                if (escaped == null)
+                    escaped = new StringBuilder().Append(value, 0, i);
+                escaped.Append('~').Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
+            }
+            return escaped == null ? value : escaped.ToString();
+        }
+
+        // Read the already validated recording in order, preserving every original index link.
+        internal static IEnumerable<string> RecordedRows(XmlReader reader)
+        {
+            return SelectedRows(reader, null, null);
+        }
+
+        internal static IEnumerable<string> SelectedRows(XmlReader reader, string family, string subject)
+        {
+            bool include = true;
+            while (reader.Read())
+            {
+                if (reader.NodeType == XmlNodeType.EndElement)
+                    continue;
+                if (reader.NodeType != XmlNodeType.Element)
+                    throw new InvalidDataException("Invalid report row.");
+                if (family != null && (reader.Name == "Inventory" || reader.Name == "Gap" || reader.Name == "Decision"))
+                    include = reader["Family"] == family && reader["Subject"] == subject;
+                if (!include) continue;
+                var row = new StringBuilder(reader.Name);
+                while (reader.MoveToNextAttribute())
+                    row.Append(' ').Append(reader.Name).Append('=').Append(Token(reader.Value));
+                reader.MoveToElement();
+                yield return row.ToString();
+            }
+        }
+
+        private static string Identity(string family, string subject)
+        {
+            return "Family=" + Token(family) + " Subject=" + Token(subject);
+        }
+
+        internal static IEnumerable<string> Unassessed(CatalogPlan plan)
+        {
+            // Until issuance, even a returned page can be invalidated by later evidence.
+            foreach (var family in plan.Families)
+                yield return "Unassessed=" + Token(family) + " ActiveChecks=" + Number(plan.Rules[family].Count);
+        }
+
+        internal static IEnumerable<string> Lines(CatalogResult issued, bool detail, Guid? sharedRevision = null)
+        {
+            if (issued == null)
+                throw new ArgumentNullException("issued");
+            yield return "Coverage=" + Token(issued.PopulationCoverage) + " Evaluation=" + Token(issued.Status);
+
+            // Retain only counts and a short sample, even for a full-domain report.
+            var counts = new SortedDictionary<string, int>(StringComparer.Ordinal);
+            var sample = new List<string>(10);
+            int findings = 0, unknown = 0, diagnostics = 0;
+            foreach (var decision in issued.Decisions)
+            {
+                if (decision.Outcome == "Unknown") unknown++;
+                if (decision.Outcome == "Diagnostic") diagnostics++;
+                if (decision.Outcome != "Finding")
+                    continue;
+                findings++;
+                int count;
+                counts.TryGetValue(decision.Severity, out count);
+                counts[decision.Severity] = count + 1;
+                if (sample.Count < 10)
+                {
+                    string identity = Identity(decision.Family, decision.SubjectId);
+                    if (!sample.Contains(identity))
+                        sample.Add(identity);
+                }
+            }
+            yield return "Findings=" + Number(findings);
+            yield return "Decisions=" + Number(issued.Decisions.Count) + " Unknown=" + Number(unknown) +
+                " Diagnostics=" + Number(diagnostics) + " Exceptions=" + Number(issued.ActiveExceptions.Count) +
+                " BlockedChecks=" + Number(issued.BlockedChecks.Count) + " DimensionGaps=" + Number(issued.DimensionGaps.Count);
+            foreach (var pair in counts)
+                yield return "Severity=" + Token(pair.Key) + " Count=" + Number(pair.Value);
+            foreach (var identity in sample)
+                yield return identity;
+            foreach (var family in issued.Plan.Families)
+            {
+                CatalogCoverage coverage;
+                if (!issued.Evidence.Population.TryGetValue(family, out coverage))
+                    yield return "Population=" + Token(family) + " Reason=PopulationCoverageUnverified";
+                else if (detail || coverage.Reason != "Complete")
+                    yield return "Population=" + Token(family) + " Reason=" + Token(coverage.Reason) +
+                        " Observed=" + Number(coverage.Observed) + " Missing=" + Number(coverage.Missing) +
+                        " Unexpected=" + Number(coverage.Unexpected);
+            }
+            if (!detail)
+                yield break;
+
+            if (sharedRevision.HasValue)
+            {
+                yield return "Profile=" + Token(issued.Plan.ProfileId) + " Scope=" + Token(issued.Plan.ScopeId) +
+                    " Revision=" + sharedRevision.Value.ToString("D") +
+                    " Collection=" + issued.Evidence.CollectionId.ToString("D");
+                bool inventory = false;
+                foreach (var family in issued.Plan.Families)
+                {
+                    int checks = issued.Plan.Rules[family].Count;
+                    inventory |= checks == 0;
+                    CatalogCoverage coverage;
+                    if (issued.Evidence.Population.TryGetValue(family, out coverage))
+                        yield return "PopulationProof=" + Token(family) + " ActiveChecks=" + Number(checks) +
+                            " Expected=" + Number(coverage.Expected) + " Matched=" + Number(coverage.Matched) +
+                            " AdmittedRows=" + Number(coverage.AdmittedRows) + " RepeatedRows=" + Number(coverage.RepeatedRows) +
+                            " IdentityConflicts=" + Number(coverage.IdentityConflicts) +
+                            " UnqualifiedPositions=" + Number(coverage.UnqualifiedPositions);
+                }
+                if (inventory)
+                {
+                    foreach (var row in issued.Inventory())
+                    {
+                        if (row.Reason != null)
+                            yield return "InventoryRow Family=" + Token(row.Family) + " Subject=~missing Reason=" + row.Reason;
+                        else
+                            yield return "InventoryRow " + Identity(row.Family, row.Subject) +
+                                " Evidence=" + Token(row.EvidenceId) + " Scope=PositionOnly ObjectVerdict=None" +
+                                (row.Position.HasValue ? " InventoryPosition=" + Number(row.Position.Value) : "");
+                    }
+                }
+            }
+            foreach (var item in issued.BlockedChecks.OrderBy(x => x.Key, StringComparer.Ordinal))
+                yield return "BlockedCheck=" + Token(item.Key) + " Reason=" + Token(item.Value);
+            foreach (var item in issued.PositionCoverage.OrderBy(x => x.Key, StringComparer.Ordinal))
+            {
+                var proof = item.Value;
+                if (proof.Reason != "Complete")
+                    yield return "PositionGap=" + Token(item.Key) + " Reason=" + Token(proof.Reason) +
+                        " Missing=" + Number(proof.Missing) + " Unexpected=" + Number(proof.Unexpected);
+                if (sharedRevision.HasValue)
+                    yield return "PositionProof=" + Token(item.Key) + " Reason=" + Token(proof.Reason) +
+                        " Expected=" + Number(proof.Expected) + " Observed=" + Number(proof.Observed) +
+                        " Matched=" + Number(proof.Matched) + " Replayed=" + Number(proof.Replayed);
+            }
+            foreach (var gap in issued.DimensionGaps)
+            {
+                yield return "Gap " + Identity(gap.Family, gap.SubjectId) + " Check=" + Token(gap.CheckId) +
+                    " Missing=" + Number(gap.MissingPositions) + (sharedRevision.HasValue ?
+                        " Expected=" + Number(gap.ExpectedPositions) + " Observed=" + Number(gap.ObservedPositions) : "");
+                foreach (var axis in gap.Context.OrderBy(x => x.Key, StringComparer.Ordinal))
+                    yield return "Context=" + Token(axis.Key) + " Value=" + Token(axis.Value);
+            }
+
+            // Active exceptions refer to the final decisions in issuance order.
+            int annotation = 0;
+            foreach (var decision in issued.Decisions)
+            {
+                yield return "Decision " + Identity(decision.Family, decision.SubjectId) +
+                    " Check=" + Token(decision.CheckId) + " Rule=" + Token(decision.RuleId);
+                yield return "Outcome=" + Token(decision.Outcome) + " Reason=" + Token(decision.Reason) +
+                    " Severity=" + Token(decision.Severity) + " Evidence=" + Token(decision.EvidenceId);
+                if (annotation < issued.ActiveExceptions.Count &&
+                    Object.ReferenceEquals(issued.ActiveExceptions[annotation].Finding, decision))
+                    yield return "Exception=" + Token(issued.ActiveExceptions[annotation++].ApprovalId);
+                if (decision.Dimensions.Count != 0)
+                {
+                    foreach (var axis in decision.Dimensions.OrderBy(x => x.Key, StringComparer.Ordinal))
+                        yield return "Dimension=" + Token(axis.Key) + " Value=" + Token(axis.Value);
+                }
+            }
+        }
+    }
+
+    internal sealed class CoordinatorRequest
+    {
+        internal readonly Guid Id;
+        internal readonly Guid Route;
+        internal readonly string OperatorSid;
+        internal readonly byte[] Intent;
+        internal readonly DateTimeOffset? DueUtc;
+
+        internal CoordinatorRequest(Guid id, Guid route, string operatorSid, byte[] intent)
+            : this(id, route, operatorSid, intent, null)
+        {
+        }
+
+        internal CoordinatorRequest(Guid id, Guid route, string operatorSid, byte[] intent, DateTimeOffset? dueUtc)
+        {
+            Id = id;
+            Route = route;
+            OperatorSid = operatorSid;
+            Intent = intent;
+            DueUtc = dueUtc;
+        }
+
+        internal bool Matches(CoordinatorRequest other)
+        {
+            return Id == other.Id && Route == other.Route && OperatorSid == other.OperatorSid && DueUtc == other.DueUtc &&
+                StructuralComparisons.StructuralEqualityComparer.Equals(Intent, other.Intent);
+        }
+    }
+
+    internal sealed class CoordinatorRecord
+    {
+        internal readonly CoordinatorRequest Request;
+        internal readonly CoordinatorProgress Progress;
+        internal readonly DateTimeOffset? QueuedUtc;
+        internal readonly DateTimeOffset? AdmittedUtc;
+        internal readonly bool Skipped;
+
+        internal CoordinatorRecord(CoordinatorRequest request, CoordinatorProgress progress,
+            DateTimeOffset? queuedUtc = null, bool skipped = false, DateTimeOffset? admittedUtc = null)
+        {
+            Request = request;
+            Progress = progress;
+            QueuedUtc = queuedUtc;
+            Skipped = skipped;
+            AdmittedUtc = admittedUtc;
+        }
+    }
+
+    internal sealed class CoordinatorJournal : IDisposable
+    {
+        private const string Seal = "coordinator.ready";
+        private const string ScheduledTransition = "coordinator.schedule-v2";
+        private const string Active = "coordinator.active";
+        private const string Pending = "coordinator.pending";
+        private const int MaximumRecord = 512;
+        // Bound both retained histories and startup enumeration. Old IDs never become new work.
+        private const int MaximumReceipts = 16384;
+        // Retain the newest completed batch when making room for the next one.
+        private const int BatchCapacity = MaximumReceipts / 2;
+        private const string Batches = "coordinator.batches";
+        private const string Turnover = "coordinator.turnover";
+        private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+        private readonly CheckpointDirectory directory;
+        private readonly SafeFileHandle lease;
+        private readonly byte[] custody;
+        private int receipts;
+        private Guid previous;
+        private Guid current;
+
+        private enum SealState { Empty, Ordinary, TransitionStarted, TransitionGap, Scheduling, Issued, Restricted }
+        private readonly SealState issuedMode;
+        private int IssuedVersion { get { return issuedMode == SealState.Restricted ? 4 : 3; } }
+
+        internal CoordinatorRecord Outstanding { get; private set; }
+        internal CoordinatorRecord ScheduledPending { get; private set; }
+        internal bool SchedulingEnabled { get; private set; }
+        internal bool IssuedRequests { get; private set; }
+
+        internal static void Initialize(CheckpointProfile profile)
+        {
+            using (var directory = profile.OpenCoordinatorRoot())
+            using (var lease = Acquire(directory))
+            {
+                var state = ReadSealState(directory);
+                if (state == SealState.Ordinary || state == SealState.Scheduling)
+                    return;
+                if (state != SealState.Empty)
+                    throw new InvalidOperationException("Finish the approved coordinator storage transition.");
+
+                foreach (string entry in Directory.EnumerateFileSystemEntries(directory.Root))
+                {
+                    if (Path.GetFileName(entry) != "scan.lease")
+                        throw new IOException("An existing coordinator journal cannot be initialized again.");
+                }
+                CheckpointStore.EnsureProtected(directory, Seal, SealBytes(directory), MaximumRecord);
+            }
+        }
+
+        internal static void InitializeIssued(CheckpointProfile profile, bool restricted = false)
+        {
+            using (var directory = profile.OpenCoordinatorRoot())
+            using (var lease = Acquire(directory))
+            {
+                var mode = ReadSealState(directory);
+                if (mode == (restricted ? SealState.Restricted : SealState.Issued))
+                    return;
+                if (mode != SealState.Empty)
+                    throw new InvalidOperationException("Issued requests require fresh coordinator storage.");
+
+                // The explicit initializer can resume after its first protected write.
+                foreach (string entry in Directory.EnumerateFileSystemEntries(directory.Root))
+                {
+                    var name = Path.GetFileName(entry);
+                    if (name != "scan.lease" && name != Batches)
+                        throw new IOException("An existing coordinator journal cannot be initialized again.");
+                }
+                var head = ReadBatchIds(directory, Batches);
+                if (head == null)
+                    CheckpointStore.EnsureProtected(directory, Batches,
+                        BatchIds(directory, Guid.Empty, Guid.NewGuid()), MaximumRecord);
+                else if (head[0] != Guid.Empty)
+                    throw InvalidBatches();
+                CheckpointStore.EnsureProtected(directory, Seal, IssuedSeal(directory, restricted), MaximumRecord);
+            }
+        }
+
+        internal static void EnableScheduling(CheckpointProfile profile)
+        {
+            using (var directory = profile.OpenCoordinatorRoot())
+            using (var lease = Acquire(directory))
+            {
+                var state = ReadSealState(directory);
+                if (state == SealState.Scheduling)
+                    return;
+                if (state == SealState.Issued || state == SealState.Restricted)
+                    throw new InvalidOperationException("Issued coordinator storage cannot accept scheduled occurrences.");
+                if (state == SealState.Empty)
+                    throw new InvalidOperationException("Initialize the approved coordinator journal first.");
+                if (CheckpointStore.ReadProtected(directory, Active, MaximumRecord) != null ||
+                    CheckpointStore.ReadProtected(directory, Pending, MaximumRecord) != null)
+                    throw new InvalidOperationException("Resolve existing coordinator work before enabling scheduling.");
+
+                // Keep the witness across the gap so an older initializer cannot create its v1 seal.
+                CheckpointStore.EnsureProtected(directory, ScheduledTransition, TransitionBytes(directory), MaximumRecord);
+                if (state != SealState.TransitionGap &&
+                    !directory.DiscardAuthenticatedChild(Seal, input =>
+                        RequireBytes(CheckpointStore.ReadProtected(input, MaximumRecord), SealBytes(directory))))
+                    throw new IOException("The previous coordinator storage seal could not be confirmed for retirement.");
+
+                CheckpointStore.EnsureProtected(directory, Seal, SealBytes(directory, scheduled: true), MaximumRecord);
+                if (ReadSealState(directory) != SealState.Scheduling)
+                    throw new IOException("The scheduling storage transition could not be confirmed.");
+            }
+        }
+
+        internal CoordinatorJournal(CheckpointProfile profile) : this(profile, false)
+        {
+        }
+
+        internal CoordinatorJournal(CheckpointProfile profile, bool restricted)
+        {
+            directory = profile.OpenCoordinatorRoot();
+            try
+            {
+                lease = Acquire(directory);
+                custody = CheckpointStore.HashCustody(directory);
+                var sealState = ReadSealState(directory);
+                // Reject a different operator boundary before recovery can settle or retire records.
+                if (restricted != (sealState == SealState.Restricted))
+                    throw new InvalidOperationException("The coordinator storage requires its original operator access mode.");
+                issuedMode = sealState;
+                IssuedRequests = sealState == SealState.Issued || sealState == SealState.Restricted;
+                if (IssuedRequests)
+                    OpenIssued();
+                else
+                {
+                    if (sealState != SealState.Ordinary && sealState != SealState.Scheduling)
+                        throw new InvalidDataException("The approved coordinator storage seal is incomplete.");
+                    SchedulingEnabled = sealState == SealState.Scheduling;
+                    foreach (string entry in Directory.EnumerateFiles(directory.Root, "complete-*.receipt"))
+                    {
+                        if (++receipts > MaximumReceipts)
+                            throw new IOException("The coordinator receipt journal exceeds its size limit.");
+                    }
+                }
+                Outstanding = Read(Active);
+                if (Outstanding != null)
+                {
+                    if (Outstanding.Progress.State != CoordinatorPhase.Preparing || Outstanding.Skipped ||
+                        (Outstanding.Request.DueUtc.HasValue && !Outstanding.AdmittedUtc.HasValue))
+                        throw new InvalidDataException("The active coordinator record is not a reservation.");
+                    var completed = IssuedRequests ? FindIssued(current, Outstanding.Request.Id) :
+                        FindCompleted(Outstanding.Request.Id);
+                    if (IssuedRequests && (FindIssued(previous, Outstanding.Request.Id) != null ||
+                        (completed == null && !HasReceiptCapacity)))
+                        throw InvalidBatches();
+                    if (completed != null)
+                    {
+                        if (completed.Skipped || !SameReservation(Outstanding, completed))
+                            throw new InvalidDataException("The coordinator receipt does not match the active reservation.");
+                        ClearActive(Outstanding);
+                        Outstanding = null;
+                    }
+                }
+                if (IssuedRequests)
+                    return;
+                ScheduledPending = Read(Pending);
+                if (ScheduledPending != null)
+                {
+                    if (!ScheduledPending.QueuedUtc.HasValue || ScheduledPending.AdmittedUtc.HasValue ||
+                        ScheduledPending.Skipped ||
+                        ScheduledPending.Progress.State != CoordinatorPhase.Preparing)
+                        throw new InvalidDataException("The pending coordinator record is not a scheduled reservation.");
+
+                    var terminal = FindCompleted(ScheduledPending.Request.Id);
+                    if (HasScheduledSuccessor(ScheduledPending, Outstanding, terminal))
+                        ClearScheduledPending();
+                }
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        private static SafeFileHandle Acquire(CheckpointDirectory directory)
+        {
+            var owned = directory.TryAcquireScanLease();
+            if (owned == null)
+                throw new InvalidOperationException("This machine already has a coordinator storage owner.");
+            return owned;
+        }
+
+        private static SealState ReadSealState(CheckpointDirectory directory)
+        {
+            byte[] ready = CheckpointStore.ReadProtected(directory, Seal, MaximumRecord);
+            byte[] witness = CheckpointStore.ReadProtected(directory, ScheduledTransition, MaximumRecord);
+            if (witness == null)
+            {
+                if (StructuralComparisons.StructuralEqualityComparer.Equals(ready, IssuedSeal(directory, false)))
+                    return SealState.Issued;
+                if (StructuralComparisons.StructuralEqualityComparer.Equals(ready, IssuedSeal(directory, true)))
+                    return SealState.Restricted;
+            }
+            return ClassifySeal(ready, witness, SealBytes(directory), SealBytes(directory, scheduled: true),
+                TransitionBytes(directory));
+        }
+
+        private static SealState ClassifySeal(byte[] ready, byte[] witness, byte[] legacySeal, byte[] scheduledSeal,
+            byte[] expectedWitness)
+        {
+            if (witness != null)
+                RequireBytes(witness, expectedWitness);
+            if (ready == null)
+                return witness == null ? SealState.Empty : SealState.TransitionGap;
+            if (StructuralComparisons.StructuralEqualityComparer.Equals(ready, legacySeal))
+                return witness == null ? SealState.Ordinary : SealState.TransitionStarted;
+            if (witness != null && StructuralComparisons.StructuralEqualityComparer.Equals(ready, scheduledSeal))
+                return SealState.Scheduling;
+            throw new InvalidDataException("The approved coordinator storage seal does not match its generation.");
+        }
+
+        private static byte[] SealBytes(CheckpointDirectory directory, bool scheduled = false)
+        {
+            return Utf8.GetBytes((scheduled ? "ADAnalyzer.ScanCoordinator.v2|" : "ADAnalyzer.ScanCoordinator.v1|") +
+                directory.OwnerSid + "|" + directory.StoreId);
+        }
+
+        private static byte[] TransitionBytes(CheckpointDirectory directory)
+        {
+            return Utf8.GetBytes("ADAnalyzer.ScanCoordinator.v1-to-v2|" + directory.OwnerSid + "|" + directory.StoreId);
+        }
+
+        private static byte[] IssuedSeal(CheckpointDirectory directory, bool restricted)
+        {
+            return Utf8.GetBytes((restricted ? "ADAnalyzer.ScanCoordinator.v4|" : "ADAnalyzer.ScanCoordinator.v3|") +
+                directory.OwnerSid + "|" + directory.StoreId);
+        }
+
+        private static InvalidDataException InvalidBatches()
+        {
+            return new InvalidDataException("The issued coordinator receipt history cannot be verified.");
+        }
+
+        // A head binds previous/current. A turnover witness binds previous/current/next.
+        private static byte[] BatchIds(CheckpointDirectory directory, params Guid[] ids)
+        {
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream))
+            {
+                writer.Write((byte)ids.Length);
+                writer.Write(CheckpointStore.HashCustody(directory));
+                foreach (var id in ids)
+                    writer.Write(id.ToByteArray());
+                return stream.ToArray();
+            }
+        }
+
+        private static Guid[] ReadBatchIds(CheckpointDirectory directory, string file)
+        {
+            var bytes = CheckpointStore.ReadProtected(directory, file, MaximumRecord);
+            if (bytes == null)
+                return null;
+            int count = file == Batches ? 2 : 3;
+            var custody = CheckpointStore.HashCustody(directory);
+            if (bytes.Length != 1 + custody.Length + 16 * count || bytes[0] != count)
+                throw InvalidBatches();
+            using (var input = new BinaryReader(new MemoryStream(bytes, 1, bytes.Length - 1, false)))
+            {
+                RequireBytes(input.ReadBytes(custody.Length), custody);
+                var ids = new Guid[count];
+                for (int i = 0; i < count; i++)
+                {
+                    ids[i] = new Guid(input.ReadBytes(16));
+                    if ((i != 0 && ids[i] == Guid.Empty) || Array.IndexOf(ids, ids[i], 0, i) >= 0)
+                        throw InvalidBatches();
+                }
+                return ids;
+            }
+        }
+
+        private void OpenIssued()
+        {
+            var move = ReadBatchIds(directory, Turnover);
+            if (move != null)
+            {
+                FinishTurnover(move);
+                return;
+            }
+            var head = ReadBatchIds(directory, Batches);
+            if (head == null)
+                throw InvalidBatches();
+            previous = head[0];
+            current = head[1];
+            receipts = InspectBatches(previous, current, BatchPhase.Startup);
+        }
+
+        private enum BatchPhase { Startup, Sealed, Draining, Drained }
+
+        // Keep this bounded index only during startup or turnover. A newly admitted
+        // request cannot reuse a key from either retained generation.
+        private int InspectBatches(Guid older, Guid newer, BatchPhase phase, List<Guid> retiring = null)
+        {
+            directory.RequireOwner();
+            var seen = new HashSet<Guid>();
+            int oldCount = 0, newCount = 0;
+            foreach (string entry in Directory.EnumerateFileSystemEntries(directory.Root))
+            {
+                string name = Path.GetFileName(entry);
+                if (name == Seal || name == Batches || name == "scan.lease" ||
+                    (phase == BatchPhase.Startup ? name == Active : name == Turnover))
+                    continue;
+                var parts = name.Split('-', '.');
+                Guid batch, id;
+                if (parts.Length != 4 || parts[0] != "complete" || parts[3] != "receipt" ||
+                    !Guid.TryParseExact(parts[1], "N", out batch) || !Guid.TryParseExact(parts[2], "N", out id) ||
+                    batch == Guid.Empty || id == Guid.Empty || name != IssuedName(batch, id) || !seen.Add(id))
+                    throw InvalidBatches();
+                if (batch == newer)
+                    newCount++;
+                else if (batch == older)
+                {
+                    oldCount++;
+                    if (retiring != null)
+                        retiring.Add(id);
+                }
+                else
+                    throw InvalidBatches();
+                if (oldCount > BatchCapacity || newCount > BatchCapacity)
+                    throw InvalidBatches();
+                if (retiring != null && FindIssued(batch, id) == null)
+                    throw InvalidBatches();
+            }
+            if ((older != Guid.Empty && phase != BatchPhase.Draining && oldCount != BatchCapacity) ||
+                (retiring != null && newCount != BatchCapacity))
+                throw InvalidBatches();
+            return seen.Count;
+        }
+
+        private void RequireIssuedHead()
+        {
+            if (!IssuedRequests || ReadSealState(directory) != issuedMode ||
+                ReadBatchIds(directory, Turnover) != null ||
+                CheckpointStore.ReadProtected(directory, Pending, MaximumRecord) != null)
+                throw InvalidBatches();
+            RequireBytes(CheckpointStore.ReadProtected(directory, Batches, MaximumRecord),
+                BatchIds(directory, previous, current));
+        }
+
+        internal Guid PrepareIssue()
+        {
+            if (!IssuedRequests || Outstanding != null)
+                throw new InvalidOperationException("An idle issued coordinator is required.");
+            RequireIssuedHead();
+            if (Read(Active) != null)
+                throw InvalidBatches();
+            if (!HasReceiptCapacity)
+            {
+                var move = new[] { previous, current, Guid.NewGuid() };
+                if (move[2] == Guid.Empty || move[2] == current || move[2] == previous)
+                    throw InvalidBatches();
+                CheckpointStore.EnsureProtected(directory, Turnover, BatchIds(directory, move), MaximumRecord);
+                FinishTurnover(move);
+            }
+            return current;
+        }
+
+        private void FinishTurnover(Guid[] move)
+        {
+            var head = ReadBatchIds(directory, Batches);
+            bool published = head != null && head[0] == move[1] && head[1] == move[2];
+            if (!published && head != null && (head[0] != move[0] || head[1] != move[1]))
+                throw InvalidBatches();
+
+            var retiring = new List<Guid>();
+            InspectBatches(move[0], move[1], published ? BatchPhase.Draining : BatchPhase.Sealed, retiring);
+            if (!published)
+            {
+                if (head != null)
+                    RetireControl(Batches, BatchIds(directory, head));
+                CheckpointStore.EnsureProtected(directory, Batches, BatchIds(directory, move[1], move[2]), MaximumRecord);
+            }
+
+            // Pin the authority to retire this generation through the last deletion.
+            var witness = BatchIds(directory, move);
+            using (var mode = CheckpointStore.OpenExisting(directory, Seal))
+            using (var activeHead = CheckpointStore.OpenExisting(directory, Batches))
+            using (var authorized = CheckpointStore.OpenExisting(directory, Turnover))
+            {
+                if (mode == null || activeHead == null || authorized == null)
+                    throw InvalidBatches();
+                RequireBytes(CheckpointStore.ReadProtected(mode, MaximumRecord),
+                    IssuedSeal(directory, issuedMode == SealState.Restricted));
+                RequireBytes(CheckpointStore.ReadProtected(activeHead, MaximumRecord),
+                    BatchIds(directory, move[1], move[2]));
+                RequireBytes(CheckpointStore.ReadProtected(authorized, MaximumRecord), witness);
+                foreach (Guid id in retiring)
+                {
+                    if (!directory.DiscardAuthenticatedChild(IssuedName(move[0], id), input =>
+                        RequireTerminal(Decode(CheckpointStore.ReadProtected(input, MaximumRecord), move[0]), id)))
+                        throw InvalidBatches();
+                }
+                if (InspectBatches(move[1], move[2], BatchPhase.Drained) != BatchCapacity)
+                    throw InvalidBatches();
+            }
+            RetireControl(Turnover, witness);
+            previous = move[1];
+            current = move[2];
+            receipts = BatchCapacity;
+        }
+
+        private void RetireControl(string name, byte[] expected)
+        {
+            if (!directory.DiscardAuthenticatedChild(name,
+                input => RequireBytes(CheckpointStore.ReadProtected(input, MaximumRecord), expected)))
+                throw InvalidBatches();
+        }
+
+        private static string IssuedName(Guid generation, Guid id)
+        {
+            return "complete-" + generation.ToString("N") + "-" + id.ToString("N") + ".receipt";
+        }
+
+        private static CoordinatorRecord RequireTerminal(CoordinatorRecord record, Guid id)
+        {
+            if (record == null || record.Request.Id != id || !record.Progress.Settled)
+                throw new InvalidDataException("The coordinator terminal receipt has an invalid binding.");
+            return record;
+        }
+
+        private CoordinatorRecord FindIssued(Guid generation, Guid id)
+        {
+            if (generation == Guid.Empty)
+                return null;
+            var bytes = CheckpointStore.ReadProtected(directory, IssuedName(generation, id), MaximumRecord);
+            return bytes == null ? null : RequireTerminal(Decode(bytes, generation), id);
+        }
+
+        internal CoordinatorRecord FindCompleted(Guid id)
+        {
+            if (IssuedRequests)
+            {
+                RequireIssuedHead();
+                return FindIssued(current, id) ?? FindIssued(previous, id);
+            }
+            var record = Read(ReceiptName(id));
+            return record == null ? null : RequireTerminal(record, id);
+        }
+
+        internal bool HasReceiptCapacity
+        {
+            get
+            {
+                if (IssuedRequests)
+                    return receipts < (previous == Guid.Empty ? BatchCapacity : MaximumReceipts);
+                return receipts < MaximumReceipts - (ScheduledPending == null ? 0 : 1);
+            }
+        }
+
+        internal bool HasScheduledReceiptCapacity { get { return SchedulingEnabled && receipts < MaximumReceipts; } }
+
+        internal bool CanQueueScheduled
+        {
+            get { return SchedulingEnabled && ScheduledPending == null &&
+                receipts < MaximumReceipts - (Outstanding == null ? 0 : 1); }
+        }
+
+        private static bool HasScheduledSuccessor(CoordinatorRecord pending, CoordinatorRecord active,
+            CoordinatorRecord terminal)
+        {
+            bool matchesActiveId = active != null && active.Request.Id == pending.Request.Id;
+            if ((matchesActiveId && (!SameOccurrence(pending, active) || !active.AdmittedUtc.HasValue)) ||
+                (terminal != null && !SameOccurrence(pending, terminal)) ||
+                (matchesActiveId && terminal != null && (terminal.Skipped || !SameReservation(active, terminal))))
+                throw new InvalidDataException("The pending occurrence differs from its admission or receipt.");
+            return matchesActiveId || terminal != null;
+        }
+
+        internal void QueueScheduled(CoordinatorRequest request, DateTimeOffset now)
+        {
+            if (!CanQueueScheduled || !request.DueUtc.HasValue || now.Offset != TimeSpan.Zero ||
+                now < request.DueUtc.Value)
+                throw new InvalidOperationException("The coordinator cannot queue this scheduled occurrence.");
+            var record = new CoordinatorRecord(request, new CoordinatorProgress(CoordinatorPhase.Preparing), now);
+            CheckpointStore.EnsureProtected(directory, Pending, Encode(record), MaximumRecord);
+            ScheduledPending = record;
+        }
+
+        internal void Reserve(CoordinatorRequest request, DateTimeOffset? admittedUtc)
+        {
+            if (IssuedRequests)
+                throw new InvalidOperationException("Only coordinator-issued requests may be admitted.");
+            bool scheduled = request.DueUtc.HasValue;
+            bool matchesPending = ScheduledPending != null && ScheduledPending.Request.Matches(request);
+            bool canReserve = scheduled
+                ? matchesPending && HasScheduledReceiptCapacity && admittedUtc.HasValue &&
+                    ScheduledScanApproval.CanAdmitAt(request.DueUtc.Value, ScheduledPending.QueuedUtc.Value,
+                        admittedUtc.Value)
+                : !admittedUtc.HasValue && HasReceiptCapacity &&
+                    (ScheduledPending == null || ScheduledPending.Request.Id != request.Id);
+            if (Outstanding != null || !canReserve)
+                throw new InvalidOperationException("The coordinator cannot admit another operation.");
+            var record = new CoordinatorRecord(request, new CoordinatorProgress(CoordinatorPhase.Preparing),
+                scheduled ? ScheduledPending.QueuedUtc : null, admittedUtc: admittedUtc);
+            CheckpointStore.EnsureProtected(directory, Active, Encode(record), MaximumRecord);
+            Outstanding = record;
+            if (scheduled)
+                ClearScheduledPending();
+        }
+
+        internal void ReserveIssued(CoordinatorRequest request, Guid generation)
+        {
+            if (!IssuedRequests || current != generation || !HasReceiptCapacity || Outstanding != null ||
+                request == null || request.Id == Guid.Empty || request.Route == Guid.Empty || request.DueUtc.HasValue ||
+                request.Intent == null || request.Intent.Length != 32 || string.IsNullOrEmpty(request.OperatorSid))
+                throw new InvalidOperationException("The issued request cannot be admitted.");
+            if (FindCompleted(request.Id) != null || Read(Active) != null)
+                throw InvalidBatches();
+            var record = new CoordinatorRecord(request, new CoordinatorProgress(CoordinatorPhase.Preparing));
+            CheckpointStore.EnsureProtected(directory, Active, Encode(record), MaximumRecord);
+            Outstanding = record;
+        }
+
+        internal void SkipExpiredSchedule(DateTimeOffset now)
+        {
+            if (!SchedulingEnabled || ScheduledPending == null || !ScheduledPending.Request.DueUtc.HasValue ||
+                now.Offset != TimeSpan.Zero || now < ScheduledPending.QueuedUtc.Value ||
+                now < ScheduledPending.Request.DueUtc.Value.Add(ScheduledScanApproval.WaitLimit) ||
+                (Outstanding != null && Outstanding.Request.Id == ScheduledPending.Request.Id) ||
+                !HasScheduledReceiptCapacity)
+                throw new InvalidOperationException("The coordinator cannot confirm expiry before admission.");
+            var receipt = new CoordinatorRecord(ScheduledPending.Request,
+                new CoordinatorProgress(CoordinatorPhase.Cancelled), ScheduledPending.QueuedUtc, skipped: true);
+            WriteTerminal(receipt);
+            ClearScheduledPending();
+        }
+
+        internal void Complete(CoordinatorProgress progress)
+        {
+            if (Outstanding == null || !progress.Settled)
+                throw new InvalidOperationException("The coordinator has no confirmed terminal work.");
+            var receipt = new CoordinatorRecord(Outstanding.Request, progress, Outstanding.QueuedUtc,
+                admittedUtc: Outstanding.AdmittedUtc);
+            WriteTerminal(receipt);
+            ClearActive(Outstanding);
+            Outstanding = null;
+        }
+
+        private void WriteTerminal(CoordinatorRecord receipt)
+        {
+            if (IssuedRequests)
+            {
+                if (Outstanding == null || !HasReceiptCapacity || FindCompleted(receipt.Request.Id) != null)
+                    throw InvalidBatches();
+                RequireBytes(CheckpointStore.ReadProtected(directory, Active, MaximumRecord), Encode(Outstanding));
+            }
+            var name = IssuedRequests ? IssuedName(current, receipt.Request.Id) : ReceiptName(receipt.Request.Id);
+            CheckpointStore.EnsureProtected(directory, name, Encode(receipt), MaximumRecord);
+            ++receipts;
+        }
+
+        private static bool SameOccurrence(CoordinatorRecord left, CoordinatorRecord right)
+        {
+            return left.Request.Matches(right.Request) && left.QueuedUtc == right.QueuedUtc;
+        }
+
+        private static bool SameReservation(CoordinatorRecord left, CoordinatorRecord right)
+        {
+            return SameOccurrence(left, right) && left.AdmittedUtc == right.AdmittedUtc;
+        }
+
+        private void ClearActive(CoordinatorRecord record)
+        {
+            ClearReservation(Active, record);
+        }
+
+        private void ClearScheduledPending()
+        {
+            ClearReservation(Pending, ScheduledPending);
+            ScheduledPending = null;
+        }
+
+        private void ClearReservation(string name, CoordinatorRecord record)
+        {
+            byte[] expected = Encode(record);
+            if (!directory.DiscardAuthenticatedChild(name,
+                input => RequireBytes(CheckpointStore.ReadProtected(input, MaximumRecord), expected)))
+                throw new IOException("The coordinator reservation could not be confirmed for retirement.");
+        }
+
+        private static string ReceiptName(Guid id)
+        {
+            return "complete-" + id.ToString("N") + ".receipt";
+        }
+
+        private static void RequireBytes(byte[] current, byte[] expected)
+        {
+            if (current == null || !StructuralComparisons.StructuralEqualityComparer.Equals(current, expected))
+                throw new InvalidDataException("The coordinator journal is missing, changed or belongs to another storage identity.");
+        }
+
+        private byte[] Encode(CoordinatorRecord record)
+        {
+            using (var bytes = new MemoryStream())
+            using (var writer = new BinaryWriter(bytes, Utf8))
+            {
+                writer.Write((byte)(IssuedRequests ? IssuedVersion : record.Request.DueUtc.HasValue ? 2 : 1));
+                writer.Write(custody);
+                if (IssuedRequests)
+                    writer.Write(current.ToByteArray());
+                writer.Write(record.Request.Id.ToByteArray());
+                writer.Write(record.Request.Route.ToByteArray());
+                writer.Write(record.Request.OperatorSid);
+                writer.Write(record.Request.Intent);
+                writer.Write(record.Progress.ToFrame());
+                if (record.Request.DueUtc.HasValue)
+                {
+                    writer.Write(record.Request.DueUtc.Value.UtcTicks);
+                    writer.Write(record.QueuedUtc.Value.UtcTicks);
+                    writer.Write(record.AdmittedUtc.HasValue ? record.AdmittedUtc.Value.UtcTicks : 0L);
+                    writer.Write(record.Skipped);
+                }
+                return bytes.ToArray();
+            }
+        }
+
+        private CoordinatorRecord Read(string name)
+        {
+            byte[] clear = CheckpointStore.ReadProtected(directory, name, MaximumRecord);
+            if (clear == null)
+                return null;
+            return Decode(clear, current);
+        }
+
+        private CoordinatorRecord Decode(byte[] clear, Guid generation)
+        {
+            try
+            {
+                return ReadRecord(clear, generation);
+            }
+            catch (ArgumentException error)
+            {
+                if (!IssuedRequests)
+                    throw;
+                throw new InvalidDataException("The issued coordinator receipt is malformed.", error);
+            }
+            catch (FormatException error)
+            {
+                if (!IssuedRequests)
+                    throw;
+                throw new InvalidDataException("The issued coordinator receipt is malformed.", error);
+            }
+        }
+
+        private CoordinatorRecord ReadRecord(byte[] clear, Guid generation)
+        {
+            using (var bytes = new MemoryStream(clear, false))
+            using (var reader = new BinaryReader(bytes, Utf8))
+            {
+                byte version = reader.ReadByte();
+                if (IssuedRequests ? version != IssuedVersion : version != 1 && version != 2)
+                    throw new InvalidDataException("The coordinator record version is unsupported.");
+                RequireBytes(reader.ReadBytes(custody.Length), custody);
+                if (IssuedRequests)
+                    RequireBytes(reader.ReadBytes(16), generation.ToByteArray());
+                var id = new Guid(reader.ReadBytes(16));
+                var route = new Guid(reader.ReadBytes(16));
+                string sid = new SecurityIdentifier(reader.ReadString()).Value;
+                byte[] intent = reader.ReadBytes(32);
+                var progress = CoordinatorProgress.FromFrame(reader.ReadBytes(CoordinatorProgress.FrameLength));
+                DateTimeOffset? dueUtc = null;
+                DateTimeOffset? queuedUtc = null;
+                DateTimeOffset? admittedUtc = null;
+                bool skipped = false;
+                if (version == 2)
+                {
+                    long dueTicks = reader.ReadInt64();
+                    long queuedTicks = reader.ReadInt64();
+                    long admittedTicks = reader.ReadInt64();
+                    byte disposition = reader.ReadByte();
+                    RequireScheduledTiming(dueTicks, queuedTicks, admittedTicks, disposition, progress);
+                    dueUtc = new DateTimeOffset(dueTicks, TimeSpan.Zero);
+                    queuedUtc = new DateTimeOffset(queuedTicks, TimeSpan.Zero);
+                    if (!SchedulingEnabled)
+                        throw new InvalidDataException("Scheduled records require the confirmed coordinator storage transition.");
+                    if (admittedTicks != 0)
+                        admittedUtc = new DateTimeOffset(admittedTicks, TimeSpan.Zero);
+                    skipped = disposition == 1;
+                }
+                if (bytes.Position != bytes.Length || id == Guid.Empty || route == Guid.Empty || intent.Length != 32)
+                    throw new InvalidDataException("The coordinator record is incomplete.");
+                return new CoordinatorRecord(new CoordinatorRequest(id, route, sid, intent, dueUtc), progress,
+                    queuedUtc, skipped, admittedUtc);
+            }
+        }
+
+        private static void RequireScheduledTiming(long dueTicks, long queuedTicks, long admittedTicks,
+            byte disposition, CoordinatorProgress progress)
+        {
+            if (dueTicks <= 0 || dueTicks > ScheduledScanApproval.LatestDueTicks ||
+                queuedTicks < dueTicks || queuedTicks > DateTimeOffset.MaxValue.UtcTicks ||
+                admittedTicks < 0 || (admittedTicks != 0 &&
+                    (admittedTicks < queuedTicks ||
+                        admittedTicks >= dueTicks + ScheduledScanApproval.WaitLimit.Ticks)) ||
+                disposition > 1 || (disposition == 0 && admittedTicks == 0 &&
+                    progress.State != CoordinatorPhase.Preparing) ||
+                (disposition == 1 && (admittedTicks != 0 ||
+                    progress.State != CoordinatorPhase.Cancelled || progress.DirectoryReadAttempts != 0 ||
+                    progress.ResultAvailable || progress.CancellationRequested)))
+                throw new InvalidDataException("The scheduled coordinator record has invalid timing or disposition.");
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                directory.Dispose();
+            }
+            finally
+            {
+                if (lease != null)
+                    lease.Dispose();
+            }
         }
     }
 }

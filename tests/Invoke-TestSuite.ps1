@@ -1,18 +1,31 @@
+<#
+.EXAMPLE
+    pwsh -NoProfile -NonInteractive -File tests/Invoke-TestSuite.ps1 -Mode PrePush
+    Run locally with PowerShell 7.7 before pushing. This synthetic check does
+    not produce suite evidence or replace the final full Windows matrix.
+#>
 [CmdletBinding()]
 param(
     [string]$RepositoryRoot,
     [string]$ExpectedVersion,
-    [ValidateSet('Regression', 'Quality', 'All')][string]$Mode = 'Regression',
+    [ValidateSet('Regression', 'Quality', 'All', 'PrePush')][string]$Mode = 'Regression',
     [ValidateSet('All', 'OpsGpoAuxiliary', 'Remaining',
-        'OpsGpoAuxiliaryWithAssessment', 'RemainingWithoutAssessment')][string]$SuiteGroup = 'All',
+        'OpsGpoAuxiliaryWithAssessment', 'RemainingWithoutAssessment',
+        'RegressionOnly', 'DistributionAndQuality', 'UnitRegression', 'SmokeAndQuality',
+        'CatalogAndQuality', 'DomainAndQuality', 'WorkerAndQuality', 'RecoveryAndQuality', 'AccountAndQuality',
+        'AssessmentAndQuality', 'CoordinatorAndQuality', 'CombinedAndQuality')][string]$SuiteGroup = 'All',
+    [string]$SelectedSuites,
     [switch]$ReportSuiteEvidence
 )
 $ErrorActionPreference = 'Stop'
 if ($Mode -ne 'All' -and $SuiteGroup -ne 'All') {
     throw 'Suite grouping requires Mode All.'
 }
-if ($Mode -eq 'Regression' -and $ReportSuiteEvidence) {
+if ($Mode -in 'Regression', 'PrePush' -and $ReportSuiteEvidence) {
     throw 'Suite evidence requires Mode All or Quality.'
+}
+if (($SuiteGroup -eq 'UnitRegression') -ne [bool]$SelectedSuites) {
+    throw 'Only a draft unit regression accepts a nonempty affected suite list.'
 }
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent $PSScriptRoot
@@ -46,7 +59,21 @@ if ($ExpectedVersion) {
     }
 }
 
-$firstWindowsGroup = $SuiteGroup -in 'OpsGpoAuxiliary', 'OpsGpoAuxiliaryWithAssessment'
+if ($Mode -eq 'PrePush') {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $runner = Join-Path $PSScriptRoot 'Invoke-OperationsTests.ps1'
+    $lines = @(& $engine -NoLogo -NoProfile -NonInteractive -File $runner -RepositoryRoot $RepositoryRoot -PrePush)
+    $result = $LASTEXITCODE
+    $lines | Write-Host
+    Write-Host ("PrePush elapsed {0} ms" -f $timer.ElapsedMilliseconds)
+    if ($result -ne 0) { exit $result }
+    if ($lines[-1] -cne 'PrePush operations passed=6 failed=0') {
+        throw 'Missing successful completion of the six PrePush cases.'
+    }
+    return
+}
+
+$firstWindowsGroup = $SuiteGroup -in 'OpsGpoAuxiliary', 'OpsGpoAuxiliaryWithAssessment', 'RegressionOnly', 'UnitRegression'
 if ($Mode -in 'Regression', 'All') {
     # Class/static state must not leak between independent suites.
     $suites = @(
@@ -62,10 +89,19 @@ if ($Mode -in 'Regression', 'All') {
         'Invoke-HostAnalysisTests.ps1'
         'Invoke-AuxiliaryTests.ps1'
     )
-    if ($Mode -eq 'All') {
-        # Package verification uses the committed tree from this Git checkout.
+    if ($SuiteGroup -eq 'UnitRegression') {
+        # Select only built-in names in their original order. No paths from the event.
+        $requested = $SelectedSuites.Split(',')
+        $suites = $suites[0..3] + @($suites[4..($suites.Count - 1)] | Where-Object { $_ -cin $requested })
+        if (($suites -join ',') -cne $SelectedSuites) { throw 'Invalid affected unit suites.' }
+    }
+    elseif ($Mode -eq 'All' -and $SuiteGroup -ne 'RegressionOnly') {
+        # Keep the longest suite alongside Quality, which runs in its own child below.
         $suites = @('Invoke-PackagedDistributionTests.ps1') + $suites
-        if ($SuiteGroup -ne 'All') {
+        if ($SuiteGroup -like '*AndQuality') {
+            $suites = @($suites[0])
+        }
+        elseif ($SuiteGroup -ne 'All') {
             $opsGpoAuxiliary = @(
                 'Invoke-GpoReaderTests.ps1'
                 'Invoke-OperationsTests.ps1'
@@ -91,7 +127,12 @@ if ($Mode -in 'Regression', 'All') {
             Write-Host ('PILOT_SUITE_BEGIN ' + $suite)
             $suiteTimer = [Diagnostics.Stopwatch]::StartNew()
         }
-        & $engine -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot $suite) -RepositoryRoot $RepositoryRoot
+        $options = @()
+        if ($SuiteGroup -eq 'SmokeAndQuality') { $options += '-FastSmoke' }
+        elseif ($SuiteGroup -like '*AndQuality' -and $SuiteGroup -ne 'DistributionAndQuality') {
+            $options += @('-AffectedPackage', ($SuiteGroup -replace 'AndQuality$', ''))
+        }
+        & $engine -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot $suite) -RepositoryRoot $RepositoryRoot @options
         $suiteExit = $LASTEXITCODE
         if ($ReportSuiteEvidence) {
             $suiteTimer.Stop()

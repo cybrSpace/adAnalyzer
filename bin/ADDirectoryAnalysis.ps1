@@ -4,7 +4,9 @@
 
 # Hidden PowerShell fields serialize; the private .NET capsule has no properties.
 if (-not ('ADAnalyzer.InternalState' -as [type])) {
-    Add-Type -Path (Join-Path $PSScriptRoot 'ADConfiguration.cs') -ErrorAction Stop
+    Add-Type -TypeDefinition (
+        "#define ADANALYZER_CONFIGURATION`n" + [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RuntimeSupport.cs'))
+    ) -ErrorAction Stop
 }
 
 function Get-ADAnalyzerDirectoryField {

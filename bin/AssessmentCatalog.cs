@@ -3,8 +3,10 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Management.Automation;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -26,8 +28,11 @@ namespace ADAnalyzer.Assessment
         {
             string text = value as string;
             if (String.IsNullOrWhiteSpace(text) || text.Length > limit ||
-                text.Trim() != text || text.Any(Char.IsControl))
+                text.Trim() != text)
                 throw Invalid();
+            foreach (char c in text)
+                if (Char.IsControl(c))
+                    throw Invalid();
             return text;
         }
 
@@ -38,9 +43,10 @@ namespace ADAnalyzer.Assessment
             if (value == null || (value.GetType() != typeof(Hashtable) && value.GetType() != typeof(OrderedDictionary)))
                 throw Invalid();
             var data = (IDictionary)value;
-            if (data.Count > limit)
+            int count = data.Count;
+            if (count > limit)
                 throw Invalid();
-            var result = new Dictionary<string, object>(StringComparer.Ordinal);
+            var result = new Dictionary<string, object>(count, StringComparer.Ordinal);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (DictionaryEntry item in data)
             {
@@ -183,6 +189,7 @@ namespace ADAnalyzer.Assessment
         internal string Kind { get { return Labels.Kind; } }
         internal string Severity { get { return Labels.Severity; } }
         internal string Guidance { get { return Labels.Guidance; } }
+        internal readonly bool ObservesIdentity;
         internal readonly bool Active;
         internal bool UsesPolicy { get; private set; }
         internal readonly HashSet<string> Fields;
@@ -278,6 +285,22 @@ namespace ADAnalyzer.Assessment
             }
             string source = CatalogInput.Name(CatalogInput.Require(rule, "catalog"));
             Labels = new CatalogLabels(rule);
+            if (Id == InventoryPlan.Identity || CheckId == InventoryPlan.Identity)
+            {
+                // This fixed observation accepts no caller predicate, scalar fact or alternative identity.
+                if (!domainProfile || source != "Domain" || Id != InventoryPlan.Identity || CheckId != Id ||
+                    Family != "Domain" || Kind != "stateObservation" || rule.Count != 10 ||
+                    !CatalogLabels.Version.Equals(CatalogInput.Require(rule, "definitionVersion")) ||
+                    !(CatalogInput.Require(rule, "enabled") is bool) ||
+                    CatalogInput.Map(CatalogInput.Require(rule, "parameters"), 1).Count != 0)
+                    throw CatalogInput.Invalid();
+                ObservesIdentity = true;
+                Active = (bool)rule["enabled"];
+                Fields = new HashSet<string>(StringComparer.Ordinal);
+                Dimensions = new string[0];
+                bindings = parameters = new Dictionary<string, object>(StringComparer.Ordinal);
+                return;
+            }
             if (Id == DomainEvidence.Lifecycle && Kind == "decision" && !domainProfile)
                 throw CatalogInput.Invalid();
             if (source == "Domain" || DomainEvidence.IsManaged(Id))
@@ -822,8 +845,9 @@ namespace ADAnalyzer.Assessment
         {
             if (blocked != null && reference == null)
                 return new CatalogDecision(this, row, "Unknown", blocked);
-            if (Dimensions.Any(name => !row.Dimensions.ContainsKey(name)))
-                return new CatalogDecision(this, row, "Unknown", "MissingDimension");
+            foreach (string name in Dimensions)
+                if (!row.Dimensions.ContainsKey(name))
+                    return new CatalogDecision(this, row, "Unknown", "MissingDimension");
             if (!row.Qualified || row.Conflict)
                 return new CatalogDecision(this, row, "Unknown", row.Conflict ? "ConflictingIdentity" : "UnqualifiedEvidence");
             if (row.UnboundPage && (UsesPolicy || usesMembership))
@@ -1115,6 +1139,7 @@ namespace ADAnalyzer.Assessment
         internal const int MaximumDeclarations = 4096;
 
         internal readonly DomainPolicy Domain;
+        internal readonly bool CheckIdentity;
         internal readonly bool ManagedWorker;
         internal readonly Dictionary<string, CatalogLabels> CheckOwners =
             new Dictionary<string, CatalogLabels>(StringComparer.OrdinalIgnoreCase);
@@ -1194,6 +1219,12 @@ namespace ADAnalyzer.Assessment
                 {
                     disabled.Add(rule.CheckId);
                     continue;
+                }
+                if (rule.ObservesIdentity)
+                {
+                    if (!managedWorker)
+                        throw CatalogInput.Invalid();
+                    CheckIdentity = true;
                 }
                 if (!Rules.ContainsKey(rule.Family))
                     throw CatalogInput.Invalid();
@@ -1786,6 +1817,7 @@ namespace ADAnalyzer.Assessment
         internal string Failure = "PopulationCoverageUnverified";
         // A failed capture can leave a charge but must never retain its index.
         internal long CapturePeak;
+        internal bool InventoryExpired;
         private int consumed;
 
         public CatalogPlan Plan { get; private set; }
@@ -1993,7 +2025,8 @@ namespace ADAnalyzer.Assessment
                 throw CatalogInput.Invalid();
             From = (DateTimeOffset)from;
             Until = (DateTimeOffset)until;
-            InventoryExpired = plan != null && plan.Domain != null && now >= plan.Domain.Inventory.ExpiresUtc;
+            request.InventoryExpired |= plan != null && plan.Domain != null && now >= plan.Domain.Inventory.ExpiresUtc;
+            InventoryExpired = request.InventoryExpired;
 
             long charge = 2048L + 48L * subjects.Length;
             if (charge > available)
@@ -2436,6 +2469,26 @@ namespace ADAnalyzer.Assessment
         public long EstimatedCollectionPeakBytes { get; private set; }
         public long EstimatedResultBytes { get; private set; }
         private readonly CatalogMembership.Bindings pageGroups;
+        internal readonly InventoryResult Identity;
+
+        private InventoryResult ObserveIdentity(InventoryReview review, ScanOperation operation,
+            CatalogCoverage domain, CatalogRow selected, CatalogDeadline deadline, CancellationToken cancellation)
+        {
+            if (review == null)
+                return new InventoryResult("ApprovalRequired", 0);
+            domain.Seal(DateTimeOffset.UtcNow);
+            if (domain.Reason != "Complete" || domain.Matched != 1)
+                return new InventoryResult("DomainUnverified", 0);
+            if (selected == null || selected.Subject != Plan.Domain.DomainId || !selected.Qualified ||
+                selected.Conflict || selected.UnboundPage || selected.Dimensions.Count != 0)
+                return new InventoryResult("DomainUnverified", 0);
+            const int receiptBytes = 512;
+            if (RetainedByteLimit - EstimatedBytes < receiptBytes)
+                return new InventoryResult("AllocationBudgetExhausted", 0);
+            EstimatedBytes += receiptBytes;
+            return review.Observe(operation, deadline, cancellation, domain.Reference);
+        }
+
         internal readonly List<CatalogRow> Rows = new List<CatalogRow>();
         public int Excluded { get; private set; }
         public long EstimatedBytes { get; private set; }
@@ -2453,7 +2506,8 @@ namespace ADAnalyzer.Assessment
 
         internal CatalogEvidence(CatalogPlan plan, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation, Func<CatalogPopulationRequest, CatalogPopulation> populationSource,
-            int? deadlineMilliseconds, Action beforeFirstRead = null)
+            int? deadlineMilliseconds, Action beforeFirstRead = null,
+            InventoryReview review = null, ScanOperation operation = null)
         {
             var deadline = new CatalogDeadline(deadlineMilliseconds);
             Plan = plan;
@@ -2465,6 +2519,7 @@ namespace ADAnalyzer.Assessment
             CollectionId = Guid.NewGuid();
             var status = new CatalogMap<string>();
             var coverage = new CatalogMap<CatalogCoverage>();
+            CatalogRow domainRow = null;
             // Freeze every independent reference before the first page callback.
             var references = new CatalogMap<PopulationSnapshot>();
             var gaps = new CatalogMap<string>();
@@ -2484,7 +2539,8 @@ namespace ADAnalyzer.Assessment
                         continue;
                     }
                     var request = new CatalogPopulationRequest(plan, family, CollectionId,
-                        RetainedByteLimit - EstimatedBytes - snapshotBytes, cancellation, deadline);
+                        RetainedByteLimit - EstimatedBytes - snapshotBytes, cancellation, deadline)
+                        { InventoryExpired = this.InventoryExpired };
                     if (deadline.Expired)
                         break;
                     // Keep permission failure outside the adapter that turns unavailable evidence into a gap.
@@ -2496,6 +2552,8 @@ namespace ADAnalyzer.Assessment
                             break;
                     }
                     var reference = PopulationSnapshot.Read(request, populationSource);
+                    // The engine observed the approval expiry even if the host discarded its roster receipt.
+                    InventoryExpired |= request.InventoryExpired;
                     // Scratch was live even if the callback returned a stale
                     // receipt, threw after capture or exceeded its deadline.
                     EstimatedCollectionPeakBytes = Math.Max(EstimatedCollectionPeakBytes,
@@ -2504,8 +2562,6 @@ namespace ADAnalyzer.Assessment
                         break;
                     if (reference != null)
                     {
-                        // Retain the admission boundary even if the position proof is discarded.
-                        InventoryExpired |= reference.InventoryExpired;
                         references.Add(family, reference);
                         long retained = 2048L + (reference.Positions == null ? 0L : reference.Positions.Bytes);
                         EstimatedBytes += retained;
@@ -2537,6 +2593,8 @@ namespace ADAnalyzer.Assessment
                     string gap;
                     if (!gaps.TryGetValue(family, out gap))
                         gap = "PopulationCoverageUnverified";
+                    if (plan.CheckIdentity && family == "Domain" && Rows.Count == offset + 1)
+                        domainRow = Rows[offset];
                     coverage.Add(family, new CatalogCoverage(reference, end, gap, Rows, offset,
                         DuplicateObservations - priorRepeats, cancellation));
                 }
@@ -2554,6 +2612,8 @@ namespace ADAnalyzer.Assessment
                         row.ReleaseInstanceKey();
                 }
             }
+            if (plan.CheckIdentity)
+                Identity = ObserveIdentity(review, operation, coverage["Domain"], domainRow, deadline, cancellation);
             // The reference index dies with Collect, before any decision is
             // constructed. Preserve the greater of the two simultaneous charges.
             EstimatedResultBytes = EstimatedBytes;
@@ -2852,7 +2912,8 @@ namespace ADAnalyzer.Assessment
         public string Severity { get { return labels.Severity; } }
         public string Guidance { get { return labels.Guidance; } }
 
-        internal CatalogDecision(CatalogRule rule, CatalogRow row, string outcome, string reason)
+        internal CatalogDecision(CatalogRule rule, CatalogRow row, string outcome, string reason,
+            string referenceId = null)
         {
             if (rule.UsesPolicy && !row.Conflict && reason != "ConflictingEvidence")
                 Policy = row.Policy;
@@ -2871,7 +2932,7 @@ namespace ADAnalyzer.Assessment
                 }
                 Dimensions = selected.Freeze();
             }
-            EvidenceId = outcome == "Unknown" ? null : row.EvidenceId;
+            EvidenceId = outcome == "Unknown" ? null : (referenceId ?? row.EvidenceId);
             Outcome = outcome;
             Reason = reason;
         }
@@ -3111,6 +3172,8 @@ namespace ADAnalyzer.Assessment
             string block = null;
             if (BlockedChecks.Count != 0)
                 BlockedChecks.TryGetValue(rule.CheckId, out block);
+            if (rule.ObservesIdentity && block == null)
+                return new CatalogDecision(rule, row, "Observed", Evidence.Identity.Reason, Evidence.Identity.ReferenceId);
             return rule.Decide(row, facts, false, at, block);
         }
 
@@ -3136,6 +3199,15 @@ namespace ADAnalyzer.Assessment
                 foreach (CatalogRule rule in Plan.Rules.Values.SelectMany(list => list))
                 {
                     string reason = rule.ApprovalFailure(!inventoryActive);
+                    if (rule.ObservesIdentity)
+                    {
+                        if (evidence.Identity == null)
+                            reason = "ApprovalRequired";
+                        else if (evidence.Identity.Status != "IdentityMatched")
+                            reason = evidence.Identity.Reason;
+                        else if (evidence.Population["Domain"].Reason != "Complete")
+                            reason = "DomainUnverified";
+                    }
                     if (reason != null)
                         blocked.Add(rule.CheckId, reason);
                 }
@@ -3294,14 +3366,21 @@ namespace ADAnalyzer.Assessment
             Func<CatalogPageRequest, CatalogPage> pages,
             Func<CatalogPopulationRequest, CatalogPopulation> populations, object bindings)
         {
+            return CreateManagedWorker(definition, pages, populations, bindings, null);
+        }
+
+        public static CatalogAnalyzer CreateManagedWorker(object definition,
+            Func<CatalogPageRequest, CatalogPage> pages,
+            Func<CatalogPopulationRequest, CatalogPopulation> populations, object bindings, InventoryReview review)
+        {
             RequireAdapter(pages);
             RequireAdapter(populations);
             if (bindings == null || Object.ReferenceEquals(pages.Target, populations.Target))
                 throw CatalogInput.Invalid();
-            return new CatalogAnalyzer(definition, pages, CancellationToken.None, populations, bindings, true);
+            return new CatalogAnalyzer(definition, pages, CancellationToken.None, populations, bindings, true, review);
         }
 
-        private static void RequireAdapter<TRequest, TReply>(Func<TRequest, TReply> reader)
+        internal static void RequireAdapter<TRequest, TReply>(Func<TRequest, TReply> reader)
         {
             if (reader == null || reader.Target == null || reader.GetInvocationList().Length != 1)
                 throw CatalogInput.Invalid();
@@ -3334,7 +3413,7 @@ namespace ADAnalyzer.Assessment
 
         private CatalogAnalyzer(object definition, Func<CatalogPageRequest, CatalogPage> source,
             CancellationToken cancellation, Func<CatalogPopulationRequest, CatalogPopulation> populationSource,
-            object bindings, bool managedWorker)
+            object bindings, bool managedWorker, InventoryReview review = null)
         {
             if ((populationSource == null) != (bindings == null) || (populationSource != null && source == null))
                 throw CatalogInput.Invalid();
@@ -3390,7 +3469,7 @@ namespace ADAnalyzer.Assessment
                 CatalogInput.Name(CatalogInput.Require(fields, "ReaderViewId")),
                 CatalogInput.Names(CatalogInput.Require(fields, "Families")),
                 declarations, source, cancellation, attempts, bytes, authority, membership, domain, populationSource,
-                bindings, duration, managedWorker);
+                bindings, duration, managedWorker, review);
         }
 
         private static int Limit(Dictionary<string, object> fields, string key, int defaultValue)
@@ -3550,6 +3629,7 @@ namespace ADAnalyzer.Assessment
         private readonly Func<CatalogPopulationRequest, CatalogPopulation> populationSource;
         private readonly CancellationToken cancellation;
         private readonly int? deadlineMilliseconds;
+        private readonly InventoryReview review;
         private readonly bool managedWorker;
 
         internal CatalogProfile(string profileId, string scopeId, string readerViewId,
@@ -3557,13 +3637,18 @@ namespace ADAnalyzer.Assessment
             CancellationToken cancellation, int? maximumPageAttempts, int maximumRetainedBytes,
             PolicyAuthority authority, PolicyAuthority membership, DomainPolicy domain,
             Func<CatalogPopulationRequest, CatalogPopulation> populationSource, object bindings,
-            int? deadlineMilliseconds, bool managedWorker = false)
+            int? deadlineMilliseconds, bool managedWorker = false, InventoryReview review = null)
         {
             this.managedWorker = managedWorker;
             this.deadlineMilliseconds = deadlineMilliseconds;
             plan = new CatalogPlan(profileId, scopeId, readerViewId, families, definitions,
                 maximumPageAttempts, maximumRetainedBytes, authority, membership, domain, bindings, managedWorker);
             this.source = source;
+            if (plan.CheckIdentity && review != null)
+            {
+                review.RequireManaged(plan, source.Target, populationSource.Target);
+                this.review = review;
+            }
             this.populationSource = populationSource;
             this.cancellation = cancellation;
         }
@@ -3620,7 +3705,7 @@ namespace ADAnalyzer.Assessment
                 };
             var evidence = new CatalogEvidence(plan,
                 request => operation.ReadCatalog(source, request, false), token,
-                request => operation.ReadCatalog(populationSource, request, true), deadlineMilliseconds, dispatch);
+                request => operation.ReadCatalog(populationSource, request, true), deadlineMilliseconds, dispatch, review, operation);
             operation.BeforeEvaluation();
             return Evaluate(plan, evidence, token, overlap);
         }
@@ -3695,6 +3780,593 @@ namespace ADAnalyzer.Assessment
         public CatalogResult Scan(CatalogPlan issued, object[] observations, CancellationToken cancellation)
         {
             return Evaluate(issued, Collect(issued, observations, cancellation), cancellation);
+        }
+    }
+
+    // Starter expansion is explicit. Opening an existing profile never reapplies defaults.
+    public static class DomainProfile
+    {
+        public static Hashtable Create(string profileId, string scopeId, string readerViewId, object[] templates)
+        {
+            var rules = CopyRules(templates);
+            var families = new List<string>();
+            foreach (Hashtable rule in rules)
+            {
+                DomainDefaults.Apply(rule);
+                var parameters = (Hashtable)rule["parameters"];
+                string id = CatalogInput.Name(rule["id"]);
+                foreach (string key in parameters.Keys.Cast<string>().ToArray())
+                {
+                    if (DomainInventory.IsExternal(id, key))
+                        parameters[key] = null;
+                }
+                rule.Remove("bindings");
+                string family = CatalogInput.Name(rule["family"]);
+                if (!families.Contains(family))
+                    families.Add(family);
+            }
+            return new Hashtable(StringComparer.Ordinal)
+            {
+                { "ProfileId", CatalogInput.Name(profileId) },
+                { "ScopeId", CatalogInput.Name(scopeId) },
+                { "ReaderViewId", CatalogInput.Name(readerViewId) },
+                { "Families", families.ToArray() },
+                { "Rules", rules },
+                { "DomainPolicy", new Hashtable(StringComparer.Ordinal) {
+                    { "Version", 1 }, { "DomainId", scopeId }
+                } }
+            };
+        }
+
+        public static Hashtable IdentityObservation(bool enabled)
+        {
+            return new Hashtable(StringComparer.Ordinal)
+            {
+                { "catalog", "Domain" }, { "family", "Domain" }, { "kind", "stateObservation" },
+                { "id", InventoryPlan.Identity }, { "configuredCheckId", InventoryPlan.Identity },
+                { "definitionVersion", CatalogLabels.Version }, { "enabled", enabled },
+                { "severity", "Review" }, { "parameters", new Hashtable() },
+                { "guidance", "Confirm the current approved identity and reader for this domain. Review a replacement separately." }
+            };
+        }
+
+        // A caller must explicitly select these rules and supply the domain's interval.
+        public static object[] ManagedAccountChecks(int rotationDays)
+        {
+            if (rotationDays <= 0)
+                throw CatalogInput.Invalid();
+            return new object[]
+            {
+                Managed(DomainEvidence.Rotation, "managedRotationDays", "ne",
+                    new Hashtable { { "parameter", "requiredRotationDays" } },
+                    new Hashtable { { "requiredRotationDays", rotationDays } },
+                    "Verify the configured rotation interval for this managed identity."),
+                Managed(DomainEvidence.Readers, "domainReadersApproved", "eq", false, new Hashtable(),
+                    "Review the principals authorized to retrieve this managed password.")
+            };
+        }
+
+        private static Hashtable Managed(string id, string fact, string op, object value,
+            Hashtable targets, string guidance)
+        {
+            return new Hashtable(StringComparer.Ordinal)
+            {
+                { "catalog", "Domain" },
+                { "id", id },
+                { "configuredCheckId", id },
+                { "family", "User" },
+                { "kind", "decision" },
+                { "enabled", true },
+                { "severity", "Review" },
+                { "guidance", guidance },
+                { "definitionVersion", 1 },
+                { "parameters", targets },
+                { "needsBinding", new string[0] },
+                { "facts", new[] { DomainDefaults.CredentialField, fact } },
+                { "applies", new Hashtable {
+                    { "field", DomainDefaults.CredentialField }, { "op", "eq" }, { "value", "Managed" }
+                } },
+                { "when", new Hashtable { { "field", fact }, { "op", op }, { "value", value } } }
+            };
+        }
+
+        // The inventory is an independent host input. It is never serialized into
+        // the profile or learned from the population being assessed.
+        internal sealed class Inputs
+        {
+            internal readonly object Definition, Inventory;
+
+            internal Inputs(object definition, object inventory)
+            {
+                Definition = definition;
+                Inventory = inventory;
+            }
+        }
+
+        public static object WithInventory(object definition, object inventory)
+        {
+            return new Inputs(definition, inventory);
+        }
+
+        internal static object[] CopyRules(object[] rules)
+        {
+            if (rules == null || rules.Length == 0 || rules.Length > 4096)
+                throw CatalogInput.Invalid();
+            var copy = new object[rules.Length];
+            int left = 524288;
+            for (int i = 0; i < copy.Length; i++)
+            {
+                copy[i] = Copy(rules[i], 0, ref left);
+                if (!(copy[i] is Hashtable))
+                    throw CatalogInput.Invalid();
+            }
+            return copy;
+        }
+
+        internal static object[] CopyInputs(object[] inputs)
+        {
+            int left = 524288;
+            var result = new object[inputs.Length];
+            for (int i = 0; i < inputs.Length; i++)
+                result[i] = Copy(inputs[i], 0, ref left);
+            return result;
+        }
+
+        // Reject computed properties and cyclic graphs without enumerating arbitrary objects.
+        private static object Copy(object input, int depth, ref int left)
+        {
+            if (depth > 32 || --left < 0)
+                throw CatalogInput.Invalid();
+            if (input != null && input.GetType() == typeof(System.Management.Automation.PSObject))
+                input = ((System.Management.Automation.PSObject)input).ImmediateBaseObject;
+            if (input != null && (input.GetType() == typeof(Hashtable) || input.GetType() == typeof(OrderedDictionary)))
+            {
+                var copy = new Hashtable(StringComparer.Ordinal);
+                foreach (var pair in CatalogInput.Map(input, 256))
+                    copy.Add(pair.Key, Copy(pair.Value, depth + 1, ref left));
+                return copy;
+            }
+            var array = input as object[];
+            if (array == null)
+                return CatalogInput.CopyValue(input);
+            if (array.Length > 4096 || array.Length > left)
+                throw CatalogInput.Invalid();
+            var items = new object[array.Length];
+            for (int i = 0; i < items.Length; i++)
+                items[i] = Copy(array[i], depth + 1, ref left);
+            return items;
+        }
+    }
+
+    internal sealed class DomainPolicy
+    {
+        internal readonly DomainInventory Inventory;
+        internal readonly DomainExceptions Exceptions;
+        internal readonly string DomainId;
+        internal object[] Roles;
+
+        internal DomainPolicy(object input, object inventory, string scope, PolicyAuthority policy, PolicyAuthority membership)
+        {
+            var fields = CatalogInput.Map(input, 5);
+            var allowed = new[] { "Version", "DomainId", "InventorySourceId", "InventoryVersion", "Roles" };
+            if (fields.Keys.Any(key => !allowed.Contains(key)) || !Int32.Equals(1, CatalogInput.Require(fields, "Version")))
+                throw CatalogInput.Invalid();
+            DomainId = CatalogInput.Name(CatalogInput.Require(fields, "DomainId"));
+            if ((policy != null && policy.DomainId != DomainId) ||
+                (membership != null && membership.DomainId != DomainId))
+                throw CatalogInput.Invalid();
+
+            if (fields.ContainsKey("Roles"))
+            {
+                var roles = CatalogInput.Require(fields, "Roles") as object[];
+                if (roles == null || roles.Length > 128)
+                    throw CatalogInput.Invalid();
+                if (roles.Length != 0)
+                    Roles = DomainProfile.CopyRules(roles);
+            }
+            Inventory = new DomainInventory(inventory, scope, DomainId, DateTimeOffset.UtcNow);
+            if (fields.ContainsKey("InventorySourceId") || fields.ContainsKey("InventoryVersion"))
+            {
+                object version = CatalogInput.Require(fields, "InventoryVersion");
+                if (!(version is int) || (int)version < 1)
+                    throw CatalogInput.Invalid();
+                Inventory.RequireSource(CatalogInput.Name(CatalogInput.Require(fields, "InventorySourceId")), (int)version);
+            }
+            Exceptions = new DomainExceptions(Inventory.Section("Exceptions"), DomainId, scope);
+        }
+    }
+
+    // Run only on private copies when creating a new profile. All targets and
+    // predicates remain in the editable declarations that the operator receives.
+    internal static class DomainDefaults
+    {
+        internal const string CredentialField = "domainCredentialClass";
+
+        private static Hashtable Test(string field, string operation, object value)
+        {
+            return new Hashtable { { "field", field }, { "op", operation }, { "value", value } };
+        }
+
+        private static Hashtable Against(string field, string operation, string parameter)
+        {
+            return Test(field, operation, new Hashtable { { "parameter", parameter } });
+        }
+
+        private static Hashtable All(params object[] terms)
+        {
+            return new Hashtable { { "all", terms } };
+        }
+
+        private static Hashtable Any(params object[] terms)
+        {
+            return new Hashtable { { "any", terms } };
+        }
+
+        private static Hashtable Credential(string kind)
+        {
+            return Test(CredentialField, "eq", kind);
+        }
+
+        private static void AddFact(Hashtable rule, string name)
+        {
+            string[] current = CatalogInput.Names(rule["facts"]);
+            if (!current.Contains(name))
+                rule["facts"] = current.Concat(new[] { name }).ToArray();
+        }
+
+        private static void PasswordTarget(Hashtable rule, string field, string comparison,
+            string humanParameter, int humanLimit, string manualParameter, int manualLimit)
+        {
+            AddFact(rule, CredentialField);
+            var targets = (Hashtable)rule["parameters"];
+            targets[humanParameter] = humanLimit;
+            targets[manualParameter] = manualLimit;
+            rule["applies"] = Any(Credential("Human"), Credential("Manual"));
+            rule["when"] = Any(
+                All(Credential("Human"), Against(field, comparison, humanParameter)),
+                All(Credential("Manual"), Against(field, comparison, manualParameter)));
+        }
+
+        internal static void Apply(Hashtable rule)
+        {
+            var targets = rule["parameters"] as Hashtable;
+            if (targets == null)
+                throw CatalogInput.Invalid();
+
+            switch (CatalogInput.Name(rule["id"]))
+            {
+                case DomainEvidence.Lifecycle:
+                    rule["kind"] = "decision";
+                    rule["severity"] = "Review";
+                    rule["guidance"] = "Verify the exact build against the approved catalog and review any active extension.";
+                    rule["facts"] = new[] { "enabled", "domainLifecycleSupported" };
+                    rule["when"] = Test("domainLifecycleSupported", "eq", false);
+                    targets["catalogVersion"] = 1;
+                    break;
+                case "policy.password.minimum.length":
+                case "gpo.account.password.minimum.length":
+                    targets["Policy.MinimumPasswordLength"] = 15;
+                    break;
+                case "policy.password.history":
+                case "gpo.account.password.history":
+                    targets["Policy.PasswordHistorySize"] = 24;
+                    break;
+                case "policy.lockout.duration":
+                case "gpo.account.lockout.duration":
+                    // A stored administrator-only sentinel cannot satisfy a timed minimum.
+                    rule["when"] = Against("property.setting.value", "lt", "Policy.LockoutDurationMinutes");
+                    break;
+                case "resultant.length":
+                case "playbook.password.policy.length":
+                    PasswordTarget(rule, "resultant.minimumLengthCharacters", "lt",
+                        "minimumCharacters", 15, "manualMinimumCharacters", 25);
+                    break;
+                case "resultant.history":
+                case "playbook.password.policy.history":
+                    targets["minimumHistory"] = 24;
+                    break;
+                case "resultant.age.maximum":
+                    PasswordTarget(rule, "resultant.maximumAgeDays", "gt",
+                        "maximumDays", 90, "manualMaximumDays", 365);
+                    rule["when"] = Any(rule["when"],
+                        All(Test("resultant.maximumAgeDays", "eq", 0),
+                            Test("parameters.allowNeverExpires", "eq", false)));
+                    break;
+                case "playbook.hygiene.password.age":
+                    PasswordTarget(rule, "passwordAgeDays", "gt",
+                        "limitDays", 90, "manualMaximumDays", 365);
+                    break;
+                case "account.expiry.flag":
+                    AddFact(rule, CredentialField);
+                    // Keep missing or conflicting classification unknown even on a general flag check.
+                    rule["applies"] = All(rule["applies"],
+                        Any(Credential("Human"), Credential("Manual"), Credential("Managed")));
+                    break;
+                case "user.personal.password.expiration.flag":
+                case "user.personal.password.age":
+                case "user.personal.expiration.remaining.1":
+                case "user.personal.expiration.remaining.2":
+                case "user.personal.expiration.remaining.7":
+                case "user.personal.expiration.remaining.21":
+                    AddFact(rule, CredentialField);
+                    rule["applies"] = All(Test("enabled", "eq", true), Credential("Human"));
+                    break;
+                case "user.service.password.expiration.flag":
+                case "user.service.password.age":
+                case "user.service.expiration.remaining.1.30":
+                case "user.service.expiration.remaining.31.60":
+                case "user.service.expiration.remaining.61.90":
+                    AddFact(rule, CredentialField);
+                    rule["applies"] = All(Test("enabled", "eq", true),
+                        Any(Credential("Manual"), Credential("Managed")));
+                    if ("user.service.password.expiration.flag".Equals(rule["id"]))
+                        rule["when"] = Test("passwordNeverExpires", "eq", true);
+                    break;
+                case "resultant.lockout.duration":
+                    targets["allowAdministratorOnly"] = false;
+                    break;
+                case "playbook.hygiene.lockout.threshold":
+                    rule["when"] = Any(Test("resultant.lockoutThreshold", "lt", 1),
+                        Against("resultant.lockoutThreshold", "gt", "expectedAttempts"));
+                    break;
+                case "playbook.hygiene.lockout.auto.unlock":
+                    rule["when"] = Any(Test("resultant.unlockMode", "eq", "AdministratorOnly"),
+                        All(Test("resultant.unlockMode", "eq", "Timed"),
+                            Against("resultant.durationMinutes", "lt", "expectedMinutes")));
+                    break;
+                case "user.inactivity.logon":
+                    targets["Policy.UserInactivityDays"] = 90;
+                    break;
+                case "computer.inactivity.logon":
+                case "computer.inactivity.password":
+                    targets["Policy.ComputerInactivityDays"] = 90;
+                    break;
+                case "playbook.hygiene.dormant.user":
+                case "playbook.hygiene.dormant.computer":
+                    AddFact(rule, "enabled");
+                    rule["applies"] = Test("enabled", "eq", true);
+                    rule["when"] = Against("confirmedInactivityLowerBoundDays", "gte", "limitDays");
+                    break;
+            }
+        }
+
+        // Non-personal alone cannot distinguish a managed identity from a manual one.
+        // No reader-supplied credential class or name can authorize this projection.
+        internal static string CredentialClass(Dictionary<string, object> facts)
+        {
+            object type, manual, managed;
+            facts.TryGetValue("acctType", out type);
+            if ((facts.TryGetValue("manualServiceIdentity", out manual) && !(manual is bool)) ||
+                (facts.TryGetValue("managedServiceIdentity", out managed) && !(managed is bool)))
+                return null;
+
+            bool human = "personal".Equals(type);
+            if (true.Equals(manual))
+                return human || true.Equals(managed) ? null : "Manual";
+            if (true.Equals(managed))
+                return human ? null : "Managed";
+            return human ? "Human" : null;
+        }
+    }
+
+    // A plan pins the independent onboarding record. It never grants permission to read.
+    public sealed class InventoryPlan
+    {
+        internal const string Identity = "AdminSDHolder.Identity";
+        internal readonly Dictionary<string, object> Selection;
+        internal readonly Dictionary<string, object> Enrollment;
+        internal readonly DateTimeOffset Expires;
+        internal readonly TimeSpan Duration;
+        public string DomainId { get { return (string)Selection["DomainId"]; } }
+        public string ScopeId { get { return (string)Selection["ScopeId"]; } }
+        public string Operation { get { return (string)Selection["Operation"]; } }
+
+        internal InventoryPlan(object selection, object inventory)
+        {
+            Selection = CatalogInput.Map(selection, 8);
+            foreach (string key in new[] { "DomainId", "ScopeId", "SourceId", "AuthorityId", "ReaderId", "ReaderViewId" })
+                CatalogInput.Name(CatalogInput.Require(Selection, key));
+            if (!Identity.Equals(CatalogInput.Require(Selection, "Operation")) ||
+                !(CatalogInput.Require(Selection, "Version") is int) || (int)Selection["Version"] < 1)
+                throw CatalogInput.Invalid();
+
+            if (inventory == null)
+                return;
+            var record = CatalogInput.Map(inventory, 13);
+            if (record.Count != 13 || !Matches(Selection, record) ||
+                !(CatalogInput.Require(record, "Approved") is bool) ||
+                !(CatalogInput.Require(record, "ObjectId") is Guid) || (Guid)record["ObjectId"] == Guid.Empty ||
+                !(CatalogInput.Require(record, "ExpiresUtc") is DateTimeOffset) ||
+                !(CatalogInput.Require(record, "MaximumDuration") is TimeSpan))
+                throw CatalogInput.Invalid();
+            CatalogInput.Name(CatalogInput.Require(record, "ApprovalId"));
+            Expires = (DateTimeOffset)record["ExpiresUtc"];
+            Duration = (TimeSpan)record["MaximumDuration"];
+            if (Duration <= TimeSpan.Zero || Duration > TimeSpan.FromSeconds(30))
+                throw CatalogInput.Invalid();
+            if ((bool)record["Approved"])
+                Enrollment = record;
+        }
+
+        internal static bool Matches(Dictionary<string, object> expected, Dictionary<string, object> actual)
+        {
+            foreach (var pair in expected)
+            {
+                object value;
+                if (!actual.TryGetValue(pair.Key, out value) || !pair.Value.Equals(value))
+                    return false;
+            }
+            return true;
+        }
+    }
+
+    // The source never receives the expected GUID or the approval. Each call must
+    // independently attest the identity it observed during this request.
+    public sealed class InventoryRequest
+    {
+        public Guid RequestId { get; private set; }
+        public string Operation { get; private set; }
+        public string DomainId { get; private set; }
+        public string ScopeId { get; private set; }
+        public string SourceId { get; private set; }
+        public string AuthorityId { get; private set; }
+        public string ReaderId { get; private set; }
+        public string ReaderViewId { get; private set; }
+        public DateTimeOffset StartedAt { get; private set; }
+        public TimeSpan Remaining { get; private set; }
+        public CancellationToken Cancellation { get; private set; }
+
+        internal InventoryRequest(InventoryPlan plan, Stopwatch watch, CancellationToken cancellation,
+            CatalogDeadline deadline, CatalogCoverage.ReferenceWindow window)
+        {
+            RequestId = Guid.NewGuid();
+            Operation = plan.Operation;
+            DomainId = plan.DomainId;
+            ScopeId = plan.ScopeId;
+            SourceId = (string)plan.Selection["SourceId"];
+            AuthorityId = (string)plan.Selection["AuthorityId"];
+            ReaderId = (string)plan.Selection["ReaderId"];
+            ReaderViewId = (string)plan.Selection["ReaderViewId"];
+            Cancellation = cancellation;
+            StartedAt = DateTimeOffset.UtcNow;
+            Remaining = plan.Duration - watch.Elapsed;
+            int? left = deadline == null ? null : deadline.Remaining;
+            if (left.HasValue && Remaining > TimeSpan.FromMilliseconds(left.Value))
+                Remaining = TimeSpan.FromMilliseconds(left.Value);
+            if (window != null && Remaining > window.Until - StartedAt)
+                Remaining = window.Until - StartedAt;
+            if (Remaining > plan.Expires - StartedAt)
+                Remaining = plan.Expires - StartedAt;
+        }
+
+        internal bool Fresh(Dictionary<string, object> fields, DateTimeOffset finished)
+        {
+            object id, time;
+            return fields.TryGetValue("RequestId", out id) && RequestId.Equals(id) &&
+                fields.TryGetValue("ObservedAt", out time) && time is DateTimeOffset &&
+                (DateTimeOffset)time >= StartedAt && (DateTimeOffset)time <= finished;
+        }
+    }
+
+    public sealed class InventoryResult
+    {
+        public string Status { get; private set; }
+        public string Reason { get; private set; }
+        public int ReadAttempts { get; private set; }
+        public DateTimeOffset? ObservedAt { get; private set; }
+
+        internal readonly string ReferenceId;
+
+        internal InventoryResult(string reason, int attempts, DateTimeOffset? observed = null, string reference = null)
+        {
+            ReferenceId = reference;
+            Status = observed.HasValue ? "IdentityMatched" : "Unknown";
+            Reason = reason;
+            ReadAttempts = attempts;
+            ObservedAt = observed;
+        }
+    }
+
+    public sealed class InventoryReview
+    {
+        private readonly InventoryPlan plan;
+        private readonly Func<InventoryRequest, object> current, read;
+
+        public InventoryReview(object selection, object inventory, Func<InventoryRequest, object> currentApproval,
+            Func<InventoryRequest, object> recordSource)
+        {
+            if (currentApproval == null || recordSource == null || currentApproval.Equals(recordSource))
+                throw CatalogInput.Invalid();
+            plan = new InventoryPlan(selection, inventory);
+            current = currentApproval;
+            read = recordSource;
+        }
+
+        internal void RequireManaged(CatalogPlan owner, object pages, object populations)
+        {
+            CatalogAnalyzer.RequireAdapter(current);
+            CatalogAnalyzer.RequireAdapter(read);
+            if (plan.DomainId != owner.Domain.DomainId || plan.ScopeId != owner.ScopeId ||
+                !plan.Selection["ReaderViewId"].Equals(owner.ReaderViewId) ||
+                Object.ReferenceEquals(current.Target, read.Target) ||
+                Object.ReferenceEquals(current.Target, pages) || Object.ReferenceEquals(current.Target, populations) ||
+                Object.ReferenceEquals(read.Target, pages) || Object.ReferenceEquals(read.Target, populations))
+                throw CatalogInput.Invalid();
+        }
+
+        public InventoryPlan Plan() { return plan; }
+
+        public InventoryResult Scan(InventoryPlan selected)
+        {
+            return Scan(selected, CancellationToken.None);
+        }
+
+        public InventoryResult Scan(InventoryPlan selected, CancellationToken cancellation)
+        {
+            if (!Object.ReferenceEquals(selected, plan))
+                throw CatalogInput.Invalid();
+            return Observe(null, null, cancellation);
+        }
+
+        internal InventoryResult Observe(ScanOperation worker, CatalogDeadline deadline, CancellationToken cancellation,
+            CatalogCoverage.ReferenceWindow window = null)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (plan.Enrollment == null)
+                return new InventoryResult("ApprovalRequired", 0);
+            var watch = Stopwatch.StartNew();
+            int attempts = 0;
+            try
+            {
+                var challenge = new InventoryRequest(plan, watch, cancellation, deadline, window);
+                if (window != null && (challenge.StartedAt < window.From || challenge.StartedAt >= window.Until))
+                    return new InventoryResult("DomainUnverified", 0);
+                if (deadline != null && deadline.Expired)
+                    return new InventoryResult("DeadlineExceeded", 0);
+                if (challenge.Remaining <= TimeSpan.Zero)
+                    return new InventoryResult("ApprovalExpired", 0);
+                var grant = CatalogInput.Map(worker == null ? current(challenge) :
+                    worker.ReadInventory(current, challenge, true), 15);
+                cancellation.ThrowIfCancellationRequested();
+                if (grant.Count != 15 || !challenge.Fresh(grant, DateTimeOffset.UtcNow) ||
+                    !InventoryPlan.Matches(plan.Enrollment, grant))
+                    return new InventoryResult("ApprovalNotCurrent", 0);
+
+                var request = new InventoryRequest(plan, watch, cancellation, deadline, window);
+                if (window != null && (request.StartedAt < window.From || request.StartedAt >= window.Until))
+                    return new InventoryResult("DomainUnverified", 0);
+                if (deadline != null && deadline.Expired)
+                    return new InventoryResult("DeadlineExceeded", 0);
+                if (request.Remaining <= TimeSpan.Zero || request.StartedAt < (DateTimeOffset)grant["ObservedAt"])
+                    return new InventoryResult("ApprovalExpired", 0);
+                cancellation.ThrowIfCancellationRequested();
+                attempts++;
+                var reply = CatalogInput.Map(worker == null ? read(request) :
+                    worker.ReadInventory(read, request, false), 13);
+                cancellation.ThrowIfCancellationRequested();
+                var finished = DateTimeOffset.UtcNow;
+                if (deadline != null && deadline.Expired)
+                    return new InventoryResult("DeadlineExceeded", attempts);
+                if (finished >= plan.Expires || watch.Elapsed >= plan.Duration)
+                    return new InventoryResult("ObservationExpired", attempts);
+                if (reply.Count != 13 || !request.Fresh(reply, finished) || !InventoryPlan.Matches(plan.Selection, reply) ||
+                    !(CatalogInput.Require(reply, "ObjectId") is Guid) || (Guid)reply["ObjectId"] == Guid.Empty ||
+                    !true.Equals(CatalogInput.Require(reply, "Visible")) || !true.Equals(CatalogInput.Require(reply, "Complete")))
+                    return new InventoryResult("UnqualifiedObservation", attempts);
+                if (!plan.Enrollment["ObjectId"].Equals(CatalogInput.Require(reply, "ObjectId")))
+                    return new InventoryResult("IdentityChanged", attempts);
+                return new InventoryResult("ApprovedIdentityObserved", attempts, (DateTimeOffset)reply["ObservedAt"],
+                    request.RequestId.ToString("D"));
+            }
+            catch (PipelineStoppedException) { throw; }
+            catch (OperationCanceledException) { throw; }
+            catch (OutOfMemoryException) { throw; }
+            catch (AccessViolationException) { throw; }
+            catch (Exception)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                return new InventoryResult(attempts == 0 ? "ApprovalUnavailable" : "RecordUnavailable", attempts);
+            }
         }
     }
 }

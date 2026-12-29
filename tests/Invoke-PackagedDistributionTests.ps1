@@ -1,10 +1,27 @@
 [CmdletBinding()]
 param(
     [string]$RepositoryRoot,
-    [ValidatePattern('^[0-9a-f]{40}$')][string]$SourceTree
+    [ValidatePattern('^[0-9a-f]{40}$')][string]$SourceTree,
+    [switch]$FastSmoke,
+    [ValidateSet('Catalog', 'Domain', 'Worker', 'Recovery', 'Account', 'Assessment', 'Coordinator', 'Combined')][string]$AffectedPackage
 )
 
 $ErrorActionPreference = 'Stop'
+if ($AffectedPackage -in 'Coordinator', 'Combined' -and
+    ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or $env:GITHUB_ACTIONS -cne 'true')) {
+    throw 'The affected coordinator checks require the hosted Windows identity fixture.'
+}
+if ($FastSmoke -and $AffectedPackage) { throw 'Select either FastSmoke or AffectedPackage.' }
+# Affected test-only packages keep real loader checks. Unscoped runs include every stage.
+$full = -not $FastSmoke -and -not $AffectedPackage
+$assessment = $full -or $AffectedPackage -in 'Assessment', 'Combined'
+$shortAssessment = -not ($assessment -or $AffectedPackage -eq 'Account')
+$includeDomain = $assessment -or $AffectedPackage -eq 'Domain'
+$includeCatalog = $includeDomain -or $AffectedPackage -eq 'Catalog'
+$includeRecovery = $assessment -or $AffectedPackage -eq 'Recovery'
+$coordinatorOnly = $AffectedPackage -eq 'Coordinator'
+$developmentChecks = $AffectedPackage -in 'Coordinator', 'Combined'
+$includeCoordinator = $full -or $developmentChecks
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent $PSScriptRoot
 }
@@ -38,6 +55,10 @@ foreach ($line in (Invoke-PackageGit (@('ls-tree', '-r', '--full-tree', $SourceT
 }
 [string[]]$expectedPaths = @($expectedBlobs.Keys)
 [Array]::Sort($expectedPaths, [StringComparer]::Ordinal)
+$shippedBinFiles = @($expectedPaths.Where({ $_.StartsWith('bin/', [StringComparison]::Ordinal) }))
+if ($shippedBinFiles.Count -ne 37 -or $expectedPaths.Count -ne 59) {
+    throw 'The direct-source package must contain 37 files in bin/ and 59 shipped files in total.'
+}
 
 function Get-VerifiedPackageInventory {
     param(
@@ -132,6 +153,13 @@ function Get-VerifiedPackageInventory {
         Write-Host ('PACKAGE_INVENTORY_WORK=' + (ConvertTo-Json -InputObject $work -Compress))
     }
     $inventoryText
+}
+
+function Assert-UnchangedDistribution([string]$PackageRoot, [string]$Loader, [string]$Initial) {
+    $rechecked = Get-VerifiedPackageInventory -PackageRoot $PackageRoot -Phase ($Loader + '-Recheck')
+    if ($rechecked -cne $Initial) {
+        throw ('The unpacked ' + $Loader + ' test changed package bytes.')
+    }
 }
 
 function Test-ManagedInstallerPackage {
@@ -257,6 +285,7 @@ function Start-PackagedCoordinator {
     $work = Join-Path $Root 'PackagedScanCoordinatorFixture'
     $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -PackageRoot "{1}" -FixtureRoot "{2}" -HostedIdentityFixture -InstallerInputs "{3}" -WaitForPackageChecks' -f
         $ScriptPath, $Distribution, $work, $Inputs
+    if ($developmentChecks) { $arguments += ' -DevelopmentChecks' }
     $start = [Diagnostics.ProcessStartInfo]::new($Executable, $arguments)
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $cache
@@ -300,19 +329,27 @@ function Receive-PackagedCoordinator($Child) {
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4E2D + ' ' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temporaryRoot)
 $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+if ($FastSmoke) { Write-Host 'PACKAGE_CHECK_SCOPE=FastSmoke' }
+elseif ($AffectedPackage) { Write-Host ('PACKAGE_CHECK_SCOPE=' + $AffectedPackage) }
+else { Write-Host 'PACKAGE_CHECK_SCOPE=Full' }
+$smokeLoaders = @()
+$affectedLoaders = @()
 $cases = @('Class')
 if ($windows) {
     $cases += 'Command'
 }
 $encoding = [Text.UTF8Encoding]::new($false)
 $packageFailure = $null
+# One clock distinguishes the overlapped Desktop broker from the time spent waiting for it.
+$packageClock = [Diagnostics.Stopwatch]::StartNew()
+function Write-PackageTime([string]$Stage) {
+    Write-Host ('PackageTime {0} elapsedMs={1}' -f $Stage, $packageClock.ElapsedMilliseconds)
+}
 $coordinatorChild = $null
 $brokerScratch = $null
 $receivedCoordinator = $false
 $packages = @{}
 try {
-    $hashFixture = Join-Path $PSScriptRoot 'PackageHashInventoryFixture.ps1'
-    & $hashFixture -Inventory ${function:Get-VerifiedPackageInventory} -OwnedRoot $temporaryRoot
     # Each loader needs an independent extraction and inventory of the same source tree.
     $zip = Join-Path $temporaryRoot 'distribution.zip'
     $null = Invoke-PackageGit (@('archive', '--format=zip', ('--output=' + $zip), $SourceTree, '--') + $packageRoots)
@@ -321,6 +358,10 @@ try {
         $inventoryFile = Join-Path $temporaryRoot ($case + '.sha256')
         Expand-Archive -LiteralPath $zip -DestinationPath $package
 
+        if ($case -ceq 'Class') {
+            & (Join-Path $PSScriptRoot 'PackageInventoryFixture.ps1') -Inventory ${function:Get-VerifiedPackageInventory} `
+                -OwnedRoot $temporaryRoot -ShippedPaths $expectedPaths -Distribution $package
+        }
         $inventory = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Initial')
         [IO.File]::WriteAllText($inventoryFile, $inventory + [char]10, $encoding)
         (Get-FileHash -LiteralPath $inventoryFile -Algorithm SHA256).Hash
@@ -335,7 +376,7 @@ try {
             $installerInputsPath = Join-Path $temporaryRoot 'installer inputs.json'
             # The signed broker reads installer inputs only after package-checks-finished.
             # Earlier cases own a separate verified copy, working directory and cache.
-            if ($env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop') {
+            if ($includeCoordinator -and $env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop') {
                 $brokerPackage = Join-Path $temporaryRoot 'Broker distribution'
                 Expand-Archive -LiteralPath $zip -DestinationPath $brokerPackage
                 if ((Get-VerifiedPackageInventory -PackageRoot $brokerPackage) -cne $inventory) {
@@ -344,6 +385,7 @@ try {
                 # Keep Desktop CodeDOM scratch ASCII. The package and owned fixture stay under the Unicode root.
                 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('broker-' + [guid]::NewGuid().ToString('N'))
                 $brokerScratch = (New-Item -ItemType Directory -Path $scratch -ErrorAction Stop).FullName
+                Write-PackageTime 'broker-background'
                 $coordinatorChild = Start-PackagedCoordinator $engine (Join-Path $PSScriptRoot 'PackagedScanCoordinatorFixture.ps1') $brokerPackage $temporaryRoot $installerInputsPath $brokerScratch
                 Write-Host 'PASS Desktop coordinator started from its verified package before independent loader and installer checks'
             }
@@ -396,16 +438,60 @@ try {
                 throw 'The manifest and direct binary selected different directory implementations.'
             }
             Write-Host 'PASS unpacked Windows bundled assembly identity via Manifest and Binary'
-            $installerInputs = Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
-                -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
-            [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
+            if ($includeCoordinator) {
+                Write-PackageTime 'installer-start'
+                $installerInputs = Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
+                    -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
+                Write-PackageTime 'installer-end'
+                [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
+            }
         }
     }
 
+    # A fresh -File client must load without the broker, even when the shell switch uses mixed case.
+    $clientRoot = Join-Path $temporaryRoot 'standalone foreground'
+    $clientBin = [IO.Directory]::CreateDirectory((Join-Path $clientRoot 'bin')).FullName
+    foreach ($part in 'Invoke-ADAnalyzerForeground.ps1', 'ForegroundClient.cs') {
+        [IO.File]::Copy((Join-Path $packages.Class.Path "bin/$part"), (Join-Path $clientBin $part))
+    }
+    [IO.File]::WriteAllText((Join-Path $clientRoot 'ADAnalyzer.foreground'), 'invalid')
+    $entry = Join-Path $clientBin 'Invoke-ADAnalyzerForeground.ps1'
+    # Reject the wait value before any connection. A loader failure alone also returns 1.
+    $start = [Diagnostics.ProcessStartInfo]::new($engine,
+        ('-NoLogo -NoProfile -NonInteractive -fIlE "{0}" -Shared -Verbose -Profile synthetic -WaitSeconds invalid' -f $entry))
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $child.StandardOutput.ReadToEndAsync()
+        $stderr = $child.StandardError.ReadToEndAsync()
+        $child.WaitForExit()
+        if ($child.ExitCode -ne 1 -or $stdout.Result.Trim() -cnotlike '*Foreground client loaded*' -or
+            $stderr.Result.Trim() -cne 'Shared scan unavailable. Check the approved profile, access and options.') {
+            throw 'The standalone foreground client did not reach the expected validation refusal.'
+        }
+    }
+    finally { $child.Dispose() }
+    Write-Host 'COLD_CLIENT=StandaloneMixedCaseFile'
+
     foreach ($case in @('Class', 'Command')) {
+        Write-PackageTime "$case-start"
         $package = $packages[$case].Path
         $inventory = $packages[$case].Inventory
         if ($case -in $cases) {
+            foreach ($first in 'Original', 'Changed') {
+                if ($shortAssessment) { break }
+                $generation = Join-Path $PSScriptRoot 'PackageGenerationFixture.ps1'
+                $root = Join-Path $temporaryRoot ("generation-$case-$first")
+                $receipt = @(& $engine -NoLogo -NoProfile -NonInteractive -File $generation `
+                    -Archive $zip -Root $root -Loader $case -First $first)
+                $receipt | Write-Host
+                $expected = "PASS packaged engine generation $first first via $case with identical reuse, changed root and in-place refusal"
+                if ($LASTEXITCODE -ne 0 -or @($receipt | Where-Object { $_ -ceq $expected }).Count -ne 1) {
+                    throw "Missing package generation receipt via $case ($first first)."
+                }
+            }
             $output = Join-Path $temporaryRoot ($case + ' output')
             $linkedOutput = Join-Path $temporaryRoot ($case + ' linked output')
             $gpoOutput = Join-Path $temporaryRoot ($case + ' GPO output')
@@ -433,7 +519,10 @@ try {
             Push-Location -LiteralPath $temporaryRoot
             try {
                 # Comparison starts in a fresh process with only the saved reports.
-                foreach ($stage in $stages.Keys) {
+                $stageNames = $stages.Keys
+                if ($shortAssessment) { $stageNames = @('Smoke') }
+                foreach ($stage in $stageNames) {
+                    if (-not $stages[$stage]) { throw ('Missing package stage: ' + $stage) }
                     $stageOutput = switch ($stage) {
                         'Smoke' { $output }
                         'GpoVersion' { $gpoOutput }
@@ -471,7 +560,7 @@ try {
                 Pop-Location
             }
 
-            if ($case -ceq 'Class') {
+            if (-not $shortAssessment -and $case -ceq 'Class') {
                 $coldFixture = Join-Path $PSScriptRoot 'SavedAccountEvidenceFixture.ps1'
                 $coldOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $coldFixture -RepositoryRoot $package)
                 $coldExit = $LASTEXITCODE
@@ -513,28 +602,30 @@ try {
                 Write-Host 'PASS unpacked package inert preview explanations via Class'
             }
 
-            $pairFixture = Join-Path $PSScriptRoot 'PackagedAccountReadPairFixture.ps1'
-            $pairArguments = @(
-                '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $pairFixture,
-                '-Root', $package, '-Route', $case, '-FixtureRoot', (Join-Path $temporaryRoot ('pair-' + $case))
-            )
-            $pairOutput = @(& $engine @pairArguments)
-            $pairExit = $LASTEXITCODE
-            $pairOutput | Write-Host
-            $pairMarkers = @(
-                'PASS cold approved pair artifact displayed ACCOUNT.DISABLED_STATE'
-                'PASS cold approved pair artifact displayed ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
-                ("PASS synthetic $case pair, 14 raw outcomes, cancellation, pre-admission and legacy selection, and six independent typed controls")
-            )
-            if ($windows -and $case -ceq 'Command') {
-                $pairMarkers += 'PASS Windows recorded-report launcher displayed paired next-logon uncertainty'
-            }
-            if ($pairExit -ne 0) {
-                throw 'The unpacked approved account pair fixture failed.'
-            }
-            foreach ($marker in $pairMarkers) {
-                if (@($pairOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
-                    throw ('The unpacked approved account pair did not report ' + $marker)
+            if (-not $shortAssessment) {
+                $pairFixture = Join-Path $PSScriptRoot 'PackagedAccountReadPairFixture.ps1'
+                $pairArguments = @(
+                    '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $pairFixture,
+                    '-Root', $package, '-Route', $case, '-FixtureRoot', (Join-Path $temporaryRoot ('pair-' + $case))
+                )
+                $pairOutput = @(& $engine @pairArguments)
+                $pairExit = $LASTEXITCODE
+                $pairOutput | Write-Host
+                $pairMarkers = @(
+                    'PASS cold approved pair artifact displayed ACCOUNT.DISABLED_STATE'
+                    'PASS cold approved pair artifact displayed ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
+                    ("PASS synthetic $case pair, 14 raw outcomes, cancellation, pre-admission and legacy selection, and six independent typed controls")
+                )
+                if ($windows -and $case -ceq 'Command') {
+                    $pairMarkers += 'PASS Windows recorded-report launcher displayed paired next-logon uncertainty'
+                }
+                if ($pairExit -ne 0) {
+                    throw 'The unpacked approved account pair fixture failed.'
+                }
+                foreach ($marker in $pairMarkers) {
+                    if (@($pairOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                        throw ('The unpacked approved account pair did not report ' + $marker)
+                    }
                 }
             }
 
@@ -565,7 +656,9 @@ try {
                 NamedDisabledUserPackaged = 'NamedDisabledUserDirect'
                 NamedNondelegablePackaged = 'NamedNondelegableDirect'
             }
-            foreach ($scopeCase in $assessmentCases.Keys) {
+            $accountNames = $assessmentCases.Keys
+            if ($shortAssessment) { $accountNames = @('RawDirectoryPackaged', 'ProfileFilePackaged') }
+            foreach ($scopeCase in $accountNames) {
                 if ($scopeCase -cin $pairedDirectCases.Values) { continue }
                 $childArguments = @(
                     '-NoLogo'
@@ -608,7 +701,15 @@ try {
                         }).Count -ne 1) {
                     throw ('The distinct cold positions after ' + $case + ' did not execute.')
                 }
+                if ($windows -and $scopeCase -ceq 'PreparedEvidencePackaged' -and @($childOutput | Where-Object {
+                            $_ -ceq ('PASS cold batch preflight after ' + $case + ' via Class with separate rule and ID observer')
+                        }).Count -ne 1) {
+                    throw ('Missing cold batch preflight after ' + $case)
+                }
                 if ($scopeCase -ceq 'PreparedDisabledEvidencePackaged') {
+                    if (@($childOutput -ceq ('PASS cold batch two checks and two subjects with independent recorded identities after ' + $case)).Count -ne 1) {
+                        throw ('Missing cold batch positions after ' + $case)
+                    }
                     Write-Host "PASS cold positions after $case with separately approved originals"
                 }
                 if ($scopeCase -ceq 'PasswordExpiryPackaged' -and @($childOutput | Where-Object {
@@ -657,6 +758,7 @@ try {
                     }
                     else {
                         $readmeMarkers += 'PASS unpacked README Class worker opt-in refusals 2 without acquisition'
+                        $readmeMarkers += 'PASS unpacked README offline example with finding, explicit clear and missing evidence'
                     }
                     foreach ($marker in $readmeMarkers) {
                         if (@($childOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
@@ -671,6 +773,16 @@ try {
                 }
             }
 
+            if ($FastSmoke) {
+                Assert-UnchangedDistribution $package $case $inventory
+                $smokeLoaders += $case
+                continue
+            }
+        }
+        else { continue }
+
+        if ($includeCatalog) {
+            Write-PackageTime "$case-paging"
             $pagingArguments = @(
                 '-NoLogo'
                 '-NoProfile'
@@ -728,6 +840,7 @@ try {
                 }
             }
 
+            Write-PackageTime "$case-catalog"
             $catalogFixture = Join-Path $PSScriptRoot 'CatalogScanFixture.ps1'
             $catalogOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $catalogFixture -PackageRoot $package -Loader $case)
             $catalogExit = $LASTEXITCODE
@@ -736,6 +849,8 @@ try {
                 throw ('The packaged catalog assessment failed via ' + $case)
             }
             foreach ($marker in @(
+                "PASS managed profile inventory observation and independent peer via $case"
+                "PASS current host approval at inventory dispatch via $case"
                 "PASS packaged catalog 909 decisions via $case"
                 "PASS catalog dimension and policy isolation via $case"
                 "PASS catalog configured dimension gaps via $case"
@@ -748,6 +863,7 @@ try {
                 "PASS domain role selection and pre-read conflict detection via $case"
                 "PASS catalog role paths via $case, GUID and SID disputes, 2 page orders, 24 evaluations, exact and rejected page limits"
                 "PASS domain lifecycle and managed identity evidence via $case"
+                "PASS domain service age and expiry alongside managed checks via $case"
                 "PASS current inventory and unambiguous approvals via $case"
                 "PASS domain exception scope and retained findings via $case"
                 "PASS default catalog scan and findings by object via $case"
@@ -764,6 +880,7 @@ try {
                 "PASS CatalogAuthority $case 20 rules, 66 oracle cases, 2 default controls"
                 "PASS CatalogGroupIdentity $case 2 page orders, 54 decisions, alias and path isolation"
                 "PASS CatalogWorkerGroups $case 9 users, 2 assessed groups, one range change and 62 decisions"
+                "PASS CatalogWorkerPrimaryBudget $case 4 incomplete primary controls, Group tail denial and 30 decisions"
                 "PASS CatalogWorkerJoint $case 74 decisions, independent roster and disputed aliases"
                 "PASS CatalogWorkerFamilies $case 7 arms, 52 independent rosters and 52 pages per arm"
                 "PASS CatalogWorkerPairs $case 52 families, 264 default and 267 configured pairs, two synthetic roster authorities"
@@ -787,6 +904,7 @@ try {
                 "PASS catalog independent population closure via $case"
                 "PASS catalog population cohorts and qualified identities via $case"
                 "PASS catalog mixed roster and direct group coverage via $case"
+                "PASS inventory expiry across five collection and receipt controls via $case"
                 "PASS catalog position approval isolation, 51 evaluations via $case"
                 "PASS catalog independent positions after approval expiry via $case"
                 "PASS catalog field selection at expiry and continuation via $case"
@@ -808,6 +926,8 @@ try {
                 "PASS catalog paged profile $case 8 then 9 conclusive, 13 after discovery"
                 "PASS CatalogPages $case 52 families, 264 active checks, split collection and rejected page controls"
                 "PASS catalog audit delivery via $case 18 cases, Scan and split evaluation"
+                "PASS catalog input names, maps and position identity via $case"
+                "PASS missing dimension before qualification on either axis via $case"
                 "PASS CatalogResultantProof $case 11 definitions, 9 example decisions, 13 isolated omissions"
                 "PASS CatalogControls $case 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
             )) {
@@ -816,6 +936,9 @@ try {
                 }
             }
 
+        }
+        if ($includeDomain) {
+            Write-PackageTime "$case-domain"
             $domainArguments = @(
                 '-NoLogo'
                 '-NoProfile'
@@ -954,8 +1077,11 @@ try {
                     Write-Host $marker
                 }
             }
+        }
 
-            if ($windows) {
+        if ($windows -and $AffectedPackage -ne 'Account') {
+            Write-PackageTime "$case-domain-end"
+            if (-not $coordinatorOnly) {
                 $copiedFileArguments = @(
                     '-NoLogo'
                     '-NoProfile'
@@ -990,7 +1116,7 @@ try {
                 Write-Host "PASS copied local input versions and scope via $case"
             }
 
-            if ($case -ceq 'Command' -and $windows) {
+            if ($case -ceq 'Command') {
                 $workerWitnesses = [ordered]@{
                     'PackagedArtifactSaveRecoveryFixture.ps1' = @(
                         'PASS protected Save acknowledged and freshly recovered exact publication'
@@ -1035,6 +1161,7 @@ try {
                         'PASS packaged worker bounded admission and detached intent'
                         'PASS packaged pair refused while the scan worker owns capacity'
                         'PASS packaged worker self-dependent wait and disposal refusal'
+                        'PASS packaged worker refused a changed engine generation before acquisition and settled without retry'
                         'PASS packaged worker usable result while cleanup owns capacity'
                         'PASS packaged worker settled while its foreground observer reentered Status and waited for the issued result'
                         'PASS packaged worker independent scoped decisions and known population gaps'
@@ -1053,8 +1180,9 @@ try {
                         'PASS unpacked package scan worker foreground Stop and provider settlement'
                     )
                 }
-                if ($env:GITHUB_ACTIONS -ceq 'true') {
+                if ($includeCoordinator -and $env:GITHUB_ACTIONS -ceq 'true') {
                     $workerWitnesses['PackagedScanCoordinatorFixture.ps1'] = @(
+                        if ($developmentChecks) { 'COORDINATOR_DEPTH=Development' }
                         'PASS packaged Windows coordinator rejected detached offers and recovered an issued request after reply loss'
                         'PASS packaged Windows coordinator bound two authenticated pipe clients to direct synthetic operator approvals'
                         'PASS packaged Windows coordinator refused withdrawn offers, stale authority, and unapproved receipt disclosure'
@@ -1065,6 +1193,8 @@ try {
                         'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
                         'PASS packaged restricted journal retained a successful result without a terminal receipt and refused replay after owner loss'
                         'PASS packaged restricted journal recovered one committed receipt across failed retirement and two racing claimants'
+                        'PASS packaged restricted journal race between sibling processes retained one unresolved reservation without replay'
+                        'PASS packaged restricted journal race between sibling processes recovered the original terminal receipt without replay'
                         'PASS packaged shared catalog revoked the connected initiator and allowed the authenticated peer to cancel'
                         'PASS packaged shared catalog retained stalled authorization charges and preserved both operation issuers'
                         'PASS packaged shared catalog rechecked peer summary disclosure without additional reads'
@@ -1089,8 +1219,11 @@ try {
                         'PASS packaged report expiry enforced seven and thirty days across revision changes and refused further disclosure while pinned'
                         'PASS packaged broker startup removed only the due settled report in its approved partition and preserved quota refusals'
                         'PASS packaged same-label report partition retained its exact report and quota refusal through original expiry'
+                        'PASS packaged dormant report stayed charged through two host quota refusals and the next Save succeeded after authorized retirement'
                         'PASS fresh packaged broker reconciled the lost reply twice by exact request without restarting work'
                         'PASS packaged report reopened the first exact publication for a different approved peer after broker restart'
+                        'PASS packaged two-user issue matched independent positions and rejected swapped verdicts and a changed check'
+                        'PASS packaged approved peer reopened those positions after restart and rejected swapped verdicts and a changed check'
                         'PASS packaged report denied an excluded peer and enforced revocation before and during disclosure without dispatch'
                         'PASS packaged report required the current and original approvals across edition turnover and refused an unrelated profile'
                         'PASS observed broker transfer reopened one report without managed collection, reevaluation, path resolution or publication'
@@ -1099,6 +1232,7 @@ try {
                         'PASS packaged peer reopened a Limited report without losing the exception link, underlying finding or missing subject count'
                         'PASS packaged CLI selected exact object rows and links from small and oversized indexed reports'
                         'PASS packaged indexed report refused raw access for both operators and refused both reads after peer revocation'
+                        'PASS packaged indexed report bounded the second reader during validation and row ACK while controls stayed responsive'
                         'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
                         'PASS packaged README shared CLI without Verbose saved Limited detail, detached and reopened by confirmed ID'
                         'PASS packaged background refused missing Save, stale consent and unavailable grants without replay'
@@ -1133,7 +1267,9 @@ try {
                         'PASS packaged shared foreground kept one r7 waiter through contention and refused delayed starts after Busy and terminal loss'
                         'PASS packaged shared foreground released the restored r9 slot to one bounded PowerShell waiter'
                         'PASS packaged shared registration after drain served operator 64 on a second profile and refused 65'
-                        'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
+                        if (-not $developmentChecks) {
+                            'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
+                        }
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
                         'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
                         'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
@@ -1142,7 +1278,9 @@ try {
                         'PASS packaged Windows coordinator bounded shutdown waits at broker admission and at directory drain'
                         'PASS packaged Windows journal recovered one terminal receipt after authenticated retirement was blocked'
                         'PASS packaged Windows journal refused admission at the injected 16384 receipt counter boundary'
-                        'PASS packaged Windows journal refused admission before and after reopen with 16384 protected terminal receipts'
+                        if (-not $developmentChecks) {
+                            'PASS packaged Windows journal refused admission before and after reopen with 16384 protected terminal receipts'
+                        }
                         'PASS packaged Windows coordinator kept active controls responsive during a blocked historical read'
                         'PASS packaged Windows coordinator kept active controls responsive during an incomplete client frame'
                         'PASS packaged Windows coordinator served concurrent owner controls through held history and a split frame'
@@ -1162,6 +1300,14 @@ try {
                     )
                 }
                 foreach ($fixtureName in $workerWitnesses.Keys) {
+                    if ($coordinatorOnly -and $fixtureName -notin 'CoordinatorFamilyIntentFixture.ps1', 'PackagedScanCoordinatorFixture.ps1') {
+                        continue
+                    }
+                    if (-not $includeRecovery -and $fixtureName -in 'PackagedArtifactSaveRecoveryFixture.ps1',
+                        'ProtectedSaveColdHandoffFixture.ps1', 'PackagedCheckpointFixture.ps1', 'PackagedCheckpointResumeFixture.ps1') {
+                        continue
+                    }
+                    Write-PackageTime "$fixtureName-start"
                     $workerFixture = Join-Path $PSScriptRoot $fixtureName
                     # The child can keep a Windows DLL mapped until process exit.
                     $fixtureRoot = Join-Path $temporaryRoot ([IO.Path]::GetFileNameWithoutExtension($fixtureName))
@@ -1190,10 +1336,12 @@ try {
                     else {
                         if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1') {
                             $workerArguments += @('-HostedIdentityFixture', '-InstallerInputs', $installerInputsPath)
+                            if ($developmentChecks) { $workerArguments += '-DevelopmentChecks' }
                         }
                         $workerOutput = @(& $engine @workerArguments)
                         $workerExit = $LASTEXITCODE
                     }
+                    Write-PackageTime "$fixtureName-end"
                     $workerOutput | Write-Host
                     if ($workerExit -ne 0) {
                         throw ('The unpacked scan worker fixture did not execute successfully: ' + $fixtureName)
@@ -1229,7 +1377,9 @@ try {
                     throw 'The unpacked scan worker cleanup fault fixture did not execute successfully.'
                 }
             }
+        }
 
+        if (-not $shortAssessment) {
             if ($case -ceq 'Class') {
                 $comparisonFixture = Join-Path $PSScriptRoot 'CompareAccountEvidenceFixture.ps1'
                 $comparisonOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $comparisonFixture -RepositoryRoot $package)
@@ -1259,12 +1409,9 @@ try {
             if ($computerExit -ne 0 -or @($computerOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
                 throw ('The unpacked selected disabled computer fixture did not execute via ' + $case + '.')
             }
-
-            $rechecked = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Recheck')
-            if ($rechecked -cne $inventory) {
-                throw ('The unpacked ' + $case + ' test changed package bytes.')
-            }
         }
+        Assert-UnchangedDistribution $package $case $inventory
+        if ($AffectedPackage) { $affectedLoaders += $case }
     }
 
     if ($null -ne $coordinatorChild -and -not $receivedCoordinator) {
@@ -1273,6 +1420,18 @@ try {
     if ($inventoryHashes.Count -ne 2 -or $inventoryHashes[0] -cne $inventoryHashes[1]) {
         throw 'Independent archives did not produce identical file inventories.'
     }
+    if ($FastSmoke) {
+        $requiredLoaders = if ($windows) { 'Class,Command' } else { 'Class' }
+        if (($smokeLoaders -join ',') -cne $requiredLoaders) { throw 'Missing packaged smoke route.' }
+        Write-Host ('PACKAGE_SMOKE_LOADERS=' + $requiredLoaders)
+    }
+    elseif ($AffectedPackage) {
+        $actualLoaders = $affectedLoaders -join ','
+        $requiredLoaders = if ($windows) { 'Class,Command' } else { 'Class' }
+        if ($actualLoaders -cne $requiredLoaders) { throw 'Missing affected package route.' }
+        Write-Host ('PACKAGE_AFFECTED_LOADERS=' + $actualLoaders)
+    }
+    Write-PackageTime 'verified'
     Write-Host ('PACKAGE_TREE=' + $SourceTree)
     Write-Host ('PACKAGE_FILES=' + $expectedPaths.Count)
     Write-Host ('PACKAGE_INVENTORY_SHA256=' + $inventoryHashes[0])

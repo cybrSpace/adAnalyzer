@@ -148,14 +148,15 @@ try {
     $script:AllowCompilation = $false
     function script:Add-Type {
         [CmdletBinding()]
-        param([string]$Path)
+        param([string]$TypeDefinition)
 
         if (-not $script:AllowCompilation) {
             $script:Forbidden.Add('Add-Type')
             throw 'Construction attempted to compile journal support.'
         }
-        $expectedPath = Join-Path $RepositoryRoot 'bin/ADJournalLease.cs'
-        Assert-Inspection ([IO.Path]::GetFullPath($Path) -ceq $expectedPath) 'Unexpected fixture compilation target.'
+        $supportPath = Join-Path $RepositoryRoot 'bin/RuntimeSupport.cs'
+        $expectedSource = "#define ADANALYZER_JOURNAL_LEASE`n" + [IO.File]::ReadAllText($supportPath)
+        Assert-Inspection ($TypeDefinition -ceq $expectedSource) 'Unexpected fixture compilation target.'
         Microsoft.PowerShell.Utility\Add-Type @PSBoundParameters
     }
     $hadReservationType = $null -ne ('ADAnalyzer.AccountEffectReservation' -as [type])

@@ -11,8 +11,10 @@ from pathlib import Path
 import re
 import sys
 
-from windows_regression_ci import ASSESSMENT_BALANCED_SCHEDULE, GROUPS, standard_groups, verify_completion
-from windows_suite_pilot import RUNTIMES
+from windows_regression_ci import (
+    ASSESSMENT_BALANCED_SCHEDULE, DISTRIBUTION_SCHEDULE, GROUPS, verify_completion,
+)
+from windows_suite_pilot import ASSESSMENT_SPLIT, DISTRIBUTION_SPLIT, RUNTIMES
 
 
 BEGIN = "PILOT_SUITE_BEGIN "
@@ -59,11 +61,15 @@ def read_receipt(path, expected_context, version):
     result = record["result"]
     if (result["commit"], result["tree"]) != (context["commit"], context["tree"]):
         raise ValueError("receipt checkout and result disagree")
-    groups = GROUPS
-    if "suiteSchedule" in record:
-        groups = standard_groups(version)
-        if record["suiteSchedule"] != ASSESSMENT_BALANCED_SCHEDULE or groups == GROUPS:
-            raise ValueError("receipt schedule is ineligible for the verified runtime lane")
+    # Decode each receipt against the plan used when the job ran.
+    if "suiteSchedule" not in record:
+        groups = GROUPS
+    elif record["suiteSchedule"] == ASSESSMENT_BALANCED_SCHEDULE and version == "5.1":
+        groups = ASSESSMENT_SPLIT
+    elif record["suiteSchedule"] == DISTRIBUTION_SCHEDULE:
+        groups = DISTRIBUTION_SPLIT
+    else:
+        raise ValueError("receipt schedule is ineligible for the verified runtime lane")
     if verify_completion(result, groups) != record["suiteIds"]:
         raise ValueError("receipt suite order differs from the verified standard suite plan")
     runtime = result["samples"][0]["runtime"]

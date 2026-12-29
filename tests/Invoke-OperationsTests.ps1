@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot)
+param([string]$RepositoryRoot, [switch]$PrePush)
 $ErrorActionPreference = 'Stop'
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -130,6 +130,281 @@ function Invoke-Test([string]$Name, [scriptblock]$Body) {
         $script:Failed++
         Write-Host "FAIL $Name : $_"
     }
+}
+
+function Invoke-XmlFixtureBatch {
+    param([string]$Fixture, [string]$Name, [Collections.IDictionary]$Cases, [string]$Label = $Name)
+
+    # Only pure cases sharing the same loader and writer. The child resets case state.
+    $engine = (Get-Process -Id $PID).Path
+    $batch = & {
+        $ErrorActionPreference = 'Continue'
+        $PSNativeCommandUseErrorActionPreference = $false
+        $lines = @(& $engine -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot $Fixture) -Batch 2>&1)
+        [pscustomobject]@{ Lines = $lines; ExitCode = $LASTEXITCODE }
+    }
+
+    # No credit for a missing, duplicate, reordered or extra receipt, or a contradictory exit.
+    $results = @{}
+    $failed = $false
+    if ($batch.Lines.Count -eq $Cases.Count) {
+        $index = 0
+        foreach ($case in $Cases.Keys) {
+            $expected = "PASS $Label $case"
+            if ($null -ne $Cases[$case]) {
+                $expected += ' ' + $Cases[$case]
+            }
+            $line = $batch.Lines[$index++]
+            if ($line -is [string] -and $line -ceq $expected) {
+                $results.Add($case, $null)
+            }
+            elseif ($line -is [string] -and $line -clike "FAIL $Label ${case}: *") {
+                $results.Add($case, $line)
+                $failed = $true
+            }
+        }
+    }
+    $missing = @($Cases.Keys | Where-Object { -not $results.ContainsKey($_) })
+    $complete = $missing.Count -eq 0 -and $batch.ExitCode -eq [int]$failed
+    foreach ($case in $Cases.Keys) {
+        Invoke-Test ("${Name}: $case") {
+            if (-not $complete) {
+                throw "$Fixture returned $($batch.Lines.Count)/$($Cases.Count) lines, exit $($batch.ExitCode). Invalid receipts: $($missing -join ', ')."
+            }
+            if ($results[$case]) {
+                throw $results[$case]
+            }
+        }
+    }
+}
+
+function Assert-OperationReceipt([string]$Marker, [object[]]$Lines, [bool]$Failed) {
+    if ($Failed -or $Lines.Count -ne 1 -or $Lines[0] -isnot [string] -or $Lines[0] -cne $Marker) {
+        throw "Expected exactly '$Marker' from a successful fixture. Received $($Lines.Count) lines, failed=$Failed."
+    }
+}
+
+function Invoke-OperationFixture {
+    param(
+        [string]$Fixture, [string]$Name, [string]$Label,
+        [Collections.IDictionary]$Cases, [string[]]$InMemory,
+        [switch]$ShowReceipt
+    )
+
+    # PowerShell 7.7 emits one warning per CSV conversion. Derive the message
+    # from this runtime and require the case-specific conversion count.
+    $csvWarning = @([pscustomobject]@{ Value = 1 } | ConvertTo-Csv -NoTypeInformation 3>&1 |
+            Where-Object { $_ -is [Management.Automation.WarningRecord] })
+    if ($csvWarning.Count -gt 1) { throw 'Unexpected CSV calibration diagnostics.' }
+    $csvConversions = @{
+        'SecretNativeValueFixture.ps1/Export' = 30
+        'SecretPresenceMergeFixture.ps1/Exports' = 10
+        'DictionaryMetadataFixture.ps1/Exports' = 4
+        'EvidenceProjectorFixture.ps1/Loading' = 2
+    }
+    $path = Join-Path $PSScriptRoot $Fixture
+    $engine = (Get-Process -Id $PID).Path
+    foreach ($case in $Cases.Keys) {
+        if ($PrePush) {
+            $key = "$Fixture/$case"
+            if ($key -cnotin $prePushCases) { continue }
+            if ($key -cne $prePushCases[$script:Passed + $script:Failed]) {
+                throw "Missing, repeated or out-of-order PrePush case at $key."
+            }
+        }
+        $expectedWarnings = $csvWarning.Count * [int]$csvConversions["$Fixture/$case"]
+        Invoke-Test ("${Name}: $case") {
+            $marker = "PASS $Label $case $($Cases[$case])"
+            # Desktop failed the next parent profile reset after a nested loader closed.
+            # Keep those cases in child processes so their classes cannot affect the suite.
+            if ($PSVersionTable.PSEdition -eq 'Core' -and $case -cin $InMemory) {
+                # One new runspace per case. The unchanged script owns its loader,
+                # type data, errors, function overrides, counters and disposal.
+                $runner = [powershell]::Create()
+                try {
+                    $program = {
+                        param($Path, $Scenario)
+                        $ErrorActionPreference = 'Stop'
+                        & $Path -Case $Scenario
+                        if (-not $? -or $LASTEXITCODE) { throw "Fixture exited with $LASTEXITCODE." }
+                    }
+                    $null = $runner.AddScript($program.ToString()).AddArgument($path).AddArgument($case)
+                    $output = @($runner.Invoke())
+                    $receipts = @($runner.Streams.Information | ForEach-Object { $_.ToString() })
+                    foreach ($warning in $runner.Streams.Warning) {
+                        if ($warning.Message -cne $csvWarning[0].Message) { throw 'Unexpected fixture warning.' }
+                    }
+                    $invalid = $runner.HadErrors -or $runner.Streams.Error.Count -ne 0 -or
+                        $runner.Streams.Warning.Count -ne $expectedWarnings -or $output.Count -ne 0
+                    Assert-OperationReceipt $marker $receipts $invalid
+                }
+                finally {
+                    $runner.Dispose()
+                }
+            }
+            else {
+                # Loading, uncaught failures, legacy imports and unlisted cases
+                # retain the real engine, native streams and process exit code.
+                $fresh = & {
+                    $ErrorActionPreference = 'Continue'
+                    $PSNativeCommandUseErrorActionPreference = $false
+                    $lines = @(& $engine -NoLogo -NoProfile -NonInteractive -File $path -Case $case 2>&1)
+                    [pscustomobject]@{ Lines = $lines; ExitCode = $LASTEXITCODE }
+                }
+                if ($fresh.ExitCode -ne 0) {
+                    throw "$Fixture exited with $($fresh.ExitCode)."
+                }
+                $receipts = $fresh.Lines
+                if ($expectedWarnings) {
+                    if ($receipts.Count -ne ($expectedWarnings + 1)) { throw 'Wrong CSV warning count.' }
+                    for ($index = 0; $index -lt $expectedWarnings; $index++) {
+                        $line = $receipts[$index] -creplace '\x1b\[[0-9;]*m', ''
+                        if ($receipts[$index] -isnot [string] -or $line -cne ('WARNING: ' + $csvWarning[0].Message)) {
+                            throw 'Unexpected fixture diagnostic.'
+                        }
+                    }
+                    $receipts = @($receipts[$expectedWarnings])
+                }
+                # The console host prints ShouldProcess previews even with no pipeline output.
+                if ($case -ceq 'Exports' -and $Fixture -cin 'SecretPresenceMergeFixture.ps1', 'DictionaryMetadataFixture.ps1') {
+                    $target = if ($Fixture -ceq 'SecretPresenceMergeFixture.ps1') { 'merge' } else { 'metadata' }
+                    $preview = '^What if: Performing the operation "Export assessment projection" on target "memory-only-' +
+                        $target + '(?:\.(?:json|html|csv))?"\.$'
+                    $receipts = @($receipts | Where-Object { $_ -isnot [string] -or $_ -cnotmatch $preview })
+                }
+                if ($Fixture -ceq 'SecretIndicatorFixture.ps1' -and $case -ceq 'Serialization' -and
+                    $receipts.Count -eq 2 -and $receipts[0] -is [string] -and
+                    $receipts[0] -cmatch '^INFO secret indicator empty-class JSON emitted: (True|False)$') {
+                    Write-Host $receipts[0]
+                    $receipts = @($receipts[1])
+                }
+                Assert-OperationReceipt $marker $receipts $false
+            }
+            if ($ShowReceipt) { Write-Host $marker }
+        }
+    }
+}
+
+function Invoke-OperationCases {
+    # Neither a partial result nor a successful-looking receipt alongside a
+    # failure may stand in for a completed case.
+    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @() $false }
+    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @('PASS case 2', 'PASS case 2') $false }
+    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @('PASS case 20') $false }
+    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @('PASS case 2') $true }
+
+    $nativeValueCases = [ordered]@{
+        Ordinary = 20
+        Shadows = 15
+        Records = 15
+        SafeData = 15
+        Export = 15
+        Disposed = 4
+        GetterIsolation = 4
+        ExplicitCollection = 4
+    }
+    Invoke-OperationFixture 'SecretNativeValueFixture.ps1' 'Native secret presence' 'native secret presence' $nativeValueCases @(
+        'Ordinary', 'Shadows', 'Records', 'SafeData', 'Export', 'GetterIsolation', 'ExplicitCollection'
+    )
+
+    $secretIndicatorCases = [ordered]@{
+        Construction = 6
+        Parity = 111
+        Presence = 44
+        Baselines = 28
+        Records = 21
+        XmlNames = 23
+        Xml = 31
+        Text = 51
+        Metadata = 16
+        Errors = 21
+        Ownership = 10
+        Isolation = 7
+        Serialization = 8
+        Loading = 9
+    }
+    Invoke-OperationFixture 'SecretIndicatorFixture.ps1' 'Secret indicator object API' 'secret indicator' $secretIndicatorCases @(
+        'Construction', 'Parity', 'Presence', 'Baselines', 'Records', 'XmlNames', 'Xml', 'Text', 'Metadata', 'Ownership', 'Isolation'
+    )
+
+    $presenceMergeCases = [ordered]@{
+        Order = 32
+        Aliases = 82
+        Types = 44
+        Tagged = 58
+        Nested = 6
+        Getters = 10
+        Controls = 12
+        Exports = 34
+    }
+    Invoke-OperationFixture 'SecretPresenceMergeFixture.ps1' 'Secret presence merge' 'secret presence merge' $presenceMergeCases @(
+        'Order', 'Aliases', 'Types', 'Tagged', 'Nested', 'Getters', 'Controls', 'Exports'
+    ) -ShowReceipt
+
+    $evidenceProjectorCases = [ordered]@{
+        Characterization = 122
+        Metadata = 2
+        References = 16
+        Errors = 32
+        Capabilities = 4
+        Construction = 4
+        Direct = 116
+        Binding = 10
+        Ownership = 123
+        Isolation = 6
+        Serialization = 7
+        Loading = 5
+        Uncaught = 24
+    }
+    Invoke-OperationFixture 'EvidenceProjectorFixture.ps1' 'Evidence projector object API' 'evidence characterization' $evidenceProjectorCases @(
+        'Characterization', 'Metadata', 'References', 'Capabilities', 'Construction', 'Direct', 'Binding', 'Ownership', 'Isolation', 'Serialization'
+    )
+
+    $dictionaryMetadataCases = [ordered]@{
+        Controls = 8
+        Projection = 4
+        Maps = 230
+        Getter = 6
+        Faults = 24
+        Profiles = 28
+        Exports = 13
+        Loading = 3
+        Uncaught = 6
+        Consumers = 5
+        Legacy = 4
+    }
+    Invoke-OperationFixture 'DictionaryMetadataFixture.ps1' 'Native dictionary metadata' 'dictionary metadata' $dictionaryMetadataCases @(
+        'Controls', 'Projection', 'Maps', 'Getter', 'Profiles', 'Exports', 'Consumers'
+    )
+}
+
+if ($PrePush) {
+    try {
+        # Older engines can pass the broken runner because they omit the CSV diagnostic.
+        $warning = @([pscustomobject]@{ Value = 1 } | ConvertTo-Csv -NoTypeInformation 3>&1 |
+                Where-Object { $_ -is [Management.Automation.WarningRecord] })
+        if ($warning.Count -ne 1) {
+            throw 'PrePush needs the CSV diagnostic emitted by PowerShell 7.7. Run with pwsh 7.7.'
+        }
+
+        # Keep both resets in one parent. The remaining four cases exercise
+        # the real warning and process boundaries in the regular suite.
+        $prePushCases = @(
+            'SecretNativeValueFixture.ps1/Ordinary'
+            'SecretNativeValueFixture.ps1/Shadows'
+            'SecretNativeValueFixture.ps1/Export'
+            'SecretPresenceMergeFixture.ps1/Exports'
+            'EvidenceProjectorFixture.ps1/Loading'
+            'DictionaryMetadataFixture.ps1/Exports'
+        )
+        Invoke-OperationCases
+        Write-Host ("PrePush operations passed={0} failed={1}" -f $script:Passed, $script:Failed)
+        if ($script:Failed -or $script:Passed -ne $prePushCases.Count) { exit 1 }
+    }
+    finally {
+        Remove-Item -LiteralPath $script:Temporary -Recurse -Force -WhatIf:$false -Confirm:$false
+    }
+    return
 }
 
 function Assert-AssessmentCoverageExport {
@@ -3282,13 +3557,15 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         Assert-Equal 0 $script:Reads
     }
 
+    Invoke-XmlFixtureBatch 'DtdProjectionFixture.ps1' 'DTD presence boundary' ([ordered]@{
+        Document = $null
+        Element = $null
+        Text = $null
+        Malformed = $null
+        SafeData = $null
+        Export = $null
+    }) 'DTD projection'
     foreach ($case in @(
-            'Document',
-            'Element',
-            'Text',
-            'Malformed',
-            'SafeData',
-            'Export',
             'WhatIf',
             'Controls',
             'NoExpansion'
@@ -3308,32 +3585,18 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         }
     }
 
-    foreach ($case in @(
-            'Owner',
-            'Unsupported',
-            'Parity',
-            'Defaults',
-            'Namespace',
-            'RootSecret',
-            'Document',
-            'Isolation',
-            'DocumentDefaults',
-            'SchemaIsolation'
-        )) {
-        Invoke-Test ('XML node boundary: ' + $case) {
-            $executable = (Get-Process -Id $PID).Path
-            $output = & $executable -NoLogo -NoProfile -NonInteractive -File (
-                Join-Path $PSScriptRoot 'XmlNodeBoundaryFixture.ps1'
-            ) -Case $case 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                foreach ($line in $output) {
-                    Write-Host ('Fixture output: ' + [string]$line)
-                }
-                throw ($output -join [Environment]::NewLine)
-            }
-            Assert-True (($output -join ' ') -like ('*PASS XML node boundary ' + $case + '*')) 'Fresh process did not execute selected case.'
-        }
-    }
+    Invoke-XmlFixtureBatch 'XmlNodeBoundaryFixture.ps1' 'XML node boundary' ([ordered]@{
+        Owner = $null
+        Unsupported = $null
+        Parity = $null
+        Defaults = $null
+        Namespace = $null
+        RootSecret = $null
+        Document = $null
+        Isolation = $null
+        DocumentDefaults = $null
+        SchemaIsolation = $null
+    })
     $nativeCases = [ordered]@{
         Parity = 18
         LocalName = 4
@@ -3416,29 +3679,7 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         Collisions = 8
         DtdConsumer = 4
     }
-    foreach ($case in $consumerCases.Keys) {
-        Invoke-Test ('XML consumer projection: ' + $case) {
-            $executable = (Get-Process -Id $PID).Path
-            $arguments = @(
-                '-NoLogo'
-                '-NoProfile'
-                '-NonInteractive'
-                '-File'
-                (Join-Path $PSScriptRoot 'XmlConsumerProjectionFixture.ps1')
-                '-Case'
-                $case
-            )
-            $output = & $executable @arguments 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                foreach ($line in $output) {
-                    Write-Host ('Fixture output: ' + [string]$line)
-                }
-                throw 'Fresh XML consumer fixture failed.'
-            }
-            $marker = 'PASS XML consumer projection ' + $case + ' ' + $consumerCases[$case]
-            Assert-True (($output -join ' ') -like ('*' + $marker + '*')) 'Fresh process did not execute every selected consumer scenario.'
-        }
-    }
+    Invoke-XmlFixtureBatch 'XmlConsumerProjectionFixture.ps1' 'XML consumer projection' $consumerCases
 
     $dictionaryCases = [ordered]@{
         Lookup = 72
@@ -3494,231 +3735,7 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         }
     }
 
-    $nativeValueCases = [ordered]@{
-        Ordinary = 20
-        Shadows = 15
-        Records = 15
-        SafeData = 15
-        Export = 15
-        Disposed = 4
-        GetterIsolation = 4
-        ExplicitCollection = 4
-    }
-    foreach ($case in $nativeValueCases.Keys) {
-        Invoke-Test ('Native secret presence: ' + $case) {
-            $executable = (Get-Process -Id $PID).Path
-            $arguments = @(
-                '-NoLogo'
-                '-NoProfile'
-                '-NonInteractive'
-                '-File'
-                (Join-Path $PSScriptRoot 'SecretNativeValueFixture.ps1')
-                '-Case'
-                $case
-            )
-            $output = & $executable @arguments 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                foreach ($line in $output) {
-                    Write-Host ('Fixture output: ' + [string]$line)
-                }
-                throw 'Fresh native secret presence fixture failed.'
-            }
-            $marker = 'PASS native secret presence ' + $case + ' ' + $nativeValueCases[$case]
-            Assert-True (($output -join ' ') -like ('*' + $marker + '*')) 'Fresh process did not execute every native presence scenario.'
-        }
-    }
-
-    $secretIndicatorCases = [ordered]@{
-        Construction = 6
-        Parity = 111
-        Presence = 44
-        Baselines = 28
-        Records = 21
-        XmlNames = 23
-        Xml = 31
-        Text = 51
-        Metadata = 16
-        Errors = 21
-        Ownership = 10
-        Isolation = 7
-        Serialization = 8
-        Loading = 9
-    }
-    foreach ($case in $secretIndicatorCases.Keys) {
-        Invoke-Test ('Secret indicator object API: ' + $case) {
-            $executable = (Get-Process -Id $PID).Path
-            $arguments = @(
-                '-NoLogo'
-                '-NoProfile'
-                '-NonInteractive'
-                '-File'
-                (Join-Path $PSScriptRoot 'SecretIndicatorFixture.ps1')
-                '-Case'
-                $case
-            )
-            $fixtureErrorPreference = $ErrorActionPreference
-            try {
-                # Collect complete native stderr on 5.1 before enforcing the
-                # same child exit-code and discovery gates below.
-                $ErrorActionPreference = 'Continue'
-                $output = & $executable @arguments 2>&1
-                $fixtureExitCode = $LASTEXITCODE
-            }
-            finally {
-                $ErrorActionPreference = $fixtureErrorPreference
-            }
-            if ($fixtureExitCode -ne 0) {
-                foreach ($line in $output) {
-                    Write-Host ('Fixture output: ' + [string]$line)
-                }
-                throw 'Fresh secret indicator fixture failed.'
-            }
-            foreach ($line in @($output | Where-Object {
-                        [string]$_ -like 'INFO secret indicator*'
-                    })) {
-                Write-Host ([string]$line)
-            }
-            $marker = 'PASS secret indicator ' + $case + ' ' + $secretIndicatorCases[$case]
-            Assert-True (($output -join ' ') -like ('*' + $marker + '*')) 'Fresh process did not execute all required secret indicator scenarios.'
-        }
-    }
-
-    $presenceMergeCases = [ordered]@{
-        Order = 32
-        Aliases = 82
-        Types = 44
-        Tagged = 58
-        Nested = 6
-        Getters = 10
-        Controls = 12
-        Exports = 34
-    }
-    foreach ($case in $presenceMergeCases.Keys) {
-        Invoke-Test ('Secret presence merge: ' + $case) {
-            $executable = (Get-Process -Id $PID).Path
-            $arguments = @(
-                '-NoLogo'
-                '-NoProfile'
-                '-NonInteractive'
-                '-File'
-                (Join-Path $PSScriptRoot 'SecretPresenceMergeFixture.ps1')
-                '-Case'
-                $case
-            )
-            $fixtureErrorPreference = $ErrorActionPreference
-            try {
-                $ErrorActionPreference = 'Continue'
-                $output = & $executable @arguments 2>&1
-                $fixtureExitCode = $LASTEXITCODE
-            }
-            finally {
-                $ErrorActionPreference = $fixtureErrorPreference
-            }
-            if ($fixtureExitCode -ne 0) {
-                foreach ($line in $output) {
-                    Write-Host ('Fixture output: ' + [string]$line)
-                }
-                throw 'Fresh secret presence merge fixture failed.'
-            }
-            $marker = 'PASS secret presence merge ' + $case + ' ' + $presenceMergeCases[$case]
-            Assert-True (@($output | Where-Object { [string]$_ -ceq $marker }).Count -eq 1) (
-                'Fresh process did not execute every required presence-merge scenario.'
-            )
-            Write-Host $marker
-        }
-    }
-
-    $evidenceProjectorCases = [ordered]@{
-        Characterization = 122
-        Metadata = 2
-        References = 16
-        Errors = 32
-        Capabilities = 4
-        Construction = 4
-        Direct = 116
-        Binding = 10
-        Ownership = 123
-        Isolation = 6
-        Serialization = 7
-        Loading = 5
-        Uncaught = 24
-    }
-    foreach ($case in $evidenceProjectorCases.Keys) {
-        Invoke-Test ('Evidence projector object API: ' + $case) {
-            $executable = (Get-Process -Id $PID).Path
-            $arguments = @(
-                '-NoLogo'
-                '-NoProfile'
-                '-NonInteractive'
-                '-File'
-                (Join-Path $PSScriptRoot 'EvidenceProjectorFixture.ps1')
-                '-Case'
-                $case
-            )
-            $fixtureErrorPreference = $ErrorActionPreference
-            try {
-                $ErrorActionPreference = 'Continue'
-                $output = & $executable @arguments 2>&1
-                $fixtureExitCode = $LASTEXITCODE
-            }
-            finally {
-                $ErrorActionPreference = $fixtureErrorPreference
-            }
-            if ($fixtureExitCode -ne 0) {
-                foreach ($line in $output) {
-                    Write-Host ('Fixture output: ' + [string]$line)
-                }
-                throw 'Fresh evidence projector fixture failed.'
-            }
-            $marker = 'PASS evidence characterization ' + $case + ' ' + $evidenceProjectorCases[$case]
-            Assert-True (($output -join ' ') -like ('*' + $marker + '*')) 'Fresh process did not execute every required evidence scenario.'
-        }
-    }
-
-    $dictionaryMetadataCases = [ordered]@{
-        Controls = 8
-        Projection = 4
-        Maps = 230
-        Getter = 6
-        Faults = 24
-        Profiles = 28
-        Exports = 13
-        Loading = 3
-        Uncaught = 6
-        Consumers = 5
-        Legacy = 4
-    }
-    foreach ($case in $dictionaryMetadataCases.Keys) {
-        Invoke-Test ('Native dictionary metadata: ' + $case) {
-            $executable = (Get-Process -Id $PID).Path
-            $arguments = @(
-                '-NoLogo'
-                '-NoProfile'
-                '-NonInteractive'
-                '-File'
-                (Join-Path $PSScriptRoot 'DictionaryMetadataFixture.ps1')
-                '-Case'
-                $case
-            )
-            $fixtureErrorPreference = $ErrorActionPreference
-            try {
-                $ErrorActionPreference = 'Continue'
-                $output = & $executable @arguments 2>&1
-                $fixtureExitCode = $LASTEXITCODE
-            }
-            finally {
-                $ErrorActionPreference = $fixtureErrorPreference
-            }
-            if ($fixtureExitCode -ne 0) {
-                foreach ($line in $output) {
-                    Write-Host ('Fixture output: ' + [string]$line)
-                }
-                throw 'Fresh dictionary metadata fixture failed.'
-            }
-            $marker = 'PASS dictionary metadata ' + $case + ' ' + $dictionaryMetadataCases[$case]
-            Assert-True (($output -join ' ') -like ('*' + $marker + '*')) 'Fresh process did not execute every required dictionary metadata scenario.'
-        }
-    }
+    Invoke-OperationCases
 
     $operationReaderCases = [ordered]@{
         Native = 40
@@ -4006,8 +4023,8 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
 
     Invoke-Test 'compound journal failures identify the dispatched reservation' {
         $engine = (Get-Process -Id $PID).Path
-        $fixture = Join-Path $PSScriptRoot 'RemediationPersistenceContextFixture.ps1'
-        $output = @(& $engine -NoLogo -NoProfile -NonInteractive -File $fixture -RepositoryRoot $RepositoryRoot)
+        $fixture = Join-Path $PSScriptRoot 'RemediationContextFixture.ps1'
+        $output = @(& $engine -NoLogo -NoProfile -NonInteractive -File $fixture -RepositoryRoot $RepositoryRoot -Scenario Persistence)
         if ($LASTEXITCODE -ne 0) {
             throw 'The compound remediation failure fixture failed.'
         }
@@ -4017,8 +4034,8 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
 
     Invoke-Test 'ambiguous remediation errors identify the held account attempt' {
         $engine = (Get-Process -Id $PID).Path
-        $fixture = Join-Path $PSScriptRoot 'RemediationFailureContextFixture.ps1'
-        $output = @(& $engine -NoLogo -NoProfile -NonInteractive -File $fixture -RepositoryRoot $RepositoryRoot)
+        $fixture = Join-Path $PSScriptRoot 'RemediationContextFixture.ps1'
+        $output = @(& $engine -NoLogo -NoProfile -NonInteractive -File $fixture -RepositoryRoot $RepositoryRoot -Scenario Failure)
         if ($LASTEXITCODE -ne 0) {
             throw 'The remediation failure context fixture failed.'
         }

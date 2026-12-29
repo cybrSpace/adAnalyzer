@@ -5,7 +5,7 @@ param(
         'DomainAttestationRejected', 'ReceiptUnavailable', 'DomainStart', 'DomainSettling', 'DomainSettlingPeer',
         'FaultStart', 'FaultPeer', 'FaultCancel', 'FaultHeld',
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
-        'JournalMissing', 'JournalReceipt', 'IndexedStore', 'RevokedReport', 'RevokedObject',
+        'JournalMissing', 'JournalReceipt', 'IndexedStore', 'RevokedReport', 'RevokedObject', 'IndexedOwner', 'IndexedContender',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer', 'ConflictPeer',
         'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'QuotaPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
@@ -167,7 +167,7 @@ function Wait-ClientSignal([string]$Name, [string]$SignalRoot = $phaseFile, [int
     }
 }
 
-function Assert-UnavailableReport {
+function Assert-ReportRefusal([guid]$Id = $Request, [string]$Subject, [switch]$Busy) {
     $registration = Join-Path $PSScriptRoot 'ADAnalyzer.foreground'
     $priorOutput = [Console]::Out
     $priorError = [Console]::Error
@@ -176,16 +176,21 @@ function Assert-UnavailableReport {
     try {
         [Console]::SetOut($display)
         [Console]::SetError($diagnostic)
-        $code = if ($Role -ceq 'RevokedObject') {
-            [ADAnalyzer.Assessment.ForegroundPilot]::ReadSharedObject($registration, 'synthetic', $Request, 'User', 'u1')
+        $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        $code = if ($Subject) {
+            [ADAnalyzer.Assessment.ForegroundPilot]::ReadSharedObject($registration, 'synthetic', $Id, 'User', $Subject)
         }
         else {
-            [ADAnalyzer.Assessment.ForegroundPilot]::ReadSharedReport($registration, 'synthetic', $Request)
+            [ADAnalyzer.Assessment.ForegroundPilot]::ReadSharedReport($registration, 'synthetic', $Id)
         }
-        Assert-ClientFixture ($code -eq 1 -and $display.ToString().Length -eq 0 -and
-            $diagnostic.ToString() -ceq ('Saved report unavailable.' + [Environment]::NewLine)) (
-            'Expected an unavailable report with no disclosed bytes.'
+        $elapsed.Stop()
+        $expected = if ($Busy) { 'Saved report reader busy.' } else { 'Saved report unavailable.' }
+        $exitCode = if ($Busy) { 4 } else { 1 }
+        Assert-ClientFixture ($code -eq $exitCode -and $display.ToString().Length -eq 0 -and
+            $diagnostic.ToString() -ceq ($expected + [Environment]::NewLine)) (
+            'Expected exactly one refusal and no disclosed bytes.'
         )
+        if ($Busy) { Assert-ClientFixture ($elapsed.ElapsedMilliseconds -lt 3000) 'Reader busy response missed its budget.' }
     }
     finally {
         [Console]::SetOut($priorOutput)
@@ -193,6 +198,25 @@ function Assert-UnavailableReport {
         $display.Dispose()
         $diagnostic.Dispose()
     }
+}
+
+function Initialize-OutputFixture {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+
+public sealed class CoordinatorOutputFixture : StringWriter
+{
+    public Action<string> BeforeWrite;
+    public bool FailAfterSignal;
+    public override void WriteLine(string line)
+    {
+        BeforeWrite(line);
+        if (FailAfterSignal) throw new IOException("Synthetic output closed.");
+        base.WriteLine(line);
+    }
+}
+'@
 }
 
 function Assert-HeldControl($View, [bool]$Cancelled) {
@@ -293,10 +317,19 @@ try {
             Assert-ClientFixture ($state.Calls -eq 2 -and $id -ne $withdrawn -and $id -ne [guid]::Empty -and
                 $initial.Phase -cin 'Preparing', 'Collecting') 'Shared start lost its new operation.'
             [IO.File]::WriteAllText($phaseFile + '.issued', $id.ToString('D'))
-            [IO.File]::WriteAllText($phaseFile + '.started', '')
 
-            Wait-ClientSignal stall
-            Assert-EmptyReply ($client.Cancel($id)) Denied
+            # Arm the single release before reporting readiness. EOF must never request cancellation.
+            $control = [IO.StreamReader]::new([Console]::OpenStandardInput())
+            try {
+                $release = $control.ReadLineAsync()
+                Assert-ClientFixture (-not $release.IsCompleted) 'Premature shared cancellation signal.'
+                [IO.File]::WriteAllText($phaseFile + '.started', '')
+                Assert-ClientFixture ($release.Wait(55000) -and $release.Result -ceq 'cancel') (
+                    'Missing shared cancellation signal.'
+                )
+                Assert-EmptyReply ($client.Cancel($id)) Denied
+            }
+            finally { $control.Dispose() }
             [IO.File]::WriteAllText($phaseFile + '.bounded', '')
             Wait-ClientSignal revoked
             foreach ($target in $id, $withdrawn) {
@@ -421,20 +454,7 @@ try {
         }
         'HeldOutput' {
             # Stop in the packaged client's actual write, not in a relay copying a buffered pipe.
-            Add-Type -TypeDefinition @'
-using System;
-using System.IO;
-
-public sealed class CoordinatorOutputFixture : StringWriter
-{
-    public Action<string> BeforeWrite;
-    public override void WriteLine(string line)
-    {
-        BeforeWrite(line);
-        base.WriteLine(line);
-    }
-}
-'@
+            Initialize-OutputFixture
             $sink = [CoordinatorOutputFixture]::new()
             $sink.BeforeWrite = [Action[string]]{
                 param([string]$Line)
@@ -486,6 +506,84 @@ public sealed class CoordinatorOutputFixture : StringWriter
             Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and -not $terminal.ResultAvailable -and
                 $null -eq $client.ReadSummary($Route, $Request)) 'Peer saw a result for cancelled foreground work.'
         }
+        'IndexedOwner' {
+            Initialize-OutputFixture
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            Wait-ClientSignal expiry
+            Assert-ReportRefusal -Subject u1
+            [IO.File]::WriteAllText($phaseFile + '.expired', '')
+            foreach ($stage in 'revoke','disconnect') {
+                Wait-ClientSignal $stage
+                $output = [CoordinatorOutputFixture]::new()
+                $errorText = [IO.StringWriter]::new()
+                $output.FailAfterSignal = $stage -ceq 'disconnect'
+                $output.BeforeWrite = [Action[string]]{
+                    param([string]$Line)
+                    if ($Line.StartsWith("Catalog Version=1 Route=$Route Request=$Request ", [StringComparison]::Ordinal)) {
+                        # The first row was delivered, but the real client has not written its ACK yet.
+                        [IO.File]::WriteAllText($phaseFile + ".$stage-held", '')
+                        Wait-ClientSignal "$stage-release" -Deadline 4000
+                        [IO.File]::WriteAllText($phaseFile + ".$stage-released", '')
+                    }
+                }
+                $priorOutput = [Console]::Out
+                $priorError = [Console]::Error
+                try {
+                    [Console]::SetOut($output)
+                    [Console]::SetError($errorText)
+                    $code = [ADAnalyzer.Assessment.ForegroundPilot]::ReadSharedObject(
+                        (Join-Path $PSScriptRoot 'ADAnalyzer.foreground'), 'synthetic', $Request, 'User', 'u1')
+                }
+                finally {
+                    [Console]::SetOut($priorOutput)
+                    [Console]::SetError($priorError)
+                    $output.Dispose()
+                    $errorText.Dispose()
+                }
+                $lines = @($output.ToString() -split '\r?\n' | Where-Object { $_ })
+                Assert-ClientFixture ($code -eq 1 -and $lines.Count -eq [int]($stage -ceq 'revoke') -and
+                    $errorText.ToString() -ceq ('Saved report interrupted.' + [Environment]::NewLine) -and
+                    [IO.File]::Exists($phaseFile + ".$stage-released")) 'Refusal or pipe loss disclosed another row.'
+                [IO.File]::WriteAllText($phaseFile + ".$stage-closed", '')
+            }
+        }
+        'IndexedContender' {
+            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            foreach ($stage in 'object','wrongCase','absent','denied','delayed','stillHeld','start','validation','revoke','disconnect') {
+                Wait-ClientSignal $stage
+                switch ($stage) {
+                    'object' { Assert-ReportRefusal -Busy -Subject u1 }
+                    'wrongCase' { Assert-ReportRefusal -Busy -Subject U1 }
+                    'absent' { Assert-ReportRefusal -Busy -Id $ForeignRequest }
+                    'start' {
+                        $state = @{ Id = [guid]::Empty; Calls = 0 }
+                        $remember = [Action[guid]]({ param([guid]$Id) $state.Id = $Id; $state.Calls++ }.GetNewClosure())
+                        $view = $client.StartNew($Route, $remember)
+                        Assert-ClientFixture ($state.Calls -eq 1 -and $state.Id -notin [guid]::Empty,$Request -and
+                            $view.Phase -cin 'Preparing','Collecting') 'The concurrent control scan was not admitted once.'
+                        [IO.File]::WriteAllText($phaseFile + '.issued', $state.Id.ToString('D'))
+                    }
+                    { $_ -cin 'validation','revoke','disconnect' } {
+                        $elapsed = [Diagnostics.Stopwatch]::StartNew()
+                        Assert-ReportRefusal -Busy
+                        $view = $client.StatusWithCleanup($state.Id)
+                        $phase = if ($stage -ceq 'validation') { 'Collecting' } else { 'Cancelling' }
+                        $cancel = $client.Cancel($state.Id)
+                        Assert-ClientFixture ($view.Phase -ceq $phase -and $view.ReadOutstanding -and
+                            -not $view.Settled -and $cancel.Phase -ceq 'Cancelling' -and
+                            $cancel.CancellationRequested -and -not $cancel.Settled -and
+                            $elapsed.ElapsedMilliseconds -lt 3000) 'Status or cancellation lost the held scan.'
+                    }
+                    default { Assert-ReportRefusal -Subject u1 }
+                }
+                [IO.File]::WriteAllText($phaseFile + ".$stage-done", '')
+            }
+            Wait-ClientSignal settle
+            $terminal = Wait-ClientSettlement $state.Id
+            Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and -not $terminal.ResultAvailable) (
+                'The cancelled control scan did not settle.'
+            )
+        }
         'IndexedStore' {
             # The parent verified this publication. Neither operator may read past the broker.
             $root = [IO.Path]::Combine([IO.Path]::GetDirectoryName($PSScriptRoot), 'limited-indexed')
@@ -498,7 +596,8 @@ public sealed class CoordinatorOutputFixture : StringWriter
             Assert-ClientFixture ($listDenied -and $fileDenied) 'Expected private report directory and indexed file.'
         }
         { $_ -cin 'RevokedReport','RevokedObject' } {
-            Assert-UnavailableReport
+            if ($Role -ceq 'RevokedObject') { Assert-ReportRefusal -Subject u1 }
+            else { Assert-ReportRefusal }
         }
         'QuotaPeer' {
             $view = $client.StatusWithCleanup($Request)
@@ -513,7 +612,7 @@ public sealed class CoordinatorOutputFixture : StringWriter
                 'The peer lost the exact completed business result after quota refusal.'
             )
             # Only the broker can reconcile Save. Unavailability alone proves no cause.
-            Assert-UnavailableReport
+            Assert-ReportRefusal
             [IO.File]::WriteAllText($phaseFile + '.checked', '')
         }
         'BackgroundSlot' {

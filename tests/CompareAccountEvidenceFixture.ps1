@@ -16,6 +16,24 @@ function Assert-AccountComparison([bool]$Condition, [string]$Message) {
     }
 }
 
+function Assert-BooleanApprovals([string]$Route, [scriptblock]$Action) {
+    foreach ($bad in 'false', 'true', 0, 1, -1, $null, ([psobject]::AsPSObject('false'))) {
+        foreach ($slot in 'reader', 'terminal', 'both') {
+            $reader = $terminal = $true
+            if ($slot -ne 'terminal') { $reader = $bad }
+            if ($slot -ne 'reader') { $terminal = $bad }
+            $refused = $false
+            try { $null = & $Action $reader $terminal }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause -isnot [ArgumentException] -or $cause.Message -cne 'Supply Boolean reader and coverage approvals.') { throw }
+                $refused = $true
+            }
+            Assert-AccountComparison $refused "$Route accepted a non-Boolean $slot approval."
+        }
+    }
+}
+
 function Get-AccountComparisonDigest([byte[]]$Bytes) {
     $algorithm = [Security.Cryptography.SHA256]::Create()
     try {
@@ -273,6 +291,15 @@ try {
         Assert-AccountComparison ([IO.Directory]::GetFileSystemEntries($temporary).Length -eq 0) (
             'Comparison must start with both original file handles closed and no original paths to reopen.'
         )
+        if ($name -ceq 'ClearFlag') {
+            $pipelineView = [psobject]::AsPSObject($false) | Write-Output
+            $declined = $reference.Compare($candidate, $scope, '1', $subject, $earlier, $later, $pipelineView, $true)
+            Assert-AccountComparison ($declined.Reason -ceq 'ReaderViewUnverified') 'Pipelined Boolean refusal lost.'
+            Assert-BooleanApprovals 'SavedAccountEvidence.Compare' {
+                param($view, $coverage)
+                $reference.Compare($candidate, $scope, '1', $subject, $earlier, $later, $view, $coverage)
+            }
+        }
         $result = $reference.Compare($candidate, $approvedScope, '1', $subject, $earlier, $approvedTime,
             -not $probe.DeclineReaderApproval, -not $probe.DeclineCoverageApproval)
         Assert-AccountComparison ($result -is [ADAnalyzer.Assessment.AccountEvidenceComparison] -and

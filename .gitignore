@@ -1,5 +1,6 @@
 .code-workspace
-/tmp/
+/tmp/*
+!/tmp/retired-bin/
 /tools/
 /reports/
 /artifacts/

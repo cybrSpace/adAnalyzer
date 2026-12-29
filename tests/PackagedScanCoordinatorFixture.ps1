@@ -4,7 +4,9 @@ param(
     [Parameter(Mandatory)][string]$FixtureRoot,
     [Parameter(Mandatory)][switch]$HostedIdentityFixture,
     [switch]$WaitForPackageChecks,
+    [switch]$DevelopmentChecks,
     [ValidateSet('Missing','Receipt')][string]$JournalFault,
+    [ValidateSet('Left','Right')][string]$JournalClaim,
     [switch]$RecoverSaved,
     [switch]$ObserveReport,
     [switch]$CrashBroker,
@@ -389,39 +391,44 @@ function New-RecordedReadObserver {
         [IO.File]::Copy($path, (Join-Path $bin ([IO.Path]::GetFileName($path))))
     }
     $boundaries = @{
-        'CatalogProfile.cs' = @{
-            'internal CatalogEvidence(CatalogPlan plan, Func<' = 'Pages'
-            'internal CatalogEvidence(CatalogPlan plan, object[]' = 'Rows'
-            'internal CatalogResult(CatalogEvidence evidence,' = 'Evaluate'
-        }
-        'AssessmentOperations.cs' = @{ 'internal DirectoryCollector(' = 'Directory' }
-        'AuthorizedDirectoryReader.cs' = @{ 'private AuthorizedDirectoryReader(' = 'Reader' }
-        'DomainAssessment.cs' = @{ 'internal static ScanResult Evaluate(Plan plan,' = 'Domain' }
-        'AssessmentDocuments.cs' = @{ 'internal static FileStream Open(string path' = 'Resolve' }
-        'ArtifactSave.cs' = @{ 'internal static ArtifactSaveReceipt Execute(' = 'Save' }
-        'CatalogPublication.cs' = @{ 'internal ScanCoordinator.SavedCatalog OpenPublished(' = 'Transfer' }
-        'CatalogRecording.cs' = @{
-            'internal static RecordedReport Create(' = 'Produce'
-            'internal static XmlReader ReadReport(' = 'Read'
-        }
+        'internal CatalogEvidence(CatalogPlan plan, Func<' = 'Pages'
+        'internal CatalogEvidence(CatalogPlan plan, object[]' = 'Rows'
+        'internal CatalogResult(CatalogEvidence evidence,' = 'Evaluate'
+        'internal DirectoryCollector(' = 'Directory'
+        'private AuthorizedDirectoryReader(' = 'Reader'
+        'internal static ScanResult Evaluate(Plan plan,' = 'Domain'
+        'internal static FileStream Open(string path' = 'Resolve'
+        'internal static ArtifactSaveReceipt Execute(' = 'Save'
+        'internal ScanCoordinator.SavedCatalog OpenPublished(' = 'Transfer'
+        'internal static RecordedReport Create(' = 'Produce'
+        'internal static XmlReader ReadReport(' = 'Read'
     }
     $encoding = [Text.UTF8Encoding]::new($false)
-    foreach ($file in $boundaries.Keys) {
-        $path = Join-Path $bin $file
+    # Every observer must bind once across the copied owners, including methods in different files.
+    $bound = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($path in [IO.Directory]::GetFiles($bin, '*.cs')) {
         $code = [IO.File]::ReadAllText($path)
-        foreach ($signature in $boundaries[$file].Keys) {
+        $before = $bound.Count
+        foreach ($signature in $boundaries.Keys) {
             $hits = [regex]::Matches($code, ([regex]::Escape($signature) + '[^{};]*\)\s*\{'))
-            Assert-CoordinatorFixture ($hits.Count -eq 1) ('Rebind the cold observer for ' + $signature)
-            $insert = ' RecordedReadProbe.Enter("' + $boundaries[$file][$signature] + '");'
-            $code = $code.Insert($hits[0].Index + $hits[0].Length, $insert)
+            foreach ($hit in $hits) {
+                Assert-CoordinatorFixture ($hits.Count -eq 1 -and $bound.Add($signature)) ('Rebind the cold observer for ' + $signature)
+                $insert = ' RecordedReadProbe.Enter("' + $boundaries[$signature] + '");'
+                $code = $code.Insert($hit.Index + $hit.Length, $insert)
+            }
         }
-        [IO.File]::WriteAllText($path, $code, $encoding)
+        if ($bound.Count -ne $before) { [IO.File]::WriteAllText($path, $code, $encoding) }
+    }
+    foreach ($signature in $boundaries.Keys) {
+        Assert-CoordinatorFixture ($bound.Contains($signature)) ('Rebind the cold observer for ' + $signature)
     }
     # The actual entry points reject inert inputs. The observer must keep the caught attempts.
     $probe = @'
 
 namespace ADAnalyzer.Assessment
 {
+    using global::System;
+
     public static class RecordedReadProbe
     {
         private static readonly System.Collections.Concurrent.ConcurrentQueue<string> calls =
@@ -457,7 +464,7 @@ namespace ADAnalyzer.Assessment
     }
 }
 '@
-    [IO.File]::AppendAllText((Join-Path $bin 'CatalogRecording.cs'), $probe, $encoding)
+    [IO.File]::AppendAllText((Join-Path $bin 'AssessmentEngine.cs'), [Environment]::NewLine + $probe, $encoding)
     $root
 }
 
@@ -853,27 +860,165 @@ function New-JournalOwner([guid]$Route, [guid]$Revision) {
     catch { $broker.Dispose(); throw }
 }
 
-function Test-JournalRecovery([string]$Mode) {
+# Only the barrier files are shared. Each process gets a private cache and dialogue.
+function Invoke-JournalClaim($Actor, $Dialogue, $Barrier, [guid]$Route, $Side, $Mode) {
+    $owner = $Actor.Broker
+    $busy = 'This machine already has a coordinator storage owner.'
+    $failed = $false
+    try {
+        Send-ReportSignal $Dialogue 'ready' ($Side + '|' + $PID)
+        # Start the live-owner wait after both shells finish their cold load.
+        Assert-CoordinatorFixture ((Receive-ReportSignal $Barrier 'armed' 120000) -ceq $Route.ToString('D')) (
+            'The recovery launch was for another route.'
+        )
+        Assert-CoordinatorFixture ((Receive-ReportSignal $Barrier 'live' 200000) -ceq $Route.ToString('D')) (
+            'The live-owner barrier was for another route.'
+        )
+        Assert-OperatorRefusal { $owner.StartListening() } $busy
+        Send-ReportSignal $Dialogue 'refused' $Side
+        $id = [guid]::ParseExact((Receive-ReportSignal $Barrier 'recover' 120000), 'D')
+        $state = 'Owner'
+        try { $owner.StartListening() }
+        catch {
+            $reason = $_.Exception.GetBaseException()
+            if ($reason -isnot [InvalidOperationException] -or $reason.Message -cne $busy) { throw }
+            $state = 'Busy'
+        }
+        Send-ReportSignal $Dialogue 'claim' $state
+        Assert-CoordinatorFixture ((Receive-ReportSignal $Dialogue 'finish' 60000) -ceq $id.ToString('D')) (
+            'The claimant was released for a different request.'
+        )
+        if ($state -ceq 'Owner') {
+            $name = Get-IssuedReceiptName $owner $Route $a.Sid.Value $Actor.Roster.IntentA $id
+            Assert-CoordinatorFixture ($null -eq $owner.GetCatalogResult($id) -and
+                ($null -ne $name) -eq ($Mode -ceq 'Receipt')) 'The new owner reconstructed an answer or changed terminal state.'
+            if ($null -ne $name) { Send-ReportSignal $Dialogue 'receipt' $name }
+        }
+    }
+    catch { $failed = $true; throw }
+    finally {
+        try { $owner.Dispose() }
+        catch {
+            if (-not $failed) { throw }
+            [Console]::Error.WriteLine('Journal/ClaimCleanup/0/Failed')
+        }
+    }
+    Assert-CoordinatorFixture ($Actor.Job.Order.Count -eq 0 -and $Actor.Roster.Dispatches.Count -eq 0) (
+        'A recovery contender replayed work.'
+    )
+    Assert-SyntheticTrace ''
+    [Console]::Out.WriteLine($state)
+}
+
+function Start-JournalSiblings($Barrier, $Mode, $Route, $Revision) {
+    New-CoordinatorDirectory $Barrier @() $null
+    $pair = foreach ($side in 'Left', 'Right') {
+        $fresh = Join-Path $Barrier ('journal-' + $Mode + '-' + $side)
+        $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -JournalFault {1} -JournalClaim {2} -FixtureRoot "{3}" -PackageRoot "{4}"' -f
+            $PSCommandPath, $Mode, $side, $fresh, $PackageRoot
+        $shell = Start-CoordinatorCrashChild $arguments -ReportDialogue -JournalFrame (
+            @($route, $revision, $a.Sid.Value, $b.Sid.Value) -join '|'
+        )
+        @{ Side = $side; Shell = $shell }
+    }
+    foreach ($entry in $pair) {
+        $shell = $entry.Shell
+        Assert-CoordinatorFixture ((Receive-ReportSignal $shell.Dialogue 'ready' 90000 $shell) -ceq
+            ($entry.Side + '|' + $shell.Process.Id)) 'Wrong recovery process.'
+    }
+    Assert-CoordinatorFixture ($pair.Count -eq 2 -and $pair[0].Shell.Process.Id -ne $pair[1].Shell.Process.Id) 'Recovery needs independent shells.'
+    Send-ReportSignal $Barrier 'armed' $Route.ToString('D')
+    $pair
+}
+
+function Assert-JournalClaimExit($Shell, $State) {
+    Assert-CoordinatorFixture ($Shell.Process.WaitForExit(12000) -and $Shell.Out.Wait(2000) -and
+        $Shell.Error.Wait(2000) -and $Shell.Process.ExitCode -eq 0 -and $Shell.Error.Result.Length -eq 0 -and
+        $Shell.Out.Result.Trim() -ceq $State) "The $State claimant did not settle cleanly."
+}
+
+function Confirm-JournalClaim($Pair, $Barrier, $Peer, $Id, $Receipt) {
+    $owner = $loser = $null
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Send-ReportSignal $Barrier 'recover' $Id.ToString('D')
+    foreach ($entry in $Pair) {
+        $shell = $entry.Shell
+        $state = Receive-ReportSignal $shell.Dialogue 'claim' (15000 - $watch.ElapsedMilliseconds) $shell
+        if ($state -ceq 'Owner') { $owner = $shell }
+        elseif ($state -ceq 'Busy') { $loser = $shell }
+    }
+    Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 15000 -and $null -ne $owner -and $null -ne $loser) (
+        'Expected one storage owner and one refused contender.'
+    )
+    Send-ReportSignal $loser.Dialogue 'finish' $Id.ToString('D')
+    Assert-JournalClaimExit $loser 'Busy'
+    Assert-CoordinatorFixture (-not $owner.Process.HasExited) 'The winner released its lease before the original peer checked.'
+    Send-ControlSignal $Peer recovered
+    Assert-CoordinatorClientExit $Peer
+    Send-ReportSignal $owner.Dialogue 'finish' $Id.ToString('D')
+    Assert-JournalClaimExit $owner 'Owner'
+    if ($Receipt) { Receive-ReportSignal $owner.Dialogue 'receipt' 2000 $owner }
+}
+
+function Assert-JournalOwnerExit($Child, [guid]$Request, $Mode, [bool]$Siblings) {
+    # Confirm the retained result independently of shell shutdown and stream delivery.
+    # Never release a claimant on a timeout, even if the owner acknowledged the result.
+    $label = "Journal $Mode siblings=$Siblings"
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $exited = $Child.Process.WaitForExit(12000)
+    $ack = [IO.File]::Exists([IO.Path]::Combine($Child.Dialogue, 'retained'))
+    Assert-CoordinatorFixture $exited "$label owner exit timed out (acknowledged=$ack)."
+    Assert-CoordinatorFixture ($Child.Out.Wait(2000)) "$label owner stdout did not close."
+    Assert-CoordinatorFixture ($Child.Error.Wait(2000)) "$label owner stderr did not close."
+    Assert-CoordinatorFixture ($Child.Process.ExitCode -eq 0) "$label owner exit code $($Child.Process.ExitCode)."
+    Assert-CoordinatorFixture ($Child.Error.Result.Length -eq 0) "$label owner wrote diagnostics."
+    Assert-CoordinatorFixture ($ack -and (Receive-ReportSignal $Child.Dialogue 'retained' 0 $Child) -ceq
+        ($Request.ToString('D') + '|' + $Child.Process.Id)) "$label missing or wrong retained result acknowledgement."
+    Assert-CoordinatorFixture ($Child.Out.Result.Trim() -ceq 'Retained') "$label wrong owner stdout."
+    Write-Host "$label retained result and clean exit ms $($clock.ElapsedMilliseconds)"
+}
+
+function Test-JournalRecovery([string]$Mode, [switch]$Siblings) {
     $receipt = $Mode -ceq 'Receipt'
     $route, $revision = [guid]::NewGuid(), [guid]::NewGuid()
-    $fresh = Join-Path $FixtureRoot ('journal-' + $Mode)
-    $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -JournalFault {1} -FixtureRoot "{2}" -PackageRoot "{3}"' -f
-        $PSCommandPath, $Mode, $fresh, $PackageRoot
-    $script:pilotDrained = $false
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    $child = Start-CoordinatorCrashChild $arguments -RedirectInput -ReportDialogue
-    try { Send-RecoveryControl $child @($route, $revision, $a.Sid.Value, $b.Sid.Value) }
-    finally { $child.Process.StandardInput.Close() }
-    # Both cold shells load independently. No admission or held page until both are ready.
-    $peer = Start-CoordinatorClient $a ('Journal' + $Mode) $pathA $pathB $route ([guid]::NewGuid()) $revision
     $claims = [Collections.Generic.List[object]]::new()
+    $firstChild = $children.Count
+    $script:pilotDrained = $false
     try {
+        $root = $FixtureRoot
+        if ($Siblings) {
+            $preload = [Diagnostics.Stopwatch]::StartNew()
+            $root = Join-Path $FixtureRoot ('sibling-' + $Mode)
+            $pair = @(Start-JournalSiblings $root $Mode $route $revision)
+            $preload.Stop()
+        }
+        $fresh = Join-Path $root ('journal-' + $Mode)
+        $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -JournalFault {1} -FixtureRoot "{2}" -PackageRoot "{3}"' -f
+            $PSCommandPath, $Mode, $fresh, $PackageRoot
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $child = Start-CoordinatorCrashChild $arguments -ReportDialogue -JournalFrame (
+            @($route, $revision, $a.Sid.Value, $b.Sid.Value) -join '|'
+        )
+        # Both cold shells load independently. No admission or held page until both are ready.
+        $peer = Start-CoordinatorClient $a ('Journal' + $Mode) $pathA $pathB $route ([guid]::NewGuid()) $revision -FreshCache:$Siblings
         Assert-CoordinatorFixture ((Receive-ReportSignal $child.Dialogue 'ready' 90000 $child) -ceq $Mode) 'Wrong fault owner.'
         Wait-ControlSignal $peer ready 60000
-        foreach ($which in 0,1) {
-            $claim = New-JournalOwner $route $revision
-            $claims.Add($claim)
-            Assert-OperatorRefusal { $claim.Broker.StartListening() } 'This machine already has a coordinator storage owner.'
+        if ($Siblings) {
+            $refusal = [Diagnostics.Stopwatch]::StartNew()
+            Send-ReportSignal $root 'live' $route.ToString('D')
+            foreach ($entry in $pair) {
+                $shell = $entry.Shell
+                $remaining = 15000 - $refusal.ElapsedMilliseconds
+                Assert-CoordinatorFixture ((Receive-ReportSignal $shell.Dialogue 'refused' $remaining $shell) -ceq
+                    $entry.Side -and $refusal.ElapsedMilliseconds -lt 15000) 'Missing timely refusal by a sibling.'
+            }
+        }
+        else {
+            foreach ($which in 0,1) {
+                $claim = New-JournalOwner $route $revision
+                $claims.Add($claim)
+                Assert-OperatorRefusal { $claim.Broker.StartListening() } 'This machine already has a coordinator storage owner.'
+            }
         }
         $loadMs = $timer.ElapsedMilliseconds
         Send-ControlSignal $peer start
@@ -891,19 +1036,22 @@ function Test-JournalRecovery([string]$Mode) {
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) 'Wrong fault boundary.'
         if ($receipt) { $bytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($files[0].FullName)) }
         Send-ReportSignal $child.Dialogue 'checked' $id.ToString('D')
-        Assert-CoordinatorFixture ($child.Process.WaitForExit(12000) -and $child.Out.Wait(2000) -and
-            $child.Error.Wait(2000) -and $child.Process.ExitCode -eq 0 -and $child.Error.Result.Length -eq 0 -and
-            $child.Out.Result.Trim() -ceq 'Retained') 'Fault owner did not preserve the result through process exit.'
-        $starts = @(foreach ($claim in $claims) {
-            $claim.Broker.GetType().GetMethod('StartListening').CreateDelegate([Action], $claim.Broker)
-        })
-        $winner = [ScanCoordinatorFixtureState]::RaceListeners($starts[0], $starts[1])
-        $live = $claims[$winner]
-        Send-ControlSignal $peer recovered
-        Assert-CoordinatorClientExit $peer
-        $name = Get-IssuedReceiptName $live.Broker $route $a.Sid.Value $live.Roster.IntentA $id
-        Assert-CoordinatorFixture ($null -eq $live.Broker.GetCatalogResult($id) -and
-            [IO.File]::Exists($issuedActive) -ne $receipt -and
+        Assert-JournalOwnerExit $child $id $Mode $Siblings.IsPresent
+        if ($Siblings) {
+            $name = Confirm-JournalClaim $pair $root $peer $id $receipt
+        }
+        else {
+            $starts = @(foreach ($claim in $claims) {
+                $claim.Broker.GetType().GetMethod('StartListening').CreateDelegate([Action], $claim.Broker)
+            })
+            $winner = [ScanCoordinatorFixtureState]::RaceListeners($starts[0], $starts[1])
+            $live = $claims[$winner]
+            Send-ControlSignal $peer recovered
+            Assert-CoordinatorClientExit $peer
+            $name = Get-IssuedReceiptName $live.Broker $route $a.Sid.Value $live.Roster.IntentA $id
+            Assert-CoordinatorFixture ($null -eq $live.Broker.GetCatalogResult($id)) 'A recovered result was invented.'
+        }
+        Assert-CoordinatorFixture ([IO.File]::Exists($issuedActive) -ne $receipt -and
             [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq [int]$receipt) 'A recovered result or claim was invented.'
         if ($receipt) {
             Assert-CoordinatorFixture ($name -ceq $files[0].Name -and
@@ -921,11 +1069,19 @@ function Test-JournalRecovery([string]$Mode) {
         Assert-SyntheticTrace ''
     }
     catch {
-        if ($child.Process.HasExited -and $child.Error.Wait(2000)) {
-            $stage = $child.Error.Result.Trim()
-            if ($stage -cmatch '^Journal/[A-Za-z]{1,24}/[0-9]{1,6}/[A-Za-z0-9]{1,80}$') {
-                [Console]::Error.WriteLine($stage)
+        # Include failed cold launches, even if the pair was never returned.
+        for ($i = $firstChild; $i -lt $children.Count; $i++) {
+            $shell = $children[$i]
+            try {
+                if ($shell.Process.HasExited -and $shell.Error.Wait(2000)) {
+                    foreach ($stage in ($shell.Error.Result.Trim() -split '\r?\n')) {
+                        if ($stage -cmatch '^Journal/[A-Za-z]{1,24}/[0-9]{1,6}/[A-Za-z0-9]{1,80}$') {
+                            [Console]::Error.WriteLine($stage)
+                        }
+                    }
+                }
             }
+            catch { [Console]::Error.WriteLine('Journal/Diagnostic/0/Unavailable') }
         }
         throw
     }
@@ -935,6 +1091,11 @@ function Test-JournalRecovery([string]$Mode) {
     # Only this disposable journal is removed, after matching the observed outstanding claim or receipt.
     Remove-CoordinatorFixtureStorage
     $script:pilotDrained = $true
+    if ($Siblings) {
+        Write-Host ('Journal sibling {0} preload ms {1} total ms {2}' -f $Mode, $preload.ElapsedMilliseconds,
+            ($preload.ElapsedMilliseconds + $timer.ElapsedMilliseconds))
+        return
+    }
     Write-Host ('Journal {0} cold shells ms {1} total ms {2}' -f $Mode, $loadMs, $timer.ElapsedMilliseconds)
 }
 
@@ -1198,6 +1359,25 @@ function Wait-SharedCatalogDrain($Broker) {
     throw 'Shared catalog retained an unsettled reservation.'
 }
 
+function Invoke-HeldCancellation($Child, $Roster) {
+    # The trigger and both approval stages share the original 4.5-second deadline.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $Child.Process.StandardInput.WriteLine('cancel')
+    $Child.Process.StandardInput.Flush()
+    $remaining = 4500 - $watch.ElapsedMilliseconds
+    $held = $remaining -gt 0 -and $Roster.Held.Wait([int]$remaining)
+    $elapsed = $watch.ElapsedMilliseconds
+    $calls = $Roster.Calls.ToArray() -join '|'
+    if (-not $held -or $elapsed -gt 4500 -or $calls -cne 'A.Lookup|A.Cancel') {
+        $returned = [IO.File]::Exists($Child.PhaseFile + '.bounded')
+        $exited = $Child.Process.HasExited
+        if ($exited) { Assert-CoordinatorClientExit $Child }
+        throw ('Shared Cancel barrier failed at {0} ms. Calls=[{1}] held={2} returned={3} exited={4}' -f
+            $elapsed, $calls, $held, $returned, $exited)
+    }
+    Write-Host "Shared Cancel barrier calls=$calls elapsedMs=$elapsed"
+}
+
 function Test-SharedCatalog {
     $sample = New-OperatorCatalog
     $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings @{ User = [string[]]@('u1') } $sample.Data
@@ -1277,8 +1457,7 @@ function Test-SharedCatalog {
         $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
         [IO.File]::WriteAllText($peer.PhaseFile + '.other', $id.ToString('D'))
         $roster.Mode = 'HoldCancelA'
-        Send-ControlSignal $first stall
-        Assert-CoordinatorFixture ($roster.Held.Wait(4500)) 'The operator lookup never reached the barrier.'
+        Invoke-HeldCancellation $first $roster
         Send-ControlSignal $peer inspect
         Wait-ControlSignal $peer observed 4500
         Wait-ControlSignal $first bounded 4500
@@ -1379,6 +1558,10 @@ function Test-SharedCatalog {
     finally {
         $roster.Release.Set()
         $job.Pages.Release.Set()
+        if ($null -ne $first) {
+            try { $first.Process.StandardInput.Close() }
+            catch [IO.IOException] { [Console]::Error.WriteLine('Shared starter input cleanup failed.') }
+        }
         if ($null -ne $failure) {
             try {
                 Wait-SharedCatalogDrain $broker
@@ -1415,7 +1598,10 @@ function Test-SharedCatalog {
 
 function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
     [switch]$FromCmd, [switch]$ObserveRequest, [string]$SharedPhase, [switch]$Interrupt,
-    [ValidateSet('detail','repeat','closed')][string]$DisplayCase) {
+    [ValidateSet('detail','repeat','closed')][string]$DisplayCase, [switch]$PrepareOnly) {
+    if ($PrepareOnly -and (-not $SharedPhase -or $Interrupt -or $ObserveRequest -or $DisplayCase)) {
+        throw 'Only shared wait clients can prepare a logon.'
+    }
     # Only the display controls use a -File wrapper to attach an output sink before the packaged script.
     if ($Interrupt -and ($FromCmd -or -not $SharedPhase)) { throw 'Interrupt requires a direct shared client.' }
     if ($DisplayCase -and (-not $SharedPhase -or ($FromCmd.IsPresent -ne ($DisplayCase -eq 'closed')) -or
@@ -1460,6 +1646,8 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
         Process = [Diagnostics.Process]::Start($startup)
         Job = $null
         MinimumProcesses = 2 + [int]$FromCmd.IsPresent
+        StartupWatch = $watch
+        Phase = $SharedPhase
         Loaded = $null
         Output = $null
         Error = $null
@@ -1471,6 +1659,27 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
     $foregroundClients.Add($child)
     $process = $child.Process
     $child.Job = [ForegroundClientJob]::new($process.Handle)
+    if ($PrepareOnly) {
+        $process.StandardInput.WriteLine('prepare')
+        $process.StandardInput.Flush()
+        $child.Loaded = $process.StandardOutput.ReadLineAsync()
+        Assert-CoordinatorFixture ($child.Loaded.Wait(60000) -and $child.Loaded.Result -ceq 'Host ready' -and
+            -not $process.HasExited) "Failed to prepare the logon for $SharedPhase."
+        $watch.Stop()
+        Write-Host ("Prepared host {0} setupMs={1}" -f $SharedPhase, $watch.ElapsedMilliseconds)
+        return $child
+    }
+    Start-PreparedForegroundClient $child $ObserveRequest.IsPresent $DisplayCase
+}
+
+function Start-PreparedForegroundClient($child, [bool]$ObserveRequest = $false, [string]$DisplayCase = '') {
+    $watch = $child.StartupWatch
+    Assert-CoordinatorFixture ($null -ne $watch) 'Foreground client has already been started.'
+    $child.StartupWatch = $null
+    $watch.Start()
+    $process = $child.Process
+    $SharedPhase = $child.Phase
+    $Interrupt = $child.Interrupt
     $child.Error = $process.StandardError.ReadToEndAsync()
     if ($Interrupt) { $child.Control = $process.StandardInput }
     $process.StandardInput.WriteLine('start')
@@ -1478,13 +1687,30 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
     if (-not $Interrupt) { $process.StandardInput.Close() }
     if ($SharedPhase) {
         $child.Loaded = $process.StandardOutput.ReadLineAsync()
-        Assert-CoordinatorFixture ($child.Loaded.Wait(60000) -and
+        $loadBudget = 60000
+        if ($DisplayCase -and $PSVersionTable.PSEdition -eq 'Desktop') {
+            # Account for the wrapper and real launcher within the original startup deadline.
+            $loadWait = [Diagnostics.Stopwatch]::StartNew()
+            Assert-CoordinatorFixture ($child.Loaded.Wait($loadBudget) -and
+                $child.Loaded.Result -cmatch '^DisplaySetup hashMs=[0-9]+ loadMs=[0-9]+ bindMs=[0-9]+ attachMs=[0-9]+ utilityMs=[0-9]+$') (
+                "Missing display setup timings for $SharedPhase."
+            )
+            $setupMs = $watch.ElapsedMilliseconds
+            $setup = $child.Loaded.Result
+            $child.Loaded = $process.StandardOutput.ReadLineAsync()
+            $loadBudget -= [int]$loadWait.ElapsedMilliseconds
+        }
+        Assert-CoordinatorFixture ($loadBudget -gt 0 -and $child.Loaded.Wait($loadBudget) -and
             $child.Loaded.Result -clike '*Foreground client loaded*') "Shared startup failed for $SharedPhase."
         $startupMs = $watch.ElapsedMilliseconds
         $child.First = $process.StandardOutput.ReadLineAsync()
         Assert-CoordinatorFixture ($child.First.Wait(10000)) "No shared foreground response for $SharedPhase."
         Write-Host ("Shared foreground {0} startupMs={1} firstOutputMs={2}" -f
             $SharedPhase, $startupMs, ($watch.ElapsedMilliseconds - $startupMs))
+        if ($DisplayCase -and $PSVersionTable.PSEdition -eq 'Desktop') {
+            Write-Host ("{0} case={1} throughSetupMs={2} launcherMs={3}" -f
+                $setup, $DisplayCase, $setupMs, ($startupMs - $setupMs))
+        }
     }
     elseif ($ObserveRequest) {
         $child.First = $process.StandardOutput.ReadLineAsync()
@@ -1672,9 +1898,9 @@ function Test-ForegroundPilot {
     $left = New-CatalogWorkerCase $definition $bindings @{ User = [string[]]@('u1') } $data
     $left.Id = [guid]::NewGuid()
     $left.Pages.HoldAt = 1
-    # This one barrier spans three serial cold shells, their stream and job drains, and the Busy exchange.
+    # Keep the original page held across zero wait, expired approval, polling and cmd admission.
     $defaultHold = $left.Pages.HoldSeconds
-    $left.Pages.HoldSeconds = 3 * 30 + $defaultHold
+    $left.Pages.HoldSeconds = 4 * 30 + $defaultHold
     $left.Pages.Entered = [Threading.ManualResetEventSlim]::new()
     $left.Pages.Release = [Threading.ManualResetEventSlim]::new()
     $left.Proofs.HoldAt = 2
@@ -1691,6 +1917,9 @@ function Test-ForegroundPilot {
         $roster.IntentA = $broker.GetApprovedIntent($left.Id)
         $broker.EnableCatalogCapture($left.Id, 1)
         $binding = $broker.EnableForegroundPilot($left.Id)
+        [IO.File]::WriteAllBytes($config, $binding)
+        [ScanCoordinatorFixtureState]::VerifyMalformedReply([ADAnalyzer.Assessment.ForegroundPilot], $ownerSid, $config)
+        Write-Host 'Foreground rejected a malformed success reply before display.'
         $stale = [Text.Encoding]::UTF8.GetString($binding).Replace($roster.Revision.ToString('D'), [guid]::NewGuid().ToString('D'))
         [IO.File]::WriteAllBytes($config, [Text.Encoding]::UTF8.GetBytes($stale))
         $broker.StartListening()
@@ -1711,18 +1940,48 @@ function Test-ForegroundPilot {
         $heldClock = [Diagnostics.Stopwatch]::StartNew()
         $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
         $phase = 'immediate busy'
+        # A client can exit before the broker releases its attachment and waiter.
+        Wait-ForegroundAttachments $broker 1 0
         $busy = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 0'
         Assert-ForegroundPilotExit $busy 4 'immediate busy'
+        Wait-ForegroundAttachments $broker 1 0
+        # The deadline starts before approval. Prove expiry without a poll separately from Waiting then Busy.
+        $phase = 'expiry during approval'
+        $beforeExpiry = $roster.Calls.Count
+        $roster.Mode = 'ExpireOfferA'
+        try {
+            $expired = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 1' -ObserveRequest
+            Assert-CoordinatorFixture ($expired.First.Wait(30000)) 'No decision after the slow approval.'
+            $expired.Output = $expired.Process.StandardOutput.ReadToEndAsync()
+            Assert-ForegroundPilotExit $expired 4 'expired approval' -ExitMilliseconds 5000
+            Wait-ForegroundAttachments $broker 1 0
+        }
+        finally { $roster.Mode = 'Allow' }
+        $expiryOffers = @($roster.Calls.ToArray() | Select-Object -Skip $beforeExpiry | Where-Object { $_ -ceq 'A.Offer' })
+        Assert-CoordinatorFixture ($roster.OfferDelayMs -ge 1000 -and $expiryOffers.Count -eq 1 -and
+            $expired.First.Result -ceq 'Busy' -and $expired.Output.Result.Length -eq 0) (
+            'Expired approval did not return only Busy without polling.'
+        )
+        Write-Host ('Foreground expiry before polling, approvalMs={0}.' -f $roster.OfferDelayMs)
+
         $phase = 'bounded wait'
-        $timeout = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 1' -ObserveRequest
+        $beforeWait = $roster.Calls.Count
+        $launchClock = [Diagnostics.Stopwatch]::StartNew()
+        $timeout = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -WaitSeconds 3' -ObserveRequest
         Assert-CoordinatorFixture ($timeout.First.Wait(30000)) 'The bounded client stalled before its first line.'
         $busyClock = [Diagnostics.Stopwatch]::StartNew()
         $timeout.Output = $timeout.Process.StandardOutput.ReadToEndAsync()
-        Assert-CoordinatorFixture ($timeout.First.Result -ceq 'Waiting') 'The bounded client did not wait on the held slot.'
+        if ($timeout.First.Result -cne 'Waiting') {
+            # Never include arbitrary client output or an issued request ID in diagnostics.
+            $offers = @($roster.Calls.ToArray() | Select-Object -Skip $beforeWait | Where-Object { $_ -ceq 'A.Offer' })
+            throw ('Expected Waiting on the held slot. Busy={0}, EOF={1}, offers={2}, launchMs={3}, exited={4}.' -f
+                ($timeout.First.Result -ceq 'Busy'), ($null -eq $timeout.First.Result), $offers.Count,
+                $launchClock.ElapsedMilliseconds, $timeout.Process.HasExited)
+        }
         Assert-ForegroundPilotExit $timeout 4 'bounded busy' -ExitMilliseconds 5000
         Write-Host ("Foreground bounded wait through exit and drain {0} ms, page held {1} ms." -f
             $busyClock.ElapsedMilliseconds, $heldClock.ElapsedMilliseconds)
-        Assert-CoordinatorFixture ($timeout.Output.Result.Contains('Busy') -and -not $busy.Output.Result.Contains('Waiting')) (
+        Assert-CoordinatorFixture ($timeout.Output.Result.TrimEnd() -ceq 'Busy' -and $busy.Output.Result.TrimEnd() -ceq 'Busy') (
             'The bounded wait did not exercise expiry separately from immediate Busy.'
         )
         if ($held.Process.HasExited) {
@@ -1742,6 +2001,7 @@ function Test-ForegroundPilot {
             'Foreground wait changed the active journal charge.'
         )
         # The next client must wait on the original attachment until this slot settles.
+        Wait-ForegroundAttachments $broker 1 0
         $phase = 'cmd admission'
         $command = Start-ForegroundPilotClient $a $pathA '-Profile synthetic' -FromCmd -ObserveRequest
         Assert-CoordinatorFixture ($command.First.Wait(30000) -and $command.First.Result -ceq 'Waiting') (
@@ -1752,7 +2012,7 @@ function Test-ForegroundPilot {
             -not $held.Process.HasExited -and $roster.Dispatches.Count -eq 1 -and $left.Order.Count -eq 2) (
             'The waiting command did not preserve the initial page barrier.'
         )
-        Write-Host ("Foreground held page across three cold clients {0} ms." -f $heldClock.ElapsedMilliseconds)
+        Write-Host ("Foreground held page across four cold clients {0} ms." -f $heldClock.ElapsedMilliseconds)
         $left.Pages.Release.Set()
         $expected = @('Coverage=Complete Evaluation=Complete', 'Findings=1', 'Severity=Review Count=1', 'Family=User Subject=u1')
         $phase = 'detail and severity'
@@ -1840,7 +2100,7 @@ function Test-ForegroundPilot {
         $pilotFailure = $_
         [Console]::Error.WriteLine(('Foreground phase {0}, line {1}, {2}.' -f $phase,
                 $_.InvocationInfo.ScriptLineNumber, $_.Exception.GetType().Name))
-        if ($phase -in 'immediate busy', 'bounded wait', 'cmd admission') {
+        if ($phase -in 'immediate busy', 'expiry during approval', 'bounded wait', 'cmd admission') {
             [Console]::Error.WriteLine(('Held {0} ms, page timeout={1}, second proof entered={2}, dispatches={3}.' -f
                     $heldClock.ElapsedMilliseconds, $left.Pages.TimedOut, $left.Proofs.Entered.IsSet, $roster.Dispatches.Count))
         }
@@ -2478,8 +2738,75 @@ function Assert-SharedSaveCharge($Broker, $Job, $Client, [guid]$Request, [string
     }
 }
 
+# New-SharedDetailCase has two decisions and one inventory-only Computer.
+# Freeze these rows independently of both the capture and the transfer renderer.
+function Assert-SharedDecisionPair([string[]]$Rows, [string]$Boundary) {
+    $expected = @(
+        'Decision Index=1 Family=User Subject=u1 Check=account.expiry.flag Rule=account.expiry.flag Version=1 Kind=decision Outcome=Finding Reason=ConditionMet Severity=Review Evidence=e1'
+        'Decision Index=2 Family=User Subject=u2 Check=account.expiry.flag Rule=account.expiry.flag Version=1 Kind=decision Outcome=ScopedNonfinding Reason=ConditionNotMet Severity=Review Evidence=e2'
+    )
+    function Test-ExactPair([string[]]$Candidate) {
+        return $Candidate.Count -eq 2 -and
+            [string]::Equals($Candidate[0], $expected[0], [StringComparison]::Ordinal) -and
+            [string]::Equals($Candidate[1], $expected[1], [StringComparison]::Ordinal)
+    }
+    Assert-CoordinatorFixture (Test-ExactPair $Rows) "Wrong ordered positions at $Boundary."
+
+    # Change detached strings only. Each negative preserves the original totals.
+    $positive = 'Outcome=Finding Reason=ConditionMet'
+    $negative = 'Outcome=ScopedNonfinding Reason=ConditionNotMet'
+    $swap = $Rows.Clone()
+    $swap[0] = $Rows[0].Replace($positive, $negative)
+    $swap[1] = $Rows[1].Replace($negative, $positive)
+    $wrong = $Rows.Clone()
+    $wrong[1] = $Rows[1].Replace('Check=account.expiry.flag ', 'Check=other ')
+    Assert-CoordinatorFixture (-not (Test-ExactPair $swap) -and -not (Test-ExactPair $wrong) -and
+        $swap[0].Contains($negative) -and $swap[1].Contains($positive) -and $wrong[1].Contains('Check=other ') -and
+        (Test-ExactPair $Rows)) "A detached control failed at $Boundary."
+}
+
+function Assert-SharedIssuePair($Issued) {
+    $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($Issued)
+    $computer = $report.InspectObject('Computer', 'pc=1')
+    Assert-CoordinatorFixture ($Issued.Plan.ProfileId -ceq 'synthetic' -and $Issued.Plan.ScopeId -ceq 'approved' -and
+        $Issued.Plan.ReaderViewId -ceq 'reader' -and $Issued.Status -ceq 'Complete' -and
+        $Issued.PopulationCoverage -ceq 'Complete' -and $Issued.ActiveExceptions.Count -eq 0 -and
+        $Issued.DimensionGaps.Count -eq 0 -and $Issued.Decisions.Count -eq 2 -and
+        $null -ne $computer -and $computer.InventoryOnly -and @($computer.Decisions).Count -eq 0) (
+        'Wrong issued scope, inventory or exceptions.'
+    )
+    $rows = foreach ($i in 0,1) {
+        $d = $Issued.Decisions[$i]
+        Assert-CoordinatorFixture ($d.Dimensions.Count -eq 0 -and $null -eq $d.Policy) 'Unexpected decision context.'
+        'Decision Index={0} Family={1} Subject={2} Check={3} Rule={4} Version={5} Kind={6} Outcome={7} Reason={8} Severity={9} Evidence={10}' -f
+            ($i + 1), $d.Family, $d.SubjectId, $d.CheckId, $d.RuleId, $d.DefinitionVersion, $d.Kind, $d.Outcome, $d.Reason, $d.Severity, $d.EvidenceId
+    }
+    Assert-SharedDecisionPair $rows 'issuance'
+}
+
+function Assert-SharedPeerPair([string]$Text, $Capture) {
+    $lines = @($Text -split '\r?\n' | Where-Object { $_ })
+    $header = $lines[0].Split(' ')
+    foreach ($token in 'Catalog','Version=1','Profile=synthetic','Scope=approved','ReaderView=reader',
+        'Status=Complete','Coverage=Complete','Decisions=2','Exceptions=0','Gaps=0',
+        "Route=$($Capture.RouteId)","Request=$($Capture.RequestId)","Operation=$($Capture.OperationId)",
+        "Revision=$($Capture.Revision)","Collection=$($Capture.CollectionId)","Evaluation=$($Capture.EvaluationId)") {
+        Assert-CoordinatorFixture (@($header -ceq $token).Count -eq 1) 'Wrong protected report binding.'
+    }
+    Assert-CoordinatorFixture ($lines[-1] -ceq "ReportTransfer=Complete Request=$($Capture.RequestId)" -and
+        @($lines -clike 'Inventory *').Count -eq 1 -and
+        $lines -ccontains 'Inventory Index=1 Family=Computer Subject=pc~003D1 Evidence=e3' -and
+        @($lines -cmatch '^(Dimension|Exception|Gap|Policy) ').Count -eq 0) 'Wrong protected inventory or extra positions.'
+    $suffix = ' GuidanceDisclosure=Withheld'
+    $rows = foreach ($line in ($lines -clike 'Decision *')) {
+        Assert-CoordinatorFixture ($line.EndsWith($suffix, [StringComparison]::Ordinal)) 'Wrong guidance disclosure.'
+        $line.Substring(0, $line.Length - $suffix.Length)
+    }
+    Assert-SharedDecisionPair $rows 'peer reopen'
+}
+
 function Get-ExpectedReportRows($Capture) {
-    # The first issued answer is the oracle. Never read the store or reuse the CLI renderer here.
+    # Byte fidelity is separate from the independent decision pair. Never read the store or reuse the CLI renderer here.
     $reader = $Capture.Read()
     $document = [Xml.XmlDocument]::new()
     $document.XmlResolver = $null
@@ -2555,7 +2882,8 @@ function Receive-ReportSignal($Root, $Name, $Limit, $Child = $null) {
     [IO.File]::ReadAllText($path, [Text.Encoding]::ASCII)
 }
 
-function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, $Request, $Capture, [switch]$Observe) {
+function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, $Request, $Capture,
+    [switch]$Observe, [switch]$CheckPositions) {
     $fresh = Join-Path $Root 'recovery-child'
     $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -HostedIdentityFixture -RecoverSaved -FixtureRoot "{1}" -PackageRoot "{2}"' -f
         $PSCommandPath, $fresh, $PackageRoot
@@ -2663,6 +2991,10 @@ function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, 
         'The disposable reader registration changed before recovery completed.'
     )
     [IO.File]::Delete($config)
+    if ($CheckPositions) {
+        Assert-CoordinatorFixture ($phase -ceq 'complete' -and -not $Observe) 'Expected a completed peer read.'
+        Assert-SharedPeerPair $actual $Capture
+    }
 }
 
 function New-ReportClock($Broker, [DateTimeOffset]$At) {
@@ -2673,9 +3005,9 @@ function New-ReportClock($Broker, [DateTimeOffset]$At) {
     $clock
 }
 
-function Assert-RetainedFiles($Retention, [guid]$Retired = [guid]::Empty) {
+function Assert-RetainedFiles($Retention, [guid]$Retired = [guid]::Empty, [guid]$Partition = $Retention.Partition) {
     if ($Retired -ne [guid]::Empty) {
-        $key = 'report-' + $Retention.Partition.ToString('N') + '-' + $Retired.ToString('N')
+        $key = 'report-' + $Partition.ToString('N') + '-' + $Retired.ToString('N')
         $old = $Retention.Remaining.Count
         $Retention.Remaining = @($Retention.Remaining | Where-Object { -not $_.StartsWith($key + '.', [StringComparison]::Ordinal) })
         Assert-CoordinatorFixture ($old - $Retention.Remaining.Count -eq 7) 'Expected one settled publication.'
@@ -2849,6 +3181,131 @@ function Assert-ReportTurnover($Store, $Custody, $Partition, $History, $Editions
     [IO.File]::Delete($config)
 }
 
+function Test-DormantCharge($Store, $Custody, $History, $Editions, $Route, $Revision, $Retention, [ValidateSet('Refuse','Retire','Reclaimed')]$Trial) {
+    # Keep the same host limit and approved edition across both refusals, retirement and the next Save.
+    $reclaimed = $Trial -ceq 'Reclaimed'
+    $retire = $Trial -ceq 'Retire'
+    $active = if ($retire) { $Retention.OtherPartition } else { $Retention.Partition }
+    $sample = New-SharedDetailCase
+    $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
+    $job.Id = $Route
+    $roster = New-OperatorRoster $job $job
+    $roster.ReaderSid = 'S-1-5-21-1-2-3-1190'
+    $roster.Revision = $Revision
+    $roster.Approval = $Editions[2]
+    $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($Revision, $roster.Callback)
+    $script:pilotDrained = $false
+    $config = Join-Path $assets 'ADAnalyzer.foreground'
+    $phase = 'dormant charge ' + $Retention.Trials.Count
+    $failure = $null
+    try {
+        $null = $broker.RegisterSharedCatalog($Route, [string[]]@($a.Sid.Value,$b.Sid.Value), $roster.ReaderSid,
+            $sample.Definition, $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+        $roster.IntentA = $roster.IntentB = $broker.GetApprovedIntent($Route)
+        $broker.EnableProfileEdits($History, $Editions)
+        $limit = [long]$Retention.HostLimit
+        $broker.EnableReportStore($Store, $Custody, $active, $Editions[2], $limit, $limit, 60)
+        $clock = New-ReportClock $broker $Retention.DormantDue
+        if ($retire) {
+            $roster.Mode = 'Removed'
+            $broker.StartListening()
+            Assert-CoordinatorFixture ($clock.Reads -gt 0 -and $job.Order.Count -eq 0 -and
+                $roster.Dispatches.Count -eq 0 -and $roster.Calls.Count -eq 0) 'Retirement required a scan or operator grant.'
+            Assert-RetainedFiles $Retention $Retention.OtherRequest $active
+            return
+        }
+        $broker.EnableCatalogCapture($Route, 64KB)
+        $binding = $broker.EnableSharedForeground($Route)
+        $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        try { $stream.Write($binding, 0, $binding.Length) }
+        finally { $stream.Dispose() }
+        $broker.StartListening()
+        Assert-CoordinatorFixture ($clock.Reads -gt 0 -and $job.Order.Count -eq 0 -and
+            $roster.Dispatches.Count -eq 0 -and $broker.SelectedProfileRevision -eq $Revision) 'Wrong maintenance start.'
+        Assert-RetainedFiles $Retention
+        $client = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Detail -Save' -SharedPhase $phase
+        $id = Read-SharedStart $client $phase
+        Assert-ForegroundExit $client ([int](-not $reclaimed)) $phase 15000
+        Wait-SharedCatalogDrain $broker
+        $result = $broker.GetCatalogResult($id)
+        $evaluation = Assert-CatalogCapture $broker $result $id $job
+        $status = $broker.GetCatalogProgress($id)
+        $recording = $broker.GetCatalogCapture($Route, $Revision, $id)
+        $bytes = $recording.GetType().GetMethod('Copy', [Reflection.BindingFlags]'NonPublic,Instance').Invoke($recording, $null)
+        $calls = $roster.Calls.ToArray()
+        Assert-CoordinatorFixture ($status.Settled -and $status.Phase -ceq 'Completed' -and $status.Admissions -eq 1 -and
+            $status.CleanupState -ceq 'Complete' -and $status.DirectoryReadAttempts -eq 0 -and
+            $result.Status -ceq 'Complete' -and $recording.Status -ceq 'Captured' -and $recording.RequestId -eq $id -and
+            $recording.EvaluationId -eq $evaluation -and $recording.CollectionId -eq $result.Evidence.CollectionId -and
+            ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch' -and $calls -cnotcontains 'Unexpected' -and
+            ($job.Order.ToArray() -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/' -and
+            @($calls -ceq 'A.SaveReserve').Count -eq (1 + [int]$reclaimed) -and
+            @($calls -ceq 'A.SaveStage').Count -eq [int]$reclaimed) 'Unexpected scan or Save dispatch.'
+        # In all three trials the incoming bytes fit this partition but cannot coexist with the dormant file.
+        $needed = $bytes.LongLength
+        Assert-CoordinatorFixture ($needed -gt 0 -and $needed -le $limit -and
+            $needed + $Retention.DormantBytes -gt $limit) 'Quota control did not isolate the dormant host charge.'
+        $prefix = 'report-' + $active.ToString('N') + '-' + $id.ToString('N')
+        $suffixes = if ($reclaimed) { 'choice','intent','owned','prepared','catalog','done','settled' }
+                    else { 'choice','failed' }
+        $names = @($suffixes | ForEach-Object { $prefix + '.' + $_ })
+        $files = @(Get-PublicationFixtureFiles $Retention.Root ($Retention.Remaining + $names))
+        $catalog = $choice = $failed = $other = 0L
+        foreach ($file in $files) {
+            switch ($file.Extension) {
+                '.catalog' { $catalog += $file.Length }
+                '.choice'  { $choice += $file.Length }
+                '.failed'  { $failed += $file.Length }
+                default    { $other += $file.Length }
+            }
+            if ($file.Name -cnotin $names) { continue }
+            Assert-CoordinatorFixture ($file.Length -gt 0 -and -not $Retention.Original.ContainsKey($file.Name)) 'Reused report receipt.'
+            $Retention.Original[$file.Name] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file.FullName))
+        }
+        $Retention.Remaining += $names
+        $outcome = if ($reclaimed) { 'Published' } else { 'Failed' }
+        Assert-CoordinatorFixture (($client.Output.Result -split '\r?\n') -ccontains
+            ('Save={0} Request={1:D}' -f $outcome, $id)) 'Missing exact CLI Save outcome.'
+        if ($reclaimed) {
+            Assert-CoordinatorFixture ($catalog -eq $needed) 'Unexpected catalog charge after reclamation.'
+            Assert-CoordinatorFixture ($broker.ReconcileReport($id) -ceq 'Published/OriginalBytes' -and
+                $Retention.Original[$prefix + '.catalog'] -ceq [Convert]::ToBase64String($bytes)) 'Next Save lost its issued bytes.'
+        }
+        else {
+            Assert-CoordinatorFixture ($catalog -eq $Retention.DormantBytes) 'An expired file lost its charge.'
+            Assert-CoordinatorFixture ($broker.ReconcileReport($id) -ceq 'Failed/Unverified' -and
+                $client.Error.Result.TrimEnd() -ceq 'Assessment settled. Report save was not confirmed. Check the original request ID.') (
+                'Host quota refusal was not preserved separately from the completed scan.'
+            )
+        }
+        Assert-RetainedFiles $Retention
+        $Retention.Trials.Add($id)
+        $receipt = Get-IssuedReceiptName $broker $Route $a.Sid.Value $roster.IntentA $id
+        Assert-CoordinatorFixture ($null -ne $receipt) 'Missing dormant-trial settlement.'
+        $script:foregroundReceipts += $receipt
+        $journalBytes = [IO.FileInfo]::new([IO.Path]::Combine($storagePath, $receipt)).Length
+        Write-Host ('Dormant trial {0} bytes catalog={1} choice={2} failed={3} otherStore={4} newJournal={5} remainingStage=0' -f
+            $Retention.Trials.Count, $catalog, $choice, $failed, $other, $journalBytes)
+    }
+    catch { $failure = $_; throw }
+    finally {
+        try {
+            try { Close-ForegroundClients }
+            finally { $broker.Dispose() }
+            $script:pilotDrained = $true
+        }
+        catch {
+            if ($null -eq $failure) { throw }
+            [Console]::Error.WriteLine('Dormant report cleanup is unverified.')
+        }
+    }
+    Assert-CoordinatorFixture (([IO.File]::GetAttributes($config) -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) -ceq [Convert]::ToBase64String($binding)) (
+        'Dormant report binding changed.'
+    )
+    [IO.File]::Delete($config)
+}
+
 function Test-ReportHistory($store, $custody, $partition, $route, $revision, $approval, $savedCapture, $Retention) {
     $sample = New-SharedDetailCase
     $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
@@ -2937,6 +3394,15 @@ function Test-ReportHistory($store, $custody, $partition, $route, $revision, $ap
             }
         }
         finally { $broker.Dispose(); $script:pilotDrained = $true }
+    }
+    $expected = $retention.Remaining
+    Assert-CoordinatorFixture ($expected.Count -eq 16 -and @($expected -clike '*.failed').Count -eq 4 -and
+        @($expected -clike '*.catalog').Count -eq 1) (
+        'Retirement must preserve the lease, four quota refusals and the second partition publication.'
+    )
+    # Only the clock moves to the other partition's cutoff. Do not reactivate it until both refusals settle.
+    foreach ($trial in 'Refuse','Refuse','Retire','Reclaimed') {
+        Test-DormantCharge $store $custody $history $editions $route $latest $Retention $trial
     }
     Assert-OrdinaryDirectory $historyRoot
     $edits = @('profile.origin', ('profile-' + $revision.ToString('N') + '.next'), ('profile-' + $middle.ToString('N') + '.next'))
@@ -3155,6 +3621,7 @@ function Test-SharedSave {
             if ($first) {
                 $savedApproval = $approval
                 $savedCapture = $broker.GetCatalogCapture($route, $revision, $id)
+                Assert-SharedIssuePair $result
                 $copy = $savedCapture.GetType().GetMethod('Copy', [Reflection.BindingFlags]'NonPublic,Instance')
                 $exact = $copy.Invoke($savedCapture, $null)
                 $payload = [IO.File]::ReadAllBytes((Join-Path $root ($prefix + '.catalog')))
@@ -3260,7 +3727,7 @@ function Test-SharedSave {
     try { $initialTicket = $readTicket.Invoke($null, [object[]]@($stream, 4096, $true)) }
     finally { $stream.Dispose() }
     [IO.File]::Delete($ticketPath)
-    Assert-RestartedReport $root $custody $partition $route $revision $lostRequest $savedCapture
+    Assert-RestartedReport $root $custody $partition $route $revision $lostRequest $savedCapture -CheckPositions
     $null = Get-PublicationFixtureIdentity $store $ticketName
     $stream = [IO.File]::OpenRead($ticketPath)
     try { $restoredTicket = $readTicket.Invoke($null, [object[]]@($stream, 4096, $true)) }
@@ -3274,16 +3741,19 @@ function Test-SharedSave {
         Root = $root; Partition = $partition; Short = $lostRequest; Evaluation = $evaluation
         OtherPartition = $otherPartition; OtherRequest = $otherRequest; OtherRefusal = $otherRefusal
         Original = $beforeRead; Remaining = $expected; DefaultDue = $savedCapture.CompletedAt.AddDays(30)
+        DormantDue = $otherCapture.CompletedAt.AddDays(60); DormantBytes = $otherBytes
+        HostLimit = $otherBytes + ($otherBytes -shr 1); Trials = [Collections.Generic.List[guid]]::new()
     }
     Test-ReportHistory $store $custody $partition $route $revision $savedApproval $savedCapture $retention
     $expected = $retention.Remaining
-    Assert-CoordinatorFixture ($expected.Count -eq 16 -and @($expected -clike '*.failed').Count -eq 4 -and
-        @($expected -clike '*.catalog').Count -eq 1) (
-        'Retirement must preserve the lease, four quota refusals and the second partition publication.'
+    Assert-CoordinatorFixture ($retention.Trials.Count -eq 3 -and $expected.Count -eq 20 -and
+        @($expected -clike '*.failed').Count -eq 6 -and @($expected -clike '*.catalog').Count -eq 1) (
+        'Expected six retained refusal pairs, one new publication and the original lease.'
     )
-    $pair = Get-IssuedFixturePair ($ids[0]) ($ids[1]) ($ids[2]) $otherRequest $otherRefusal $quotaRequest $lostRequest
-    Assert-CoordinatorFixture ($ids.Count -eq 7 -and $foregroundReceipts.Count -eq 7 -and
-        @($foregroundReceipts | Sort-Object -Unique).Count -eq 7 -and
+    $extra = $retention.Trials
+    $pair = Get-IssuedFixturePair ($ids[0]) ($ids[1]) ($ids[2]) $otherRequest $otherRefusal $quotaRequest $lostRequest ($extra[0]) ($extra[1]) ($extra[2])
+    Assert-CoordinatorFixture ($ids.Count -eq 7 -and $foregroundReceipts.Count -eq 10 -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq 10 -and
         @($foregroundReceipts | Where-Object { $_ -cnotin $pair.Names }).Count -eq 0) 'Wrong Save scan receipts.'
     # Reuse the authorized capture. The isolated publication controls cannot dispatch scans.
     Test-CatalogPublicationFaults $savedCapture $savedApproval $root
@@ -3451,7 +3921,160 @@ function Assert-SavedObjectClient($Job, $Roster, [guid]$Request, $Issued, [guid]
     }
 }
 
+function Wait-ReportIdle($Broker, $Field) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($Field.GetValue($Broker) -ne 0) {
+        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 5000) ('Unreleased reader charge: ' + $Field.Name)
+        [Threading.Thread]::Sleep(5)
+    }
+}
+
+function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) {
+    $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+    $reader = $Broker.GetType().GetField('readingReport', $flags)
+    $reply = $Broker.GetType().GetField('answeringReportBusy', $flags)
+    $checks = $Broker.GetType().GetField('approvals', $flags).GetValue($Broker)
+    $late = $checks.GetType().GetField('checkingBusy', $flags)
+    $Roster.DirectMembers = [string[]]@($a.Sid.Value, $b.Sid.Value)
+    $Roster.Held = [Threading.ManualResetEventSlim]::new()
+    $Roster.Release = [Threading.ManualResetEventSlim]::new()
+    $Roster.Drained = [Threading.CountdownEvent]::new(1)
+    # Bound only test-owned barriers across the independent launch, reply and drain deadlines.
+    $Clock.HoldSeconds = 45 + 30 + 2 + 2 + 5 + 18 + 6 * 3 + 18
+    $Job.Pages.HoldSeconds += 18 + 5 + 10 + 2 * (18 + 4 + 18 + 5) + 18 + 2 + 2
+    $Clock.Held = [Threading.ManualResetEventSlim]::new()
+    $Clock.Release = [Threading.ManualResetEventSlim]::new()
+    $Job.Pages.Entered = [Threading.ManualResetEventSlim]::new()
+    $Job.Pages.Release = [Threading.ManualResetEventSlim]::new()
+    $Job.Pages.HoldAt = $Job.Pages.Calls.Count + 1
+    $absent = [guid]::NewGuid()
+    try {
+        $holder = Start-CoordinatorClient $a IndexedOwner $pathA $pathB $Job.Id $Request $absent
+        function Test-ContentionReply([string]$Stage) {
+            $before = $Roster.Calls.Count
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            Send-ControlSignal $other $Stage
+            Wait-ControlSignal $other "$Stage-done" 3000
+            Wait-ReportIdle $Broker $reply
+            $calls = @($Roster.Calls.ToArray() | Select-Object -Skip $before)
+            $expected = switch ($Stage) {
+                'stillHeld' { '' }
+                { $_ -cin 'validation','revoke','disconnect' } { 'B.ReportLookup|B.Lookup|B.Status|B.Disclose|B.Lookup|B.Cancel|B.Disclose' }
+                default { 'B.ReportLookup' }
+            }
+            Assert-CoordinatorFixture (($calls -join '|') -ceq $expected -and $reader.GetValue($Broker) -eq 1 -and
+                $watch.ElapsedMilliseconds -lt 3000) "Wrong authorization sequence, transfer charge or delay during $Stage."
+            Write-Host ("Indexed reader {0} response and drain {1} ms" -f $Stage, $watch.ElapsedMilliseconds)
+        }
+
+        Wait-ControlSignal $holder ready
+        Wait-ReportIdle $Broker $reader
+        # Hold ValidateReport in the existing OpenPublished check before pinning and hashing.
+        $Clock.HoldAt = $Clock.Reads + 1
+        $before = $Roster.Calls.Count
+        Send-ControlSignal $holder expiry
+        Assert-CoordinatorFixture ($Clock.Held.Wait(15000) -and $reader.GetValue($Broker) -eq 1 -and
+            (@($Roster.Calls.ToArray() | Select-Object -Skip $before) -join '|') -ceq
+                'A.ReportLookup|A.ReportRead|A.ReportRead') 'The validation hold missed the approved open.'
+        $heldAt = $Roster.Calls.Count
+
+        # Exercise the fresh, client-only build as well as the two preloaded callers.
+        $before = $Roster.Calls.Count
+        $shell = Start-ForegroundPilotClient $b $pathB "-Shared -Profile synthetic -Report $Request"
+        Assert-ForegroundExit $shell 4 'indexed report busy' 30000 ('Saved report reader busy.' + [Environment]::NewLine)
+        Wait-ReportIdle $Broker $reply
+        Assert-CoordinatorFixture ($shell.Output.Result.Length -eq 0 -and
+            (@($Roster.Calls.ToArray() | Select-Object -Skip $before) -join '|') -ceq 'B.ReportLookup') (
+            'A fresh contender disclosed a result or looked up the requested publication.'
+        )
+
+        # The preloaded contender does not wait on cold CLI startup.
+        $other = Start-CoordinatorClient $b IndexedContender $pathB $pathA $Job.Id $Request $absent
+        Wait-ControlSignal $other ready
+        Test-ContentionReply object
+        Test-ContentionReply wrongCase
+        Test-ContentionReply absent
+        $Roster.DirectMembers = [string[]]@($a.Sid.Value)
+        Test-ContentionReply denied
+        $Roster.DirectMembers = [string[]]@($a.Sid.Value, $b.Sid.Value)
+        $Roster.Mode = 'HoldLookupB'
+        Test-ContentionReply delayed
+        Assert-CoordinatorFixture ($Roster.Held.IsSet -and $late.GetValue($checks)) 'The late approval was not charged.'
+        Test-ContentionReply stillHeld
+        $Roster.Mode = 'Allow'
+        $Roster.Release.Set()
+        Assert-CoordinatorFixture ($Roster.Drained.Wait(3000) -and -not $Roster.TimedOut) 'The late approval did not drain.'
+        Wait-ReportIdle $checks $late
+
+        # One separately requested scan permits real control checks during both transfer phases.
+        Send-ControlSignal $other start
+        Wait-ControlSignal $other start-done
+        Assert-CoordinatorFixture ($Job.Pages.Entered.Wait(5000)) 'The control scan did not hold its page.'
+        Test-ContentionReply validation
+        $premature = @($Roster.Calls.ToArray() | Select-Object -Skip $heldAt | Where-Object { $_ -clike 'A.*' })
+        Assert-CoordinatorFixture (-not $Clock.TimedOut -and $Clock.Reads -eq $Clock.HoldAt -and
+            $premature.Count -eq 0) 'The holder requested disclosure before validation completed.'
+
+        # The admission sample remains valid. Expire at the first actual disclosure check under the pin.
+        $sweeps = $Broker.GetType().GetField('completedReportSweeps', $flags)
+        $previous = $sweeps.GetValue($Broker)
+        $before = $Roster.Calls.Count
+        $Clock.Set([DateTimeOffset]::UtcNow.AddDays(31))
+        $Clock.Release.Set()
+        Wait-ControlSignal $holder expired
+        Wait-ReportIdle $Broker $reader
+        $calls = @($Roster.Calls.ToArray() | Select-Object -Skip $before)
+        Assert-CoordinatorFixture (($calls -join '|') -ceq 'A.ReportDisclose' -and
+            $Clock.Reads -ge ($Clock.HoldAt + 2)) 'The pinned expiry did not reach disclosure and close.'
+        # The close must wake maintenance. The active control scan prevents retirement in this trial.
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while ($sweeps.GetValue($Broker) -eq $previous -and $wait.ElapsedMilliseconds -lt 10000) {
+            [Threading.Thread]::Sleep(10)
+        }
+        Assert-CoordinatorFixture ($sweeps.GetValue($Broker) -gt $previous -and
+            -not $Job.Pages.TimedOut -and -not $Job.Pages.Release.IsSet) 'The expired pin did not wake maintenance.'
+        # Restore the independent current-report control only after the maintenance pass.
+        $Clock.Set([DateTimeOffset]::UtcNow)
+        foreach ($stage in 'revoke','disconnect') {
+            Send-ControlSignal $holder $stage
+            Wait-ControlSignal $holder "$stage-held"
+            $before = $Roster.Calls.Count
+            Test-ContentionReply $stage
+            if ($stage -ceq 'revoke') { $Roster.DirectMembers = [string[]]@($b.Sid.Value) }
+            Send-ControlSignal $holder "$stage-release"
+            Wait-ControlSignal $holder "$stage-closed"
+            Wait-ReportIdle $Broker $reader
+            $grants = @($Roster.Calls.ToArray() | Select-Object -Skip $before | Where-Object { $_ -clike 'A.*' })
+            Assert-CoordinatorFixture ($grants.Count -eq [int]($stage -ceq 'revoke') -and
+                @($grants -cne 'A.ReportDisclose').Count -eq 0) 'A client disconnect was mistaken for revocation.'
+            $Roster.DirectMembers = [string[]]@($a.Sid.Value, $b.Sid.Value)
+        }
+        Assert-CoordinatorClientExit $holder
+        Assert-CoordinatorFixture ($Job.Pages.Calls.ToArray()[-1].CancellationToken.IsCancellationRequested -and
+            -not $Job.Pages.TimedOut -and -not $Job.Pages.Release.IsSet) 'The held scan did not retain cancellation.'
+        $Job.Pages.Release.Set()
+        Send-ControlSignal $other settle
+        Assert-CoordinatorClientExit $other
+        Wait-SharedCatalogDrain $Broker
+        Assert-CoordinatorFixture (($Roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|B.Dispatch' -and
+            ($Job.Order.ToArray() -join '|') -ceq
+            'proof/User|proof/Computer|page/User/|page/Computer/|proof/User|proof/Computer|page/User/') (
+            'The reader started an additional scan or repeated an acquisition.'
+        )
+        $control = [guid]::ParseExact([IO.File]::ReadAllText($other.PhaseFile + '.issued'), 'D')
+        $receipt = Get-IssuedReceiptName $Broker $Job.Id $b.Sid.Value $Roster.IntentB $control
+        Assert-CoordinatorFixture ($null -ne $receipt) 'Missing cancelled control receipt.'
+        $script:foregroundReceipts += $receipt
+    }
+    finally {
+        $Roster.Release.Set()
+        $Clock.Release.Set()
+        $Job.Pages.Release.Set()
+    }
+}
+
 function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$Oversized) {
+    $clock = $null
     $folder = if ($Background) { 'limitedB' } else { 'limited' }
     if ($Readme) { $folder += '-example' }
     if ($Oversized) { $folder += '-indexed' }
@@ -3595,6 +4218,15 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
             ($job.Order.ToArray() -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/') (
             'The Limited command sequence changed the approved provider work.'
         )
+        if ($Oversized) {
+            $clock = New-ReportClock $broker ([DateTimeOffset]::UtcNow)
+            Test-IndexedContention $broker $roster $job $id $clock
+            $order = $job.Order.Count
+            Assert-SavedObjectClient $job $roster $id $issued $evaluation -Oversized
+            Assert-CoordinatorFixture ($job.Order.Count -eq $order -and $roster.Dispatches.Count -eq 2) (
+                'A clean read following contention dispatched work.'
+            )
+        }
         Assert-SyntheticTrace ''
     }
     catch { $failure = $_; throw }
@@ -3615,6 +4247,11 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
                 $script:pilotDrained = $true
                 if ($null -ne $job.Pages.Entered) { $job.Pages.Entered.Dispose() }
                 if ($null -ne $job.Pages.Release) { $job.Pages.Release.Dispose() }
+                if ($null -ne $clock) {
+                    foreach ($signal in $clock.Held,$clock.Release,$roster.Held,$roster.Release,$roster.Drained) {
+                        if ($null -ne $signal) { $signal.Dispose() }
+                    }
+                }
             }
             catch {
                 if ($null -eq $failure) { throw }
@@ -3622,7 +4259,9 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
             }
         }
     }
-    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 1 -and
+    $expectedCount = 1 + [int]$Oversized.IsPresent
+    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq $expectedCount -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq $expectedCount -and
         ([IO.File]::GetAttributes($config) -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) -ceq [Convert]::ToBase64String($binding)) 'Unexpected registration or receipt.'
     [IO.File]::Delete($config)
@@ -3631,6 +4270,7 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
     foreach ($suffix in '.choice','.intent','.owned','.prepared','.catalog','.done','.settled') { $expected += $prefix + $suffix }
     Remove-PublicationFixtureStore $store $custody $root $expected
     Remove-CoordinatorFixtureStorage
+    if ($Oversized) { 'PASS packaged indexed report bounded the second reader during validation and row ACK while controls stayed responsive' }
 }
 
 function Test-SharedBackground {
@@ -4442,10 +5082,6 @@ function Test-SharedForeground {
             'The provisional User page did not precede the held Computer page.'
         )
         $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
-        $waiting = Start-ForegroundPilotClient $b $pathB '-Profile synthetic' -FromCmd -SharedPhase 'restore while waiting'
-        Assert-CoordinatorFixture ($waiting.First.Result -ceq 'Waiting') 'Missing wait before profile restoration.'
-        $waiting.Output = $waiting.Process.StandardOutput.ReadToEndAsync()
-
         # The trusted fixture stages an edit and restores the original definition
         # under a new revision. Make it current at the slot's disclosure fence.
         $edited = $sample.Definition.Clone()
@@ -4462,8 +5098,18 @@ function Test-SharedForeground {
             $roster.RestoredIntent -cne $intent8 -and $roster.RestoredOffers -eq 0) (
             'Restored contents did not retain an independent approval revision.'
         )
+        # Prepare the independent peer before polling starts. Keep the holder charged
+        # and the original approval current until the second client actually waits.
+        $control = Start-CoordinatorClient $b OutputPeer $pathB $pathA $job.Id ([guid]::NewGuid()) ([guid]::NewGuid()) -FreshCache
+        Wait-ControlSignal $control ready 45000
+        $restorePriorCalls = $roster.Calls.Count
+        $waiting = Start-ForegroundPilotClient $b $pathB '-Profile synthetic' -FromCmd -SharedPhase 'restore while waiting'
+        Assert-CoordinatorFixture ($waiting.First.Result -ceq 'Waiting') 'Missing wait before profile restoration.'
+        $waiting.Output = $waiting.Process.StandardOutput.ReadToEndAsync()
+
         $roster.Mode = 'RestoreAtOffer'
-        $control = Start-CoordinatorClient $b ForegroundPeer $pathB $pathA $job.Id $cancelledId ([guid]::NewGuid())
+        [IO.File]::WriteAllText($control.PhaseFile + '.other', $cancelledId.ToString('D'))
+        Send-ControlSignal $control inspect
         Wait-ControlSignal $control cancelled 45000
         $watch.Restart()
         while (-not $job.Pages.Calls.ToArray()[-1].CancellationToken.IsCancellationRequested) {
@@ -4495,8 +5141,19 @@ function Test-SharedForeground {
             $null -eq $broker.GetCatalogResult($cancelledId) -and -not $job.Pages.TimedOut) (
             'Cancellation lost unassessed scope or exposed provisional decisions.'
         )
-        Assert-CoordinatorFixture ($roster.RestoredOffers -eq 1 -and $waiting.Output.Result.Length -eq 0 -and
-            $waiting.Error.Result.Trim() -ceq $refusal -and $job.Order.Count -eq 18 -and
+        $restoreCalls = @($roster.Calls.ToArray() | Select-Object -Skip $restorePriorCalls)
+        $offers = @($restoreCalls -ceq 'B.Offer').Count
+        $disclosures = @($restoreCalls -ceq 'B.DiscloseOffer').Count
+        $confirms = @($restoreCalls -ceq 'B.Confirm').Count
+        Write-Host ("Restored waiter offers={0} disclosures={1} restored={2} confirms={3} dispatches={4}" -f
+            $offers, $disclosures, $roster.RestoredOffers, $confirms, ($roster.Dispatches.Count - $priorDispatches))
+        Assert-CoordinatorFixture ($offers -gt 0 -and $disclosures -eq 1 -and $roster.RestoredOffers -eq 1) (
+            'The waiting client did not reach the restored approval exactly once.'
+        )
+        Assert-CoordinatorFixture ($waiting.Output.Result.Length -eq 0 -and $waiting.Error.Result.Trim() -ceq $refusal) (
+            'The restored profile did not produce the expected refusal.'
+        )
+        Assert-CoordinatorFixture ($confirms -eq 0 -and $job.Order.Count -eq 18 -and
             $roster.Dispatches.Count -eq ($priorDispatches + 1) -and $roster.Dispatches.ToArray()[-1] -ceq 'A.Dispatch' -and
             $roster.Calls.ToArray() -cnotcontains 'Unexpected') (
             'A restored profile admitted a stale waiter or repeated acquisition.'
@@ -4762,15 +5419,27 @@ function Test-SharedForeground {
     [IO.File]::Delete($config)
 }
 
-function Wait-ForegroundAttachments($Broker, [int]$Count, [int]$Waiting) {
+function Wait-ForegroundAttachments($Broker, [int]$Count, [int]$Waiting, $Owner = $null) {
     $flags = [Reflection.BindingFlags]'NonPublic,Instance'
     $attached = $Broker.GetType().GetField('attachedClients', $flags)
     $waiter = $Broker.GetType().GetField('foregroundWaiter', $flags)
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    while ($attached.GetValue($Broker) -ne $Count -or $waiter.GetValue($Broker) -ne $Waiting) {
-        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 5000) 'The prior foreground attachment did not drain.'
+    while ($true) {
+        $actual = $attached.GetValue($Broker)
+        $pending = $waiter.GetValue($Broker)
+        if ($null -ne $Owner -and $Owner.Process.HasExited) {
+            $unavailable = $Owner.Error.Status -eq 'RanToCompletion' -and
+                $Owner.Error.Result.Trim() -ceq 'Approval unavailable. Check the original request ID.'
+            throw ('The active r7 client exited. Code={0} approvalUnavailable={1} attachments={2} waiter={3}.' -f
+                $Owner.Process.ExitCode, $unavailable, $actual, $pending)
+        }
+        if ($actual -eq $Count -and $pending -eq $Waiting) { break }
+        Assert-CoordinatorFixture ($watch.ElapsedMilliseconds -lt 5000) (
+            "Expected attachments=$Count waiter=$Waiting. Observed attachments=$actual waiter=$pending."
+        )
         Start-Sleep -Milliseconds 10
     }
+    if ($null -ne $Owner) { Write-Host "R7 attachments=$actual waiter=$pending ownerLive=True" }
 }
 
 function Test-ForegroundOfferLoss($Broker, $Job, $Roster, [ref]$LostOffer) {
@@ -4815,18 +5484,18 @@ function Test-ForegroundOfferLoss($Broker, $Job, $Roster, [ref]$LostOffer) {
     $recovery
 }
 
-function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charge) {
+function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charge, $WaitClients, $Owner) {
     $before = $Roster.Calls.Count
-    $zero = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -WaitSeconds 0' -FromCmd -SharedPhase 'r7 zero'
+    $zero = Start-PreparedForegroundClient $WaitClients.zero
     $zero.Output = $zero.Process.StandardOutput.ReadToEndAsync()
     Assert-ForegroundExit $zero 4 'r7 zero' 5000
-    Wait-ForegroundAttachments $Broker 1 0
+    Wait-ForegroundAttachments $Broker 1 0 $Owner
     $offers = @($Roster.Calls.ToArray() | Select-Object -Skip $before | Where-Object { $_ -clike 'B.*' })
     Assert-CoordinatorFixture ($zero.First.Result -ceq 'Busy' -and $zero.Output.Result.Length -eq 0 -and
         ($offers -join '|') -ceq 'B.Offer|B.Offer') 'Zero wait polled, confirmed or disclosed an ID.'
 
     $before = $Roster.Calls.Count
-    $bounded = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -WaitSeconds 1' -SharedPhase 'r7 finite wait'
+    $bounded = Start-PreparedForegroundClient $WaitClients.bounded
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $bounded.Decision = $bounded.Process.StandardOutput.ReadLineAsync()
     # Keep arbitrary response text (including any issued ID) out of failure logs.
@@ -4848,7 +5517,7 @@ function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charg
     Assert-CoordinatorFixture ($remaining -gt 0) 'The r7 Busy response missed its separate exit watchdog.'
     Assert-ForegroundExit $bounded 4 'r7 finite wait' $remaining
     Write-Host ("Shared foreground r7 waitingToBusyMs={0}" -f $busyMs)
-    Wait-ForegroundAttachments $Broker 1 0
+    Wait-ForegroundAttachments $Broker 1 0 $Owner
     $offers = @($Roster.Calls.ToArray() | Select-Object -Skip $before | Where-Object { $_ -clike 'B.*' })
     # If the waiting client wakes after expiry there must be no further offer. Observe a
     # real repeat poll separately on the default bounded waiter, before testing contention.
@@ -4856,10 +5525,10 @@ function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charg
         -not ($offers -cne 'B.Offer')) 'The finite waiter disclosed an ID or entered admission.'
 
     $before = $Roster.Calls.Count
-    $lost = Start-ForegroundPilotClient $b $pathB '-Profile synthetic' -SharedPhase 'r7 default waiter'
+    $lost = Start-PreparedForegroundClient $WaitClients.lost
     $lost.Output = $lost.Process.StandardOutput.ReadToEndAsync()
     Assert-CoordinatorFixture ($lost.First.Result -ceq 'Waiting') 'No default waiter on the occupied slot.'
-    Wait-ForegroundAttachments $Broker 2 1
+    Wait-ForegroundAttachments $Broker 2 1 $Owner
     $pollClock = [Diagnostics.Stopwatch]::StartNew()
     do {
         $polls = @($Roster.Calls.ToArray() | Select-Object -Skip $before | Where-Object { $_ -clike 'B.*' })
@@ -4869,16 +5538,16 @@ function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charg
     Assert-CoordinatorFixture ($polls.Count -gt 2 -and -not ($polls -cne 'B.Offer') -and
         -not $lost.Process.HasExited -and -not $Job.Pages.Release.IsSet) 'No confirmed repeat poll on the held r7 scan.'
     Write-Host ('Shared foreground r7 finiteOffers={0} defaultOffers={1}' -f $offers.Count, $polls.Count)
-    $other = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -WaitSeconds 10' -FromCmd -SharedPhase 'r7 extra waiter'
+    $other = Start-PreparedForegroundClient $WaitClients.other
     $other.Output = $other.Process.StandardOutput.ReadToEndAsync()
     Assert-ForegroundExit $other 4 'r7 extra waiter' 5000
     Assert-CoordinatorFixture ($other.First.Result -ceq 'Busy' -and $other.Output.Result.Length -eq 0 -and
         -not $lost.Process.HasExited) 'A competing waiter joined the queue or displaced the original.'
-    Wait-ForegroundAttachments $Broker 2 1
+    Wait-ForegroundAttachments $Broker 2 1 $Owner
     Assert-CoordinatorFixture ($lost.Job.Drain($true) -ge $lost.MinimumProcesses -and $lost.Process.WaitForExit(5000) -and
         $lost.Output.Wait(2000) -and $lost.Error.Wait(2000) -and $lost.Output.Result.Length -eq 0 -and
         $lost.Error.Result.Length -eq 0) 'The waiting client did not disconnect cleanly.'
-    Wait-ForegroundAttachments $Broker 1 0
+    Wait-ForegroundAttachments $Broker 1 0 $Owner
     $view = $Broker.GetCatalogProgress($Id)
     Assert-CoordinatorFixture (-not $view.CancellationRequested -and -not $view.Settled -and
         -not $Job.Pages.Release.IsSet -and -not $Job.Pages.TimedOut -and $Job.Order.Count -eq 3 -and
@@ -4973,6 +5642,18 @@ function Test-ProfileEdits {
             if ($initial) {
                 $phase = 'loss between recovery and admission'
                 $abandonedId = Test-ForegroundOfferLoss $broker $job $roster ([ref]$lostOffer)
+                # Each real shell still starts on demand. Avoid alternate logons during the held scan.
+                $phase = 'prepare r7 wait clients'
+                $priorCalls = $roster.Calls.Count
+                $waitClients = @{
+                    zero = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -WaitSeconds 0' -FromCmd -SharedPhase 'r7 zero' -PrepareOnly
+                    bounded = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -WaitSeconds 1' -SharedPhase 'r7 finite wait' -PrepareOnly
+                    lost = Start-ForegroundPilotClient $b $pathB '-Profile synthetic' -SharedPhase 'r7 default waiter' -PrepareOnly
+                    other = Start-ForegroundPilotClient $b $pathB '-Profile synthetic -WaitSeconds 10' -FromCmd -SharedPhase 'r7 extra waiter' -PrepareOnly
+                }
+                Assert-CoordinatorFixture ($roster.Calls.Count -eq $priorCalls -and $job.Order.Count -eq 0) (
+                    'A prepared logon contacted the broker before release.'
+                )
                 $phase = 'withdrawn edit authority'
                 $roster.Mode = 'RemoveAtEditNext'
                 $editor = Start-CoordinatorClient $a ProfileEditor $pathA $pathB $job.Id $r7 $r8
@@ -5002,7 +5683,7 @@ function Test-ProfileEdits {
                 $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
                 $phase = 'r7 wait limits'
                 Assert-CoordinatorFixture ($id -ne $abandonedId) 'The active scan reused the lost offer.'
-                Test-SharedWaitLimits $broker $job $roster $id $charge
+                Test-SharedWaitLimits $broker $job $roster $id $charge $waitClients $running
                 $phase = 'r7 waiter'
                 $waiter = Start-ForegroundPilotClient $b $pathB '-Profile synthetic' -FromCmd -SharedPhase $phase
                 Assert-CoordinatorFixture ($waiter.First.Result -ceq 'Waiting') 'The command did not wait on r7.'
@@ -6043,7 +6724,7 @@ function New-CoordinatorClientIdentity {
 }
 
 function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [string]$PeerRoot,
-    [guid]$Route, [guid]$Request, [guid]$ForeignRequest) {
+    [guid]$Route, [guid]$Request, [guid]$ForeignRequest, [switch]$FreshCache) {
     $entry = Join-Path $assets 'PackagedScanCoordinatorClientFixture.ps1'
     $arguments = ('-Role "{0}" -PrivateRoot "{1}" -OtherRoot "{2}" -ExpectedSid "{3}" -CoordinatorSid "{4}" ' +
         '-Route "{5:D}" -Request "{6:D}" -ForeignRequest "{7:D}"') -f
@@ -6080,10 +6761,10 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
         $startup.EnvironmentVariables[$name] = $childTemp
     }
     $cache = 'analysis-' + $ClientRole
-    if ($ClientRole -ceq 'ForegroundPeer') { $cache += '-' + $Request.ToString('N') }
+    if ($FreshCache -or $ClientRole -ceq 'ForegroundPeer') { $cache += '-' + $Request.ToString('N') }
     $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $Root $cache
     $process = [Diagnostics.Process]::Start($startup)
-    $process.StandardInput.Close()
+    if ($ClientRole -cne 'SharedStarter') { $process.StandardInput.Close() }
     $entryRecord = [pscustomobject]@{
         Process = $process
         Role = $ClientRole
@@ -6307,17 +6988,20 @@ function Assert-CoordinatorInventoryResult($Scan, [string]$Mode) {
     $evaluation.Collection
 }
 
-function Start-CoordinatorCrashChild([string]$Arguments, [switch]$RedirectInput, [switch]$ReportDialogue) {
+function Start-CoordinatorCrashChild([string]$Arguments, [switch]$RedirectInput, [switch]$ReportDialogue,
+    [string]$JournalFrame) {
     $startup = [Diagnostics.ProcessStartInfo]::new($engine, $Arguments)
     $startup.UseShellExecute = $false
-    if ($RedirectInput) {
-        $startup.RedirectStandardInput = $true
+    if ($RedirectInput -or $JournalFrame) {
+        $startup.RedirectStandardInput = $RedirectInput.IsPresent
         $parent = if ($PSVersionTable.PSEdition -eq 'Desktop') { $compilerRoot } else { $FixtureRoot }
         $scratch = Join-Path $parent ('read-' + [guid]::NewGuid().ToString('N'))
         New-CoordinatorDirectory $scratch @() $null
         $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $scratch 'analysis'
         $startup.EnvironmentVariables['TEMP'] = $scratch
         $startup.EnvironmentVariables['TMP'] = $scratch
+        # Publish the bounded test identities before launch so the parent never waits on a cold stdin pipe.
+        if ($JournalFrame) { Send-ReportSignal $scratch 'journal-input' $JournalFrame }
     }
     $startup.CreateNoWindow = $true
     $startup.RedirectStandardOutput = $true
@@ -6629,33 +7313,41 @@ function Wait-CoordinatorScheduledSettlement($Coordinator, $Approval) {
 $firstSubject = [guid]'01234567-89ab-4def-8080-28292a5cff00'
 $secondSubject = [guid]'fedcba98-7654-4321-9090-001122334455'
 
+Assert-CoordinatorFixture (-not $JournalClaim -or $JournalFault) 'The claimant requires a journal trial.'
 if ($JournalFault) {
     $stage = 'Input'
     $ProgressPreference = 'SilentlyContinue'
     try {
         $dialogue = [Environment]::GetEnvironmentVariable('TEMP')
-        Assert-CoordinatorFixture ((Split-Path -Leaf $FixtureRoot) -ceq ('journal-' + $JournalFault) -and
+        $leaf = 'journal-' + $JournalFault
+        if ($JournalClaim) {
+            Assert-CoordinatorFixture ((Split-Path -Leaf $fixtureParent) -ceq ('sibling-' + $JournalFault)) 'Wrong barrier.'
+            $leaf += '-' + $JournalClaim
+        }
+        Assert-CoordinatorFixture ((Split-Path -Leaf $FixtureRoot) -ceq $leaf -and
             -not $SignedBroker -and -not $CrashBroker -and -not $RecoverSaved -and
             $PackageRoot.StartsWith($temporary, [StringComparison]::OrdinalIgnoreCase) -and
             $dialogue.StartsWith($temporary, [StringComparison]::OrdinalIgnoreCase) -and
             [IO.Path]::GetFileName($dialogue) -cmatch '^read-[0-9a-f]{32}$') 'Unexpected journal control.'
         Assert-OrdinaryDirectory $dialogue
-        $inputFrame = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false,$true), $true)
-        try {
-            $route = [guid]::ParseExact($inputFrame.ReadLine(), 'D')
-            $revision = [guid]::ParseExact($inputFrame.ReadLine(), 'D')
-            $a = @{ Sid = [Security.Principal.SecurityIdentifier]::new($inputFrame.ReadLine()) }
-            $b = @{ Sid = [Security.Principal.SecurityIdentifier]::new($inputFrame.ReadLine()) }
-            $eof = $inputFrame.ReadLineAsync()
-            Assert-CoordinatorFixture ($eof.Wait(10000) -and $null -eq $eof.Result) 'Missing journal input terminator.'
-        }
-        finally { $inputFrame.Dispose() }
+        $fields = (Receive-ReportSignal $dialogue 'journal-input' 10000).Split([char]'|')
+        [IO.File]::Delete([IO.Path]::Combine($dialogue, 'journal-input'))
+        Assert-CoordinatorFixture ($fields.Length -eq 4) 'Invalid journal input.'
+        $route = [guid]::ParseExact($fields[0], 'D')
+        $revision = [guid]::ParseExact($fields[1], 'D')
+        $a = @{ Sid = [Security.Principal.SecurityIdentifier]::new($fields[2]) }
+        $b = @{ Sid = [Security.Principal.SecurityIdentifier]::new($fields[3]) }
         $stage = 'Load'
         $env:ADPS_LoadDefaultDrive = '0'
         . (Join-Path $PackageRoot 'bin/AssessmentHost.ps1')
         Initialize-ADAnalyzerAssessmentTypes
         . (Join-Path $PSScriptRoot 'CatalogWorkerFixture.ps1')
         $actor = New-JournalOwner $route $revision
+        if ($JournalClaim) {
+            $stage = 'Claim' + $JournalClaim
+            Invoke-JournalClaim $actor $dialogue $fixtureParent $route $JournalClaim $JournalFault
+            return
+        }
         $broker = $actor.Broker
         $pages = $actor.Job.Pages
         $pages.HoldAt = 1
@@ -6697,13 +7389,20 @@ if ($JournalFault) {
         )
         Assert-OperatorRefusal { $broker.Dispose() } 'The coordinator still owns unsettled work.'
         Send-ReportSignal $dialogue 'fault' $id.ToString('D')
-        Assert-CoordinatorFixture ((Receive-ReportSignal $dialogue 'checked' 40000) -ceq $id.ToString('D') -and
-            [object]::ReferenceEquals($result, $broker.GetCatalogResult($id)) -and -not $pages.TimedOut -and
-            ($actor.Job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/' -and
-            ($actor.Roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch') 'Invalid journal replay or result loss.'
+        $stage = 'PeerCheck'
+        Assert-CoordinatorFixture ((Receive-ReportSignal $dialogue 'checked' 40000) -ceq $id.ToString('D')) 'Wrong peer.'
+        $stage = 'Retention'
+        Assert-CoordinatorFixture ([object]::ReferenceEquals($result, $broker.GetCatalogResult($id)) -and
+            -not $pages.TimedOut) 'Lost the issued result or timed out.'
+        $stage = 'Replay'
+        Assert-CoordinatorFixture (($actor.Job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/' -and
+            ($actor.Roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch') 'Invalid journal replay.'
         Assert-SyntheticTrace ''
-        # Terminate the owner process without deciding the unsettled journal or releasing its lease in application code.
+        $stage = 'Acknowledge'
+        Send-ReportSignal $dialogue 'retained' ($id.ToString('D') + '|' + $PID)
+        # Exit without deciding the unsettled journal or releasing the lease in application code.
         [Console]::Out.WriteLine('Retained')
+        [Console]::Out.Flush()
     }
     catch {
         [Console]::Error.WriteLine(('Journal/{0}/{1}/{2}' -f $stage, $_.InvocationInfo.ScriptLineNumber,
@@ -7412,114 +8111,122 @@ function Invoke-CoordinatorUserReply {
     $coordinator = $null
 
     $pair = Get-IssuedFixturePair $lostId $freshId
-    $batch = $pair.Batch
-    $firstFile = $pair.First
-    $expectedFiles = $pair.Names
-    # A v3 receipt is protected for this exact store and generation. Legacy records cannot be transplanted.
-    $volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($storagePath))
-    Assert-CoordinatorFixture ($volume.AvailableFreeSpace -ge (2 * 16384 * 8KB)) 'Insufficient space for issued receipts.'
-    $beforeBytes = $volume.AvailableFreeSpace
     $issuedActive = Join-Path $storagePath 'coordinator.active'
-    $heldReceipt = $firstFile[0].FullName
-    $knownIds = [Collections.Generic.HashSet[guid]]::new([guid[]]@($lostId, $freshId, $abandoned))
-    $oldNames = [Collections.Generic.HashSet[string]]::new([string[]]($expectedFiles[3..4]), [StringComparer]::Ordinal)
-    $newNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $expectedIssuedTrace = $issuedTrace + '|' + $issuedTrace
-    Add-IssuedHistory $batch $lostId $oldNames 2
-    $coordinator = Start-IssuedFixtureBroker
-    $lastOld = Invoke-IssuedScan $coordinator $batch $oldNames
-    $expectedIssuedTrace += '|' + $issuedTrace
-    $secondBatch = Invoke-IssuedTurnover $coordinator $lastOld 8192
-    $firstNew = Invoke-IssuedScan $coordinator $secondBatch $newNames
-    $expectedIssuedTrace += '|' + $issuedTrace
-    Assert-SyntheticTrace $expectedIssuedTrace
-    $coordinator.Dispose()
-    $coordinator = $null
-
-    Add-IssuedHistory $secondBatch $firstNew $newNames 8193
-    $coordinator = Start-IssuedFixtureBroker
-    Assert-CoordinatorClientExit (Start-CoordinatorClient $b IssuedReopen $pathB $pathA $issuedRoute.Id $lostId $abandoned)
-    $lastNew = Invoke-IssuedScan $coordinator $secondBatch $newNames
-    $expectedIssuedTrace += '|' + $issuedTrace
-    Assert-CoordinatorFixture ($oldNames.Count -eq 8192 -and $newNames.Count -eq 8192) 'Unexpected batch populations.'
-    $kept = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
-    $hash = [Security.Cryptography.SHA256]::Create()
-    try {
-        foreach ($name in $newNames) {
-            $bytes = [IO.File]::ReadAllBytes([IO.Path]::Combine($storagePath, $name))
-            $kept.Add($name, [Convert]::ToBase64String($hash.ComputeHash($bytes)))
-        }
+    if ($DevelopmentChecks) {
+        # The two real protected receipts and the exact store inventory were verified above.
+        $childrenOnDisk = @($pair.Files.FullName)
     }
-    finally { $hash.Dispose() }
-
-    # Permit authentication, then refuse the exclusive retirement of the real lost-reply receipt.
-    $held = [IO.File]::Open($heldReceipt, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    try {
-        $nextBatch = Invoke-IssuedTurnover $coordinator $lastNew 16384
-        $reported = $false
-        try { $coordinator.Dispose() }
-        catch {
-            $cause = $_.Exception
-            while ($null -ne $cause -and $cause -isnot [IO.IOException]) { $cause = $cause.InnerException }
-            $reported = $null -ne $cause -and $cause.Message -ceq 'The coordinator could not retire its completed request batch.'
-        }
-        Assert-CoordinatorFixture $reported 'Shutdown hid the interrupted retirement.'
-        $coordinator = $null
+    else {
+        $batch = $pair.Batch
+        $firstFile = $pair.First
+        $expectedFiles = $pair.Names
+        # A v3 receipt is protected for this exact store and generation. Legacy records cannot be transplanted.
+        $volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($storagePath))
+        Assert-CoordinatorFixture ($volume.AvailableFreeSpace -ge (2 * 16384 * 8KB)) 'Insufficient space for issued receipts.'
+        $beforeBytes = $volume.AvailableFreeSpace
+        $heldReceipt = $firstFile[0].FullName
+        $knownIds = [Collections.Generic.HashSet[guid]]::new([guid[]]@($lostId, $freshId, $abandoned))
+        $oldNames = [Collections.Generic.HashSet[string]]::new([string[]]($expectedFiles[3..4]), [StringComparer]::Ordinal)
+        $newNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $expectedIssuedTrace = $issuedTrace + '|' + $issuedTrace
+        Add-IssuedHistory $batch $lostId $oldNames 2
+        $coordinator = Start-IssuedFixtureBroker
+        $lastOld = Invoke-IssuedScan $coordinator $batch $oldNames
+        $expectedIssuedTrace += '|' + $issuedTrace
+        $secondBatch = Invoke-IssuedTurnover $coordinator $lastOld 8192
+        $firstNew = Invoke-IssuedScan $coordinator $secondBatch $newNames
+        $expectedIssuedTrace += '|' + $issuedTrace
         Assert-SyntheticTrace $expectedIssuedTrace
-    }
-    finally { $held.Dispose() }
+        $coordinator.Dispose()
+        $coordinator = $null
 
-    $recovery = [Diagnostics.Stopwatch]::StartNew()
-    $coordinator = Start-IssuedFixtureBroker
-    $recovery.Stop()
-    Assert-CoordinatorFixture (-not [IO.File]::Exists((Join-Path $storagePath 'coordinator.turnover')) -and
-        -not [IO.File]::Exists($issuedActive) -and
-        [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 8192) 'Reopen did not recover one complete batch.'
-    Assert-CoordinatorClientExit (Start-CoordinatorClient $b IssuedRetired $pathB $pathA $issuedRoute.Id $lostId $lastOld)
-    Assert-CoordinatorClientExit (Start-CoordinatorClient $b IssuedReopen $pathB $pathA $issuedRoute.Id $firstNew $lostId)
-    Assert-SyntheticTrace $expectedIssuedTrace
-    Assert-CoordinatorFixture (-not [IO.File]::Exists($issuedActive)) 'A retired replay opened a reservation.'
-    $resumedId = Invoke-IssuedScan $coordinator $nextBatch $newNames
-    $expectedIssuedTrace += '|' + $issuedTrace
-    Assert-SyntheticTrace $expectedIssuedTrace
-    $coordinator.Dispose()
-    $coordinator = $null
-    $coordinator = Start-IssuedFixtureBroker
-    Assert-CoordinatorClientExit (Start-CoordinatorClient $b IssuedReopen $pathB $pathA $issuedRoute.Id $resumedId $lostId)
-    Assert-CoordinatorClientExit (Start-CoordinatorClient $b IssuedRetired $pathB $pathA $issuedRoute.Id $freshId $lastOld)
-    $coordinator.Dispose()
-    $coordinator = $null
-    Assert-SyntheticTrace $expectedIssuedTrace
-
-    Assert-OrdinaryDirectory $storagePath
-    $childrenOnDisk = [IO.Directory]::GetFileSystemEntries($storagePath)
-    $expectedNames = [Collections.Generic.HashSet[string]]::new($newNames, [StringComparer]::Ordinal)
-    $expectedNames.UnionWith([string[]]@('scan.lease', 'coordinator.ready', 'coordinator.batches'))
-    Assert-CoordinatorFixture ($newNames.Count -eq 8193 -and $childrenOnDisk.Length -eq $expectedNames.Count) (
-        'Unexpected physical population after the first post-retirement admission.'
-    )
-    $hash = [Security.Cryptography.SHA256]::Create()
-    try {
-        foreach ($file in $childrenOnDisk) {
-            $name = [IO.Path]::GetFileName($file)
-            Assert-CoordinatorFixture ($expectedNames.Remove($name) -and -not $oldNames.Contains($name) -and
-                -not ([IO.File]::GetAttributes($file) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory))) (
-                'Unexpected child in the disposable issued store. Preserve it for recovery.'
-            )
-            if ($kept.ContainsKey($name)) {
-                Assert-CoordinatorFixture ($kept[$name] -ceq [Convert]::ToBase64String($hash.ComputeHash([IO.File]::ReadAllBytes($file)))) (
-                    'Turnover changed a retained protected receipt.'
-                )
+        Add-IssuedHistory $secondBatch $firstNew $newNames 8193
+        $coordinator = Start-IssuedFixtureBroker
+        Assert-CoordinatorClientExit (Start-CoordinatorClient $b IssuedReopen $pathB $pathA $issuedRoute.Id $lostId $abandoned)
+        $lastNew = Invoke-IssuedScan $coordinator $secondBatch $newNames
+        $expectedIssuedTrace += '|' + $issuedTrace
+        Assert-CoordinatorFixture ($oldNames.Count -eq 8192 -and $newNames.Count -eq 8192) 'Unexpected batch populations.'
+        $kept = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try {
+            foreach ($name in $newNames) {
+                $bytes = [IO.File]::ReadAllBytes([IO.Path]::Combine($storagePath, $name))
+                $kept.Add($name, [Convert]::ToBase64String($hash.ComputeHash($bytes)))
             }
         }
+        finally { $hash.Dispose() }
+
+        # Permit authentication, then refuse the exclusive retirement of the real lost-reply receipt.
+        $held = [IO.File]::Open($heldReceipt, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $nextBatch = Invoke-IssuedTurnover $coordinator $lastNew 16384
+            $reported = $false
+            try { $coordinator.Dispose() }
+            catch {
+                $cause = $_.Exception
+                while ($null -ne $cause -and $cause -isnot [IO.IOException]) { $cause = $cause.InnerException }
+                $reported = $null -ne $cause -and $cause.Message -ceq 'The coordinator could not retire its completed request batch.'
+            }
+            Assert-CoordinatorFixture $reported 'Shutdown hid the interrupted retirement.'
+            $coordinator = $null
+            Assert-SyntheticTrace $expectedIssuedTrace
+        }
+        finally { $held.Dispose() }
+
+        $recovery = [Diagnostics.Stopwatch]::StartNew()
+        $coordinator = Start-IssuedFixtureBroker
+        $recovery.Stop()
+        Assert-CoordinatorFixture (-not [IO.File]::Exists((Join-Path $storagePath 'coordinator.turnover')) -and
+            -not [IO.File]::Exists($issuedActive) -and
+            [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 8192) 'Reopen did not recover one complete batch.'
+        Assert-CoordinatorClientExit (Start-CoordinatorClient $b IssuedRetired $pathB $pathA $issuedRoute.Id $lostId $lastOld)
+        Assert-CoordinatorClientExit (Start-CoordinatorClient $b IssuedReopen $pathB $pathA $issuedRoute.Id $firstNew $lostId)
+        Assert-SyntheticTrace $expectedIssuedTrace
+        Assert-CoordinatorFixture (-not [IO.File]::Exists($issuedActive)) 'A retired replay opened a reservation.'
+        $resumedId = Invoke-IssuedScan $coordinator $nextBatch $newNames
+        $expectedIssuedTrace += '|' + $issuedTrace
+        Assert-SyntheticTrace $expectedIssuedTrace
+        $coordinator.Dispose()
+        $coordinator = $null
+        $coordinator = Start-IssuedFixtureBroker
+        Assert-CoordinatorClientExit (Start-CoordinatorClient $b IssuedReopen $pathB $pathA $issuedRoute.Id $resumedId $lostId)
+        Assert-CoordinatorClientExit (Start-CoordinatorClient $b IssuedRetired $pathB $pathA $issuedRoute.Id $freshId $lastOld)
+        $coordinator.Dispose()
+        $coordinator = $null
+        Assert-SyntheticTrace $expectedIssuedTrace
+
+        Assert-OrdinaryDirectory $storagePath
+        $childrenOnDisk = [IO.Directory]::GetFileSystemEntries($storagePath)
+        $expectedNames = [Collections.Generic.HashSet[string]]::new($newNames, [StringComparer]::Ordinal)
+        $expectedNames.UnionWith([string[]]@('scan.lease', 'coordinator.ready', 'coordinator.batches'))
+        Assert-CoordinatorFixture ($newNames.Count -eq 8193 -and $childrenOnDisk.Length -eq $expectedNames.Count) (
+            'Unexpected physical population after the first post-retirement admission.'
+        )
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try {
+            foreach ($file in $childrenOnDisk) {
+                $name = [IO.Path]::GetFileName($file)
+                Assert-CoordinatorFixture ($expectedNames.Remove($name) -and -not $oldNames.Contains($name) -and
+                    -not ([IO.File]::GetAttributes($file) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory))) (
+                    'Unexpected child in the disposable issued store. Preserve it for recovery.'
+                )
+                if ($kept.ContainsKey($name)) {
+                    Assert-CoordinatorFixture ($kept[$name] -ceq [Convert]::ToBase64String($hash.ComputeHash([IO.File]::ReadAllBytes($file)))) (
+                        'Turnover changed a retained protected receipt.'
+                    )
+                }
+            }
+        }
+        finally { $hash.Dispose() }
+        Assert-CoordinatorFixture ($expectedNames.Count -eq 0) 'Reopen lost a retained receipt or control file.'
     }
-    finally { $hash.Dispose() }
-    Assert-CoordinatorFixture ($expectedNames.Count -eq 0) 'Reopen lost a retained receipt or control file.'
     foreach ($file in $childrenOnDisk) { [IO.File]::Delete($file) }
     [IO.Directory]::Delete($storagePath)
     $storageOwned = $false
-    Write-Host ('Issued rollover recovery incl listener ms {0} free bytes before/after {1}|{2}' -f
-        $recovery.ElapsedMilliseconds, $beforeBytes, $volume.AvailableFreeSpace)
+    if (-not $DevelopmentChecks) {
+        Write-Host ('Issued rollover recovery incl listener ms {0} free bytes before/after {1}|{2}' -f
+            $recovery.ElapsedMilliseconds, $beforeBytes, $volume.AvailableFreeSpace)
+    }
     [string]$verifiedIssued = ''
     while ([ScanCoordinatorFixtureState]::Trace.TryDequeue([ref]$verifiedIssued)) {
         # Only the already-verified issued Domain executions precede the ordinary storage scenario.
@@ -7568,6 +8275,18 @@ function Invoke-CoordinatorUserReply {
     }
     'PASS packaged restricted journal retained a successful result without a terminal receipt and refused replay after owner loss'
     'PASS packaged restricted journal recovered one committed receipt across failed retirement and two racing claimants'
+    foreach ($journalMode in 'Missing', 'Receipt') {
+        New-CoordinatorDirectory $storagePath @() $null
+        $storageOwned = $true
+        [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+        $foregroundStorage = $true
+        $foregroundReceipts = @()
+        Test-JournalRecovery $journalMode -Siblings
+        $storageOwned = $false
+        $foregroundStorage = $false
+    }
+    'PASS packaged restricted journal race between sibling processes retained one unresolved reservation without replay'
+    'PASS packaged restricted journal race between sibling processes recovered the original terminal receipt without replay'
 
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true
@@ -7599,14 +8318,18 @@ function Invoke-CoordinatorUserReply {
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
     $foregroundStorage = $true
     $foregroundReceipts = @()
-    if ($WaitForPackageChecks) {
+    if ($WaitForPackageChecks -and -not $DevelopmentChecks) {
         # Keep disk-heavy history fills serial. Use the separate cold Save launches for overlap.
         Assert-CoordinatorFixture ($volume.AvailableFreeSpace -ge (4 * 16384 * 8KB)) 'Insufficient space for protected fixtures.'
         Invoke-IndependentHistoryFill $programData { Test-SharedSave }
-        Assert-SyntheticTrace ''
-        'PASS Desktop legacy receipt and independent Save checks settled before the next broker'
     }
     else { Test-SharedSave }
+    if ($WaitForPackageChecks) {
+        Assert-SyntheticTrace ''
+        if (-not $DevelopmentChecks) {
+            'PASS Desktop legacy receipt and independent Save checks settled before the next broker'
+        }
+    }
     $storageOwned = $false
     $foregroundStorage = $false
     'PASS packaged shared Save preserved the issued answer and charge through create-only publication'
@@ -7619,8 +8342,11 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged report expiry enforced seven and thirty days across revision changes and refused further disclosure while pinned'
     'PASS packaged broker startup removed only the due settled report in its approved partition and preserved quota refusals'
     'PASS packaged same-label report partition retained its exact report and quota refusal through original expiry'
+    'PASS packaged dormant report stayed charged through two host quota refusals and the next Save succeeded after authorized retirement'
     'PASS fresh packaged broker reconciled the lost reply twice by exact request without restarting work'
     'PASS packaged report reopened the first exact publication for a different approved peer after broker restart'
+    'PASS packaged two-user issue matched independent positions and rejected swapped verdicts and a changed check'
+    'PASS packaged approved peer reopened those positions after restart and rejected swapped verdicts and a changed check'
     'PASS packaged report denied an excluded peer and enforced revocation before and during disclosure without dispatch'
     'PASS packaged report required the current and original approvals across edition turnover and refused an unrelated profile'
     'PASS observed broker transfer reopened one report without managed collection, reevaluation, path resolution or publication'
@@ -7682,13 +8408,18 @@ function Invoke-CoordinatorUserReply {
     if ($PSVersionTable.PSEdition -eq 'Desktop') {
         # These three cases exercise display and console behavior. The real direct and cmd clients still start cold.
         $displayFixture += @(
+            '$clock = [Diagnostics.Stopwatch]::StartNew()'
             ('$expectedClientHash = "{0}"' -f $desktopClientTypesHash)
-            '$clientPath = Join-Path $PSScriptRoot "CoordinatorTests.dll"'
+            '$clientPath = [IO.Path]::Combine($PSScriptRoot, "CoordinatorTests.dll")'
             '$file = [IO.File]::OpenRead($clientPath)'
             'try {'
-            '    $clientHash = (Microsoft.PowerShell.Utility\Get-FileHash -InputStream $file -Algorithm SHA256).Hash'
+            '    $sha = [Security.Cryptography.SHA256]::Create()'
+            '    try { $clientHash = [BitConverter]::ToString($sha.ComputeHash($file)).Replace("-", "") }'
+            '    finally { $sha.Dispose() }'
             '    if ($clientHash -cne $expectedClientHash) { throw "Unexpected Desktop display client assembly hash." }'
+            '    $hashMs = $clock.ElapsedMilliseconds'
             '    $clientTypes = [Reflection.Assembly]::LoadFrom($clientPath)'
+            '    $loadedMs = $clock.ElapsedMilliseconds'
             '    $analyzer = "ADAnalyzer.Assessment.Analyzer" -as [type]'
             '    $pilot = "ADAnalyzer.Assessment.ForegroundPilot" -as [type]'
             '    if ($clientTypes.Location -ine $clientPath -or $null -eq $analyzer -or $null -eq $pilot -or'
@@ -7697,13 +8428,29 @@ function Invoke-CoordinatorUserReply {
             '    }'
             '}'
             'finally { $file.Dispose() }'
+            '$boundMs = $clock.ElapsedMilliseconds'
         )
     }
     $displayFixture += @(
-        '[void][Reflection.Assembly]::LoadFrom((Join-Path $PSScriptRoot "ForegroundClientFixture.exe"))'
+        '[void][Reflection.Assembly]::LoadFrom(([IO.Path]::Combine($PSScriptRoot, "ForegroundClientFixture.exe")))'
         '[ForegroundDisplayGate]::Attach($OutputCase)'
+    )
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $displayFixture += @(
+            '$attachedMs = $clock.ElapsedMilliseconds'
+            # The nested launcher skips the direct client's qualified Add-Type. Resolve
+            # its built-in Write-Verbose provider explicitly inside the timed cold process.
+            'Microsoft.PowerShell.Core\Import-Module Microsoft.PowerShell.Utility -Verbose:$false -ErrorAction Stop'
+            '$PSModuleAutoLoadingPreference = "ModuleQualified"'
+            '[Console]::Out.WriteLine(("DisplaySetup hashMs={0} loadMs={1} bindMs={2} attachMs={3} utilityMs={4}" -f'
+            '    $hashMs, ($loadedMs - $hashMs), ($boundMs - $loadedMs), ($attachedMs - $boundMs),'
+            '    ($clock.ElapsedMilliseconds - $attachedMs)))'
+            '[Console]::Out.Flush()'
+        )
+    }
+    $displayFixture += @(
         '[void]$PSBoundParameters.Remove("OutputCase")'
-        '& (Join-Path $PSScriptRoot "bin\Invoke-ADAnalyzerForeground.ps1") @PSBoundParameters'
+        '& ([IO.Path]::Combine($PSScriptRoot, "bin", "Invoke-ADAnalyzerForeground.ps1")) @PSBoundParameters'
         'exit $LASTEXITCODE'
     )
     [IO.File]::WriteAllLines((Join-Path $assets 'ForegroundDisplayFixture.ps1'), [string[]]$displayFixture)
@@ -8841,7 +9588,7 @@ function Invoke-CoordinatorUserReply {
     $orphanObserved = $true
     $coordinator.Dispose()
     $coordinator = $null
-    if (-not $WaitForPackageChecks) { Assert-PhysicalReceiptCapacity $programData }
+    if (-not $WaitForPackageChecks -and -not $DevelopmentChecks) { Assert-PhysicalReceiptCapacity $programData }
     Assert-SyntheticTrace $domainTrace
 }
 catch {
@@ -8948,7 +9695,12 @@ finally {
 }
 
 'PASS packaged Windows coordinator rejected detached offers and recovered an issued request after reply loss'
-'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
+if ($DevelopmentChecks) {
+    'COORDINATOR_DEPTH=Development'
+}
+else {
+    'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
+}
 'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
 'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
 'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
@@ -8961,7 +9713,9 @@ finally {
 'PASS packaged Windows coordinator bounded shutdown waits at broker admission and at directory drain'
 'PASS packaged Windows journal recovered one terminal receipt after authenticated retirement was blocked'
 'PASS packaged Windows journal refused admission at the injected 16384 receipt counter boundary'
-'PASS packaged Windows journal refused admission before and after reopen with 16384 protected terminal receipts'
+if (-not $DevelopmentChecks) {
+    'PASS packaged Windows journal refused admission before and after reopen with 16384 protected terminal receipts'
+}
 'PASS packaged Windows coordinator preserved a bounded scheduled occurrence through journal reopen and settled it once'
 'PASS packaged Windows coordinator enabled scheduled storage after exclusive owner handoff'
 'PASS packaged Windows coordinator recovered both interrupted storage transitions without dispatch'

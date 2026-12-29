@@ -8,8 +8,8 @@ import tempfile
 import unittest
 
 from read_windows_ci_timings import read_durations, read_receipt
-from windows_regression_ci import ASSESSMENT_BALANCED_SCHEDULE, GROUPS
-from windows_suite_pilot import ASSESSMENT, ASSESSMENT_SPLIT, PLAN
+from windows_regression_ci import ASSESSMENT_BALANCED_SCHEDULE, DISTRIBUTION_SCHEDULE, GROUPS
+from windows_suite_pilot import ASSESSMENT, ASSESSMENT_SPLIT, DISTRIBUTION_SPLIT, PLAN
 
 
 def suite_evidence(suite, milliseconds=1):
@@ -118,6 +118,26 @@ class TimingReceiptTests(unittest.TestCase):
                 self.read({**self.record, "version": version}, version=version)
         with self.assertRaisesRegex(ValueError, "ineligible"):
             self.read({**self.record, "suiteSchedule": None}, version="5.1")
+
+    def test_distribution_schedule_must_match_the_recorded_groups(self):
+        for version in ("5.1", "7.6.10", "7.7.0"):
+            with self.subTest(version=version):
+                runtime = ({"PSEdition": "Desktop", "PSVersion": "5.1.26100.1"} if version == "5.1"
+                           else {"PSEdition": "Core", "PSVersion": version})
+                record = {**self.record, "version": version}
+                self.use_schedule(record, DISTRIBUTION_SPLIT, runtime)
+                with self.assertRaises(ValueError):
+                    self.read(record, version=version)
+                with self.assertRaises(ValueError):
+                    self.read({**record, "suiteSchedule": ASSESSMENT_BALANCED_SCHEDULE}, version=version)
+                record["suiteSchedule"] = DISTRIBUTION_SCHEDULE
+                timing = self.read(record, version=version)["suiteElapsedMilliseconds"]
+                self.assertEqual(len(timing["RegressionOnly"]), 11)
+                self.assertEqual(timing["DistributionAndQuality"],
+                                 {"Invoke-PackagedDistributionTests.ps1": 1, "Quality": 1})
+                self.use_schedule(record, GROUPS, runtime)
+                with self.assertRaises(ValueError):
+                    self.read(record, version=version)
 
     def test_refuses_wrong_context_or_lane(self):
         for key in self.context:

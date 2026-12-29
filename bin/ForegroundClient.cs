@@ -9,9 +9,209 @@ using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 
 namespace ADAnalyzer.Assessment
 {
+    internal static partial class CoordinatorPipe
+    {
+        internal const int RequestLength = 34;
+        internal enum Command : byte { Start = 1, Status, Cancel, StatusWithCleanup, Issue, Confirm, Summary, Edit, Report }
+
+        internal static CoordinatorProgress Send(SecurityIdentifier owner, Command command, Guid route, Guid request)
+        {
+            if (request == Guid.Empty || (command == Command.Start && route == Guid.Empty))
+                throw new ArgumentException("Select the approved route and nonempty logical coordinator request.");
+            using (var pipe = CoordinatorPipe.Connect(owner))
+            {
+                var frame = new byte[RequestLength];
+                frame[0] = 1;
+                frame[1] = (byte)command;
+                Buffer.BlockCopy(route.ToByteArray(), 0, frame, 2, 16);
+                Buffer.BlockCopy(request.ToByteArray(), 0, frame, 18, 16);
+                CoordinatorPipe.WriteFrame(pipe, frame, CancellationToken.None).GetAwaiter().GetResult();
+                var result = CoordinatorPipe.ReadFrame(pipe, CoordinatorProgress.FrameLength,
+                    CancellationToken.None).GetAwaiter().GetResult();
+                return CoordinatorProgress.FromFrame(result, command == Command.StatusWithCleanup);
+            }
+        }
+
+        internal const string Name = "ADAnalyzer.ScanCoordinator.v1";
+
+        private const int FrameLimit = 4096;
+        internal const int TimeoutMilliseconds = 5000;
+        private const int KernelObject = 6;
+        private const uint OwnerSecurity = 0x00000001;
+        private const int CancelOperationNotFound = 1168;
+        // GenericWrite includes FILE_CREATE_PIPE_INSTANCE. Request and grant individual rights instead.
+        private const PipeAccessRights ClientRights = PipeAccessRights.ReadData | PipeAccessRights.WriteData |
+            PipeAccessRights.ReadAttributes | PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize;
+
+        internal static NamedPipeClientStream Connect(SecurityIdentifier expectedOwner)
+        {
+            RequireWindows();
+            if (expectedOwner == null)
+                throw new ArgumentNullException("expectedOwner");
+
+            var client = new NamedPipeClientStream(".", Name, ClientRights, PipeOptions.Asynchronous,
+                TokenImpersonationLevel.Identification, HandleInheritability.None);
+            try
+            {
+                try
+                {
+                    client.Connect(TimeoutMilliseconds);
+                }
+                catch (UnauthorizedAccessException error)
+                {
+                    throw new UnauthorizedAccessException("Windows refused access to the coordinator connection.", error);
+                }
+                RequireOwner(client.SafePipeHandle, expectedOwner);
+                return client;
+            }
+            catch
+            {
+                client.Dispose();
+                throw;
+            }
+        }
+
+        internal static async Task<byte[]> ReadFrame(PipeStream pipe, int length, CancellationToken stopping)
+        {
+            RequireFrame(pipe, length);
+            var bytes = new byte[length];
+            var handle = pipe.SafePipeHandle;
+            int position = 0;
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping))
+            {
+                deadline.CancelAfter(TimeoutMilliseconds);
+                while (position < bytes.Length)
+                {
+                    int count = await Read(pipe, handle, bytes, position, deadline.Token).ConfigureAwait(false);
+                    if (count == 0)
+                        throw new EndOfStreamException("The coordinator received an incomplete frame.");
+                    position += count;
+                }
+            }
+            return bytes;
+        }
+
+        private static async Task<int> Read(PipeStream pipe, SafePipeHandle handle, byte[] bytes, int position,
+            CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var operation = Task<int>.Factory.FromAsync(
+                (callback, state) => pipe.BeginRead(bytes, position, bytes.Length - position, callback, state),
+                pipe.EndRead, null);
+            await AwaitIo(operation, handle, cancellation).ConfigureAwait(false);
+            return operation.GetAwaiter().GetResult();
+        }
+
+        internal static async Task WriteFrame(PipeStream pipe, byte[] bytes, CancellationToken stopping)
+        {
+            if (bytes == null)
+                throw new ArgumentNullException("bytes");
+            RequireFrame(pipe, bytes.Length);
+            var handle = pipe.SafePipeHandle;
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping))
+            {
+                deadline.CancelAfter(TimeoutMilliseconds);
+                deadline.Token.ThrowIfCancellationRequested();
+                var operation = Task.Factory.FromAsync(
+                    (callback, state) => pipe.BeginWrite(bytes, 0, bytes.Length, callback, state),
+                    pipe.EndWrite, null);
+                await AwaitIo(operation, handle, deadline.Token).ConfigureAwait(false);
+            }
+        }
+
+        private static async Task AwaitIo(Task operation, SafePipeHandle handle, CancellationToken cancellation)
+        {
+            // Register after BeginRead/BeginWrite submits the overlapped request. Register invokes immediately
+            // if cancellation won the race, including on Desktop where in-flight PipeStream cancellation differs.
+            using (cancellation.Register(() => CancelPendingIo(handle)))
+            {
+                try
+                {
+                    await operation.ConfigureAwait(false);
+                }
+                catch (IOException)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    throw;
+                }
+                catch (ObjectDisposedException)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    throw;
+                }
+                cancellation.ThrowIfCancellationRequested();
+            }
+        }
+
+        private static void CancelPendingIo(SafePipeHandle handle)
+        {
+            try
+            {
+                if (!CancelIoEx(handle, IntPtr.Zero) && Marshal.GetLastWin32Error() != CancelOperationNotFound)
+                    handle.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The owning connection already closed.
+            }
+        }
+
+        private static void RequireOwner(SafePipeHandle handle, SecurityIdentifier expected)
+        {
+            IntPtr owner;
+            IntPtr descriptor = IntPtr.Zero;
+            uint result = GetSecurityInfo(handle, KernelObject, OwnerSecurity,
+                out owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, ref descriptor);
+            try
+            {
+                if (result != 0)
+                    throw new UnauthorizedAccessException("The coordinator listener identity could not be verified.",
+                        new Win32Exception((int)result));
+                if (owner == IntPtr.Zero || !expected.Equals(new SecurityIdentifier(owner)))
+                    throw new UnauthorizedAccessException("The coordinator listener has a different Windows owner.");
+            }
+            finally
+            {
+                if (descriptor != IntPtr.Zero)
+                    LocalFree(descriptor);
+            }
+        }
+
+        private static void RequireWindows()
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+                throw new PlatformNotSupportedException("The scan coordinator transport requires Windows.");
+        }
+
+        private static void RequireFrame(PipeStream pipe, int length)
+        {
+            RequireWindows();
+            if (pipe == null)
+                throw new ArgumentNullException("pipe");
+            if (length <= 0 || length > FrameLimit)
+                throw new ArgumentOutOfRangeException("length");
+        }
+
+        [DllImport("advapi32.dll", ExactSpelling = true)]
+        private static extern uint GetSecurityInfo(SafePipeHandle handle, int objectType, uint securityInfo,
+            out IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, ref IntPtr descriptor);
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CancelIoEx(SafePipeHandle handle, IntPtr overlapped);
+    }
+
     internal enum CoordinatorPhase : byte
     {
         Unknown, Denied, Busy, Conflict, Unavailable, Preparing, Collecting,
@@ -120,7 +320,7 @@ namespace ADAnalyzer.Assessment
         }
     }
 
-    public static class ForegroundPilot
+    public static partial class ForegroundPilot
     {
         internal const string PilotKind = "ADAnalyzer.SyntheticForeground.1";
         internal const string SharedKind = "ADAnalyzer.SharedForeground.2";
@@ -136,6 +336,7 @@ namespace ADAnalyzer.Assessment
         private static readonly UTF8Encoding SelectorEncoding = new UTF8Encoding(false, true);
         internal const int ReportLimit = 4096 - 3;
         internal const string Unavailable = "Saved report unavailable.";
+        internal const string ReportBusyText = "Saved report reader busy.";
 
         internal static string Trailer(Guid request)
         {
@@ -149,35 +350,6 @@ namespace ADAnalyzer.Assessment
             if (!SaveOutcomes.Contains(outcome, StringComparer.Ordinal))
                 outcome = "Unresolved";
             return "Save=" + outcome + " Request=" + request.ToString("D");
-        }
-
-        private static byte[] Encode(int kind, string text)
-        {
-            if (text.Length > ReportLimit || text.Any(c => c < ' ' || c > '~'))
-                throw new IOException("Invalid foreground output.");
-            var frame = new byte[3 + text.Length];
-            frame[0] = (byte)kind;
-            frame[1] = (byte)text.Length;
-            frame[2] = (byte)(text.Length >> 8);
-            Encoding.ASCII.GetBytes(text, 0, text.Length, frame, 3);
-            return frame;
-        }
-
-        internal static Task Send(PipeStream pipe, int kind, string text, CancellationToken stopping)
-        {
-            return CoordinatorPipe.WriteFrame(pipe, Encode(kind, text), stopping);
-        }
-
-        internal static async Task SendReport(PipeStream pipe, int kind, string text, Action disclose,
-            CancellationToken stopping)
-        {
-            var frame = Encode(kind, text);
-            try
-            {
-                disclose();
-                await CoordinatorPipe.WriteFrame(pipe, frame, stopping).ConfigureAwait(false);
-            }
-            finally { Array.Clear(frame, 0, frame.Length); }
         }
 
         public static int Run(string registration, string profile, string seconds, bool detail, string failOn)
@@ -308,15 +480,9 @@ namespace ADAnalyzer.Assessment
                         if (header[0] < ReportPart || (header[0] > ReportDenied && header[0] != ReportValidating) ||
                             size < 1 || size > ReportLimit)
                             break;
-                        var body = Read(client, size);
-                        string text;
-                        try
-                        {
-                            if (body.Any(b => b < ' ' || b > '~'))
-                                break;
-                            text = Encoding.ASCII.GetString(body);
-                        }
-                        finally { Array.Clear(body, 0, body.Length); }
+                        string text = ReadText(client, size);
+                        if (text == null)
+                            break;
                         if (header[0] == ReportValidating)
                         {
                             if (received || text != "Validating" || ++validations > ValidationFrames)
@@ -325,7 +491,14 @@ namespace ADAnalyzer.Assessment
                             continue;
                         }
                         if (header[0] == ReportDenied)
+                        {
+                            if (!received && validations == 0 && text == ReportBusyText)
+                            {
+                                Console.Error.WriteLine(ReportBusyText);
+                                return 4;
+                            }
                             break;
+                        }
                         if (header[0] == ReportDone)
                         {
                             if (!received || inRow || text != Trailer(request))
@@ -429,8 +602,8 @@ namespace ADAnalyzer.Assessment
                         if (size < 1 || size > 4093 || (header[0] > (shared ? Ready : Line) &&
                             !(background && header[0] == Detach)))
                             throw new InvalidDataException("Malformed foreground frame.");
-                        string line = Encoding.ASCII.GetString(Read(client, size));
-                        if (line.Any(c => c < ' ' || c > '~'))
+                        string line = ReadText(client, size);
+                        if (line == null)
                             throw new InvalidDataException("Unexpected foreground text.");
                         if (shared && header[0] == Unresolved)
                             throw new IOException("Start not confirmed.");
@@ -592,6 +765,19 @@ namespace ADAnalyzer.Assessment
         private static void Write(PipeStream pipe, byte[] bytes)
         {
             CoordinatorPipe.WriteFrame(pipe, bytes, CancellationToken.None).GetAwaiter().GetResult();
+        }
+
+        private static string ReadText(PipeStream pipe, int length)
+        {
+            var bytes = Read(pipe, length);
+            try
+            {
+                // ASCII decoding replaces high bytes with a printable question mark.
+                if (bytes.Any(b => b < ' ' || b > '~'))
+                    return null;
+                return Encoding.ASCII.GetString(bytes);
+            }
+            finally { Array.Clear(bytes, 0, bytes.Length); }
         }
 
         private static byte[] Read(PipeStream pipe, int length)

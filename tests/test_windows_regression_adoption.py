@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import windows_regression_ci as ci
+import windows_unit_scope as unit_scope
 
 REPOSITORY = "example/adAnalyzer"
 COMMIT, TREE, BASE, HEAD = (letter * 40 for letter in "cdba")
@@ -77,6 +78,159 @@ class EventContextTests(unittest.TestCase):
                     context = self.context(pull_request(branch, fork))
                     self.assert_identity(context, "pull_request")
                     self.assertEqual((context["pr"], context["base"], context["head"]), (10, BASE, HEAD))
+
+        # The former draft override cannot suppress checks, even in a stale environment.
+        draft = pull_request()
+        draft.update(action="synchronize", number=36)
+        draft["pull_request"]["draft"] = True
+        context = self.context(draft, environment={"GITHUB_REF": "refs/pull/36/merge",
+                                                   "ADANALYZER_PACKAGE_SCOPE": "CatalogDevelopment"})
+        self.assertEqual((context["packageScope"], context["deferred"]), ("Full", []))
+        full = ["PACKAGE_CHECK_SCOPE=Full"]
+        ci.verify_package_scope(full)
+        for log in ([], full * 2, ["PACKAGE_CHECK_SCOPE=CatalogDevelopment"],
+                    full + ["PACKAGE_DEFERRED=ManagedInstaller"], full + ["PACKAGE_DEFERRED="]):
+            with self.subTest(log=log), self.assertRaises(BAD):
+                ci.verify_package_scope(log)
+
+        self.assert_draft_selection()
+
+    def assert_draft_selection(self):
+        # A real draft synchronization can opt in for one reviewed commit only.
+        event = pull_request()
+        parent = "f" * 40
+        event.update(action="synchronize", before=parent, after=HEAD)
+        event["pull_request"].update(state="open", draft=True)
+        event["pull_request"]["head"]["ref"] = "fix/remediation-uncertain-effects"
+        context = self.context(event, environment={"GITHUB_RUN_ATTEMPT": "1"})
+        merge = f"tree {TREE}\nparent {BASE}\nparent {HEAD}\n\nmerge\n"
+        source = f"tree {TREE}\nparent {parent}\n\nunit\n\nADAnalyzer-Unit: 10 {parent} {BASE}\n"
+        status = f":100644 100644 {BASE} {HEAD} M\0"
+        xml = status + "tests/XmlConsumerProjectionFixture.ps1\0"
+        profile = status + "tests/ProfileClassFixture.ps1\0"
+        admx = status + "bin/ADAdmxResolver.ps1\0"
+
+        def select(diff=xml, commit=source, checkout=merge, *, route=False):
+            def read(*args):
+                if args == ("cat-file", "commit", COMMIT):
+                    return checkout
+                if args == ("cat-file", "commit", HEAD):
+                    return commit
+                self.assertEqual(args[0], "diff-tree")
+                self.assertEqual(args[-3:], (parent, HEAD, "--"))
+                self.assertIn("-z", args)
+                self.assertIn("--no-renames", args)
+                return diff
+            with patch.object(unit_scope, "_git", side_effect=read):
+                decision = unit_scope.select_unit(context, event)
+                if not decision:
+                    return None
+                return decision.package if route else decision.suites
+
+        self.assertEqual(select(), (SERIAL[8],))
+        package = status + "tests/PackagedScanCoordinatorClientFixture.ps1\0"
+        self.assertEqual(select(package), SERIAL[:1])
+        self.assertEqual(select(status + "bin/ForegroundClient.cs\0", route=True), "Combined")
+        collector = status + "tests/AssessmentCollectorClassFixture.ps1\0"
+        self.assertEqual(select(collector), (SERIAL[0], SERIAL[9]))
+        self.assertEqual(select(package + collector, route=True), "Combined")
+        for name in [*unit_scope.OWNERS, *unit_scope.ROUTES]:
+            self.assertTrue((Path(__file__).parent.parent / name).is_file(), name)
+        catalog = status + "tests/CatalogScanFixture.ps1\0"
+        storage = status + "bin/AssessmentCoordinator.cs\0"
+        domain = status + "tests/PackagedDomainAssessmentFixture.ps1\0"
+        worker = status + "tests/PackagedScanWorkerStopFixture.ps1\0"
+        recovery = status + "tests/PackagedCheckpointResumeFixture.ps1\0"
+        account = status + "tests/AccountAssessmentFixture.ps1\0"
+        for changed, expected in ((xml, "FastSmoke"), (package, "Coordinator"), (catalog, "Catalog"),
+                                  (worker, "Worker"), (domain, "Domain"), (recovery, "Recovery"), (account, "Account"),
+                                  (worker + recovery, "Recovery"), (worker + catalog, "Catalog"),
+                                  (domain + catalog, "Domain"), (account + recovery, "Assessment"),
+                                  (catalog + recovery, "Assessment"), (catalog + package, "Combined"),
+                                  (storage + package + catalog, "Full")):
+            self.assertEqual(select(changed, route=True), expected)
+        self.assertEqual(select(xml + catalog + package), (SERIAL[0], SERIAL[8]))
+        self.check_shared_owners()
+        self.assertEqual(select(package + xml), (SERIAL[0], SERIAL[8]))
+        self.assertEqual(select(profile + xml + status + "tests/Invoke-OperationsTests.ps1\0"), SERIAL[8:10])
+        self.assertEqual(select(admx), (SERIAL[5], SERIAL[6], SERIAL[8], SERIAL[9]))
+        self.assertEqual(select(status + "bin/ADLocalGroupReader.ps1\0"), (SERIAL[11],))
+        for bad in ("", xml[:-1], xml * 2, xml.replace(" M", " A"), xml.replace("100644", "100755"),
+                    xml + status + ".github/workflows/powershell-tests.yml\0",
+                    xml + status + "tests/UnknownCollectorClassFixture.ps1\0",
+                    status + "bin/AssessmentHost.ps1\0", status + "tests/RetryFixture.ps1\nother\0"):
+            with self.subTest(diff=bad):
+                self.assertIsNone(select(diff=bad))
+        for bad in (source.replace("Unit: 10", "Unit: 11"), source.replace("10 " + parent, "10 " + BASE),
+                    source.replace(parent, BASE), source.replace(BASE, HEAD), source.replace(TREE, HEAD),
+                    source.replace("\n\nunit", "\nparent " + BASE + "\n\nunit"),
+                    source.split("ADAnalyzer-Unit")[0], source + "more\n", source + f"ADAnalyzer-Unit: 10 {parent} {BASE}\n"):
+            with self.subTest(source=bad):
+                self.assertIsNone(select(commit=bad))
+        self.assertIsNone(select(checkout=merge.replace(BASE, HEAD)))
+        with patch.object(unit_scope, "_git", side_effect=OSError("shallow checkout")):
+            self.assertIsNone(unit_scope.select_unit(context, event))
+        with patch.object(unit_scope, "_git", side_effect=AssertionError("unexpected Git request")):
+            for change in ({"action": "opened"}, {"after": BASE}, {"before": "--help"}, {"before": "0" * 40}):
+                with self.subTest(change=change):
+                    self.assertIsNone(unit_scope.select_unit(context, {**event, **change}))
+            for change in ({"head": pull_request()["pull_request"]["head"]}, {"draft": False},
+                           {"state": "closed"}, {"head": pull_request(fork=True)["pull_request"]["head"]},
+                           {"base": pull_request("main")["pull_request"]["base"]}):
+                with self.subTest(change=change):
+                    other = {**event, "pull_request": {**event["pull_request"], **change}}
+                    self.assertIsNone(unit_scope.select_unit(context, other))
+            self.assertIsNone(unit_scope.select_unit(context, {}))
+            self.assertIsNone(unit_scope.select_unit({**context, "attempt": 2}, event))
+            self.assertIsNone(unit_scope.select_unit({**context, "event": "push"}, event))
+
+    def check_shared_owners(self):
+        root = Path(__file__).parent.parent
+        for path, early, later, first, second in (
+                ("bin/AssessmentRules.cs", "class CatalogMembership", "class ScanCoordinator", "Domain", "Full"),
+                ("bin/AssessmentCatalog.cs", "class DomainDefaults", "class CatalogEvidence", "Domain", "Combined"),
+                ("tests/PackagedScanCoordinatorFixture.ps1", "function New-OperatorRoster",
+                 "Assert-PhysicalReceiptCapacity", "Coordinator", "Full"),
+                ("README.md", "ADAnalyzer", "Invoke-ADAnalyzerForeground", "Assessment", "Combined")):
+            parent = (root / path).read_text(encoding="utf-8")
+            for marker, expected in ((early, first), (later, second)):
+                self.assertIn(marker, parent)
+                line = next(line for line in parent.splitlines() if marker in line)
+                candidate = parent.replace(line, line + "\n        " + marker, 1)
+                if path == "README.md":
+                    candidate = parent + "\n" + marker
+                with patch.object(unit_scope, "_git", side_effect=[parent, candidate]):
+                    self.assertEqual(unit_scope._route(path, HEAD, TREE), expected, marker)
+        before = (root / "tests/Invoke-PackagedDistributionTests.ps1").read_text(encoding="utf-8")
+        for anchor, extra, expected in (
+                ('                "PASS packaged catalog 909', '                "PASS example via $case"', "Catalog"),
+                ("                        'PASS packaged Windows coordinator rejected detached",
+                 "                        'PASS packaged example'", "Coordinator")):
+            self.assertIn(anchor, before)
+            after = before.replace(anchor, extra + "\n" + anchor, 1)
+            self.assertEqual(unit_scope._added_cases(before, after), expected)
+            self.assertEqual(unit_scope._added_cases(after, before), "Full")
+            self.assertEqual(unit_scope._added_cases(before, before + extra + "\n"), "Full")
+            self.assertEqual(unit_scope._added_cases(before, after + "# changed\n"), "Full")
+            self.assertEqual(unit_scope._added_cases(before, after.replace(extra, extra + " ; exit 0")), "Full")
+
+        # Whitespace does not move a PowerShell assertion outside its conditional.
+        guards = "                        if (-not $developmentChecks) {\n"
+        sections = before.split(guards)
+        self.assertEqual(len(sections), 3)
+        for index in (1, 2):
+            edited = sections.copy()
+            edited[index] = "                        'PASS new protected history check'\n" + edited[index]
+            self.assertEqual(unit_scope._added_cases(before, guards.join(edited)), "Full")
+
+        path = "tests/PackagedScanCoordinatorFixture.ps1"
+        original = (root / path).read_text(encoding="utf-8")
+        for anchor in ("# Keep disk-heavy history fills", "'PASS Desktop legacy receipt",
+                       "'PASS packaged Windows issued manual batches", "'PASS packaged Windows journal refused admission before"):
+            self.assertEqual(original.count(anchor), 1)
+            edited = original.replace(anchor, "'PASS another physical test'\n" + anchor)
+            with patch.object(unit_scope, "_git", side_effect=[original, edited]):
+                self.assertEqual(unit_scope._route(path, HEAD, TREE), "Full", anchor)
 
     def test_empty_fork_payload_uses_trusted_merge_ref_and_header(self):
         context = self.context({})
@@ -183,9 +337,6 @@ class CompletionTests(unittest.TestCase):
         balanced_first = (*FIRST, moved)
         balanced_remaining = tuple(suite for suite in REMAINING if suite != moved)
         groups = ci.evidence.ASSESSMENT_SPLIT
-        self.assertEqual(ci.standard_groups("5.1"), groups)
-        for version in ("7.6.10", "7.7.0"):
-            self.assertEqual(ci.standard_groups(version), ci.GROUPS)
         value = completion()
         for sample, group, suites in zip(value["samples"], groups, (balanced_first, balanced_remaining)):
             sample.update(group=group, suiteIds=list(suites))
@@ -197,6 +348,123 @@ class CompletionTests(unittest.TestCase):
         value["samples"][1]["suiteIds"].append(moved)
         with self.assertRaises(BAD):
             ci.verify_completion(value, groups)
+
+        groups = ("RegressionOnly", "DistributionAndQuality")
+        for version in ("5.1", "7.6.10", "7.7.0"):
+            self.assertEqual(ci.standard_groups(version), groups)
+        regression, distribution = SERIAL[1:-1], (SERIAL[0], SERIAL[-1])
+        value = completion()
+        for sample, group, suites in zip(value["samples"], groups, (regression, distribution)):
+            sample.update(group=group, suiteIds=list(suites))
+        self.assertEqual(ci.verify_completion(value, groups), list(regression + distribution))
+        for previous in (ci.GROUPS, ci.evidence.ASSESSMENT_SPLIT):
+            with self.assertRaises(BAD):
+                ci.verify_completion(value, previous)
+        for index, suites in enumerate((regression, distribution)):
+            for invalid in (suites[:-1], suites + suites[:1], suites[::-1]):
+                broken = copy.deepcopy(value)
+                broken["samples"][index]["suiteIds"] = list(invalid)
+                with self.subTest(index=index, invalid=invalid), self.assertRaises(BAD):
+                    ci.verify_completion(broken, groups)
+            broken = copy.deepcopy(value)
+            broken["samples"][index]["exitCode"] = 1
+            with self.assertRaises(BAD):
+                ci.verify_completion(broken, groups)
+
+        self.assert_unit_evidence(groups, value)
+
+    def assert_unit_evidence(self, groups, value):
+        # Draft smoke is a distinct plan. Neither set of receipts can satisfy the other.
+        affected = (SERIAL[8],)
+        unit = ci.evidence.UNIT_SPLIT
+        plan = (*SERIAL[1:5], *affected), (SERIAL[0], SERIAL[-1])
+        sample = completion()
+        for row, name, suites in zip(sample["samples"], unit, plan):
+            row.update(group=name, suiteIds=list(suites))
+        self.assertEqual(ci.verify_completion(sample, unit, affected=affected), list(plan[0] + plan[1]))
+        for proposal in ((), affected * 2, ("unknown",), (SERIAL[10], SERIAL[6]), (SERIAL[5],)):
+            with self.subTest(proposal=proposal), self.assertRaises(BAD):
+                ci.verify_completion(sample, unit, affected=proposal)
+        with self.assertRaises(BAD):
+            ci.verify_completion(sample, groups)
+        with self.assertRaises(BAD):
+            ci.verify_completion(value, unit, affected=affected)
+
+        packaged = copy.deepcopy(sample)
+        packaged["samples"][0]["suiteIds"] = list(SERIAL[1:5])
+        packaged["samples"][1]["group"] = groups[1]
+        self.assertEqual(ci.verify_completion(packaged, (unit[0], groups[1]), affected=SERIAL[:1]),
+                         list(SERIAL[1:5] + plan[1]))
+        with self.assertRaises(BAD):
+            ci.verify_completion(packaged, unit, affected=SERIAL[:1])
+        with self.assertRaises(BAD):
+            ci.verify_completion(packaged, (unit[0], groups[1]), affected=affected)
+
+        smoke = ["PACKAGE_CHECK_SCOPE=FastSmoke", "PACKAGE_SMOKE_LOADERS=Class,Command",
+                 "COLD_CLIENT=StandaloneMixedCaseFile", "PACKAGE_FILES=59", f"PACKAGE_TREE={TREE}",
+                 "PACKAGE_INVENTORY_SHA256=" + "f" * 64,
+                 "PASS unpacked package inventory matches tracked Git bytes",
+                 "PASS unpacked Windows bundled assembly identity via Manifest and Binary"]
+        for loader in ("Class", "Command"):
+            smoke.extend(["PASS unpacked checkpoint finish clock before journal publication",
+                          f"PASS unpacked package deferred host coverage via {loader}",
+                          f"PASS unpacked package offline report and plan via {loader}",
+                          f"PASS unpacked account assessment RawDirectoryPackaged via {loader}",
+                          f"PASS unpacked account assessment ProfileFilePackaged via {loader}"])
+
+        def verify(lines):
+            ci.verify_package_scope(lines, expected="FastSmoke")
+            ci.evidence.check_positive_evidence(SERIAL[0], lines, TREE, minimum_counts=True, smoke=True)
+
+        for package, group in ci.evidence.PACKAGE_GROUPS.items():
+            pair = unit[0], group
+            mapped = copy.deepcopy(packaged)
+            mapped["samples"][1]["group"] = group
+            self.assertEqual(ci.verify_completion(mapped, pair, affected=SERIAL[:1], package=package),
+                             list(SERIAL[1:5] + plan[1]))
+            with self.assertRaises(BAD):
+                ci.verify_completion(mapped, pair, affected=SERIAL[:1], package="Full")
+            log = ["PACKAGE_CHECK_SCOPE=" + package, "PACKAGE_AFFECTED_LOADERS=Class,Command",
+                   "COLD_CLIENT=StandaloneMixedCaseFile"]
+            for loader in ("Class", "Command"):
+                if package in ("Catalog", "Domain", "Assessment", "Combined"):
+                    log.extend([f"PASS packaged internal Domain paging adapter via {loader}",
+                                f"PASS packaged catalog 909 decisions via {loader}"])
+                if package in ("Domain", "Assessment", "Combined"):
+                    log.append(f"PASS packaged Domain shared decisions and structured report via {loader}")
+                if package in ("Account", "Assessment", "Combined"):
+                    log.append(f"PASS unpacked account assessment OriginalEvidencePackaged via {loader}")
+            if package not in ("Coordinator", "Account"):
+                log.append("PASS packaged worker bounded admission and detached intent")
+            if package != "Account":
+                log.append("PASS packaged worker cleanup fault retires the credential and retains capacity")
+            if package in ("Recovery", "Assessment", "Combined"):
+                log.extend(["PASS protected Save acknowledged and freshly recovered exact publication",
+                            "PASS packaged checkpoint retention bounded wraparound and unsafe clock refusal"])
+            elif package in ("Catalog", "Worker", "Domain", "Account"):
+                with self.assertRaises(BAD):
+                    ci.verify_package_scope(log + ["PASS packaged checkpoint retention bounded wraparound and unsafe clock refusal"],
+                                            expected=package)
+            if package in ("Coordinator", "Combined"):
+                log.extend(["COORDINATOR_DEPTH=Development",
+                            "PASS packaged Windows coordinator held one scan across two native identities and a terminated client",
+                            "PASS packaged Windows journal refused admission at the injected 16384 receipt counter boundary"])
+            ci.verify_package_scope(log, expected=package)
+            with self.assertRaises(BAD):
+                ci.verify_package_scope(log)
+            for i in range(len(log)):
+                for bad in (log[:i] + log[i + 1:], log + [log[i]], log + ["Issued protected history to 8191"]):
+                    with self.assertRaises(BAD):
+                        ci.verify_package_scope(bad, expected=package)
+        verify(smoke)
+        with self.assertRaises(BAD):
+            ci.verify_package_scope(smoke)
+        with self.assertRaises(BAD):
+            ci.evidence.check_positive_evidence(SERIAL[0], smoke, TREE, minimum_counts=True)
+        for i in range(len(smoke)):
+            for invalid in (smoke[:i] + smoke[i + 1:], smoke + [smoke[i]]):
+                with self.subTest(line=i), self.assertRaises(BAD):
+                    verify(invalid)
 
     def test_empty_missing_duplicate_or_reordered_group_rejected(self):
         value = completion()
@@ -246,7 +514,7 @@ class CompletionTests(unittest.TestCase):
 
 class RawReplayTests(unittest.TestCase):
     def test_stdout_stderr_artifacts_remain_raw_and_actions_commands_are_suppressed(self):
-        for groups in (ci.GROUPS, ci.evidence.ASSESSMENT_SPLIT):
+        for groups in (ci.GROUPS, ci.evidence.ASSESSMENT_SPLIT, ci.evidence.DISTRIBUTION_SPLIT):
             with self.subTest(groups=groups):
                 self.assert_safe_replay(groups)
 
