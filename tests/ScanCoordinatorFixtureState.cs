@@ -23,8 +23,8 @@ public static class ScanCoordinatorFixtureState
     public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 
     // Redirected process streams can block synchronously for the whole contention trial.
-    // Don't consume the broker's worker pool just to watch the two fixture clients.
-    public static Task<string> ReadIndexedClient(System.IO.TextReader reader, bool line)
+    // Keep these reads off the worker pool that must also serve the broker.
+    public static Task<string> ReadClientStream(System.IO.TextReader reader, bool line)
     {
         return Task.Factory.StartNew(() => line ? reader.ReadLine() : reader.ReadToEnd(),
             CancellationToken.None, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,

@@ -1646,6 +1646,7 @@ function Start-ForegroundPilotClient($Account, [string]$Root, [string]$Options,
         Process = [Diagnostics.Process]::Start($startup)
         Job = $null
         MinimumProcesses = 2 + [int]$FromCmd.IsPresent
+        PreparedWaiter = $PrepareOnly.IsPresent
         StartupWatch = $watch
         Phase = $SharedPhase
         Loaded = $null
@@ -1680,7 +1681,9 @@ function Start-PreparedForegroundClient($child, [bool]$ObserveRequest = $false, 
     $process = $child.Process
     $SharedPhase = $child.Phase
     $Interrupt = $child.Interrupt
-    $child.Error = $process.StandardError.ReadToEndAsync()
+    $child.Error = if ($child.PreparedWaiter) {
+        [ScanCoordinatorFixtureState]::ReadClientStream($process.StandardError, $false)
+    } else { $process.StandardError.ReadToEndAsync() }
     if ($Interrupt) { $child.Control = $process.StandardInput }
     $process.StandardInput.WriteLine('start')
     if ($Interrupt) { $process.StandardInput.Flush() }
@@ -1734,7 +1737,10 @@ function Assert-ForegroundExit($Child, [int]$Expected, [string]$Scenario, [int]$
     $watch = [Diagnostics.Stopwatch]::StartNew()
     Assert-CoordinatorFixture ($Child.Process.WaitForExit($ExitMilliseconds)) "Foreground child stalled for $Scenario."
     $exitMs = $watch.ElapsedMilliseconds
-    Assert-CoordinatorFixture ($Child.Output.Wait(2000)) "Foreground stdout stalled for $Scenario."
+    if (-not $Child.Output.Wait(2000)) {
+        throw ('Foreground stdout stalled for {0}. Exit={1} exitMs={2} stdout={3} stderr={4}' -f
+            $Scenario, $Child.Process.ExitCode, $exitMs, $Child.Output.Status, $Child.Error.Status)
+    }
     Assert-CoordinatorFixture ($Child.Error.Wait(2000)) "Foreground stderr stalled for $Scenario."
     Assert-CoordinatorFixture ($Child.Job.Drain($false) -ge $Child.MinimumProcesses) (
         "Foreground $Scenario did not run the expected process tree."
@@ -3942,7 +3948,7 @@ function Invoke-IndexedStep($Child, [string]$Stage, [Diagnostics.Stopwatch]$Watc
             $Stage, $Watch.ElapsedMilliseconds, $Child.Out.Status, $process.HasExited)
     }
     # After the last step, retain the ordinary identity and exit proof.
-    $Child.Out = [ScanCoordinatorFixtureState]::ReadIndexedClient($process.StandardOutput, ($Stage -cne 'disconnect'))
+    $Child.Out = [ScanCoordinatorFixtureState]::ReadClientStream($process.StandardOutput, ($Stage -cne 'disconnect'))
 }
 
 function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock, [ref]$ControlFile) {
@@ -5523,7 +5529,7 @@ function Test-ForegroundOfferLoss($Broker, $Job, $Roster, [ref]$LostOffer) {
 function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charge, $WaitClients, $Owner) {
     $before = $Roster.Calls.Count
     $zero = Start-PreparedForegroundClient $WaitClients.zero
-    $zero.Output = $zero.Process.StandardOutput.ReadToEndAsync()
+    $zero.Output = [ScanCoordinatorFixtureState]::ReadClientStream($zero.Process.StandardOutput, $false)
     Assert-ForegroundExit $zero 4 'r7 zero' 5000
     Wait-ForegroundAttachments $Broker 1 0 $Owner
     $offers = @($Roster.Calls.ToArray() | Select-Object -Skip $before | Where-Object { $_ -clike 'B.*' })
@@ -5533,7 +5539,7 @@ function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charg
     $before = $Roster.Calls.Count
     $bounded = Start-PreparedForegroundClient $WaitClients.bounded
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $bounded.Decision = $bounded.Process.StandardOutput.ReadLineAsync()
+    $bounded.Decision = [ScanCoordinatorFixtureState]::ReadClientStream($bounded.Process.StandardOutput, $true)
     # Keep arbitrary response text (including any issued ID) out of failure logs.
     if ($bounded.First.Result -cne 'Waiting') {
         throw ('Expected Waiting before expiry. Initial Busy={0}, roster calls={1}.' -f
@@ -5548,7 +5554,7 @@ function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charg
             ($null -eq $bounded.Decision.Result), ($Roster.Calls.Count - $before))
     }
     $busyMs = $watch.ElapsedMilliseconds
-    $bounded.Output = $bounded.Process.StandardOutput.ReadToEndAsync()
+    $bounded.Output = [ScanCoordinatorFixtureState]::ReadClientStream($bounded.Process.StandardOutput, $false)
     $remaining = 5000 - $watch.ElapsedMilliseconds
     Assert-CoordinatorFixture ($remaining -gt 0) 'The r7 Busy response missed its separate exit watchdog.'
     Assert-ForegroundExit $bounded 4 'r7 finite wait' $remaining
@@ -5562,7 +5568,7 @@ function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charg
 
     $before = $Roster.Calls.Count
     $lost = Start-PreparedForegroundClient $WaitClients.lost
-    $lost.Output = $lost.Process.StandardOutput.ReadToEndAsync()
+    $lost.Output = [ScanCoordinatorFixtureState]::ReadClientStream($lost.Process.StandardOutput, $false)
     Assert-CoordinatorFixture ($lost.First.Result -ceq 'Waiting') 'No default waiter on the occupied slot.'
     Wait-ForegroundAttachments $Broker 2 1 $Owner
     $pollClock = [Diagnostics.Stopwatch]::StartNew()
@@ -5575,7 +5581,7 @@ function Test-SharedWaitLimits($Broker, $Job, $Roster, [guid]$Id, [string]$Charg
         -not $lost.Process.HasExited -and -not $Job.Pages.Release.IsSet) 'No confirmed repeat poll on the held r7 scan.'
     Write-Host ('Shared foreground r7 finiteOffers={0} defaultOffers={1}' -f $offers.Count, $polls.Count)
     $other = Start-PreparedForegroundClient $WaitClients.other
-    $other.Output = $other.Process.StandardOutput.ReadToEndAsync()
+    $other.Output = [ScanCoordinatorFixtureState]::ReadClientStream($other.Process.StandardOutput, $false)
     Assert-ForegroundExit $other 4 'r7 extra waiter' 5000
     Assert-CoordinatorFixture ($other.First.Result -ceq 'Busy' -and $other.Output.Result.Length -eq 0 -and
         -not $lost.Process.HasExited) 'A competing waiter joined the queue or displaced the original.'
@@ -6801,17 +6807,18 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
     $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $Root $cache
     $process = [Diagnostics.Process]::Start($startup)
     if ($ClientRole -cnotin 'SharedStarter','IndexedContender') { $process.StandardInput.Close() }
-    $indexed = $ClientRole -cin 'IndexedOwner','IndexedContender'
+    # Both profile editors wait for a signal sent only after the finite waiter exits.
+    $held = $ClientRole -cin 'IndexedOwner','IndexedContender','ProfileEditor','ProfileContender'
     $entryRecord = [pscustomobject]@{
         Process = $process
         Role = $ClientRole
         Sid = $Account.Sid.Value
         PhaseFile = Join-Path $Root ('phase-' + $ClientRole + '-' + $Request.ToString('N'))
-        Out = if ($indexed) {
-            [ScanCoordinatorFixtureState]::ReadIndexedClient($process.StandardOutput, ($ClientRole -ceq 'IndexedContender'))
+        Out = if ($held) {
+            [ScanCoordinatorFixtureState]::ReadClientStream($process.StandardOutput, ($ClientRole -ceq 'IndexedContender'))
         } else { $process.StandardOutput.ReadToEndAsync() }
-        Error = if ($indexed) {
-            [ScanCoordinatorFixtureState]::ReadIndexedClient($process.StandardError, $false)
+        Error = if ($held) {
+            [ScanCoordinatorFixtureState]::ReadClientStream($process.StandardError, $false)
         } else { $process.StandardError.ReadToEndAsync() }
     }
     $children.Add($entryRecord)
