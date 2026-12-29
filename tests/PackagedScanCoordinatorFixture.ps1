@@ -960,6 +960,24 @@ function Confirm-JournalClaim($Pair, $Barrier, $Peer, $Id, $Receipt) {
     if ($Receipt) { Receive-ReportSignal $owner.Dialogue 'receipt' 2000 $owner }
 }
 
+function Assert-JournalOwnerExit($Child, [guid]$Request, $Mode, [bool]$Siblings) {
+    # Confirm the retained result independently of shell shutdown and stream delivery.
+    # Never release a claimant on a timeout, even if the owner acknowledged the result.
+    $label = "Journal $Mode siblings=$Siblings"
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $exited = $Child.Process.WaitForExit(12000)
+    $ack = [IO.File]::Exists([IO.Path]::Combine($Child.Dialogue, 'retained'))
+    Assert-CoordinatorFixture $exited "$label owner exit timed out (acknowledged=$ack)."
+    Assert-CoordinatorFixture ($Child.Out.Wait(2000)) "$label owner stdout did not close."
+    Assert-CoordinatorFixture ($Child.Error.Wait(2000)) "$label owner stderr did not close."
+    Assert-CoordinatorFixture ($Child.Process.ExitCode -eq 0) "$label owner exit code $($Child.Process.ExitCode)."
+    Assert-CoordinatorFixture ($Child.Error.Result.Length -eq 0) "$label owner wrote diagnostics."
+    Assert-CoordinatorFixture ($ack -and (Receive-ReportSignal $Child.Dialogue 'retained' 0 $Child) -ceq
+        ($Request.ToString('D') + '|' + $Child.Process.Id)) "$label missing or wrong retained result acknowledgement."
+    Assert-CoordinatorFixture ($Child.Out.Result.Trim() -ceq 'Retained') "$label wrong owner stdout."
+    Write-Host "$label retained result and clean exit ms $($clock.ElapsedMilliseconds)"
+}
+
 function Test-JournalRecovery([string]$Mode, [switch]$Siblings) {
     $receipt = $Mode -ceq 'Receipt'
     $route, $revision = [guid]::NewGuid(), [guid]::NewGuid()
@@ -1018,9 +1036,7 @@ function Test-JournalRecovery([string]$Mode, [switch]$Siblings) {
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) 'Wrong fault boundary.'
         if ($receipt) { $bytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($files[0].FullName)) }
         Send-ReportSignal $child.Dialogue 'checked' $id.ToString('D')
-        Assert-CoordinatorFixture ($child.Process.WaitForExit(12000) -and $child.Out.Wait(2000) -and
-            $child.Error.Wait(2000) -and $child.Process.ExitCode -eq 0 -and $child.Error.Result.Length -eq 0 -and
-            $child.Out.Result.Trim() -ceq 'Retained') 'Fault owner did not preserve the result through process exit.'
+        Assert-JournalOwnerExit $child $id $Mode $Siblings.IsPresent
         if ($Siblings) {
             $name = Confirm-JournalClaim $pair $root $peer $id $receipt
         }
@@ -7351,13 +7367,20 @@ if ($JournalFault) {
         )
         Assert-OperatorRefusal { $broker.Dispose() } 'The coordinator still owns unsettled work.'
         Send-ReportSignal $dialogue 'fault' $id.ToString('D')
-        Assert-CoordinatorFixture ((Receive-ReportSignal $dialogue 'checked' 40000) -ceq $id.ToString('D') -and
-            [object]::ReferenceEquals($result, $broker.GetCatalogResult($id)) -and -not $pages.TimedOut -and
-            ($actor.Job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/' -and
-            ($actor.Roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch') 'Invalid journal replay or result loss.'
+        $stage = 'PeerCheck'
+        Assert-CoordinatorFixture ((Receive-ReportSignal $dialogue 'checked' 40000) -ceq $id.ToString('D')) 'Wrong peer.'
+        $stage = 'Retention'
+        Assert-CoordinatorFixture ([object]::ReferenceEquals($result, $broker.GetCatalogResult($id)) -and
+            -not $pages.TimedOut) 'Lost the issued result or timed out.'
+        $stage = 'Replay'
+        Assert-CoordinatorFixture (($actor.Job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/' -and
+            ($actor.Roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch') 'Invalid journal replay.'
         Assert-SyntheticTrace ''
-        # Terminate the owner process without deciding the unsettled journal or releasing its lease in application code.
+        $stage = 'Acknowledge'
+        Send-ReportSignal $dialogue 'retained' ($id.ToString('D') + '|' + $PID)
+        # Exit without deciding the unsettled journal or releasing the lease in application code.
         [Console]::Out.WriteLine('Retained')
+        [Console]::Out.Flush()
     }
     catch {
         [Console]::Error.WriteLine(('Journal/{0}/{1}/{2}' -f $stage, $_.InvocationInfo.ScriptLineNumber,
