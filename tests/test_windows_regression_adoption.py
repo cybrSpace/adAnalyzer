@@ -214,6 +214,24 @@ class EventContextTests(unittest.TestCase):
             self.assertEqual(unit_scope._added_cases(before, after + "# changed\n"), "Full")
             self.assertEqual(unit_scope._added_cases(before, after.replace(extra, extra + " ; exit 0")), "Full")
 
+        # Whitespace does not move a PowerShell assertion outside its conditional.
+        guards = "                        if (-not $developmentChecks) {\n"
+        sections = before.split(guards)
+        self.assertEqual(len(sections), 3)
+        for index in (1, 2):
+            edited = sections.copy()
+            edited[index] = "                        'PASS new protected history check'\n" + edited[index]
+            self.assertEqual(unit_scope._added_cases(before, guards.join(edited)), "Full")
+
+        path = "tests/PackagedScanCoordinatorFixture.ps1"
+        original = (root / path).read_text(encoding="utf-8")
+        for anchor in ("# Keep disk-heavy history fills", "'PASS Desktop legacy receipt",
+                       "'PASS packaged Windows issued manual batches", "'PASS packaged Windows journal refused admission before"):
+            self.assertEqual(original.count(anchor), 1)
+            edited = original.replace(anchor, "'PASS another physical test'\n" + anchor)
+            with patch.object(unit_scope, "_git", side_effect=[original, edited]):
+                self.assertEqual(unit_scope._route(path, HEAD, TREE), "Full", anchor)
+
     def test_empty_fork_payload_uses_trusted_merge_ref_and_header(self):
         context = self.context({})
         self.assert_identity(context, "pull_request")

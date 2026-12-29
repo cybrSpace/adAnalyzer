@@ -133,7 +133,14 @@ def _route(path, old, new):
         def stress(text):
             return (_section(text, "function Add-IssuedHistory(", "function Assert-ScheduledStorageCutover("),
                     _section(text, "    $pair = Get-IssuedFixturePair $lostId $freshId", "    [string]$verifiedIssued"),
-                    [line for line in text.splitlines() if re.search("DevelopmentChecks|16384|8192|HistoryFill", line)])
+                    # An edit inside a Full-only block need not mention its guard or limit.
+                    _section(text, "    $foregroundReceipts = @()\n    if ($WaitForPackageChecks",
+                             "    'PASS packaged shared Save preserved the issued answer"),
+                    _section(text, "\n'PASS packaged Windows coordinator rejected detached offers",
+                             "\n'PASS packaged Windows coordinator held one scan"),
+                    _section(text, "\n'PASS packaged Windows journal refused admission at the injected",
+                             "\n'PASS packaged Windows coordinator preserved a bounded scheduled occurrence"),
+                    [line for line in text.splitlines() if re.search("DevelopmentChecks|16384|8192|HistoryFill", line, re.I)])
         return "Coordinator" if stress(before) == stress(after) else "Full"
     # The consolidated sources also contain broker persistence and shared evidence.
     if path == "bin/AssessmentRules.cs":
@@ -167,7 +174,17 @@ def _added_cases(before, after):
         if left < 0 or right < 0:
             continue
         left += len(start)
-        if not after.startswith(before[:left]) or not after.endswith(before[right:]):
+        if owner == "Coordinator":
+            # Only extend the first unconditional list. Indentation alone cannot
+            # show whether a receipt inside the table runs at development depth.
+            rows = before[left:right].split("\n")
+            right = left - 1
+            for row in rows:
+                if (row.strip() != "if ($developmentChecks) { 'COORDINATOR_DEPTH=Development' }"
+                        and not re.fullmatch(r" +'PASS [^']+'", row)):
+                    break
+                right += len(row) + 1
+        if right <= left or not after.startswith(before[:left]) or not after.endswith(before[right:]):
             continue
         original = before[left:right].split("\n")
         lines = after[left:len(after) - len(before[right:])].split("\n")
