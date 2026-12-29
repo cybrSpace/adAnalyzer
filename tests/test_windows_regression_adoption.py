@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import windows_regression_ci as ci
+import windows_unit_scope as unit_scope
 
 REPOSITORY = "example/adAnalyzer"
 COMMIT, TREE, BASE, HEAD = (letter * 40 for letter in "cdba")
@@ -91,6 +92,75 @@ class EventContextTests(unittest.TestCase):
                     full + ["PACKAGE_DEFERRED=ManagedInstaller"], full + ["PACKAGE_DEFERRED="]):
             with self.subTest(log=log), self.assertRaises(BAD):
                 ci.verify_package_scope(log)
+
+        self.assert_draft_selection()
+
+    def assert_draft_selection(self):
+        # A real draft synchronization can opt in for one reviewed commit only.
+        event = pull_request()
+        parent = "f" * 40
+        event.update(action="synchronize", before=parent, after=HEAD)
+        event["pull_request"].update(state="open", draft=True)
+        event["pull_request"]["head"]["ref"] = "fix/remediation-uncertain-effects"
+        context = self.context(event, environment={"GITHUB_RUN_ATTEMPT": "1"})
+        merge = f"tree {TREE}\nparent {BASE}\nparent {HEAD}\n\nmerge\n"
+        source = f"tree {TREE}\nparent {parent}\n\nunit\n\nADAnalyzer-Unit: 10 {parent} {BASE}\n"
+        status = f":100644 100644 {BASE} {HEAD} M\0"
+        xml = status + "tests/XmlConsumerProjectionFixture.ps1\0"
+        profile = status + "tests/ProfileClassFixture.ps1\0"
+        admx = status + "bin/ADAdmxResolver.ps1\0"
+
+        def select(diff=xml, commit=source, checkout=merge):
+            def read(*args):
+                if args == ("cat-file", "commit", COMMIT):
+                    return checkout
+                if args == ("cat-file", "commit", HEAD):
+                    return commit
+                self.assertEqual(args[0], "diff-tree")
+                self.assertEqual(args[-3:], (parent, HEAD, "--"))
+                self.assertIn("-z", args)
+                self.assertIn("--no-renames", args)
+                return diff
+            with patch.object(unit_scope, "_git", side_effect=read):
+                return unit_scope.select_unit(context, event)
+
+        self.assertEqual(select(), (SERIAL[8],))
+        package = status + "tests/PackagedScanCoordinatorFixture.ps1\0"
+        self.assertEqual(select(package), SERIAL[:1])
+        self.assertEqual(select(status + "bin/ForegroundClient.cs\0"), SERIAL[:1])
+        self.assertTrue(all((Path(__file__).parent.parent / name).is_file() for name in unit_scope.OWNERS))
+        self.assertEqual(select(package + xml), (SERIAL[0], SERIAL[8]))
+        self.assertEqual(select(profile + xml + status + "tests/Invoke-OperationsTests.ps1\0"), SERIAL[8:10])
+        self.assertEqual(select(admx), (SERIAL[5], SERIAL[6], SERIAL[8], SERIAL[9]))
+        self.assertEqual(select(status + "bin/ADLocalGroupReader.ps1\0"), (SERIAL[11],))
+        for bad in ("", xml[:-1], xml * 2, xml.replace(" M", " A"), xml.replace("100644", "100755"),
+                    xml + status + ".github/workflows/powershell-tests.yml\0",
+                    xml + status + "tests/AssessmentCollectorClassFixture.ps1\0",
+                    status + "bin/AssessmentHost.ps1\0", status + "tests/RetryFixture.ps1\nother\0"):
+            with self.subTest(diff=bad):
+                self.assertIsNone(select(diff=bad))
+        for bad in (source.replace("Unit: 10", "Unit: 11"), source.replace("10 " + parent, "10 " + BASE),
+                    source.replace(parent, BASE), source.replace(BASE, HEAD), source.replace(TREE, HEAD),
+                    source.replace("\n\nunit", "\nparent " + BASE + "\n\nunit"),
+                    source.split("ADAnalyzer-Unit")[0], source + "more\n", source + f"ADAnalyzer-Unit: 10 {parent} {BASE}\n"):
+            with self.subTest(source=bad):
+                self.assertIsNone(select(commit=bad))
+        self.assertIsNone(select(checkout=merge.replace(BASE, HEAD)))
+        with patch.object(unit_scope, "_git", side_effect=OSError("shallow checkout")):
+            self.assertIsNone(unit_scope.select_unit(context, event))
+        with patch.object(unit_scope, "_git", side_effect=AssertionError("unexpected Git request")):
+            for change in ({"action": "opened"}, {"after": BASE}, {"before": "--help"}, {"before": "0" * 40}):
+                with self.subTest(change=change):
+                    self.assertIsNone(unit_scope.select_unit(context, {**event, **change}))
+            for change in ({"head": pull_request()["pull_request"]["head"]}, {"draft": False},
+                           {"state": "closed"}, {"head": pull_request(fork=True)["pull_request"]["head"]},
+                           {"base": pull_request("main")["pull_request"]["base"]}):
+                with self.subTest(change=change):
+                    other = {**event, "pull_request": {**event["pull_request"], **change}}
+                    self.assertIsNone(unit_scope.select_unit(context, other))
+            self.assertIsNone(unit_scope.select_unit(context, {}))
+            self.assertIsNone(unit_scope.select_unit({**context, "attempt": 2}, event))
+            self.assertIsNone(unit_scope.select_unit({**context, "event": "push"}, event))
 
     def test_empty_fork_payload_uses_trusted_merge_ref_and_header(self):
         context = self.context({})
@@ -230,6 +300,61 @@ class CompletionTests(unittest.TestCase):
             broken["samples"][index]["exitCode"] = 1
             with self.assertRaises(BAD):
                 ci.verify_completion(broken, groups)
+
+        self.assert_unit_evidence(groups, value)
+
+    def assert_unit_evidence(self, groups, value):
+        # Draft smoke is a distinct plan. Neither set of receipts can satisfy the other.
+        affected = (SERIAL[8],)
+        unit = ci.evidence.UNIT_SPLIT
+        plan = (*SERIAL[1:5], *affected), (SERIAL[0], SERIAL[-1])
+        sample = completion()
+        for row, name, suites in zip(sample["samples"], unit, plan):
+            row.update(group=name, suiteIds=list(suites))
+        self.assertEqual(ci.verify_completion(sample, unit, affected=affected), list(plan[0] + plan[1]))
+        for proposal in ((), affected * 2, ("unknown",), (SERIAL[10], SERIAL[6]), (SERIAL[5],)):
+            with self.subTest(proposal=proposal), self.assertRaises(BAD):
+                ci.verify_completion(sample, unit, affected=proposal)
+        with self.assertRaises(BAD):
+            ci.verify_completion(sample, groups)
+        with self.assertRaises(BAD):
+            ci.verify_completion(value, unit, affected=affected)
+
+        packaged = copy.deepcopy(sample)
+        packaged["samples"][0]["suiteIds"] = list(SERIAL[1:5])
+        packaged["samples"][1]["group"] = groups[1]
+        self.assertEqual(ci.verify_completion(packaged, (unit[0], groups[1]), affected=SERIAL[:1]),
+                         list(SERIAL[1:5] + plan[1]))
+        with self.assertRaises(BAD):
+            ci.verify_completion(packaged, unit, affected=SERIAL[:1])
+        with self.assertRaises(BAD):
+            ci.verify_completion(packaged, (unit[0], groups[1]), affected=affected)
+
+        smoke = ["PACKAGE_CHECK_SCOPE=FastSmoke", "PACKAGE_SMOKE_LOADERS=Class,Command",
+                 "COLD_CLIENT=StandaloneMixedCaseFile", "PACKAGE_FILES=59", f"PACKAGE_TREE={TREE}",
+                 "PACKAGE_INVENTORY_SHA256=" + "f" * 64,
+                 "PASS unpacked package inventory matches tracked Git bytes",
+                 "PASS unpacked Windows bundled assembly identity via Manifest and Binary"]
+        for loader in ("Class", "Command"):
+            smoke.extend(["PASS unpacked checkpoint finish clock before journal publication",
+                          f"PASS unpacked package deferred host coverage via {loader}",
+                          f"PASS unpacked package offline report and plan via {loader}",
+                          f"PASS unpacked account assessment RawDirectoryPackaged via {loader}",
+                          f"PASS unpacked account assessment ProfileFilePackaged via {loader}"])
+
+        def verify(lines):
+            ci.verify_package_scope(lines, smoke=True)
+            ci.evidence.check_positive_evidence(SERIAL[0], lines, TREE, minimum_counts=True, smoke=True)
+
+        verify(smoke)
+        with self.assertRaises(BAD):
+            ci.verify_package_scope(smoke)
+        with self.assertRaises(BAD):
+            ci.evidence.check_positive_evidence(SERIAL[0], smoke, TREE, minimum_counts=True)
+        for i in range(len(smoke)):
+            for invalid in (smoke[:i] + smoke[i + 1:], smoke + [smoke[i]]):
+                with self.subTest(line=i), self.assertRaises(BAD):
+                    verify(invalid)
 
     def test_empty_missing_duplicate_or_reordered_group_rejected(self):
         value = completion()

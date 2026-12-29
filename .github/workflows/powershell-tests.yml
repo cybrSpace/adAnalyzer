@@ -121,6 +121,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The draft unit selector checks the head and its only parent under the PR checkout.
+          fetch-depth: 3
       - name: Verify the checked-out revision and RSAT-free runner
         shell: powershell
         run: |

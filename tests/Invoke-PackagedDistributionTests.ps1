@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$RepositoryRoot,
-    [ValidatePattern('^[0-9a-f]{40}$')][string]$SourceTree
+    [ValidatePattern('^[0-9a-f]{40}$')][string]$SourceTree,
+    [switch]$FastSmoke
 )
 
 $ErrorActionPreference = 'Stop'
@@ -136,6 +137,13 @@ function Get-VerifiedPackageInventory {
         Write-Host ('PACKAGE_INVENTORY_WORK=' + (ConvertTo-Json -InputObject $work -Compress))
     }
     $inventoryText
+}
+
+function Assert-UnchangedDistribution([string]$PackageRoot, [string]$Loader, [string]$Initial) {
+    $rechecked = Get-VerifiedPackageInventory -PackageRoot $PackageRoot -Phase ($Loader + '-Recheck')
+    if ($rechecked -cne $Initial) {
+        throw ('The unpacked ' + $Loader + ' test changed package bytes.')
+    }
 }
 
 function Test-ManagedInstallerPackage {
@@ -304,7 +312,9 @@ function Receive-PackagedCoordinator($Child) {
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4E2D + ' ' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temporaryRoot)
 $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
-Write-Host 'PACKAGE_CHECK_SCOPE=Full'
+if ($FastSmoke) { Write-Host 'PACKAGE_CHECK_SCOPE=FastSmoke' }
+else { Write-Host 'PACKAGE_CHECK_SCOPE=Full' }
+$smokeLoaders = @()
 $cases = @('Class')
 if ($windows) {
     $cases += 'Command'
@@ -342,7 +352,7 @@ try {
             $installerInputsPath = Join-Path $temporaryRoot 'installer inputs.json'
             # The signed broker reads installer inputs only after package-checks-finished.
             # Earlier cases own a separate verified copy, working directory and cache.
-            if ($env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop') {
+            if (-not $FastSmoke -and $env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop') {
                 $brokerPackage = Join-Path $temporaryRoot 'Broker distribution'
                 Expand-Archive -LiteralPath $zip -DestinationPath $brokerPackage
                 if ((Get-VerifiedPackageInventory -PackageRoot $brokerPackage) -cne $inventory) {
@@ -403,9 +413,11 @@ try {
                 throw 'The manifest and direct binary selected different directory implementations.'
             }
             Write-Host 'PASS unpacked Windows bundled assembly identity via Manifest and Binary'
-            $installerInputs = Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
-                -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
-            [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
+            if (-not $FastSmoke) {
+                $installerInputs = Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
+                    -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
+                [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
+            }
         }
     }
 
@@ -441,6 +453,7 @@ try {
         $inventory = $packages[$case].Inventory
         if ($case -in $cases) {
             foreach ($first in 'Original', 'Changed') {
+                if ($FastSmoke) { break }
                 $generation = Join-Path $PSScriptRoot 'PackageGenerationFixture.ps1'
                 $root = Join-Path $temporaryRoot ("generation-$case-$first")
                 $receipt = @(& $engine -NoLogo -NoProfile -NonInteractive -File $generation `
@@ -478,7 +491,10 @@ try {
             Push-Location -LiteralPath $temporaryRoot
             try {
                 # Comparison starts in a fresh process with only the saved reports.
-                foreach ($stage in $stages.Keys) {
+                $stageNames = $stages.Keys
+                if ($FastSmoke) { $stageNames = @('Smoke') }
+                foreach ($stage in $stageNames) {
+                    if (-not $stages[$stage]) { throw ('Missing package stage: ' + $stage) }
                     $stageOutput = switch ($stage) {
                         'Smoke' { $output }
                         'GpoVersion' { $gpoOutput }
@@ -516,7 +532,7 @@ try {
                 Pop-Location
             }
 
-            if ($case -ceq 'Class') {
+            if (-not $FastSmoke -and $case -ceq 'Class') {
                 $coldFixture = Join-Path $PSScriptRoot 'SavedAccountEvidenceFixture.ps1'
                 $coldOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $coldFixture -RepositoryRoot $package)
                 $coldExit = $LASTEXITCODE
@@ -558,28 +574,30 @@ try {
                 Write-Host 'PASS unpacked package inert preview explanations via Class'
             }
 
-            $pairFixture = Join-Path $PSScriptRoot 'PackagedAccountReadPairFixture.ps1'
-            $pairArguments = @(
-                '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $pairFixture,
-                '-Root', $package, '-Route', $case, '-FixtureRoot', (Join-Path $temporaryRoot ('pair-' + $case))
-            )
-            $pairOutput = @(& $engine @pairArguments)
-            $pairExit = $LASTEXITCODE
-            $pairOutput | Write-Host
-            $pairMarkers = @(
-                'PASS cold approved pair artifact displayed ACCOUNT.DISABLED_STATE'
-                'PASS cold approved pair artifact displayed ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
-                ("PASS synthetic $case pair, 14 raw outcomes, cancellation, pre-admission and legacy selection, and six independent typed controls")
-            )
-            if ($windows -and $case -ceq 'Command') {
-                $pairMarkers += 'PASS Windows recorded-report launcher displayed paired next-logon uncertainty'
-            }
-            if ($pairExit -ne 0) {
-                throw 'The unpacked approved account pair fixture failed.'
-            }
-            foreach ($marker in $pairMarkers) {
-                if (@($pairOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
-                    throw ('The unpacked approved account pair did not report ' + $marker)
+            if (-not $FastSmoke) {
+                $pairFixture = Join-Path $PSScriptRoot 'PackagedAccountReadPairFixture.ps1'
+                $pairArguments = @(
+                    '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $pairFixture,
+                    '-Root', $package, '-Route', $case, '-FixtureRoot', (Join-Path $temporaryRoot ('pair-' + $case))
+                )
+                $pairOutput = @(& $engine @pairArguments)
+                $pairExit = $LASTEXITCODE
+                $pairOutput | Write-Host
+                $pairMarkers = @(
+                    'PASS cold approved pair artifact displayed ACCOUNT.DISABLED_STATE'
+                    'PASS cold approved pair artifact displayed ACCOUNT.NEXT_LOGON_PASSWORD_CHANGE_PENDING'
+                    ("PASS synthetic $case pair, 14 raw outcomes, cancellation, pre-admission and legacy selection, and six independent typed controls")
+                )
+                if ($windows -and $case -ceq 'Command') {
+                    $pairMarkers += 'PASS Windows recorded-report launcher displayed paired next-logon uncertainty'
+                }
+                if ($pairExit -ne 0) {
+                    throw 'The unpacked approved account pair fixture failed.'
+                }
+                foreach ($marker in $pairMarkers) {
+                    if (@($pairOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                        throw ('The unpacked approved account pair did not report ' + $marker)
+                    }
                 }
             }
 
@@ -610,7 +628,9 @@ try {
                 NamedDisabledUserPackaged = 'NamedDisabledUserDirect'
                 NamedNondelegablePackaged = 'NamedNondelegableDirect'
             }
-            foreach ($scopeCase in $assessmentCases.Keys) {
+            $accountNames = $assessmentCases.Keys
+            if ($FastSmoke) { $accountNames = @('RawDirectoryPackaged', 'ProfileFilePackaged') }
+            foreach ($scopeCase in $accountNames) {
                 if ($scopeCase -cin $pairedDirectCases.Values) { continue }
                 $childArguments = @(
                     '-NoLogo'
@@ -723,6 +743,12 @@ try {
                     Write-Host $directMarker
                     Write-Host ('PASS unpacked account assessment {0} via {1}' -f $directCase, $case)
                 }
+            }
+
+            if ($FastSmoke) {
+                Assert-UnchangedDistribution $package $case $inventory
+                $smokeLoaders += $case
+                continue
             }
 
             $pagingArguments = @(
@@ -1328,10 +1354,7 @@ try {
                 throw ('The unpacked selected disabled computer fixture did not execute via ' + $case + '.')
             }
 
-            $rechecked = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Recheck')
-            if ($rechecked -cne $inventory) {
-                throw ('The unpacked ' + $case + ' test changed package bytes.')
-            }
+            Assert-UnchangedDistribution $package $case $inventory
         }
     }
 
@@ -1340,6 +1363,11 @@ try {
     }
     if ($inventoryHashes.Count -ne 2 -or $inventoryHashes[0] -cne $inventoryHashes[1]) {
         throw 'Independent archives did not produce identical file inventories.'
+    }
+    if ($FastSmoke) {
+        $requiredLoaders = if ($windows) { 'Class,Command' } else { 'Class' }
+        if (($smokeLoaders -join ',') -cne $requiredLoaders) { throw 'Missing packaged smoke route.' }
+        Write-Host ('PACKAGE_SMOKE_LOADERS=' + $requiredLoaders)
     }
     Write-Host ('PACKAGE_TREE=' + $SourceTree)
     Write-Host ('PACKAGE_FILES=' + $expectedPaths.Count)

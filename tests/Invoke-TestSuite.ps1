@@ -5,7 +5,8 @@ param(
     [ValidateSet('Regression', 'Quality', 'All')][string]$Mode = 'Regression',
     [ValidateSet('All', 'OpsGpoAuxiliary', 'Remaining',
         'OpsGpoAuxiliaryWithAssessment', 'RemainingWithoutAssessment',
-        'RegressionOnly', 'DistributionAndQuality')][string]$SuiteGroup = 'All',
+        'RegressionOnly', 'DistributionAndQuality', 'UnitRegression', 'SmokeAndQuality')][string]$SuiteGroup = 'All',
+    [string]$SelectedSuites,
     [switch]$ReportSuiteEvidence
 )
 $ErrorActionPreference = 'Stop'
@@ -14,6 +15,9 @@ if ($Mode -ne 'All' -and $SuiteGroup -ne 'All') {
 }
 if ($Mode -eq 'Regression' -and $ReportSuiteEvidence) {
     throw 'Suite evidence requires Mode All or Quality.'
+}
+if (($SuiteGroup -eq 'UnitRegression') -ne [bool]$SelectedSuites) {
+    throw 'Only a draft unit regression accepts a nonempty affected suite list.'
 }
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent $PSScriptRoot
@@ -47,7 +51,7 @@ if ($ExpectedVersion) {
     }
 }
 
-$firstWindowsGroup = $SuiteGroup -in 'OpsGpoAuxiliary', 'OpsGpoAuxiliaryWithAssessment', 'RegressionOnly'
+$firstWindowsGroup = $SuiteGroup -in 'OpsGpoAuxiliary', 'OpsGpoAuxiliaryWithAssessment', 'RegressionOnly', 'UnitRegression'
 if ($Mode -in 'Regression', 'All') {
     # Class/static state must not leak between independent suites.
     $suites = @(
@@ -63,10 +67,16 @@ if ($Mode -in 'Regression', 'All') {
         'Invoke-HostAnalysisTests.ps1'
         'Invoke-AuxiliaryTests.ps1'
     )
-    if ($Mode -eq 'All' -and $SuiteGroup -ne 'RegressionOnly') {
+    if ($SuiteGroup -eq 'UnitRegression') {
+        # Select only built-in names in their original order. No paths from the event.
+        $requested = $SelectedSuites.Split(',')
+        $suites = $suites[0..3] + @($suites[4..($suites.Count - 1)] | Where-Object { $_ -cin $requested })
+        if (($suites -join ',') -cne $SelectedSuites) { throw 'Invalid affected unit suites.' }
+    }
+    elseif ($Mode -eq 'All' -and $SuiteGroup -ne 'RegressionOnly') {
         # Keep the longest suite alongside Quality, which runs in its own child below.
         $suites = @('Invoke-PackagedDistributionTests.ps1') + $suites
-        if ($SuiteGroup -eq 'DistributionAndQuality') {
+        if ($SuiteGroup -in 'DistributionAndQuality', 'SmokeAndQuality') {
             $suites = @($suites[0])
         }
         elseif ($SuiteGroup -ne 'All') {
@@ -95,7 +105,9 @@ if ($Mode -in 'Regression', 'All') {
             Write-Host ('PILOT_SUITE_BEGIN ' + $suite)
             $suiteTimer = [Diagnostics.Stopwatch]::StartNew()
         }
-        & $engine -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot $suite) -RepositoryRoot $RepositoryRoot
+        $options = @()
+        if ($SuiteGroup -eq 'SmokeAndQuality') { $options += '-FastSmoke' }
+        & $engine -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot $suite) -RepositoryRoot $RepositoryRoot @options
         $suiteExit = $LASTEXITCODE
         if ($ReportSuiteEvidence) {
             $suiteTimer.Stop()

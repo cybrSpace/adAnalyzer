@@ -115,7 +115,7 @@ def suite_environment(root, temp):
 
 
 def run_groups(output, groups, version, revision, tree, engine, tools_sha, origin, clock,
-               *, minimum_counts=False):
+               *, minimum_counts=False, affected=()):
     pilot.require(1 <= len(groups) <= 2 and len(set(groups)) == len(groups), "invalid suite group plan")
     phase_start = clock()
     jobs, roots, transcripts, startup, limits = {}, {}, {}, {}, {}
@@ -137,6 +137,8 @@ def run_groups(output, groups, version, revision, tree, engine, tools_sha, origi
                     command = [engine, "-NoLogo", "-NoProfile", "-NonInteractive", "-File",
                                str(root / "tests" / "Invoke-TestSuite.ps1"), "-ExpectedVersion", version,
                                "-Mode", "All", "-SuiteGroup", group, "-ReportSuiteEvidence"]
+                    if group == pilot.UNIT_SPLIT[0]:
+                        command.extend(["-SelectedSuites", ",".join(pilot.suite_plan(group, affected))])
                     jobs[group] = stack.enter_context(PreparedJob(command, root, env, out, err))
                     limits[group] = jobs[group].limit_configuration()
                 deadline = clock() + PHASE_TIMEOUT * 1_000_000_000
@@ -161,7 +163,7 @@ def run_groups(output, groups, version, revision, tree, engine, tools_sha, origi
             out, err = transcripts[group]
             stdout = pilot.lines(out)
             suites = pilot.results(stdout, pilot.lines(err), group, tree,
-                                   minimum_counts=minimum_counts)
+                                   minimum_counts=minimum_counts, affected=affected)
             facts = pilot.runtime_facts(stdout, version, engine)
             samples.append({
                 "group": group, "started": startup[group], **records[group], "limits": limits[group],

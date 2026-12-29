@@ -45,6 +45,26 @@ PLAN[ASSESSMENT_SPLIT[1]] = tuple(suite for suite in PLAN["Remaining"] if suite 
 DISTRIBUTION_SPLIT = ("RegressionOnly", "DistributionAndQuality")
 PLAN[DISTRIBUTION_SPLIT[0]] = SERIAL[1:-1]
 PLAN[DISTRIBUTION_SPLIT[1]] = (SERIAL[0], SERIAL[-1])
+UNIT_SPLIT = ("UnitRegression", "SmokeAndQuality")
+
+
+def unit_groups(affected):
+    require(affected and tuple(s for s in SERIAL[:-1] if s in affected) == affected,
+            "invalid affected suite order or membership")
+    if SERIAL[0] in affected:
+        return UNIT_SPLIT[0], DISTRIBUTION_SPLIT[1]
+    return UNIT_SPLIT
+
+
+def suite_plan(group, affected=()):
+    if not affected:
+        return PLAN[group]
+    require(group in unit_groups(affected), "unexpected unit group")
+    if group == UNIT_SPLIT[0]:
+        return (*SERIAL[1:5], *(s for s in SERIAL[5:-1] if s in affected))
+    return SERIAL[0], SERIAL[-1]
+
+
 COUNTS = {
     "Invoke-RegressionTests.ps1": "47 entry-point/profile tests passed; 0 failed",
     "Invoke-ClassContractTests.ps1": "80 class-contract tests passed; 0 failed",
@@ -185,7 +205,7 @@ def runtime_facts(transcript, version, engine):
     return facts
 
 
-def check_positive_evidence(suite, evidence, tree, *, minimum_counts=False):
+def check_positive_evidence(suite, evidence, tree, *, minimum_counts=False, smoke=False):
     def once(marker):
         require(evidence.count(marker) == 1, f"{suite}: missing or repeated marker {marker}")
 
@@ -212,8 +232,16 @@ def check_positive_evidence(suite, evidence, tree, *, minimum_counts=False):
         inventory = prefixed(evidence, "PACKAGE_INVENTORY_SHA256=")
         require(len(inventory) == 1 and HEX64.fullmatch(inventory[0]), "missing package inventory proof")
         once("PASS unpacked package inventory matches tracked Git bytes")
+        if smoke:
+            once("PACKAGE_SMOKE_LOADERS=Class,Command")
+            once("PASS unpacked Windows bundled assembly identity via Manifest and Binary")
+            require(evidence.count("PASS unpacked checkpoint finish clock before journal publication") == 2,
+                    "missing checkpoint smoke controls")
         for route in ("Class", "Command"):
-            for status in PACKAGE_SUFFIXES:
+            if smoke:
+                for case in ("RawDirectoryPackaged", "ProfileFilePackaged"):
+                    once(f"PASS unpacked account assessment {case} via {route}")
+            for status in (PACKAGE_SUFFIXES[:2] if smoke else PACKAGE_SUFFIXES):
                 once(f"PASS unpacked package {status} via {route}")
     if suite == "Quality":
         label = ", Failed: 0, Skipped: 0, Inconclusive: 0, NotRun: 0"
@@ -233,7 +261,8 @@ def check_positive_evidence(suite, evidence, tree, *, minimum_counts=False):
         once("PASS directory collector: AclCoverage")
 
 
-def results(stdout, stderr, group, tree, *, minimum_counts=False):
+def results(stdout, stderr, group, tree, *, minimum_counts=False, affected=()):
+    expected = suite_plan(group, affected)
     require(not any(re.match(r"^(?:FAIL|SKIP)\b", s) for s in [*stdout, *stderr]),
             "child transcript contains a failed or skipped scenario")
     suites = {}
@@ -241,20 +270,21 @@ def results(stdout, stderr, group, tree, *, minimum_counts=False):
     for line in stdout:
         if line.startswith("PILOT_SUITE_BEGIN "):
             suite = line.removeprefix("PILOT_SUITE_BEGIN ")
-            require(current is None and suite in PLAN[group] and suite not in suites,
+            require(current is None and suite in expected and suite not in suites,
                     f"unexpected, duplicate, or unfinished suite {suite}")
             current = suite
             suites[current] = []
         elif line.startswith("PILOT_SUITE_END "):
             require(current is not None and line == f"PILOT_SUITE_END {current} 0",
                     f"suite did not finish successfully: {line}")
-            check_positive_evidence(current, suites[current], tree, minimum_counts=minimum_counts)
+            check_positive_evidence(current, suites[current], tree, minimum_counts=minimum_counts,
+                                    smoke=group == UNIT_SPLIT[1])
             current = None
         elif current and (line.startswith(("PASS ", "PACKAGE_", "Tests Passed:",
                                             "Static security diagnostics:", "PILOT_PESTER_CASE "))
                           or re.fullmatch(r"\d+ \S+ tests passed; 0 failed", line)):
             suites[current].append(line)
-    require(current is None and tuple(suites) == PLAN[group], "missing suite or wrong planned order")
+    require(current is None and tuple(suites) == expected, "missing suite or wrong planned order")
     return suites
 
 
