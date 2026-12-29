@@ -4149,10 +4149,183 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // This target can describe only the selected domain's canonical object.
+    public sealed class DaclTarget
+    {
+        public Guid DomainGuid { get; private set; }
+        public string DirectoryHost { get; private set; }
+        public string NamingContext { get; private set; }
+        public string DistinguishedName { get; private set; }
+        public string SearchScope { get { return "Base"; } }
+        public string DescriptorSections { get { return "Dacl"; } }
+        public bool FollowReferrals { get { return false; } }
+        public bool RequiresVisibility { get { return true; } }
+        public bool RequiresCompleteResponse { get { return true; } }
+        public ReadOnlyCollection<string> Fields { get; private set; }
+
+        internal DaclTarget(InventoryPlan plan)
+        {
+            var id = CatalogInput.Require(plan.Selection, "DomainGuid");
+            DirectoryHost = CatalogInput.Name(CatalogInput.Require(plan.Selection, "DirectoryHost"), 253);
+            if (!(id is Guid) || (Guid)id == Guid.Empty || !IsDnsName(plan.DomainId) ||
+                !IsDnsName(DirectoryHost) || !DirectoryHost.EndsWith("." + plan.DomainId, StringComparison.OrdinalIgnoreCase))
+                throw CatalogInput.Invalid();
+            DomainGuid = (Guid)id;
+            NamingContext = "DC=" + plan.DomainId.Replace(".", ",DC=");
+            DistinguishedName = "CN=AdminSDHolder,CN=System," + NamingContext;
+            Fields = Plan.Freeze(new[] { "objectGUID", "distinguishedName", "nTSecurityDescriptor" });
+        }
+
+        private static bool IsDnsName(string name)
+        {
+            return name.Split('.').All(label => label.Length > 0 && label.Length <= 63 &&
+                label[0] != '-' && label[label.Length - 1] != '-' &&
+                label.All(c => c == '-' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'));
+        }
+
+        internal bool Matches(InventoryRequest request, object binding)
+        {
+            var fields = CatalogInput.Map(binding, 8);
+            return fields.Count == 8 && true.Equals(CatalogInput.Require(fields, "Authenticated")) &&
+                DirectoryHost.Equals(CatalogInput.Require(fields, "DirectoryHost")) &&
+                DomainGuid.Equals(CatalogInput.Require(fields, "DomainGuid")) &&
+                NamingContext.Equals(CatalogInput.Require(fields, "NamingContext")) &&
+                request.SourceId.Equals(CatalogInput.Require(fields, "SourceId")) &&
+                request.ReaderId.Equals(CatalogInput.Require(fields, "ReaderId")) &&
+                request.ReaderViewId.Equals(CatalogInput.Require(fields, "ReaderViewId")) &&
+                request.RequestId.Equals(CatalogInput.Require(fields, "RequestId"));
+        }
+    }
+
+    // One trusted host transport per dispatch. The engine owns the query and
+    // closes the transport even when its binding fails before the first read.
+    public sealed class DaclSession
+    {
+        private readonly object binding;
+        private readonly Func<InventoryRequest, object> search;
+        private readonly Action close;
+        private int claimed;
+
+        public DaclSession(object binding, Func<InventoryRequest, object> search, Action close)
+        {
+            if (search == null || close == null || search.GetInvocationList().Length != 1 ||
+                close.GetInvocationList().Length != 1)
+                throw CatalogInput.Invalid();
+            this.binding = binding;
+            this.search = search;
+            this.close = close;
+        }
+
+        internal InventoryResult Read(InventoryRequest request, Guid expected)
+        {
+            if (Interlocked.Exchange(ref claimed, 1) != 0)
+                return new InventoryResult("SourceUnverified", 1);
+            InventoryResult result = null;
+            try
+            {
+                if (!request.Target.Matches(request, binding))
+                    return new InventoryResult("SourceUnverified", 1);
+                request.Cancellation.ThrowIfCancellationRequested();
+                if (request.Remaining <= TimeSpan.Zero)
+                    return new InventoryResult("ObservationExpired", 1);
+                var start = DateTimeOffset.UtcNow;
+                var reply = CatalogInput.Map(search(request), 7);
+                request.Cancellation.ThrowIfCancellationRequested();
+                result = Decide(request, expected, start, reply);
+            }
+            finally
+            {
+                try { close(); }
+                catch (PipelineStoppedException) { throw; }
+                catch (OperationCanceledException) { throw; }
+                catch (OutOfMemoryException) { throw; }
+                catch (AccessViolationException) { throw; }
+                catch (Exception)
+                {
+                    // A transport failure must not hide cancellation or the primary error.
+                    if (result != null) result = new InventoryResult("CleanupFailed", 1);
+                }
+            }
+            return result;
+        }
+
+        private static InventoryResult Decide(InventoryRequest request, Guid expected, DateTimeOffset start,
+            Dictionary<string, object> reply)
+        {
+            if (!request.Fresh(reply, DateTimeOffset.UtcNow) || (DateTimeOffset)reply["ObservedAt"] < start ||
+                !true.Equals(CatalogInput.Require(reply, "Visible")) || !true.Equals(CatalogInput.Require(reply, "Complete")))
+                return new InventoryResult("UnqualifiedObservation", 1);
+            var bytes = CatalogInput.Require(reply, "ObjectGuid") as byte[];
+            if (bytes == null || bytes.Length != 16 ||
+                new Guid(bytes) != expected || !request.Target.DistinguishedName.Equals(CatalogInput.Require(reply, "DistinguishedName")))
+                return new InventoryResult("IdentityChanged", 1);
+
+            object raw;
+            bool protect;
+            if (!reply.TryGetValue("SecurityDescriptor", out raw) || !TryProtection(raw as byte[], out protect))
+                return new InventoryResult("DaclUnreadable", 1);
+            return new InventoryResult(protect ? "DaclProtected" : "InheritanceEnabled", 1,
+                (DateTimeOffset)reply["ObservedAt"], request.RequestId.ToString("D"),
+                protect ? "ConditionAbsent" : "ConditionPresent");
+        }
+
+        private static int Word(byte[] data, int offset)
+        {
+            return data[offset] | data[offset + 1] << 8;
+        }
+
+        // Strict self-relative, DACL-only projection. Unknown layouts are not
+        // evidence of protection. A present empty ACL is different from a null DACL.
+        private static bool TryProtection(byte[] source, out bool protect)
+        {
+            protect = false;
+            if (source == null || source.Length < 28 || source.Length > 20 + UInt16.MaxValue)
+                return false;
+            var sd = (byte[])source.Clone();
+            const int selfRelative = 0x8000, daclPresent = 4, saclPresent = 16, daclProtected = 0x1000;
+            if (sd[0] != 1 || sd[1] != 0 ||
+                (Word(sd, 2) & (selfRelative | saclPresent | daclPresent)) != (selfRelative | daclPresent) ||
+                sd[16] != 20 || sd[17] != 0 || sd[18] != 0 || sd[19] != 0)
+                return false;
+            for (int i = 4; i < 16; i++)
+                if (sd[i] != 0) return false;
+            if ((sd[20] != 2 && sd[20] != 4) || sd[21] != 0 || Word(sd, 22) != sd.Length - 20 || Word(sd, 26) != 0)
+                return false;
+
+            int offset = 28;
+            int count = Word(sd, 24);
+            for (int i = 0; i < count; i++)
+            {
+                if (sd.Length - offset < 16) return false;
+                int size = Word(sd, offset + 2);
+                if (size < 16 || size > sd.Length - offset || (sd[offset + 1] & 0xe0) != 0) return false;
+                int sid = offset + 8;
+                int type = sd[offset];
+                if (type == 5 || type == 6)
+                {
+                    // Object ACEs add a flags word and up to two optional GUIDs.
+                    if (sd[20] != 4 || sd[sid] > 3 || sd[sid + 1] != 0 || Word(sd, sid + 2) != 0)
+                        return false;
+                    sid += 4 + ((sd[sid] & 1) != 0 ? 16 : 0) + ((sd[sid] & 2) != 0 ? 16 : 0);
+                }
+                else if (type != 0 && type != 1) return false;
+                offset += size;
+                if (sid + 8 > offset || sd[sid] != 1 || sd[sid + 1] > 15 || sid + 8 + 4 * sd[sid + 1] != offset)
+                    return false;
+            }
+            if (offset != sd.Length) return false;
+            protect = (Word(sd, 2) & daclProtected) != 0;
+            return true;
+        }
+    }
+
     // A plan pins the independent onboarding record. It never grants permission to read.
     public sealed class InventoryPlan
     {
         internal const string Identity = "AdminSDHolder.Identity";
+        internal const string Dacl = "AdminSDHolder.DaclInheritance";
+        public DaclTarget Target { get; private set; }
+        public Guid? ObjectId { get { return Target == null || Enrollment == null ? (Guid?)null : (Guid)Enrollment["ObjectId"]; } }
         internal readonly Dictionary<string, object> Selection;
         internal readonly Dictionary<string, object> Enrollment;
         internal readonly DateTimeOffset Expires;
@@ -4160,20 +4333,27 @@ namespace ADAnalyzer.Assessment
         public string DomainId { get { return (string)Selection["DomainId"]; } }
         public string ScopeId { get { return (string)Selection["ScopeId"]; } }
         public string Operation { get { return (string)Selection["Operation"]; } }
+        public string SourceId { get { return (string)Selection["SourceId"]; } }
+        public string ReaderId { get { return (string)Selection["ReaderId"]; } }
+        public string ReaderViewId { get { return (string)Selection["ReaderViewId"]; } }
 
         internal InventoryPlan(object selection, object inventory)
         {
-            Selection = CatalogInput.Map(selection, 8);
+            Selection = CatalogInput.Map(selection, 10);
             foreach (string key in new[] { "DomainId", "ScopeId", "SourceId", "AuthorityId", "ReaderId", "ReaderViewId" })
                 CatalogInput.Name(CatalogInput.Require(Selection, key));
-            if (!Identity.Equals(CatalogInput.Require(Selection, "Operation")) ||
-                !(CatalogInput.Require(Selection, "Version") is int) || (int)Selection["Version"] < 1)
+            if (Dacl.Equals(CatalogInput.Require(Selection, "Operation")))
+                Target = new DaclTarget(this);
+            else if (!Identity.Equals(Selection["Operation"]) || Selection.Count != 8)
+                throw CatalogInput.Invalid();
+            if (!(CatalogInput.Require(Selection, "Version") is int) || (int)Selection["Version"] < 1)
                 throw CatalogInput.Invalid();
 
             if (inventory == null)
                 return;
-            var record = CatalogInput.Map(inventory, 13);
-            if (record.Count != 13 || !Matches(Selection, record) ||
+            int length = Selection.Count + 5;
+            var record = CatalogInput.Map(inventory, length);
+            if (record.Count != length || !Matches(Selection, record) ||
                 !(CatalogInput.Require(record, "Approved") is bool) ||
                 !(CatalogInput.Require(record, "ObjectId") is Guid) || (Guid)record["ObjectId"] == Guid.Empty ||
                 !(CatalogInput.Require(record, "ExpiresUtc") is DateTimeOffset) ||
@@ -4213,7 +4393,19 @@ namespace ADAnalyzer.Assessment
         public string ReaderId { get; private set; }
         public string ReaderViewId { get; private set; }
         public DateTimeOffset StartedAt { get; private set; }
-        public TimeSpan Remaining { get; private set; }
+        private readonly Stopwatch timer;
+        private readonly TimeSpan budget;
+        public DaclTarget Target { get; private set; }
+        public TimeSpan Remaining
+        {
+            get
+            {
+                if (timer == null) return budget;
+                var left = budget - timer.Elapsed;
+                var wall = budget - (DateTimeOffset.UtcNow - StartedAt);
+                return wall < left ? wall : left;
+            }
+        }
         public CancellationToken Cancellation { get; private set; }
 
         internal InventoryRequest(InventoryPlan plan, Stopwatch watch, CancellationToken cancellation,
@@ -4223,20 +4415,22 @@ namespace ADAnalyzer.Assessment
             Operation = plan.Operation;
             DomainId = plan.DomainId;
             ScopeId = plan.ScopeId;
-            SourceId = (string)plan.Selection["SourceId"];
+            SourceId = plan.SourceId;
             AuthorityId = (string)plan.Selection["AuthorityId"];
-            ReaderId = (string)plan.Selection["ReaderId"];
-            ReaderViewId = (string)plan.Selection["ReaderViewId"];
+            ReaderId = plan.ReaderId;
+            ReaderViewId = plan.ReaderViewId;
             Cancellation = cancellation;
+            Target = plan.Target;
+            if (Target != null) timer = Stopwatch.StartNew();
             StartedAt = DateTimeOffset.UtcNow;
-            Remaining = plan.Duration - watch.Elapsed;
+            budget = plan.Duration - watch.Elapsed;
             int? left = deadline == null ? null : deadline.Remaining;
-            if (left.HasValue && Remaining > TimeSpan.FromMilliseconds(left.Value))
-                Remaining = TimeSpan.FromMilliseconds(left.Value);
-            if (window != null && Remaining > window.Until - StartedAt)
-                Remaining = window.Until - StartedAt;
-            if (Remaining > plan.Expires - StartedAt)
-                Remaining = plan.Expires - StartedAt;
+            if (left.HasValue && budget > TimeSpan.FromMilliseconds(left.Value))
+                budget = TimeSpan.FromMilliseconds(left.Value);
+            if (window != null && budget > window.Until - StartedAt)
+                budget = window.Until - StartedAt;
+            if (budget > plan.Expires - StartedAt)
+                budget = plan.Expires - StartedAt;
         }
 
         internal bool Fresh(Dictionary<string, object> fields, DateTimeOffset finished)
@@ -4257,10 +4451,13 @@ namespace ADAnalyzer.Assessment
 
         internal readonly string ReferenceId;
 
-        internal InventoryResult(string reason, int attempts, DateTimeOffset? observed = null, string reference = null)
+        public string EvidenceId { get { return ReferenceId; } }
+
+        internal InventoryResult(string reason, int attempts, DateTimeOffset? observed = null, string reference = null,
+            string status = "IdentityMatched")
         {
             ReferenceId = reference;
-            Status = observed.HasValue ? "IdentityMatched" : "Unknown";
+            Status = observed.HasValue ? status : "Unknown";
             Reason = reason;
             ReadAttempts = attempts;
             ObservedAt = observed;
@@ -4278,6 +4475,10 @@ namespace ADAnalyzer.Assessment
             if (currentApproval == null || recordSource == null || currentApproval.Equals(recordSource))
                 throw CatalogInput.Invalid();
             plan = new InventoryPlan(selection, inventory);
+            // A multicast delegate executes every target but returns only the last reply.
+            if (plan.Target != null && (currentApproval.GetInvocationList().Length != 1 ||
+                recordSource.GetInvocationList().Length != 1))
+                throw CatalogInput.Invalid();
             current = currentApproval;
             read = recordSource;
         }
@@ -4286,12 +4487,22 @@ namespace ADAnalyzer.Assessment
         {
             CatalogAnalyzer.RequireAdapter(current);
             CatalogAnalyzer.RequireAdapter(read);
-            if (plan.DomainId != owner.Domain.DomainId || plan.ScopeId != owner.ScopeId ||
+            if (plan.Operation != InventoryPlan.Identity || plan.DomainId != owner.Domain.DomainId || plan.ScopeId != owner.ScopeId ||
                 !plan.Selection["ReaderViewId"].Equals(owner.ReaderViewId) ||
                 Object.ReferenceEquals(current.Target, read.Target) ||
                 Object.ReferenceEquals(current.Target, pages) || Object.ReferenceEquals(current.Target, populations) ||
                 Object.ReferenceEquals(read.Target, pages) || Object.ReferenceEquals(read.Target, populations))
                 throw CatalogInput.Invalid();
+        }
+
+        private object ReadRecord(InventoryRequest request)
+        {
+            object raw = read(request);
+            if (plan.Target == null) return raw;
+            var wrapped = raw as PSObject;
+            var session = (wrapped == null ? raw : wrapped.ImmediateBaseObject) as DaclSession;
+            if (session == null) return new InventoryResult("SourceUnverified", 1);
+            return session.Read(request, plan.ObjectId.Value);
         }
 
         public InventoryPlan Plan() { return plan; }
@@ -4325,10 +4536,11 @@ namespace ADAnalyzer.Assessment
                     return new InventoryResult("DeadlineExceeded", 0);
                 if (challenge.Remaining <= TimeSpan.Zero)
                     return new InventoryResult("ApprovalExpired", 0);
+                int grantLength = plan.Enrollment.Count + 2;
                 var grant = CatalogInput.Map(worker == null ? current(challenge) :
-                    worker.ReadInventory(current, challenge, true), 15);
+                    worker.ReadInventory(current, challenge, true), grantLength);
                 cancellation.ThrowIfCancellationRequested();
-                if (grant.Count != 15 || !challenge.Fresh(grant, DateTimeOffset.UtcNow) ||
+                if (grant.Count != grantLength || !challenge.Fresh(grant, DateTimeOffset.UtcNow) ||
                     !InventoryPlan.Matches(plan.Enrollment, grant))
                     return new InventoryResult("ApprovalNotCurrent", 0);
 
@@ -4341,14 +4553,17 @@ namespace ADAnalyzer.Assessment
                     return new InventoryResult("ApprovalExpired", 0);
                 cancellation.ThrowIfCancellationRequested();
                 attempts++;
-                var reply = CatalogInput.Map(worker == null ? read(request) :
-                    worker.ReadInventory(read, request, false), 13);
+                object raw = worker == null ? ReadRecord(request) : worker.ReadInventory(ReadRecord, request, false);
                 cancellation.ThrowIfCancellationRequested();
                 var finished = DateTimeOffset.UtcNow;
                 if (deadline != null && deadline.Expired)
                     return new InventoryResult("DeadlineExceeded", attempts);
                 if (finished >= plan.Expires || watch.Elapsed >= plan.Duration)
                     return new InventoryResult("ObservationExpired", attempts);
+                if (plan.Target != null)
+                    return request.Remaining <= TimeSpan.Zero ? new InventoryResult("ObservationExpired", attempts) :
+                        (InventoryResult)raw;
+                var reply = CatalogInput.Map(raw, 13);
                 if (reply.Count != 13 || !request.Fresh(reply, finished) || !InventoryPlan.Matches(plan.Selection, reply) ||
                     !(CatalogInput.Require(reply, "ObjectId") is Guid) || (Guid)reply["ObjectId"] == Guid.Empty ||
                     !true.Equals(CatalogInput.Require(reply, "Visible")) || !true.Equals(CatalogInput.Require(reply, "Complete")))

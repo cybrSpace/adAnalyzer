@@ -329,13 +329,15 @@ function Assert-AccountOutcome($Result, [string]$Expected) {
 function Invoke-AssessmentFixtureCalibration {
     $script:AssessmentFixtureState.Response = 'Set'
     $script:AssessmentFixtureState.ObservedAt = [datetimeoffset]'2030-01-02T10:00:04Z'
-    foreach ($variant in 'UnrelatedOperation', 'WrongSource', 'WrongScope', 'WrongReader') {
+    $variants = @('UnrelatedOperation', 'WrongSource', 'WrongScope', 'WrongReader')
+    if ($Case -ceq 'PasswordExpiryPackaged') { $variants += 'AdminSDHolder.DaclInheritance' }
+    foreach ($variant in $variants) {
         Reset-AssessmentFixtureObserver
-        if ($variant -ceq 'UnrelatedOperation') {
+        if ($variant -cin 'UnrelatedOperation', 'AdminSDHolder.DaclInheritance') {
             $expected = $script:AssessmentFixtureState.Allowed[0]
             $field = 'Operation'
-            $value = 'ReadGroupMembership'
-            $dispatch = 'ReadGroupMembership'
+            $value = if ($variant -ceq 'UnrelatedOperation') { 'ReadGroupMembership' } else { $variant }
+            $dispatch = $value
         }
         else {
             $bootstrap = Read-AssessmentFixtureResponse 'ReadBoundDirectoryIdentity' $script:AssessmentFixtureState.Allowed[0] (
@@ -374,6 +376,7 @@ function Invoke-AssessmentFixtureCalibration {
         )
         Assert-AccountFixture ($script:AssessmentFixtureState.Trace.Count -eq ($priorAttempts + 1) -and
             $script:AssessmentFixtureState.ResponseCount -eq $priorResponses -and
+            $script:AssessmentFixtureState.Trace[$priorAttempts].Dispatched -ceq $dispatch -and
             $script:AssessmentFixtureState.Trace[$priorAttempts].Disposition -ceq 'Refused' -and
             [object]::ReferenceEquals($script:AssessmentFixtureState.Trace[$priorAttempts].Request, $request)) (
             "The observer lost the exact blocked request or consumed a response for $variant."
@@ -460,9 +463,39 @@ if ($Case -in 'AccountFlagsPackaged', 'AccountFlagsDirect') {
     return
 }
 
+# Check both the frozen requests and the projection exposed to the caller.
+function Assert-AccountOnlyScope($Intent, $Scan, [int]$Reads) {
+    $fixture = $script:AssessmentFixtureState
+    $requests = @($Intent.IdentityRequest, $Intent.UserRequest)
+    Assert-AccountFixture ($null -eq $Intent.GetDomainSettings() -and $null -eq $Intent.GetDomainRequests() -and
+        ($requests[0].Properties -join '|') -ceq 'dnsHostName|defaultNamingContext' -and
+        ($requests[1].Properties -join '|') -ceq ($fixture.Allowed[1].Properties -join '|')) (
+        'Account-only planning expanded the directory scope or required fields.'
+    )
+    $issued = $Intent
+    if ($null -ne $Scan) {
+        Assert-AccountFixture ([object]::ReferenceEquals($Scan.Plan, $Intent) -and $null -eq $Scan.GetDomainEvaluation()) (
+            'Account-only Scan substituted its plan or evaluated a domain.'
+        )
+        $issued = $Scan
+    }
+    $projection = Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $issued -Depth 6 -Compress
+    Assert-AccountFixture ($projection -cmatch 'ReadBoundDirectoryIdentity' -and $projection -cmatch 'ReadScopedUserPage' -and
+        $projection -notmatch 'AdminSDHolder|DACL|SecurityDescriptor' -and $fixture.AmbientAttempts.Count -eq 0 -and
+        $fixture.Trace.Count -eq $Reads -and $fixture.ResponseCount -eq $Reads) (
+        'Account-only planning or scanning exposed an unrelated requirement or attempted an extra read.'
+    )
+    for ($i = 0; $i -lt $Reads; $i++) {
+        $attempt = $fixture.Trace[$i]
+        Assert-AccountFixture ($attempt.Disposition -ceq 'Allowed' -and $attempt.Dispatched -ceq $fixture.Allowed[$i].Operation -and
+            [object]::ReferenceEquals($attempt.Request, $requests[$i])) 'Scan left the approved account request sequence.'
+    }
+}
+
 $profile = New-AccountFixtureProfile
 $analyzer = New-ADAnalyzer -DirectoryProfile $profile
 $plan = $analyzer.Assessment.Plan()
+if ($Case -ceq 'PasswordExpiryPackaged') { Assert-AccountOnlyScope $plan $null 0 }
 Assert-AccountFixture ($null -ne $plan -and $script:AssessmentFixtureState.Trace.Count -eq 0 -and $script:AssessmentFixtureState.AmbientAttempts.Count -eq 0) (
     'Construction and Plan must complete without any provider attempt.'
 )
@@ -619,6 +652,7 @@ foreach ($inputCase in @(
 $script:AssessmentFixtureState.Response = 'DifferentDirectory'
 $script:AssessmentFixtureState.ObservedAt = [datetimeoffset]'2030-01-02T09:59:58Z'
 $wrongDirectory = $analyzer.Assessment.Scan($plan, $script:AssessmentFixtureState.Credential)
+Assert-AccountOnlyScope $plan $wrongDirectory 1
 Assert-AccountFixture ($script:AssessmentFixtureState.Trace.Count -eq 1 -and $script:AssessmentFixtureState.ResponseCount -eq 1 -and
     $script:AssessmentFixtureState.AmbientAttempts.Count -eq 0 -and $wrongDirectory.Status -ceq 'Limited' -and
     $wrongDirectory.Results.Count -eq 1 -and $wrongDirectory.Results[0].Reason -ceq 'DirectoryIdentityMismatch') (
@@ -645,6 +679,7 @@ foreach ($probe in $probes) {
     Reset-AssessmentFixtureObserver
     $script:AssessmentFixtureState.Response = $probe.Name
     $scan = $analyzer.Assessment.Scan($plan, $script:AssessmentFixtureState.Credential)
+    Assert-AccountOnlyScope $plan $scan 2
     Assert-AccountFixture ($script:AssessmentFixtureState.Trace.Count -eq 2 -and $script:AssessmentFixtureState.ResponseCount -eq 2 -and
         $script:AssessmentFixtureState.Trace[0].Disposition -ceq 'Allowed' -and $script:AssessmentFixtureState.Trace[1].Disposition -ceq 'Allowed' -and
         $script:AssessmentFixtureState.AmbientAttempts.Count -eq 0) (
@@ -698,6 +733,7 @@ foreach ($probe in $probes) {
 Reset-AssessmentFixtureObserver
 $script:AssessmentFixtureState.Response = 'Conflicting'
 $conflict = $analyzer.Assessment.Scan($plan, $script:AssessmentFixtureState.Credential)
+Assert-AccountOnlyScope $plan $conflict 2
 Assert-AccountFixture ($script:AssessmentFixtureState.Trace.Count -eq 2 -and $script:AssessmentFixtureState.ResponseCount -eq 2 -and
     $script:AssessmentFixtureState.AmbientAttempts.Count -eq 0 -and $conflict.Status -ceq 'Limited' -and
     $conflict.Results.Count -eq 2) 'The conflicting observations must stay explicit within the bounded scan.'
@@ -708,4 +744,7 @@ foreach ($result in $conflict.Results) {
     )
 }
 
+if ($Case -ceq 'PasswordExpiryPackaged') {
+    Write-Host "PASS account-only plan and scan exclude AdminSDHolder via $Loader"
+}
 Write-Host ('PASS unpacked package password expiry Plan and Scan {0}' -f $probes.Count)

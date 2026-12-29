@@ -712,6 +712,10 @@ try {
                     }
                     Write-Host "PASS cold positions after $case with separately approved originals"
                 }
+                if ($scopeCase -ceq 'PasswordExpiryPackaged' -and
+                    @($childOutput -ceq "PASS account-only plan and scan exclude AdminSDHolder via $case").Count -ne 1) {
+                    throw ('Missing or duplicate account-only isolation receipt via ' + $case)
+                }
                 if ($scopeCase -ceq 'PasswordExpiryPackaged' -and @($childOutput | Where-Object {
                             $_ -ceq ('PASS unpacked package retained issued account result via ' + $case)
                         }).Count -ne 1) {
@@ -851,6 +855,8 @@ try {
             foreach ($marker in @(
                 "PASS managed profile inventory observation and independent peer via $case"
                 "PASS current host approval at inventory dispatch via $case"
+                "PASS packaged DACL example and withdrawal via $case"
+                "PASS AdminSDHolder DACL approval and scoped verdicts via $case"
                 "PASS packaged catalog 909 decisions via $case"
                 "PASS catalog dimension and policy isolation via $case"
                 "PASS catalog configured dimension gaps via $case"

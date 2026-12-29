@@ -220,3 +220,55 @@ $ledger.Mode='normal'
 Assert-Outcome $direct $direct.Plan() ApprovedIdentityObserved 1
 Assert-Outcome $owner $intent ApprovedIdentityObserved 1
 Write-Host "PASS current host approval at inventory dispatch via $Loader"
+
+# Verify the printed, inert DACL example with its own approval and raw response.
+$daclExample = {
+    $scope = @{
+        Operation='AdminSDHolder.DaclInheritance'; DomainId='north.example.invalid'
+        DomainGuid=[Guid]'22506306-9e4b-4056-9994-632984197831'; DirectoryHost='dc1.north.example.invalid'
+        ScopeId='north'; SourceId='directory'; Version=1; AuthorityId='records'
+        ReaderId='reviewer'; ReaderViewId='read-only'
+    }
+    $approved = $scope + @{
+        Approved=$true; ApprovalId='dacl-1'; ExpiresUtc=[DateTimeOffset]::UtcNow.AddMinutes(5)
+        MaximumDuration=[TimeSpan]::FromSeconds(10); ObjectId=[Guid]'6fad4e1d-5e16-4d6e-8801-b7fa768aeccc'
+    }
+    $currentRecord = $approved.Clone()
+    $transport = {
+        param($request)
+        $binding = @{
+            Authenticated=$true; RequestId=$request.RequestId; DirectoryHost='dc1.north.example.invalid'
+            DomainGuid=[Guid]'22506306-9e4b-4056-9994-632984197831'; NamingContext='DC=north,DC=example,DC=invalid'
+            SourceId='directory'; ReaderId='reviewer'; ReaderViewId='read-only'
+        }
+        [ADAnalyzer.Assessment.DaclSession]::new($binding, {
+            param($query)
+            @{
+                RequestId=$query.RequestId; ObservedAt=[DateTimeOffset]::UtcNow; Visible=$true; Complete=$true
+                DistinguishedName='CN=AdminSDHolder,CN=System,DC=north,DC=example,DC=invalid'
+                ObjectGuid=([Guid]'6fad4e1d-5e16-4d6e-8801-b7fa768aeccc').ToByteArray()
+                SecurityDescriptor=[byte[]](1,0,4,128,0,0,0,0,0,0,0,0,0,0,0,0,20,0,0,0,2,0,8,0,0,0,0,0)
+            }
+        }, {})
+    }
+    $review = New-ADAnalyzer -InventorySelection $scope -ApprovedInventory $approved -CurrentApproval {
+        param($request)
+        $currentRecord + @{RequestId=$request.RequestId; ObservedAt=[DateTimeOffset]::UtcNow}
+    } -RecordSource $transport
+    $intent = $review.Plan()
+    $first = $review.Scan($intent)
+    $currentRecord.Approved = $false
+    $second = $review.Scan($intent)
+    $first, $second | Select-Object Status, Reason, ReadAttempts, EvidenceId
+}
+$published = ($daclExample.ToString() -replace '(?m)^    ', '').Trim().Replace("`r`n","`n")
+if (!$guide.Contains($published)) { throw 'Review the DACL example and both expected outcomes.' }
+$observations = @(& $daclExample)
+if ($observations.Count -ne 2 -or $observations[0].Status -cne 'ConditionPresent' -or
+    $observations[0].Reason -cne 'InheritanceEnabled' -or $observations[0].ReadAttempts -ne 1 -or
+    !$observations[0].EvidenceId -or $observations[1].Status -cne 'Unknown' -or
+    $observations[1].Reason -cne 'ApprovalNotCurrent' -or $observations[1].ReadAttempts -ne 0 -or
+    $observations[1].EvidenceId -or $ledger.Ambient) {
+    throw 'The packaged DACL example changed.'
+}
+Write-Host "PASS packaged DACL example and withdrawal via $Loader"

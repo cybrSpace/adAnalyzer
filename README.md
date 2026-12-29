@@ -1480,7 +1480,53 @@ For an automatic identity observation, add `DomainProfile.IdentityObservation(tr
 
 A current match appears as `Observed` with the record request reference. A missing approval, a replacement or insufficient evidence leaves the result `Unknown`. Check the enrollment, reader and roster before retrying. A disabled rule makes no approval or record request. This option does not change the default templates or enable native collection. The ordinary PowerShell catalog factory and the broker do not supply these trusted callbacks.
 
-AdminSDHolder DACL inheritance remains a separate post-D38 candidate outside the A82 count. It needs independently qualified selected-domain object identity and a readable DACL protection fact.
+### Check AdminSDHolder inheritance in one approved domain
+
+After loading the package, try this standalone example. It simulates one authorized session, one base-object read and a later withdrawal. It never connects to a directory. An identity-only approval cannot authorize this operation.
+
+```powershell
+$scope = @{
+    Operation='AdminSDHolder.DaclInheritance'; DomainId='north.example.invalid'
+    DomainGuid=[Guid]'22506306-9e4b-4056-9994-632984197831'; DirectoryHost='dc1.north.example.invalid'
+    ScopeId='north'; SourceId='directory'; Version=1; AuthorityId='records'
+    ReaderId='reviewer'; ReaderViewId='read-only'
+}
+$approved = $scope + @{
+    Approved=$true; ApprovalId='dacl-1'; ExpiresUtc=[DateTimeOffset]::UtcNow.AddMinutes(5)
+    MaximumDuration=[TimeSpan]::FromSeconds(10); ObjectId=[Guid]'6fad4e1d-5e16-4d6e-8801-b7fa768aeccc'
+}
+$currentRecord = $approved.Clone()
+$transport = {
+    param($request)
+    $binding = @{
+        Authenticated=$true; RequestId=$request.RequestId; DirectoryHost='dc1.north.example.invalid'
+        DomainGuid=[Guid]'22506306-9e4b-4056-9994-632984197831'; NamingContext='DC=north,DC=example,DC=invalid'
+        SourceId='directory'; ReaderId='reviewer'; ReaderViewId='read-only'
+    }
+    [ADAnalyzer.Assessment.DaclSession]::new($binding, {
+        param($query)
+        @{
+            RequestId=$query.RequestId; ObservedAt=[DateTimeOffset]::UtcNow; Visible=$true; Complete=$true
+            DistinguishedName='CN=AdminSDHolder,CN=System,DC=north,DC=example,DC=invalid'
+            ObjectGuid=([Guid]'6fad4e1d-5e16-4d6e-8801-b7fa768aeccc').ToByteArray()
+            SecurityDescriptor=[byte[]](1,0,4,128,0,0,0,0,0,0,0,0,0,0,0,0,20,0,0,0,2,0,8,0,0,0,0,0)
+        }
+    }, {})
+}
+$review = New-ADAnalyzer -InventorySelection $scope -ApprovedInventory $approved -CurrentApproval {
+    param($request)
+    $currentRecord + @{RequestId=$request.RequestId; ObservedAt=[DateTimeOffset]::UtcNow}
+} -RecordSource $transport
+$intent = $review.Plan()
+$first = $review.Scan($intent)
+$currentRecord.Approved = $false
+$second = $review.Scan($intent)
+$first, $second | Select-Object Status, Reason, ReadAttempts, EvidenceId
+```
+
+Expect `ConditionPresent / InheritanceEnabled` with one read and an evidence ID, then `Unknown / ApprovalNotCurrent` with zero reads. Confirm a new administrator decision before retrying. A readable protected DACL yields `ConditionAbsent` for inheritance on this object only. An empty ACL can be readable. If the result is `DaclUnreadable`, verify that the approved reader can supply the complete DACL before drawing a conclusion.
+
+The trusted transport must attest the bound host, selected domain and reader, honor the remaining budget and cancellation, and release its session. The reader requests only the GUID, distinguished name and DACL. It accepts a self-relative DACL-only descriptor with standard or object-specific allow and deny entries. Unsupported layouts remain Unknown. This synthetic check sits outside A82. Native directory access and evaluation of individual permissions remain separate.
 
 ### A82 evidence stages
 
