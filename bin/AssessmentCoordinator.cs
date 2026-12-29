@@ -2823,7 +2823,11 @@ namespace ADAnalyzer.Assessment
             Guid request, string caller, string family, string subject)
         {
             var token = stopping.Token;
-            var opening = Task.Run(() => OpenReportSelection(route, request, caller, family, subject));
+            // The single admitted reader can block on storage. Keep the pool available
+            // for validation heartbeats, acknowledgments and other clients' controls.
+            var opening = Task.Factory.StartNew(() => OpenReportSelection(route, request, caller, family, subject),
+                CancellationToken.None, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
+                TaskScheduler.Default);
             System.Runtime.ExceptionServices.ExceptionDispatchInfo interrupted = null;
             try
             {

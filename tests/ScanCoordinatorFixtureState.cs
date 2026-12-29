@@ -317,6 +317,7 @@ public sealed class SyntheticReportClock
 {
     private long ticks;
     public int Reads, HoldAt, HoldSeconds;
+    public bool HeldOnPool;
     public ManualResetEventSlim Held, Release;
     public volatile bool TimedOut;
     public Func<DateTimeOffset> Callback { get { return Read; } }
@@ -332,6 +333,7 @@ public sealed class SyntheticReportClock
         long sampled = Interlocked.Read(ref ticks);
         if (Interlocked.Increment(ref Reads) == HoldAt)
         {
+            HeldOnPool = Thread.CurrentThread.IsThreadPoolThread;
             Held.Set();
             if (!Release.Wait(TimeSpan.FromSeconds(HoldSeconds)))
             {
