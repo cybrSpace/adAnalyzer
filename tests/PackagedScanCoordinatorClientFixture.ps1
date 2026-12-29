@@ -167,6 +167,15 @@ function Wait-ClientSignal([string]$Name, [string]$SignalRoot = $phaseFile, [int
     }
 }
 
+function Wait-IndexedStep($Reader, [string]$Completed, [string]$Expected) {
+    # Acknowledging the previous step also promises the next read is armed.
+    $next = $Reader.ReadLineAsync()
+    Assert-ClientFixture (-not $next.IsCompleted) 'Premature indexed reader signal.'
+    [Console]::WriteLine($Completed)
+    [Console]::Out.Flush()
+    Assert-ClientFixture ($next.Wait(55000) -and $next.Result -ceq $Expected) "Missing indexed reader signal for $Expected."
+}
+
 function Assert-ReportRefusal([guid]$Id = $Request, [string]$Subject, [switch]$Busy) {
     $registration = Join-Path $PSScriptRoot 'ADAnalyzer.foreground'
     $priorOutput = [Console]::Out
@@ -227,6 +236,7 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
     )
 }
 
+$steps = $null
 try {
     if ($Role -cin 'JournalMissing', 'JournalReceipt', 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'QuotaPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
         $rawDenied = $false
@@ -548,9 +558,10 @@ try {
             }
         }
         'IndexedContender' {
-            [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            $steps = [IO.StreamReader]::new([Console]::OpenStandardInput())
+            $completed = 'ready'
             foreach ($stage in 'object','wrongCase','absent','denied','delayed','stillHeld','start','validation','revoke','disconnect') {
-                Wait-ClientSignal $stage
+                Wait-IndexedStep $steps $completed $stage
                 switch ($stage) {
                     'object' { Assert-ReportRefusal -Busy -Subject u1 }
                     'wrongCase' { Assert-ReportRefusal -Busy -Subject U1 }
@@ -576,9 +587,9 @@ try {
                     }
                     default { Assert-ReportRefusal -Subject u1 }
                 }
-                [IO.File]::WriteAllText($phaseFile + ".$stage-done", '')
+                $completed = $stage
             }
-            Wait-ClientSignal settle
+            Wait-IndexedStep $steps $completed settle
             $terminal = Wait-ClientSettlement $state.Id
             Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and -not $terminal.ResultAvailable) (
                 'The cancelled control scan did not settle.'
@@ -1532,6 +1543,7 @@ try {
             [Environment]::Version, $engineMvid))
 }
 finally {
+    if ($null -ne $steps) { $steps.Dispose() }
     if ($client -is [IDisposable]) {
         $client.Dispose()
     }
