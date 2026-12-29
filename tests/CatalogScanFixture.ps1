@@ -193,7 +193,9 @@ $row = @{
 $result = $entry.Scan($issued, @($row))
 $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
 if (-not [object]::ReferenceEquals($report.Evaluation, $result) -or $report.Totals['Finding'] -ne 1 -or
-    $report.Evaluation.PopulationCoverage -cne 'Limited') {
+    $report.Evaluation.PopulationCoverage -cne 'Limited' -or $result.Evidence.PagesAttempted -ne 0 -or
+    $result.Decisions.Count -ne 1 -or $result.Decisions[0].CheckId -cne 'account.expiry.flag' -or
+    $result.Decisions[0].SubjectId -cne 'account-one' -or $result.Decisions[0].EvidenceId -cne 'observation-one') {
     throw 'The packaged factory lost the original result or overstated population coverage.'
 }
 
@@ -281,6 +283,8 @@ foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'catalog'
             }
         }
         $count++
+        # A failed supplied case must not make all later plans look like early page reads.
+        $callsBefore = $oracle.Calls
         try {
             $selection = @{
                 ProfileId = 'synthetic'
@@ -289,22 +293,31 @@ foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'catalog'
                 Families = @($rule.family)
                 Rules = @($rule)
             }
-            $catalog = (New-ADAnalyzer -CatalogProfile $selection).Assessment
+            # The example above exercises the supplied-row factory. Use its C# constructor
+            # for each independent case, then replay every case through the paged factory.
+            $catalog = [ADAnalyzer.Assessment.CatalogAnalyzer]::new($selection).Assessment
             $plan = $catalog.Plan()
             $actual = $catalog.Scan($plan, @($row))
             if ($actual.Decisions.Count -ne 1 -or $actual.Decisions[0].Outcome -cne $expectedOutcome -or
                 $actual.Decisions[0].RuleId -cne $case.id -or $actual.Decisions[0].CheckId -cne $rule.configuredCheckId) {
                 throw ('Unexpected outcome ' + $actual.Decisions[0].Outcome)
             }
+            $expectedEvidence = if ($expectedOutcome -ceq 'Unknown') { $null } else { $row.EvidenceId }
+            if ($actual.Evidence.PagesAttempted -ne 0 -or $actual.PopulationCoverage -cne 'Limited' -or
+                $actual.Decisions[0].Family -cne $rule.family -or $actual.Decisions[0].SubjectId -cne $row.SubjectId -or
+                $expectedEvidence -cne $actual.Decisions[0].EvidenceId) {
+                throw 'Supplied observation changed identity, evidence or population coverage.'
+            }
             $oracle.Row = $row
             $paged = (New-ADAnalyzer -CatalogProfile $selection -PageSource $oracleSource).Assessment
             $intent = $paged.Plan()
-            if ($oracle.Calls -ne ($count - 1)) { throw 'Plan performed a page read.' }
+            if ($oracle.Calls -ne $callsBefore) { throw 'Plan performed a page read.' }
             $issued = $paged.Scan($intent)
             $summary = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($issued)
-            if ($oracle.Calls -ne $count -or $issued.Evidence.PagesAttempted -ne 1 -or
+            if ($oracle.Calls -ne ($callsBefore + 1) -or $issued.Evidence.PagesAttempted -ne 1 -or
                 $issued.Evidence.FamilyStatus[$rule.family] -cne 'Terminal' -or
                 $summary.Totals[$expectedOutcome] -ne 1 -or $issued.Decisions.Count -ne 1 -or
+                $issued.PopulationCoverage -cne 'Limited' -or $issued.Decisions[0].Family -cne $rule.family -or
                 $issued.Decisions[0].SubjectId -cne $row.SubjectId -or
                 $issued.Decisions[0].RuleId -cne $case.id -or
                 $issued.Decisions[0].CheckId -cne $rule.configuredCheckId -or
@@ -317,7 +330,7 @@ foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'catalog'
         }
         catch {
             $errorsFound++
-            Write-Host "FAIL $($case.id) expected $($case.Outcome) $($_.Exception.Message)"
+            Write-Host "FAIL $($case.id) expected $($case.Outcome) in $($file.Name) case $count via $Loader. $($_.Exception.Message)"
         }
     }
 }
