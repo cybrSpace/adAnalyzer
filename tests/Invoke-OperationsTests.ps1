@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot)
+param([string]$RepositoryRoot, [switch]$PrePush)
 $ErrorActionPreference = 'Stop'
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -205,6 +205,13 @@ function Invoke-OperationFixture {
     $path = Join-Path $PSScriptRoot $Fixture
     $engine = (Get-Process -Id $PID).Path
     foreach ($case in $Cases.Keys) {
+        if ($PrePush) {
+            $key = "$Fixture/$case"
+            if ($key -cnotin $prePushCases) { continue }
+            if ($key -cne $prePushCases[$script:Passed + $script:Failed]) {
+                throw "Missing, repeated or out-of-order PrePush case at $key."
+            }
+        }
         $expectedWarnings = $csvWarning.Count * [int]$csvConversions["$Fixture/$case"]
         Invoke-Test ("${Name}: $case") {
             $marker = "PASS $Label $case $($Cases[$case])"
@@ -276,6 +283,128 @@ function Invoke-OperationFixture {
             if ($ShowReceipt) { Write-Host $marker }
         }
     }
+}
+
+function Invoke-OperationCases {
+    # Neither a partial result nor a successful-looking receipt alongside a
+    # failure may stand in for a completed case.
+    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @() $false }
+    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @('PASS case 2', 'PASS case 2') $false }
+    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @('PASS case 20') $false }
+    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @('PASS case 2') $true }
+
+    $nativeValueCases = [ordered]@{
+        Ordinary = 20
+        Shadows = 15
+        Records = 15
+        SafeData = 15
+        Export = 15
+        Disposed = 4
+        GetterIsolation = 4
+        ExplicitCollection = 4
+    }
+    Invoke-OperationFixture 'SecretNativeValueFixture.ps1' 'Native secret presence' 'native secret presence' $nativeValueCases @(
+        'Ordinary', 'Shadows', 'Records', 'SafeData', 'Export', 'GetterIsolation', 'ExplicitCollection'
+    )
+
+    $secretIndicatorCases = [ordered]@{
+        Construction = 6
+        Parity = 111
+        Presence = 44
+        Baselines = 28
+        Records = 21
+        XmlNames = 23
+        Xml = 31
+        Text = 51
+        Metadata = 16
+        Errors = 21
+        Ownership = 10
+        Isolation = 7
+        Serialization = 8
+        Loading = 9
+    }
+    Invoke-OperationFixture 'SecretIndicatorFixture.ps1' 'Secret indicator object API' 'secret indicator' $secretIndicatorCases @(
+        'Construction', 'Parity', 'Presence', 'Baselines', 'Records', 'XmlNames', 'Xml', 'Text', 'Metadata', 'Ownership', 'Isolation'
+    )
+
+    $presenceMergeCases = [ordered]@{
+        Order = 32
+        Aliases = 82
+        Types = 44
+        Tagged = 58
+        Nested = 6
+        Getters = 10
+        Controls = 12
+        Exports = 34
+    }
+    Invoke-OperationFixture 'SecretPresenceMergeFixture.ps1' 'Secret presence merge' 'secret presence merge' $presenceMergeCases @(
+        'Order', 'Aliases', 'Types', 'Tagged', 'Nested', 'Getters', 'Controls', 'Exports'
+    ) -ShowReceipt
+
+    $evidenceProjectorCases = [ordered]@{
+        Characterization = 122
+        Metadata = 2
+        References = 16
+        Errors = 32
+        Capabilities = 4
+        Construction = 4
+        Direct = 116
+        Binding = 10
+        Ownership = 123
+        Isolation = 6
+        Serialization = 7
+        Loading = 5
+        Uncaught = 24
+    }
+    Invoke-OperationFixture 'EvidenceProjectorFixture.ps1' 'Evidence projector object API' 'evidence characterization' $evidenceProjectorCases @(
+        'Characterization', 'Metadata', 'References', 'Capabilities', 'Construction', 'Direct', 'Binding', 'Ownership', 'Isolation', 'Serialization'
+    )
+
+    $dictionaryMetadataCases = [ordered]@{
+        Controls = 8
+        Projection = 4
+        Maps = 230
+        Getter = 6
+        Faults = 24
+        Profiles = 28
+        Exports = 13
+        Loading = 3
+        Uncaught = 6
+        Consumers = 5
+        Legacy = 4
+    }
+    Invoke-OperationFixture 'DictionaryMetadataFixture.ps1' 'Native dictionary metadata' 'dictionary metadata' $dictionaryMetadataCases @(
+        'Controls', 'Projection', 'Maps', 'Getter', 'Profiles', 'Exports', 'Consumers'
+    )
+}
+
+if ($PrePush) {
+    try {
+        # Older engines can pass the broken runner because they omit the CSV diagnostic.
+        $warning = @([pscustomobject]@{ Value = 1 } | ConvertTo-Csv -NoTypeInformation 3>&1 |
+                Where-Object { $_ -is [Management.Automation.WarningRecord] })
+        if ($warning.Count -ne 1) {
+            throw 'PrePush needs the CSV diagnostic emitted by PowerShell 7.7. Run with pwsh 7.7.'
+        }
+
+        # Keep both resets in one parent. The remaining four cases exercise
+        # the real warning and process boundaries in the regular suite.
+        $prePushCases = @(
+            'SecretNativeValueFixture.ps1/Ordinary'
+            'SecretNativeValueFixture.ps1/Shadows'
+            'SecretNativeValueFixture.ps1/Export'
+            'SecretPresenceMergeFixture.ps1/Exports'
+            'EvidenceProjectorFixture.ps1/Loading'
+            'DictionaryMetadataFixture.ps1/Exports'
+        )
+        Invoke-OperationCases
+        Write-Host ("PrePush operations passed={0} failed={1}" -f $script:Passed, $script:Failed)
+        if ($script:Failed -or $script:Passed -ne $prePushCases.Count) { exit 1 }
+    }
+    finally {
+        Remove-Item -LiteralPath $script:Temporary -Recurse -Force -WhatIf:$false -Confirm:$false
+    }
+    return
 }
 
 function Assert-AssessmentCoverageExport {
@@ -3606,96 +3735,7 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         }
     }
 
-    # Neither a partial result nor a successful-looking receipt alongside a
-    # failure may stand in for a completed case.
-    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @() $false }
-    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @('PASS case 2', 'PASS case 2') $false }
-    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @('PASS case 20') $false }
-    Assert-Throws { Assert-OperationReceipt 'PASS case 2' @('PASS case 2') $true }
-
-    $nativeValueCases = [ordered]@{
-        Ordinary = 20
-        Shadows = 15
-        Records = 15
-        SafeData = 15
-        Export = 15
-        Disposed = 4
-        GetterIsolation = 4
-        ExplicitCollection = 4
-    }
-    Invoke-OperationFixture 'SecretNativeValueFixture.ps1' 'Native secret presence' 'native secret presence' $nativeValueCases @(
-        'Ordinary', 'Shadows', 'Records', 'SafeData', 'Export', 'GetterIsolation', 'ExplicitCollection'
-    )
-
-    $secretIndicatorCases = [ordered]@{
-        Construction = 6
-        Parity = 111
-        Presence = 44
-        Baselines = 28
-        Records = 21
-        XmlNames = 23
-        Xml = 31
-        Text = 51
-        Metadata = 16
-        Errors = 21
-        Ownership = 10
-        Isolation = 7
-        Serialization = 8
-        Loading = 9
-    }
-    Invoke-OperationFixture 'SecretIndicatorFixture.ps1' 'Secret indicator object API' 'secret indicator' $secretIndicatorCases @(
-        'Construction', 'Parity', 'Presence', 'Baselines', 'Records', 'XmlNames', 'Xml', 'Text', 'Metadata', 'Ownership', 'Isolation'
-    )
-
-    $presenceMergeCases = [ordered]@{
-        Order = 32
-        Aliases = 82
-        Types = 44
-        Tagged = 58
-        Nested = 6
-        Getters = 10
-        Controls = 12
-        Exports = 34
-    }
-    Invoke-OperationFixture 'SecretPresenceMergeFixture.ps1' 'Secret presence merge' 'secret presence merge' $presenceMergeCases @(
-        'Order', 'Aliases', 'Types', 'Tagged', 'Nested', 'Getters', 'Controls', 'Exports'
-    ) -ShowReceipt
-
-    $evidenceProjectorCases = [ordered]@{
-        Characterization = 122
-        Metadata = 2
-        References = 16
-        Errors = 32
-        Capabilities = 4
-        Construction = 4
-        Direct = 116
-        Binding = 10
-        Ownership = 123
-        Isolation = 6
-        Serialization = 7
-        Loading = 5
-        Uncaught = 24
-    }
-    Invoke-OperationFixture 'EvidenceProjectorFixture.ps1' 'Evidence projector object API' 'evidence characterization' $evidenceProjectorCases @(
-        'Characterization', 'Metadata', 'References', 'Capabilities', 'Construction', 'Direct', 'Binding', 'Ownership', 'Isolation', 'Serialization'
-    )
-
-    $dictionaryMetadataCases = [ordered]@{
-        Controls = 8
-        Projection = 4
-        Maps = 230
-        Getter = 6
-        Faults = 24
-        Profiles = 28
-        Exports = 13
-        Loading = 3
-        Uncaught = 6
-        Consumers = 5
-        Legacy = 4
-    }
-    Invoke-OperationFixture 'DictionaryMetadataFixture.ps1' 'Native dictionary metadata' 'dictionary metadata' $dictionaryMetadataCases @(
-        'Controls', 'Projection', 'Maps', 'Getter', 'Profiles', 'Exports', 'Consumers'
-    )
+    Invoke-OperationCases
 
     $operationReaderCases = [ordered]@{
         Native = 40

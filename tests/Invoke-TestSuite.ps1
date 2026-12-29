@@ -1,8 +1,14 @@
+<#
+.EXAMPLE
+    pwsh -NoProfile -NonInteractive -File tests/Invoke-TestSuite.ps1 -Mode PrePush
+    Run locally with PowerShell 7.7 before pushing. This synthetic check does
+    not produce suite evidence or replace the final full Windows matrix.
+#>
 [CmdletBinding()]
 param(
     [string]$RepositoryRoot,
     [string]$ExpectedVersion,
-    [ValidateSet('Regression', 'Quality', 'All')][string]$Mode = 'Regression',
+    [ValidateSet('Regression', 'Quality', 'All', 'PrePush')][string]$Mode = 'Regression',
     [ValidateSet('All', 'OpsGpoAuxiliary', 'Remaining',
         'OpsGpoAuxiliaryWithAssessment', 'RemainingWithoutAssessment',
         'RegressionOnly', 'DistributionAndQuality', 'UnitRegression', 'SmokeAndQuality',
@@ -15,7 +21,7 @@ $ErrorActionPreference = 'Stop'
 if ($Mode -ne 'All' -and $SuiteGroup -ne 'All') {
     throw 'Suite grouping requires Mode All.'
 }
-if ($Mode -eq 'Regression' -and $ReportSuiteEvidence) {
+if ($Mode -in 'Regression', 'PrePush' -and $ReportSuiteEvidence) {
     throw 'Suite evidence requires Mode All or Quality.'
 }
 if (($SuiteGroup -eq 'UnitRegression') -ne [bool]$SelectedSuites) {
@@ -51,6 +57,20 @@ if ($ExpectedVersion) {
     if (-not [Environment]::Is64BitProcess) {
         throw 'Expected a 64-bit test process'
     }
+}
+
+if ($Mode -eq 'PrePush') {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $runner = Join-Path $PSScriptRoot 'Invoke-OperationsTests.ps1'
+    $lines = @(& $engine -NoLogo -NoProfile -NonInteractive -File $runner -RepositoryRoot $RepositoryRoot -PrePush)
+    $result = $LASTEXITCODE
+    $lines | Write-Host
+    Write-Host ("PrePush elapsed {0} ms" -f $timer.ElapsedMilliseconds)
+    if ($result -ne 0) { exit $result }
+    if ($lines[-1] -cne 'PrePush operations passed=6 failed=0') {
+        throw 'Missing successful completion of the six PrePush cases.'
+    }
+    return
 }
 
 $firstWindowsGroup = $SuiteGroup -in 'OpsGpoAuxiliary', 'OpsGpoAuxiliaryWithAssessment', 'RegressionOnly', 'UnitRegression'
