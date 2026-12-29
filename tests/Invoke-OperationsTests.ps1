@@ -191,12 +191,26 @@ function Invoke-OperationFixture {
         [switch]$ShowReceipt
     )
 
+    # PowerShell 7.7 emits one warning per CSV conversion. Derive the message
+    # from this runtime and require the case-specific conversion count.
+    $csvWarning = @([pscustomobject]@{ Value = 1 } | ConvertTo-Csv -NoTypeInformation 3>&1 |
+            Where-Object { $_ -is [Management.Automation.WarningRecord] })
+    if ($csvWarning.Count -gt 1) { throw 'Unexpected CSV calibration diagnostics.' }
+    $csvConversions = @{
+        'SecretNativeValueFixture.ps1/Export' = 30
+        'SecretPresenceMergeFixture.ps1/Exports' = 10
+        'DictionaryMetadataFixture.ps1/Exports' = 4
+        'EvidenceProjectorFixture.ps1/Loading' = 2
+    }
     $path = Join-Path $PSScriptRoot $Fixture
     $engine = (Get-Process -Id $PID).Path
     foreach ($case in $Cases.Keys) {
+        $expectedWarnings = $csvWarning.Count * [int]$csvConversions["$Fixture/$case"]
         Invoke-Test ("${Name}: $case") {
             $marker = "PASS $Label $case $($Cases[$case])"
-            if ($case -cin $InMemory) {
+            # Desktop failed the next parent profile reset after a nested loader closed.
+            # Keep those cases in child processes so their classes cannot affect the suite.
+            if ($PSVersionTable.PSEdition -eq 'Core' -and $case -cin $InMemory) {
                 # One new runspace per case. The unchanged script owns its loader,
                 # type data, errors, function overrides, counters and disposal.
                 $runner = [powershell]::Create()
@@ -210,8 +224,11 @@ function Invoke-OperationFixture {
                     $null = $runner.AddScript($program.ToString()).AddArgument($path).AddArgument($case)
                     $output = @($runner.Invoke())
                     $receipts = @($runner.Streams.Information | ForEach-Object { $_.ToString() })
+                    foreach ($warning in $runner.Streams.Warning) {
+                        if ($warning.Message -cne $csvWarning[0].Message) { throw 'Unexpected fixture warning.' }
+                    }
                     $invalid = $runner.HadErrors -or $runner.Streams.Error.Count -ne 0 -or
-                        $runner.Streams.Warning.Count -ne 0 -or $output.Count -ne 0
+                        $runner.Streams.Warning.Count -ne $expectedWarnings -or $output.Count -ne 0
                     Assert-OperationReceipt $marker $receipts $invalid
                 }
                 finally {
@@ -231,6 +248,23 @@ function Invoke-OperationFixture {
                     throw "$Fixture exited with $($fresh.ExitCode)."
                 }
                 $receipts = $fresh.Lines
+                if ($expectedWarnings) {
+                    if ($receipts.Count -ne ($expectedWarnings + 1)) { throw 'Wrong CSV warning count.' }
+                    for ($index = 0; $index -lt $expectedWarnings; $index++) {
+                        $line = $receipts[$index] -creplace '\x1b\[[0-9;]*m', ''
+                        if ($receipts[$index] -isnot [string] -or $line -cne ('WARNING: ' + $csvWarning[0].Message)) {
+                            throw 'Unexpected fixture diagnostic.'
+                        }
+                    }
+                    $receipts = @($receipts[$expectedWarnings])
+                }
+                # The console host prints ShouldProcess previews even with no pipeline output.
+                if ($case -ceq 'Exports' -and $Fixture -cin 'SecretPresenceMergeFixture.ps1', 'DictionaryMetadataFixture.ps1') {
+                    $target = if ($Fixture -ceq 'SecretPresenceMergeFixture.ps1') { 'merge' } else { 'metadata' }
+                    $preview = '^What if: Performing the operation "Export assessment projection" on target "memory-only-' +
+                        $target + '(?:\.(?:json|html|csv))?"\.$'
+                    $receipts = @($receipts | Where-Object { $_ -isnot [string] -or $_ -cnotmatch $preview })
+                }
                 if ($Fixture -ceq 'SecretIndicatorFixture.ps1' -and $case -ceq 'Serialization' -and
                     $receipts.Count -eq 2 -and $receipts[0] -is [string] -and
                     $receipts[0] -cmatch '^INFO secret indicator empty-class JSON emitted: (True|False)$') {
