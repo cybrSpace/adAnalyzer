@@ -22,6 +22,15 @@ public static class ScanCoordinatorFixtureState
     public static string ExpectedModulePath { get; set; }
     public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 
+    // Redirected process streams can block synchronously for the whole contention trial.
+    // Don't consume the broker's worker pool just to watch the two fixture clients.
+    public static Task<string> ReadIndexedClient(System.IO.TextReader reader, bool line)
+    {
+        return Task.Factory.StartNew(() => line ? reader.ReadLine() : reader.ReadToEnd(),
+            CancellationToken.None, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
+            TaskScheduler.Default);
+    }
+
     // Use the packaged client against one owner-only peer before the real broker starts.
     public static void VerifyMalformedReply(Type pilot, System.Security.Principal.SecurityIdentifier owner, string registration)
     {
@@ -317,6 +326,7 @@ public sealed class SyntheticReportClock
 {
     private long ticks;
     public int Reads, HoldAt, HoldSeconds;
+    public bool HeldOnPool;
     public ManualResetEventSlim Held, Release;
     public volatile bool TimedOut;
     public Func<DateTimeOffset> Callback { get { return Read; } }
@@ -332,6 +342,7 @@ public sealed class SyntheticReportClock
         long sampled = Interlocked.Read(ref ticks);
         if (Interlocked.Increment(ref Reads) == HoldAt)
         {
+            HeldOnPool = Thread.CurrentThread.IsThreadPoolThread;
             Held.Set();
             if (!Release.Wait(TimeSpan.FromSeconds(HoldSeconds)))
             {

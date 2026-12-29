@@ -3929,7 +3929,23 @@ function Wait-ReportIdle($Broker, $Field) {
     }
 }
 
-function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) {
+function Invoke-IndexedStep($Child, [string]$Stage, [Diagnostics.Stopwatch]$Watch, [int]$Limit = 18000) {
+    $process = $Child.Process
+    if ($Stage -cne 'ready') {
+        $process.StandardInput.WriteLine($Stage)
+        $process.StandardInput.Flush()
+    }
+    $left = $Limit - $Watch.ElapsedMilliseconds
+    if ($left -le 0 -or -not $Child.Out.Wait([int]$left) -or $Child.Out.Result -cne $Stage -or
+        $Watch.ElapsedMilliseconds -ge $Limit) {
+        throw ('Indexed reader {0} missed its reply at {1} ms. Stream={2} exited={3}' -f
+            $Stage, $Watch.ElapsedMilliseconds, $Child.Out.Status, $process.HasExited)
+    }
+    # After the last step, retain the ordinary identity and exit proof.
+    $Child.Out = [ScanCoordinatorFixtureState]::ReadIndexedClient($process.StandardOutput, ($Stage -cne 'disconnect'))
+}
+
+function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock, [ref]$ControlFile) {
     $flags = [Reflection.BindingFlags]'NonPublic,Instance'
     $reader = $Broker.GetType().GetField('readingReport', $flags)
     $reply = $Broker.GetType().GetField('answeringReportBusy', $flags)
@@ -3953,8 +3969,8 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) 
         function Test-ContentionReply([string]$Stage) {
             $before = $Roster.Calls.Count
             $watch = [Diagnostics.Stopwatch]::StartNew()
-            Send-ControlSignal $other $Stage
-            Wait-ControlSignal $other "$Stage-done" 3000
+            Invoke-IndexedStep $other $Stage $watch 3000
+            $responseMs = $watch.ElapsedMilliseconds
             Wait-ReportIdle $Broker $reply
             $calls = @($Roster.Calls.ToArray() | Select-Object -Skip $before)
             $expected = switch ($Stage) {
@@ -3964,7 +3980,7 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) 
             }
             Assert-CoordinatorFixture (($calls -join '|') -ceq $expected -and $reader.GetValue($Broker) -eq 1 -and
                 $watch.ElapsedMilliseconds -lt 3000) "Wrong authorization sequence, transfer charge or delay during $Stage."
-            Write-Host ("Indexed reader {0} response and drain {1} ms" -f $Stage, $watch.ElapsedMilliseconds)
+            Write-Host ("Indexed reader {0} response and drain {1} ms (reply {2} ms)" -f $Stage, $watch.ElapsedMilliseconds, $responseMs)
         }
 
         Wait-ControlSignal $holder ready
@@ -3976,6 +3992,7 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) 
         Assert-CoordinatorFixture ($Clock.Held.Wait(15000) -and $reader.GetValue($Broker) -eq 1 -and
             (@($Roster.Calls.ToArray() | Select-Object -Skip $before) -join '|') -ceq
                 'A.ReportLookup|A.ReportRead|A.ReportRead') 'The validation hold missed the approved open.'
+        Assert-CoordinatorFixture (-not $Clock.HeldOnPool) 'Blocked report storage occupied the pipe worker pool.'
         $heldAt = $Roster.Calls.Count
 
         # Exercise the fresh, client-only build as well as the two preloaded callers.
@@ -3990,7 +4007,7 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) 
 
         # The preloaded contender does not wait on cold CLI startup.
         $other = Start-CoordinatorClient $b IndexedContender $pathB $pathA $Job.Id $Request $absent
-        Wait-ControlSignal $other ready
+        Invoke-IndexedStep $other ready ([Diagnostics.Stopwatch]::StartNew())
         Test-ContentionReply object
         Test-ContentionReply wrongCase
         Test-ContentionReply absent
@@ -4007,13 +4024,16 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) 
         Wait-ReportIdle $checks $late
 
         # One separately requested scan permits real control checks during both transfer phases.
-        Send-ControlSignal $other start
-        Wait-ControlSignal $other start-done
+        $ControlFile.Value = $other.PhaseFile + '.issued'
+        Invoke-IndexedStep $other start ([Diagnostics.Stopwatch]::StartNew())
         Assert-CoordinatorFixture ($Job.Pages.Entered.Wait(5000)) 'The control scan did not hold its page.'
         Test-ContentionReply validation
         $premature = @($Roster.Calls.ToArray() | Select-Object -Skip $heldAt | Where-Object { $_ -clike 'A.*' })
         Assert-CoordinatorFixture (-not $Clock.TimedOut -and $Clock.Reads -eq $Clock.HoldAt -and
             $premature.Count -eq 0) 'The holder requested disclosure before validation completed.'
+        Assert-CoordinatorFixture (-not $holder.Process.HasExited -and -not [IO.File]::Exists($holder.PhaseFile + '.expired')) (
+            'The report client stopped waiting before expiry was triggered.'
+        )
 
         # The admission sample remains valid. Expire at the first actual disclosure check under the pin.
         $sweeps = $Broker.GetType().GetField('completedReportSweeps', $flags)
@@ -4024,8 +4044,10 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) 
         Wait-ControlSignal $holder expired
         Wait-ReportIdle $Broker $reader
         $calls = @($Roster.Calls.ToArray() | Select-Object -Skip $before)
-        Assert-CoordinatorFixture (($calls -join '|') -ceq 'A.ReportDisclose' -and
-            $Clock.Reads -ge ($Clock.HoldAt + 2)) 'The pinned expiry did not reach disclosure and close.'
+        Assert-CoordinatorFixture (($calls -join '|') -ceq 'A.ReportDisclose') (
+            "Expected one pinned disclosure check. Observed $($calls.Count) approval calls."
+        )
+        Assert-CoordinatorFixture ($Clock.Reads -ge ($Clock.HoldAt + 2)) 'Missing pinned disclosure or close clock sample.'
         # The close must wake maintenance. The active control scan prevents retirement in this trial.
         $wait = [Diagnostics.Stopwatch]::StartNew()
         while ($sweeps.GetValue($Broker) -eq $previous -and $wait.ElapsedMilliseconds -lt 10000) {
@@ -4033,6 +4055,9 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) 
         }
         Assert-CoordinatorFixture ($sweeps.GetValue($Broker) -gt $previous -and
             -not $Job.Pages.TimedOut -and -not $Job.Pages.Release.IsSet) 'The expired pin did not wake maintenance.'
+        # The sweep samples time even when the active scan prevents retirement.
+        Assert-CoordinatorFixture ($Clock.Reads -ge ($Clock.HoldAt + 3)) 'The sweep masked a missing expiry sample.'
+        Write-Host ('Indexed expiry disclosure=1 postAdmissionReads={0} maintenance=observed' -f ($Clock.Reads - $Clock.HoldAt))
         # Restore the independent current-report control only after the maintenance pass.
         $Clock.Set([DateTimeOffset]::UtcNow)
         foreach ($stage in 'revoke','disconnect') {
@@ -4053,7 +4078,8 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) 
         Assert-CoordinatorFixture ($Job.Pages.Calls.ToArray()[-1].CancellationToken.IsCancellationRequested -and
             -not $Job.Pages.TimedOut -and -not $Job.Pages.Release.IsSet) 'The held scan did not retain cancellation.'
         $Job.Pages.Release.Set()
-        Send-ControlSignal $other settle
+        $other.Process.StandardInput.WriteLine('settle')
+        $other.Process.StandardInput.Close()
         Assert-CoordinatorClientExit $other
         Wait-SharedCatalogDrain $Broker
         Assert-CoordinatorFixture (($Roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|B.Dispatch' -and
@@ -4061,10 +4087,6 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) 
             'proof/User|proof/Computer|page/User/|page/Computer/|proof/User|proof/Computer|page/User/') (
             'The reader started an additional scan or repeated an acquisition.'
         )
-        $control = [guid]::ParseExact([IO.File]::ReadAllText($other.PhaseFile + '.issued'), 'D')
-        $receipt = Get-IssuedReceiptName $Broker $Job.Id $b.Sid.Value $Roster.IntentB $control
-        Assert-CoordinatorFixture ($null -ne $receipt) 'Missing cancelled control receipt.'
-        $script:foregroundReceipts += $receipt
     }
     finally {
         $Roster.Release.Set()
@@ -4075,6 +4097,7 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock) 
 
 function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$Oversized) {
     $clock = $null
+    $controlFile = $null
     $folder = if ($Background) { 'limitedB' } else { 'limited' }
     if ($Readme) { $folder += '-example' }
     if ($Oversized) { $folder += '-indexed' }
@@ -4220,7 +4243,7 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
         )
         if ($Oversized) {
             $clock = New-ReportClock $broker ([DateTimeOffset]::UtcNow)
-            Test-IndexedContention $broker $roster $job $id $clock
+            Test-IndexedContention $broker $roster $job $id $clock ([ref]$controlFile)
             $order = $job.Order.Count
             Assert-SavedObjectClient $job $roster $id $issued $evaluation -Oversized
             Assert-CoordinatorFixture ($job.Order.Count -eq $order -and $roster.Dispatches.Count -eq 2) (
@@ -4236,6 +4259,16 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
             Close-ForegroundClients
             Wait-SharedCatalogDrain $broker
             $script:foregroundReceipts += @(Get-ForegroundReceiptNames $broker $job.Id $a.Sid.Value $roster.IntentA @($scan) -Shared)
+            # An assertion can interrupt the control scan. Only the drained journal proves ownership.
+            if ($controlFile) {
+                $file = [IO.FileInfo]::new($controlFile)
+                Assert-CoordinatorFixture ($file.Exists -and $file.Length -eq 36 -and
+                    -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Invalid control receipt marker.'
+                $control = [guid]::ParseExact([IO.File]::ReadAllText($controlFile), 'D')
+                $receipt = Get-IssuedReceiptName $broker $job.Id $b.Sid.Value $roster.IntentB $control
+                Assert-CoordinatorFixture ($null -ne $receipt) 'Missing cancelled control receipt.'
+                $script:foregroundReceipts += $receipt
+            }
         }
         catch {
             if ($null -eq $failure) { throw }
@@ -4270,7 +4303,10 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
     foreach ($suffix in '.choice','.intent','.owned','.prepared','.catalog','.done','.settled') { $expected += $prefix + $suffix }
     Remove-PublicationFixtureStore $store $custody $root $expected
     Remove-CoordinatorFixtureStorage
-    if ($Oversized) { 'PASS packaged indexed report bounded the second reader during validation and row ACK while controls stayed responsive' }
+    if ($Oversized) {
+        Write-Host 'Indexed storage cleanup verified both settled receipts'
+        'PASS packaged indexed report bounded the second reader during validation and row ACK while controls stayed responsive'
+    }
 }
 
 function Test-SharedBackground {
@@ -6764,14 +6800,19 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
     if ($FreshCache -or $ClientRole -ceq 'ForegroundPeer') { $cache += '-' + $Request.ToString('N') }
     $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $Root $cache
     $process = [Diagnostics.Process]::Start($startup)
-    if ($ClientRole -cne 'SharedStarter') { $process.StandardInput.Close() }
+    if ($ClientRole -cnotin 'SharedStarter','IndexedContender') { $process.StandardInput.Close() }
+    $indexed = $ClientRole -cin 'IndexedOwner','IndexedContender'
     $entryRecord = [pscustomobject]@{
         Process = $process
         Role = $ClientRole
         Sid = $Account.Sid.Value
         PhaseFile = Join-Path $Root ('phase-' + $ClientRole + '-' + $Request.ToString('N'))
-        Out = $process.StandardOutput.ReadToEndAsync()
-        Error = $process.StandardError.ReadToEndAsync()
+        Out = if ($indexed) {
+            [ScanCoordinatorFixtureState]::ReadIndexedClient($process.StandardOutput, ($ClientRole -ceq 'IndexedContender'))
+        } else { $process.StandardOutput.ReadToEndAsync() }
+        Error = if ($indexed) {
+            [ScanCoordinatorFixtureState]::ReadIndexedClient($process.StandardError, $false)
+        } else { $process.StandardError.ReadToEndAsync() }
     }
     $children.Add($entryRecord)
     $entryRecord
