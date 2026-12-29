@@ -3,7 +3,7 @@ param(
     [string]$RepositoryRoot,
     [ValidatePattern('^[0-9a-f]{40}$')][string]$SourceTree,
     [switch]$FastSmoke,
-    [ValidateSet('Assessment', 'Coordinator', 'Combined')][string]$AffectedPackage
+    [ValidateSet('Catalog', 'Domain', 'Worker', 'Recovery', 'Account', 'Assessment', 'Coordinator', 'Combined')][string]$AffectedPackage
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,11 +12,16 @@ if ($AffectedPackage -in 'Coordinator', 'Combined' -and
     throw 'The affected coordinator checks require the hosted Windows identity fixture.'
 }
 if ($FastSmoke -and $AffectedPackage) { throw 'Select either FastSmoke or AffectedPackage.' }
-# The signed installer feeds the hosted broker. Keep them together on both launch paths.
+# Affected test-only packages keep real loader checks. Unscoped runs include every stage.
+$full = -not $FastSmoke -and -not $AffectedPackage
+$assessment = $full -or $AffectedPackage -in 'Assessment', 'Combined'
+$shortAssessment = -not ($assessment -or $AffectedPackage -eq 'Account')
+$includeDomain = $assessment -or $AffectedPackage -eq 'Domain'
+$includeCatalog = $includeDomain -or $AffectedPackage -eq 'Catalog'
+$includeRecovery = $assessment -or $AffectedPackage -eq 'Recovery'
 $coordinatorOnly = $AffectedPackage -eq 'Coordinator'
-$shortAssessment = $FastSmoke -or $coordinatorOnly
-$includeCoordinator = -not $FastSmoke -and $AffectedPackage -ne 'Assessment'
 $developmentChecks = $AffectedPackage -in 'Coordinator', 'Combined'
+$includeCoordinator = $full -or $developmentChecks
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent $PSScriptRoot
 }
@@ -776,7 +781,7 @@ try {
         }
         else { continue }
 
-        if (-not $coordinatorOnly) {
+        if ($includeCatalog) {
             Write-PackageTime "$case-paging"
             $pagingArguments = @(
                 '-NoLogo'
@@ -931,6 +936,8 @@ try {
                 }
             }
 
+        }
+        if ($includeDomain) {
             Write-PackageTime "$case-domain"
             $domainArguments = @(
                 '-NoLogo'
@@ -1072,7 +1079,7 @@ try {
             }
         }
 
-        if ($windows) {
+        if ($windows -and $AffectedPackage -ne 'Account') {
             Write-PackageTime "$case-domain-end"
             if (-not $coordinatorOnly) {
                 $copiedFileArguments = @(
@@ -1296,6 +1303,10 @@ try {
                     if ($coordinatorOnly -and $fixtureName -notin 'CoordinatorFamilyIntentFixture.ps1', 'PackagedScanCoordinatorFixture.ps1') {
                         continue
                     }
+                    if (-not $includeRecovery -and $fixtureName -in 'PackagedArtifactSaveRecoveryFixture.ps1',
+                        'ProtectedSaveColdHandoffFixture.ps1', 'PackagedCheckpointFixture.ps1', 'PackagedCheckpointResumeFixture.ps1') {
+                        continue
+                    }
                     Write-PackageTime "$fixtureName-start"
                     $workerFixture = Join-Path $PSScriptRoot $fixtureName
                     # The child can keep a Windows DLL mapped until process exit.
@@ -1368,7 +1379,7 @@ try {
             }
         }
 
-        if (-not $coordinatorOnly) {
+        if (-not $shortAssessment) {
             if ($case -ceq 'Class') {
                 $comparisonFixture = Join-Path $PSScriptRoot 'CompareAccountEvidenceFixture.ps1'
                 $comparisonOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $comparisonFixture -RepositoryRoot $package)

@@ -37,27 +37,39 @@ for owner, fixtures in FIXTURES.items():
 # Each package route includes fresh boot and both loaders. Always take the
 # union for mixed edits. Changes to storage and signing need physical limits.
 PACKAGE = {
-    "Assessment": (
-        "tests/AssessmentCollectorClassFixture.ps1",
+    "Catalog": (
         "tests/CatalogScanFixture.ps1", "tests/InventoryApprovalFixture.ps1",
+        "tests/PackagedDomainPagingFixture.ps1", "tests/DomainPagingCases.cs",
+    ),
+    "Domain": ("tests/PackagedDomainAssessmentFixture.ps1",),
+    "Worker": (
+        "tests/PackagedScanWorkerFixture.ps1", "tests/PackagedScanWorkerStopFixture.ps1",
+        "tests/PackagedCopiedPreferenceFixture.ps1", "tests/CoordinatorFamilyIntentFixture.ps1",
+    ),
+    "Recovery": (
+        "tests/PackagedCheckpointFixture.ps1", "tests/PackagedCheckpointResumeFixture.ps1",
+        "tests/PackagedArtifactSaveRecoveryFixture.ps1", "tests/ProtectedSaveColdHandoffFixture.ps1",
+    ),
+    "Account": (
         "tests/ReadmePlanFixture.ps1", "tests/AccountAssessmentFixture.ps1",
         "tests/SavedAccountEvidenceFixture.ps1", "tests/CompareAccountEvidenceFixture.ps1",
         "tests/ComparePreparedAccountPairFixture.ps1", "tests/PreparedAccountEvidenceFixture.ps1",
         "tests/PreparedDisabledEvidenceColdFixture.ps1", "tests/RawAccountAssessmentFixture.ps1",
-        "tests/PackagedDomainAssessmentFixture.ps1", "tests/PackagedDomainPagingFixture.ps1",
-        "tests/DomainPagingCases.cs", "tests/PackagedScanWorkerFixture.ps1",
-        "tests/PackagedScanWorkerStopFixture.ps1", "tests/PackagedCopiedPreferenceFixture.ps1",
+        "tests/AccountControlChecksFixture.ps1", "tests/AccountObservationFixture.ps1",
+        "tests/AccountProfileFileFixture.ps1", "tests/PairedAccountOriginFixture.ps1",
+        "tests/PackagedAccountReadPairFixture.ps1", "tests/PreparedAccountEvidenceColdFixture.ps1",
+        "tests/RecordedReportCliFixture.ps1", "tests/SelectedDisabledComputerFixture.ps1",
     ),
+    "Assessment": ("tests/AssessmentCollectorClassFixture.ps1",),
     "Coordinator": (
         "tests/PackagedScanCoordinatorClientFixture.ps1", "tests/ForegroundClientFixture.cs",
-        "tests/ScanCoordinatorDesktopClient.cs", "tests/CoordinatorFamilyIntentFixture.ps1",
+        "tests/ScanCoordinatorDesktopClient.cs",
         "bin/Invoke-ADAnalyzerForeground.ps1",
     ),
     "Combined": ("tests/CatalogWorkerFixture.ps1", "bin/ForegroundClient.cs",
                  "bin/DomainAssessment.cs", "bin/AssessmentDocuments.cs"),
     "Full": ("tests/installer/SignedCoordinatorFixture.ps1", "bin/AssessmentCoordinator.cs",
-             "tests/ScanCoordinatorFixtureState.cs", "tests/PackagedCheckpointFixture.ps1",
-             "tests/PackagedCheckpointResumeFixture.ps1", "tests/PackagedArtifactSaveRecoveryFixture.ps1",
+             "tests/ScanCoordinatorFixtureState.cs",
              "tests/PackageInventoryFixture.ps1"),
 }
 ROUTES = {path: owner for owner, paths in PACKAGE.items() for path in paths}
@@ -128,19 +140,19 @@ def _route(path, old, new):
         def retained(text):
             return text.replace(_section(text, "    internal sealed class CatalogMembership\n",
                                          "    internal sealed class DomainRoles\n"), "", 1)
-        return "Assessment" if retained(before) == retained(after) else "Full"
+        return "Domain" if retained(before) == retained(after) else "Full"
     def shared(text):
         for start, end in (("internal sealed class CatalogRule", "internal static class CatalogMemory"),
                            ("internal static class DomainDefaults", "public sealed class InventoryPlan")):
             text = text.replace(_section(text, "    " + start + "\n", "    " + end + "\n"), "", 1)
         return text
-    return "Assessment" if shared(before) == shared(after) else "Combined"
+    return "Domain" if shared(before) == shared(after) else "Combined"
 
 
 def _added_cases(before, after):
     # Only positive literal additions inside an existing assertion list can narrow the package.
     tables = (
-        ("Assessment", "$catalogExit = $LASTEXITCODE", "            foreach ($marker in @(\n", "\n            )) {",
+        ("Catalog", "$catalogExit = $LASTEXITCODE", "            foreach ($marker in @(\n", "\n            )) {",
          r'                "PASS [A-Za-z0-9 ,./:()-]+\$case[A-Za-z0-9 ,./:()-]*"'),
         ("Coordinator", "$workerWitnesses['PackagedScanCoordinatorFixture.ps1'] = @(", "\n", "\n                    )",
          r"                        'PASS [A-Za-z0-9 ,./:()-]+'"),
@@ -195,11 +207,18 @@ def _affected(parent, head):
     plan = tuple(suite for suite in evidence.SERIAL[:-1] if suite in selected)
     if not plan or len(plan) != len(selected):
         return None
+    # Only collapse a mixed change into a route containing every requested behavior.
+    if len(routes) <= 1:
+        return Unit(plan, next(iter(routes), "FastSmoke"))
     if "Full" in routes:
         return Unit(plan, "Full")
-    if len(routes) > 1:
+    if routes & {"Combined", "Coordinator"}:
         return Unit(plan, "Combined")
-    return Unit(plan, next(iter(routes), "FastSmoke"))
+    if routes <= {"Worker", "Catalog", "Domain"}:
+        return Unit(plan, "Domain" if "Domain" in routes else "Catalog")
+    if routes == {"Worker", "Recovery"}:
+        return Unit(plan, "Recovery")
+    return Unit(plan, "Assessment")
 
 
 def verified_offline(parent, head, checkout, base, *, number, expected_tree):

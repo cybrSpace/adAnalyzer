@@ -48,7 +48,10 @@ PLAN[DISTRIBUTION_SPLIT[1]] = (SERIAL[0], SERIAL[-1])
 UNIT_SPLIT = ("UnitRegression", "SmokeAndQuality")
 
 
-PACKAGE_GROUPS = {name: name + "AndQuality" for name in ("Assessment", "Coordinator", "Combined")}
+# Every focused package still runs the same fresh Class and Command smoke checks.
+FOCUSED_PACKAGES = ("Catalog", "Domain", "Worker", "Recovery")
+PACKAGE_GROUPS = {name: name + "AndQuality" for name in
+                  (*FOCUSED_PACKAGES, "Account", "Assessment", "Coordinator", "Combined")}
 
 
 def unit_groups(affected, package=None):
@@ -211,7 +214,7 @@ def runtime_facts(transcript, version, engine):
     return facts
 
 
-def check_positive_evidence(suite, evidence, tree, *, minimum_counts=False, smoke=False, coordinator=False):
+def check_positive_evidence(suite, evidence, tree, *, minimum_counts=False, smoke=False, short_package=False):
     def once(marker):
         require(evidence.count(marker) == 1, f"{suite}: missing or repeated marker {marker}")
 
@@ -240,15 +243,15 @@ def check_positive_evidence(suite, evidence, tree, *, minimum_counts=False, smok
         once("PASS unpacked package inventory matches tracked Git bytes")
         if smoke:
             once("PACKAGE_SMOKE_LOADERS=Class,Command")
-        if smoke or coordinator:
+        if smoke or short_package:
             once("PASS unpacked Windows bundled assembly identity via Manifest and Binary")
             require(evidence.count("PASS unpacked checkpoint finish clock before journal publication") == 2,
                     "missing checkpoint smoke controls")
         for route in ("Class", "Command"):
-            if smoke or coordinator:
+            if smoke or short_package:
                 for case in ("RawDirectoryPackaged", "ProfileFilePackaged"):
                     once(f"PASS unpacked account assessment {case} via {route}")
-            for status in (PACKAGE_SUFFIXES[:2] if smoke or coordinator else PACKAGE_SUFFIXES):
+            for status in (PACKAGE_SUFFIXES[:2] if smoke or short_package else PACKAGE_SUFFIXES):
                 once(f"PASS unpacked package {status} via {route}")
     if suite == "Quality":
         label = ", Failed: 0, Skipped: 0, Inconclusive: 0, NotRun: 0"
@@ -285,7 +288,8 @@ def results(stdout, stderr, group, tree, *, minimum_counts=False, affected=()):
             require(current is not None and line == f"PILOT_SUITE_END {current} 0",
                     f"suite did not finish successfully: {line}")
             check_positive_evidence(current, suites[current], tree, minimum_counts=minimum_counts,
-                                    smoke=group == UNIT_SPLIT[1], coordinator=group == PACKAGE_GROUPS["Coordinator"])
+                                    smoke=group == UNIT_SPLIT[1], short_package=group in (
+                                        PACKAGE_GROUPS[p] for p in (*FOCUSED_PACKAGES, "Coordinator")))
             current = None
         elif current and (line.startswith(("PASS ", "PACKAGE_", "Tests Passed:",
                                             "Static security diagnostics:", "PILOT_PESTER_CASE "))

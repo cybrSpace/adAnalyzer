@@ -138,8 +138,16 @@ class EventContextTests(unittest.TestCase):
             self.assertTrue((Path(__file__).parent.parent / name).is_file(), name)
         catalog = status + "tests/CatalogScanFixture.ps1\0"
         storage = status + "bin/AssessmentCoordinator.cs\0"
-        for changed, expected in ((xml, "FastSmoke"), (package, "Coordinator"), (catalog, "Assessment"),
-                                  (catalog + package, "Combined"), (storage + package + catalog, "Full")):
+        domain = status + "tests/PackagedDomainAssessmentFixture.ps1\0"
+        worker = status + "tests/PackagedScanWorkerStopFixture.ps1\0"
+        recovery = status + "tests/PackagedCheckpointResumeFixture.ps1\0"
+        account = status + "tests/AccountAssessmentFixture.ps1\0"
+        for changed, expected in ((xml, "FastSmoke"), (package, "Coordinator"), (catalog, "Catalog"),
+                                  (worker, "Worker"), (domain, "Domain"), (recovery, "Recovery"), (account, "Account"),
+                                  (worker + recovery, "Recovery"), (worker + catalog, "Catalog"),
+                                  (domain + catalog, "Domain"), (account + recovery, "Assessment"),
+                                  (catalog + recovery, "Assessment"), (catalog + package, "Combined"),
+                                  (storage + package + catalog, "Full")):
             self.assertEqual(select(changed, route=True), expected)
         self.assertEqual(select(xml + catalog + package), (SERIAL[0], SERIAL[8]))
         self.check_shared_owners()
@@ -179,8 +187,8 @@ class EventContextTests(unittest.TestCase):
     def check_shared_owners(self):
         root = Path(__file__).parent.parent
         for path, early, later, first, second in (
-                ("bin/AssessmentRules.cs", "class CatalogMembership", "class ScanCoordinator", "Assessment", "Full"),
-                ("bin/AssessmentCatalog.cs", "class DomainDefaults", "class CatalogEvidence", "Assessment", "Combined"),
+                ("bin/AssessmentRules.cs", "class CatalogMembership", "class ScanCoordinator", "Domain", "Full"),
+                ("bin/AssessmentCatalog.cs", "class DomainDefaults", "class CatalogEvidence", "Domain", "Combined"),
                 ("tests/PackagedScanCoordinatorFixture.ps1", "function New-OperatorRoster",
                  "Assert-PhysicalReceiptCapacity", "Coordinator", "Full"),
                 ("README.md", "ADAnalyzer", "Invoke-ADAnalyzerForeground", "Assessment", "Combined")):
@@ -195,7 +203,7 @@ class EventContextTests(unittest.TestCase):
                     self.assertEqual(unit_scope._route(path, HEAD, TREE), expected, marker)
         before = (root / "tests/Invoke-PackagedDistributionTests.ps1").read_text(encoding="utf-8")
         for anchor, extra, expected in (
-                ('                "PASS packaged catalog 909', '                "PASS example via $case"', "Assessment"),
+                ('                "PASS packaged catalog 909', '                "PASS example via $case"', "Catalog"),
                 ("                        'PASS packaged Windows coordinator rejected detached",
                  "                        'PASS packaged example'", "Coordinator")):
             self.assertIn(anchor, before)
@@ -400,11 +408,26 @@ class CompletionTests(unittest.TestCase):
                 ci.verify_completion(mapped, pair, affected=SERIAL[:1], package="Full")
             log = ["PACKAGE_CHECK_SCOPE=" + package, "PACKAGE_AFFECTED_LOADERS=Class,Command",
                    "COLD_CLIENT=StandaloneMixedCaseFile"]
-            if package != "Coordinator":
-                for loader in ("Class", "Command"):
-                    log.extend([f"PASS packaged catalog 909 decisions via {loader}",
-                                f"PASS packaged Domain shared decisions and structured report via {loader}"])
-            if package != "Assessment":
+            for loader in ("Class", "Command"):
+                if package in ("Catalog", "Domain", "Assessment", "Combined"):
+                    log.extend([f"PASS packaged internal Domain paging adapter via {loader}",
+                                f"PASS packaged catalog 909 decisions via {loader}"])
+                if package in ("Domain", "Assessment", "Combined"):
+                    log.append(f"PASS packaged Domain shared decisions and structured report via {loader}")
+                if package in ("Account", "Assessment", "Combined"):
+                    log.append(f"PASS unpacked account assessment OriginalEvidencePackaged via {loader}")
+            if package not in ("Coordinator", "Account"):
+                log.append("PASS packaged worker bounded admission and detached intent")
+            if package != "Account":
+                log.append("PASS packaged worker cleanup fault retires the credential and retains capacity")
+            if package in ("Recovery", "Assessment", "Combined"):
+                log.extend(["PASS protected Save acknowledged and freshly recovered exact publication",
+                            "PASS packaged checkpoint retention bounded wraparound and unsafe clock refusal"])
+            elif package in ("Catalog", "Worker", "Domain", "Account"):
+                with self.assertRaises(BAD):
+                    ci.verify_package_scope(log + ["PASS packaged checkpoint retention bounded wraparound and unsafe clock refusal"],
+                                            expected=package)
+            if package in ("Coordinator", "Combined"):
                 log.extend(["COORDINATOR_DEPTH=Development",
                             "PASS packaged Windows coordinator held one scan across two native identities and a terminated client",
                             "PASS packaged Windows journal refused admission at the injected 16384 receipt counter boundary"])

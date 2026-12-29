@@ -6,6 +6,7 @@ param(
     [ValidateSet('All', 'OpsGpoAuxiliary', 'Remaining',
         'OpsGpoAuxiliaryWithAssessment', 'RemainingWithoutAssessment',
         'RegressionOnly', 'DistributionAndQuality', 'UnitRegression', 'SmokeAndQuality',
+        'CatalogAndQuality', 'DomainAndQuality', 'WorkerAndQuality', 'RecoveryAndQuality', 'AccountAndQuality',
         'AssessmentAndQuality', 'CoordinatorAndQuality', 'CombinedAndQuality')][string]$SuiteGroup = 'All',
     [string]$SelectedSuites,
     [switch]$ReportSuiteEvidence
@@ -108,7 +109,7 @@ if ($Mode -in 'Regression', 'All') {
         }
         $options = @()
         if ($SuiteGroup -eq 'SmokeAndQuality') { $options += '-FastSmoke' }
-        elseif ($SuiteGroup -in 'AssessmentAndQuality', 'CoordinatorAndQuality', 'CombinedAndQuality') {
+        elseif ($SuiteGroup -like '*AndQuality' -and $SuiteGroup -ne 'DistributionAndQuality') {
             $options += @('-AffectedPackage', ($SuiteGroup -replace 'AndQuality$', ''))
         }
         & $engine -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot $suite) -RepositoryRoot $RepositoryRoot @options

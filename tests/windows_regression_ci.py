@@ -17,7 +17,7 @@ import windows_unit_scope as scope
 GROUPS = ("OpsGpoAuxiliary", "Remaining")
 ASSESSMENT_BALANCED_SCHEDULE = "assessment-balanced-v1"
 DISTRIBUTION_SCHEDULE = "distribution-balanced-v1"
-UNIT_SCHEDULE = "draft-affected-v2"
+UNIT_SCHEDULE = "draft-affected-v3"
 
 
 def standard_groups(version):
@@ -36,10 +36,23 @@ def verify_package_scope(transcript, *, expected="Full"):
     evidence.require(evidence.prefixed(transcript, "COORDINATOR_DEPTH=")
                      == (["Development"] if broker else []), "wrong coordinator depth")
     if partial:
+        # The package harness checks every selected case. Independently reject missing,
+        # repeated or out-of-scope stages in the captured Windows stream.
+        broad = expected in ("Assessment", "Combined")
         for loader in ("Class", "Command"):
-            for case in ("catalog 909 decisions", "Domain shared decisions and structured report"):
-                evidence.require(transcript.count(f"PASS packaged {case} via {loader}") == int(expected != "Coordinator"),
-                                 "incorrect assessment coverage")
+            for case, enabled in (
+                    ("packaged internal Domain paging adapter", broad or expected in ("Domain", "Catalog")),
+                    ("packaged catalog 909 decisions", broad or expected in ("Domain", "Catalog")),
+                    ("packaged Domain shared decisions and structured report", broad or expected == "Domain"),
+                    ("unpacked account assessment OriginalEvidencePackaged", broad or expected == "Account")):
+                evidence.require(transcript.count(f"PASS {case} via {loader}") == int(enabled),
+                                 f"incorrect coverage of {case} via {loader}")
+        for case, enabled in (
+                ("packaged worker bounded admission and detached intent", expected not in ("Coordinator", "Account")),
+                ("packaged worker cleanup fault retires the credential and retains capacity", expected != "Account"),
+                ("protected Save acknowledged and freshly recovered exact publication", broad or expected == "Recovery"),
+                ("packaged checkpoint retention bounded wraparound and unsafe clock refusal", broad or expected == "Recovery")):
+            evidence.require(transcript.count("PASS " + case) == int(enabled), f"incorrect coverage of {case}")
         for case in ("coordinator held one scan across two native identities and a terminated client",
                      "journal refused admission at the injected 16384 receipt counter boundary"):
             evidence.require(transcript.count("PASS packaged Windows " + case) == int(broker),
@@ -110,6 +123,11 @@ def execution_plan():
         if decision.package != "Full":
             deferred.insert(0, {
                 "FastSmoke": "Full packaged distribution",
+                "Account": "Catalog, Domain, worker, recovery, installer and coordinator",
+                "Worker": "Full account, catalog, Domain, recovery, installer and coordinator",
+                "Catalog": "Full account, Domain integration, recovery, installer and coordinator",
+                "Domain": "Full account, recovery, installer and coordinator",
+                "Recovery": "Full account, catalog, Domain, installer and coordinator",
                 "Assessment": "Installer and coordinator",
                 "Coordinator": "Full assessment and physical history limits",
                 "Combined": "Physical history limits",
