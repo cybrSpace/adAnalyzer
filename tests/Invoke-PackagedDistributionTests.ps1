@@ -2,10 +2,21 @@
 param(
     [string]$RepositoryRoot,
     [ValidatePattern('^[0-9a-f]{40}$')][string]$SourceTree,
-    [switch]$FastSmoke
+    [switch]$FastSmoke,
+    [ValidateSet('Assessment', 'Coordinator', 'Combined')][string]$AffectedPackage
 )
 
 $ErrorActionPreference = 'Stop'
+if ($AffectedPackage -in 'Coordinator', 'Combined' -and
+    ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or $env:GITHUB_ACTIONS -cne 'true')) {
+    throw 'The affected coordinator checks require the hosted Windows identity fixture.'
+}
+if ($FastSmoke -and $AffectedPackage) { throw 'Select either FastSmoke or AffectedPackage.' }
+# The signed installer feeds the hosted broker. Keep them together on both launch paths.
+$coordinatorOnly = $AffectedPackage -eq 'Coordinator'
+$shortAssessment = $FastSmoke -or $coordinatorOnly
+$includeCoordinator = -not $FastSmoke -and $AffectedPackage -ne 'Assessment'
+$developmentChecks = $AffectedPackage -in 'Coordinator', 'Combined'
 if (-not $RepositoryRoot) {
     $RepositoryRoot = Split-Path -Parent $PSScriptRoot
 }
@@ -269,6 +280,7 @@ function Start-PackagedCoordinator {
     $work = Join-Path $Root 'PackagedScanCoordinatorFixture'
     $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -PackageRoot "{1}" -FixtureRoot "{2}" -HostedIdentityFixture -InstallerInputs "{3}" -WaitForPackageChecks' -f
         $ScriptPath, $Distribution, $work, $Inputs
+    if ($developmentChecks) { $arguments += ' -DevelopmentChecks' }
     $start = [Diagnostics.ProcessStartInfo]::new($Executable, $arguments)
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $cache
@@ -313,14 +325,21 @@ $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('ad package ' + [char]0x4
 [void][IO.Directory]::CreateDirectory($temporaryRoot)
 $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 if ($FastSmoke) { Write-Host 'PACKAGE_CHECK_SCOPE=FastSmoke' }
+elseif ($AffectedPackage) { Write-Host ('PACKAGE_CHECK_SCOPE=' + $AffectedPackage) }
 else { Write-Host 'PACKAGE_CHECK_SCOPE=Full' }
 $smokeLoaders = @()
+$affectedLoaders = @()
 $cases = @('Class')
 if ($windows) {
     $cases += 'Command'
 }
 $encoding = [Text.UTF8Encoding]::new($false)
 $packageFailure = $null
+# One clock distinguishes the overlapped Desktop broker from the time spent waiting for it.
+$packageClock = [Diagnostics.Stopwatch]::StartNew()
+function Write-PackageTime([string]$Stage) {
+    Write-Host ('PackageTime {0} elapsedMs={1}' -f $Stage, $packageClock.ElapsedMilliseconds)
+}
 $coordinatorChild = $null
 $brokerScratch = $null
 $receivedCoordinator = $false
@@ -352,7 +371,7 @@ try {
             $installerInputsPath = Join-Path $temporaryRoot 'installer inputs.json'
             # The signed broker reads installer inputs only after package-checks-finished.
             # Earlier cases own a separate verified copy, working directory and cache.
-            if (-not $FastSmoke -and $env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop') {
+            if ($includeCoordinator -and $env:GITHUB_ACTIONS -ceq 'true' -and $PSVersionTable.PSEdition -eq 'Desktop') {
                 $brokerPackage = Join-Path $temporaryRoot 'Broker distribution'
                 Expand-Archive -LiteralPath $zip -DestinationPath $brokerPackage
                 if ((Get-VerifiedPackageInventory -PackageRoot $brokerPackage) -cne $inventory) {
@@ -361,6 +380,7 @@ try {
                 # Keep Desktop CodeDOM scratch ASCII. The package and owned fixture stay under the Unicode root.
                 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('broker-' + [guid]::NewGuid().ToString('N'))
                 $brokerScratch = (New-Item -ItemType Directory -Path $scratch -ErrorAction Stop).FullName
+                Write-PackageTime 'broker-background'
                 $coordinatorChild = Start-PackagedCoordinator $engine (Join-Path $PSScriptRoot 'PackagedScanCoordinatorFixture.ps1') $brokerPackage $temporaryRoot $installerInputsPath $brokerScratch
                 Write-Host 'PASS Desktop coordinator started from its verified package before independent loader and installer checks'
             }
@@ -413,9 +433,11 @@ try {
                 throw 'The manifest and direct binary selected different directory implementations.'
             }
             Write-Host 'PASS unpacked Windows bundled assembly identity via Manifest and Binary'
-            if (-not $FastSmoke) {
+            if ($includeCoordinator) {
+                Write-PackageTime 'installer-start'
                 $installerInputs = Test-ManagedInstallerPackage -OwnedRoot $temporaryRoot -PackageRoot $package -PackageArchive $zip `
                     -VerifiedInventory $inventory -ProviderSha256 $expectedSha256 -OrdinaryLoader $loaderReceipts.Manifest
+                Write-PackageTime 'installer-end'
                 [IO.File]::WriteAllText($installerInputsPath, ($installerInputs | ConvertTo-Json -Compress), $encoding)
             }
         }
@@ -449,11 +471,12 @@ try {
     Write-Host 'COLD_CLIENT=StandaloneMixedCaseFile'
 
     foreach ($case in @('Class', 'Command')) {
+        Write-PackageTime "$case-start"
         $package = $packages[$case].Path
         $inventory = $packages[$case].Inventory
         if ($case -in $cases) {
             foreach ($first in 'Original', 'Changed') {
-                if ($FastSmoke) { break }
+                if ($shortAssessment) { break }
                 $generation = Join-Path $PSScriptRoot 'PackageGenerationFixture.ps1'
                 $root = Join-Path $temporaryRoot ("generation-$case-$first")
                 $receipt = @(& $engine -NoLogo -NoProfile -NonInteractive -File $generation `
@@ -492,7 +515,7 @@ try {
             try {
                 # Comparison starts in a fresh process with only the saved reports.
                 $stageNames = $stages.Keys
-                if ($FastSmoke) { $stageNames = @('Smoke') }
+                if ($shortAssessment) { $stageNames = @('Smoke') }
                 foreach ($stage in $stageNames) {
                     if (-not $stages[$stage]) { throw ('Missing package stage: ' + $stage) }
                     $stageOutput = switch ($stage) {
@@ -532,7 +555,7 @@ try {
                 Pop-Location
             }
 
-            if (-not $FastSmoke -and $case -ceq 'Class') {
+            if (-not $shortAssessment -and $case -ceq 'Class') {
                 $coldFixture = Join-Path $PSScriptRoot 'SavedAccountEvidenceFixture.ps1'
                 $coldOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $coldFixture -RepositoryRoot $package)
                 $coldExit = $LASTEXITCODE
@@ -574,7 +597,7 @@ try {
                 Write-Host 'PASS unpacked package inert preview explanations via Class'
             }
 
-            if (-not $FastSmoke) {
+            if (-not $shortAssessment) {
                 $pairFixture = Join-Path $PSScriptRoot 'PackagedAccountReadPairFixture.ps1'
                 $pairArguments = @(
                     '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $pairFixture,
@@ -629,7 +652,7 @@ try {
                 NamedNondelegablePackaged = 'NamedNondelegableDirect'
             }
             $accountNames = $assessmentCases.Keys
-            if ($FastSmoke) { $accountNames = @('RawDirectoryPackaged', 'ProfileFilePackaged') }
+            if ($shortAssessment) { $accountNames = @('RawDirectoryPackaged', 'ProfileFilePackaged') }
             foreach ($scopeCase in $accountNames) {
                 if ($scopeCase -cin $pairedDirectCases.Values) { continue }
                 $childArguments = @(
@@ -750,7 +773,11 @@ try {
                 $smokeLoaders += $case
                 continue
             }
+        }
+        else { continue }
 
+        if (-not $coordinatorOnly) {
+            Write-PackageTime "$case-paging"
             $pagingArguments = @(
                 '-NoLogo'
                 '-NoProfile'
@@ -808,6 +835,7 @@ try {
                 }
             }
 
+            Write-PackageTime "$case-catalog"
             $catalogFixture = Join-Path $PSScriptRoot 'CatalogScanFixture.ps1'
             $catalogOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $catalogFixture -PackageRoot $package -Loader $case)
             $catalogExit = $LASTEXITCODE
@@ -903,6 +931,7 @@ try {
                 }
             }
 
+            Write-PackageTime "$case-domain"
             $domainArguments = @(
                 '-NoLogo'
                 '-NoProfile'
@@ -1041,8 +1070,11 @@ try {
                     Write-Host $marker
                 }
             }
+        }
 
-            if ($windows) {
+        if ($windows) {
+            Write-PackageTime "$case-domain-end"
+            if (-not $coordinatorOnly) {
                 $copiedFileArguments = @(
                     '-NoLogo'
                     '-NoProfile'
@@ -1077,7 +1109,7 @@ try {
                 Write-Host "PASS copied local input versions and scope via $case"
             }
 
-            if ($case -ceq 'Command' -and $windows) {
+            if ($case -ceq 'Command') {
                 $workerWitnesses = [ordered]@{
                     'PackagedArtifactSaveRecoveryFixture.ps1' = @(
                         'PASS protected Save acknowledged and freshly recovered exact publication'
@@ -1141,8 +1173,9 @@ try {
                         'PASS unpacked package scan worker foreground Stop and provider settlement'
                     )
                 }
-                if ($env:GITHUB_ACTIONS -ceq 'true') {
+                if ($includeCoordinator -and $env:GITHUB_ACTIONS -ceq 'true') {
                     $workerWitnesses['PackagedScanCoordinatorFixture.ps1'] = @(
+                        if ($developmentChecks) { 'COORDINATOR_DEPTH=Development' }
                         'PASS packaged Windows coordinator rejected detached offers and recovered an issued request after reply loss'
                         'PASS packaged Windows coordinator bound two authenticated pipe clients to direct synthetic operator approvals'
                         'PASS packaged Windows coordinator refused withdrawn offers, stale authority, and unapproved receipt disclosure'
@@ -1227,7 +1260,9 @@ try {
                         'PASS packaged shared foreground kept one r7 waiter through contention and refused delayed starts after Busy and terminal loss'
                         'PASS packaged shared foreground released the restored r9 slot to one bounded PowerShell waiter'
                         'PASS packaged shared registration after drain served operator 64 on a second profile and refused 65'
-                        'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
+                        if (-not $developmentChecks) {
+                            'PASS packaged Windows issued manual batches crossed 8192 and 16384, recovered interrupted retirement and refused retired replays'
+                        }
                         'PASS packaged Windows coordinator held one scan across two native identities and a terminated client'
                         'PASS packaged Windows coordinator retained an outstanding provider claim after broker process loss'
                         'PASS packaged Windows coordinator shared its slot with a two-page Domain scan and protected its replay receipt'
@@ -1236,7 +1271,9 @@ try {
                         'PASS packaged Windows coordinator bounded shutdown waits at broker admission and at directory drain'
                         'PASS packaged Windows journal recovered one terminal receipt after authenticated retirement was blocked'
                         'PASS packaged Windows journal refused admission at the injected 16384 receipt counter boundary'
-                        'PASS packaged Windows journal refused admission before and after reopen with 16384 protected terminal receipts'
+                        if (-not $developmentChecks) {
+                            'PASS packaged Windows journal refused admission before and after reopen with 16384 protected terminal receipts'
+                        }
                         'PASS packaged Windows coordinator kept active controls responsive during a blocked historical read'
                         'PASS packaged Windows coordinator kept active controls responsive during an incomplete client frame'
                         'PASS packaged Windows coordinator served concurrent owner controls through held history and a split frame'
@@ -1256,6 +1293,10 @@ try {
                     )
                 }
                 foreach ($fixtureName in $workerWitnesses.Keys) {
+                    if ($coordinatorOnly -and $fixtureName -notin 'CoordinatorFamilyIntentFixture.ps1', 'PackagedScanCoordinatorFixture.ps1') {
+                        continue
+                    }
+                    Write-PackageTime "$fixtureName-start"
                     $workerFixture = Join-Path $PSScriptRoot $fixtureName
                     # The child can keep a Windows DLL mapped until process exit.
                     $fixtureRoot = Join-Path $temporaryRoot ([IO.Path]::GetFileNameWithoutExtension($fixtureName))
@@ -1284,10 +1325,12 @@ try {
                     else {
                         if ($fixtureName -ceq 'PackagedScanCoordinatorFixture.ps1') {
                             $workerArguments += @('-HostedIdentityFixture', '-InstallerInputs', $installerInputsPath)
+                            if ($developmentChecks) { $workerArguments += '-DevelopmentChecks' }
                         }
                         $workerOutput = @(& $engine @workerArguments)
                         $workerExit = $LASTEXITCODE
                     }
+                    Write-PackageTime "$fixtureName-end"
                     $workerOutput | Write-Host
                     if ($workerExit -ne 0) {
                         throw ('The unpacked scan worker fixture did not execute successfully: ' + $fixtureName)
@@ -1323,7 +1366,9 @@ try {
                     throw 'The unpacked scan worker cleanup fault fixture did not execute successfully.'
                 }
             }
+        }
 
+        if (-not $coordinatorOnly) {
             if ($case -ceq 'Class') {
                 $comparisonFixture = Join-Path $PSScriptRoot 'CompareAccountEvidenceFixture.ps1'
                 $comparisonOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $comparisonFixture -RepositoryRoot $package)
@@ -1353,9 +1398,9 @@ try {
             if ($computerExit -ne 0 -or @($computerOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
                 throw ('The unpacked selected disabled computer fixture did not execute via ' + $case + '.')
             }
-
-            Assert-UnchangedDistribution $package $case $inventory
         }
+        Assert-UnchangedDistribution $package $case $inventory
+        if ($AffectedPackage) { $affectedLoaders += $case }
     }
 
     if ($null -ne $coordinatorChild -and -not $receivedCoordinator) {
@@ -1369,6 +1414,13 @@ try {
         if (($smokeLoaders -join ',') -cne $requiredLoaders) { throw 'Missing packaged smoke route.' }
         Write-Host ('PACKAGE_SMOKE_LOADERS=' + $requiredLoaders)
     }
+    elseif ($AffectedPackage) {
+        $actualLoaders = $affectedLoaders -join ','
+        $requiredLoaders = if ($windows) { 'Class,Command' } else { 'Class' }
+        if ($actualLoaders -cne $requiredLoaders) { throw 'Missing affected package route.' }
+        Write-Host ('PACKAGE_AFFECTED_LOADERS=' + $actualLoaders)
+    }
+    Write-PackageTime 'verified'
     Write-Host ('PACKAGE_TREE=' + $SourceTree)
     Write-Host ('PACKAGE_FILES=' + $expectedPaths.Count)
     Write-Host ('PACKAGE_INVENTORY_SHA256=' + $inventoryHashes[0])

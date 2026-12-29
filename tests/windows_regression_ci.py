@@ -17,7 +17,7 @@ import windows_unit_scope as scope
 GROUPS = ("OpsGpoAuxiliary", "Remaining")
 ASSESSMENT_BALANCED_SCHEDULE = "assessment-balanced-v1"
 DISTRIBUTION_SCHEDULE = "distribution-balanced-v1"
-UNIT_SCHEDULE = "draft-affected-v1"
+UNIT_SCHEDULE = "draft-affected-v2"
 
 
 def standard_groups(version):
@@ -25,11 +25,30 @@ def standard_groups(version):
     return evidence.DISTRIBUTION_SPLIT
 
 
-def verify_package_scope(transcript, *, smoke=False):
-    expected = "FastSmoke" if smoke else "Full"
+def verify_package_scope(transcript, *, expected="Full"):
+    evidence.require(expected in ("FastSmoke", "Full", *evidence.PACKAGE_GROUPS), "unknown scope")
     evidence.require(evidence.prefixed(transcript, "PACKAGE_CHECK_SCOPE=") == [expected],
                      "package check scope missing or incorrect")
-    if smoke:
+    partial = expected in evidence.PACKAGE_GROUPS
+    evidence.require(evidence.prefixed(transcript, "PACKAGE_AFFECTED_LOADERS=")
+                     == (["Class,Command"] if partial else []), "wrong affected loaders")
+    broker = expected in ("Coordinator", "Combined")
+    evidence.require(evidence.prefixed(transcript, "COORDINATOR_DEPTH=")
+                     == (["Development"] if broker else []), "wrong coordinator depth")
+    if partial:
+        for loader in ("Class", "Command"):
+            for case in ("catalog 909 decisions", "Domain shared decisions and structured report"):
+                evidence.require(transcript.count(f"PASS packaged {case} via {loader}") == int(expected != "Coordinator"),
+                                 "incorrect assessment coverage")
+        for case in ("coordinator held one scan across two native identities and a terminated client",
+                     "journal refused admission at the injected 16384 receipt counter boundary"):
+            evidence.require(transcript.count("PASS packaged Windows " + case) == int(broker),
+                             "incorrect coordinator coverage")
+        for prefix in ("Issued protected history to ", "Protected receipt boundary issueMs="):
+            evidence.require(not evidence.prefixed(transcript, prefix), "unexpected capacity work")
+        evidence.require(evidence.prefixed(transcript, "COLD_CLIENT=") == ["StandaloneMixedCaseFile"],
+                         "missing cold launch")
+    if expected == "FastSmoke":
         evidence.require(evidence.prefixed(transcript, "PACKAGE_SMOKE_LOADERS=") == ["Class,Command"]
                          and evidence.prefixed(transcript, "COLD_CLIENT=") == ["StandaloneMixedCaseFile"],
                          "missing packaged smoke routes")
@@ -83,19 +102,25 @@ def event_context():
 def execution_plan():
     context = event_context()
     event = evidence.read_json(Path(os.environ["GITHUB_EVENT_PATH"]))
-    affected = scope.select_unit(context, event) or ()
+    decision = scope.select_unit(context, event)
+    affected = decision.suites if decision else ()
     if affected:
         deferred = [s for s in evidence.SERIAL[5:-1] if s not in affected]
-        if evidence.SERIAL[0] not in affected:
-            deferred.insert(0, "Full packaged distribution")
-            context["packageScope"] = "FastSmoke"
+        context["packageScope"] = decision.package
+        if decision.package != "Full":
+            deferred.insert(0, {
+                "FastSmoke": "Full packaged distribution",
+                "Assessment": "Installer and coordinator",
+                "Coordinator": "Full assessment and physical history limits",
+                "Combined": "Physical history limits",
+            }[decision.package])
         context.update(previousHead=event["before"], affected=list(affected), deferred=deferred)
     return context, affected
 
 
-def verify_completion(result, groups=GROUPS, *, affected=()):
+def verify_completion(result, groups=GROUPS, *, affected=(), package=None):
     if affected:
-        evidence.require(groups == evidence.unit_groups(affected), "unit selection requires the draft plan")
+        evidence.require(groups == evidence.unit_groups(affected, package), "unit selection requires the draft plan")
     else:
         evidence.require(groups in (GROUPS, evidence.ASSESSMENT_SPLIT, evidence.DISTRIBUTION_SPLIT),
                          "unrecognized completion plan")
@@ -149,7 +174,8 @@ def replay_transcripts(output, groups=GROUPS):
 def run(args):
     evidence.require(os.name == "nt", "standard Windows regression requires Windows")
     context, affected = execution_plan()
-    groups = evidence.unit_groups(affected) if affected else standard_groups(args.version)
+    package = context["packageScope"]
+    groups = evidence.unit_groups(affected, package) if affected else standard_groups(args.version)
     if affected:
         print("Draft unit only. Full verification still required. Affected suites:", ", ".join(affected))
         print("Deferred until full verification:", ", ".join(context["deferred"]))
@@ -176,9 +202,8 @@ def run(args):
             if primary is None:
                 raise
             print(f"Could not replay captured suite output: {error}", file=sys.stderr)
-    suites = verify_completion(result, groups, affected=affected)
-    verify_package_scope(evidence.lines(args.output / groups[1] / "stdout.log"),
-                         smoke=context["packageScope"] == "FastSmoke")
+    suites = verify_completion(result, groups, affected=affected, package=package)
+    verify_package_scope(evidence.lines(args.output / groups[1] / "stdout.log"), expected=package)
     evidence.require((result["commit"], result["tree"]) == (context["commit"], context["tree"]),
                      "suite evidence differs from the event checkout")
     evidence.require(execution_plan() == (context, affected), "event or checkout drifted during tests")

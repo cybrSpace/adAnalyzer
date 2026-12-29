@@ -110,7 +110,7 @@ class EventContextTests(unittest.TestCase):
         profile = status + "tests/ProfileClassFixture.ps1\0"
         admx = status + "bin/ADAdmxResolver.ps1\0"
 
-        def select(diff=xml, commit=source, checkout=merge):
+        def select(diff=xml, commit=source, checkout=merge, *, route=False):
             def read(*args):
                 if args == ("cat-file", "commit", COMMIT):
                     return checkout
@@ -122,20 +122,34 @@ class EventContextTests(unittest.TestCase):
                 self.assertIn("--no-renames", args)
                 return diff
             with patch.object(unit_scope, "_git", side_effect=read):
-                return unit_scope.select_unit(context, event)
+                decision = unit_scope.select_unit(context, event)
+                if not decision:
+                    return None
+                return decision.package if route else decision.suites
 
         self.assertEqual(select(), (SERIAL[8],))
-        package = status + "tests/PackagedScanCoordinatorFixture.ps1\0"
+        package = status + "tests/PackagedScanCoordinatorClientFixture.ps1\0"
         self.assertEqual(select(package), SERIAL[:1])
-        self.assertEqual(select(status + "bin/ForegroundClient.cs\0"), SERIAL[:1])
-        self.assertTrue(all((Path(__file__).parent.parent / name).is_file() for name in unit_scope.OWNERS))
+        self.assertEqual(select(status + "bin/ForegroundClient.cs\0", route=True), "Combined")
+        collector = status + "tests/AssessmentCollectorClassFixture.ps1\0"
+        self.assertEqual(select(collector), (SERIAL[0], SERIAL[9]))
+        self.assertEqual(select(package + collector, route=True), "Combined")
+        for name in [*unit_scope.OWNERS, *unit_scope.ROUTES]:
+            self.assertTrue((Path(__file__).parent.parent / name).is_file(), name)
+        catalog = status + "tests/CatalogScanFixture.ps1\0"
+        storage = status + "bin/AssessmentCoordinator.cs\0"
+        for changed, expected in ((xml, "FastSmoke"), (package, "Coordinator"), (catalog, "Assessment"),
+                                  (catalog + package, "Combined"), (storage + package + catalog, "Full")):
+            self.assertEqual(select(changed, route=True), expected)
+        self.assertEqual(select(xml + catalog + package), (SERIAL[0], SERIAL[8]))
+        self.check_shared_owners()
         self.assertEqual(select(package + xml), (SERIAL[0], SERIAL[8]))
         self.assertEqual(select(profile + xml + status + "tests/Invoke-OperationsTests.ps1\0"), SERIAL[8:10])
         self.assertEqual(select(admx), (SERIAL[5], SERIAL[6], SERIAL[8], SERIAL[9]))
         self.assertEqual(select(status + "bin/ADLocalGroupReader.ps1\0"), (SERIAL[11],))
         for bad in ("", xml[:-1], xml * 2, xml.replace(" M", " A"), xml.replace("100644", "100755"),
                     xml + status + ".github/workflows/powershell-tests.yml\0",
-                    xml + status + "tests/AssessmentCollectorClassFixture.ps1\0",
+                    xml + status + "tests/UnknownCollectorClassFixture.ps1\0",
                     status + "bin/AssessmentHost.ps1\0", status + "tests/RetryFixture.ps1\nother\0"):
             with self.subTest(diff=bad):
                 self.assertIsNone(select(diff=bad))
@@ -161,6 +175,36 @@ class EventContextTests(unittest.TestCase):
             self.assertIsNone(unit_scope.select_unit(context, {}))
             self.assertIsNone(unit_scope.select_unit({**context, "attempt": 2}, event))
             self.assertIsNone(unit_scope.select_unit({**context, "event": "push"}, event))
+
+    def check_shared_owners(self):
+        root = Path(__file__).parent.parent
+        for path, early, later, first, second in (
+                ("bin/AssessmentRules.cs", "class CatalogMembership", "class ScanCoordinator", "Assessment", "Full"),
+                ("bin/AssessmentCatalog.cs", "class DomainDefaults", "class CatalogEvidence", "Assessment", "Combined"),
+                ("tests/PackagedScanCoordinatorFixture.ps1", "function New-OperatorRoster",
+                 "Assert-PhysicalReceiptCapacity", "Coordinator", "Full"),
+                ("README.md", "ADAnalyzer", "Invoke-ADAnalyzerForeground", "Assessment", "Combined")):
+            parent = (root / path).read_text(encoding="utf-8")
+            for marker, expected in ((early, first), (later, second)):
+                self.assertIn(marker, parent)
+                line = next(line for line in parent.splitlines() if marker in line)
+                candidate = parent.replace(line, line + "\n        " + marker, 1)
+                if path == "README.md":
+                    candidate = parent + "\n" + marker
+                with patch.object(unit_scope, "_git", side_effect=[parent, candidate]):
+                    self.assertEqual(unit_scope._route(path, HEAD, TREE), expected, marker)
+        before = (root / "tests/Invoke-PackagedDistributionTests.ps1").read_text(encoding="utf-8")
+        for anchor, extra, expected in (
+                ('                "PASS packaged catalog 909', '                "PASS example via $case"', "Assessment"),
+                ("                        'PASS packaged Windows coordinator rejected detached",
+                 "                        'PASS packaged example'", "Coordinator")):
+            self.assertIn(anchor, before)
+            after = before.replace(anchor, extra + "\n" + anchor, 1)
+            self.assertEqual(unit_scope._added_cases(before, after), expected)
+            self.assertEqual(unit_scope._added_cases(after, before), "Full")
+            self.assertEqual(unit_scope._added_cases(before, before + extra + "\n"), "Full")
+            self.assertEqual(unit_scope._added_cases(before, after + "# changed\n"), "Full")
+            self.assertEqual(unit_scope._added_cases(before, after.replace(extra, extra + " ; exit 0")), "Full")
 
     def test_empty_fork_payload_uses_trusted_merge_ref_and_header(self):
         context = self.context({})
@@ -343,9 +387,34 @@ class CompletionTests(unittest.TestCase):
                           f"PASS unpacked account assessment ProfileFilePackaged via {loader}"])
 
         def verify(lines):
-            ci.verify_package_scope(lines, smoke=True)
+            ci.verify_package_scope(lines, expected="FastSmoke")
             ci.evidence.check_positive_evidence(SERIAL[0], lines, TREE, minimum_counts=True, smoke=True)
 
+        for package, group in ci.evidence.PACKAGE_GROUPS.items():
+            pair = unit[0], group
+            mapped = copy.deepcopy(packaged)
+            mapped["samples"][1]["group"] = group
+            self.assertEqual(ci.verify_completion(mapped, pair, affected=SERIAL[:1], package=package),
+                             list(SERIAL[1:5] + plan[1]))
+            with self.assertRaises(BAD):
+                ci.verify_completion(mapped, pair, affected=SERIAL[:1], package="Full")
+            log = ["PACKAGE_CHECK_SCOPE=" + package, "PACKAGE_AFFECTED_LOADERS=Class,Command",
+                   "COLD_CLIENT=StandaloneMixedCaseFile"]
+            if package != "Coordinator":
+                for loader in ("Class", "Command"):
+                    log.extend([f"PASS packaged catalog 909 decisions via {loader}",
+                                f"PASS packaged Domain shared decisions and structured report via {loader}"])
+            if package != "Assessment":
+                log.extend(["COORDINATOR_DEPTH=Development",
+                            "PASS packaged Windows coordinator held one scan across two native identities and a terminated client",
+                            "PASS packaged Windows journal refused admission at the injected 16384 receipt counter boundary"])
+            ci.verify_package_scope(log, expected=package)
+            with self.assertRaises(BAD):
+                ci.verify_package_scope(log)
+            for i in range(len(log)):
+                for bad in (log[:i] + log[i + 1:], log + [log[i]], log + ["Issued protected history to 8191"]):
+                    with self.assertRaises(BAD):
+                        ci.verify_package_scope(bad, expected=package)
         verify(smoke)
         with self.assertRaises(BAD):
             ci.verify_package_scope(smoke)

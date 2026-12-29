@@ -5,7 +5,8 @@ param(
     [ValidateSet('Regression', 'Quality', 'All')][string]$Mode = 'Regression',
     [ValidateSet('All', 'OpsGpoAuxiliary', 'Remaining',
         'OpsGpoAuxiliaryWithAssessment', 'RemainingWithoutAssessment',
-        'RegressionOnly', 'DistributionAndQuality', 'UnitRegression', 'SmokeAndQuality')][string]$SuiteGroup = 'All',
+        'RegressionOnly', 'DistributionAndQuality', 'UnitRegression', 'SmokeAndQuality',
+        'AssessmentAndQuality', 'CoordinatorAndQuality', 'CombinedAndQuality')][string]$SuiteGroup = 'All',
     [string]$SelectedSuites,
     [switch]$ReportSuiteEvidence
 )
@@ -76,7 +77,7 @@ if ($Mode -in 'Regression', 'All') {
     elseif ($Mode -eq 'All' -and $SuiteGroup -ne 'RegressionOnly') {
         # Keep the longest suite alongside Quality, which runs in its own child below.
         $suites = @('Invoke-PackagedDistributionTests.ps1') + $suites
-        if ($SuiteGroup -in 'DistributionAndQuality', 'SmokeAndQuality') {
+        if ($SuiteGroup -like '*AndQuality') {
             $suites = @($suites[0])
         }
         elseif ($SuiteGroup -ne 'All') {
@@ -107,6 +108,9 @@ if ($Mode -in 'Regression', 'All') {
         }
         $options = @()
         if ($SuiteGroup -eq 'SmokeAndQuality') { $options += '-FastSmoke' }
+        elseif ($SuiteGroup -in 'AssessmentAndQuality', 'CoordinatorAndQuality', 'CombinedAndQuality') {
+            $options += @('-AffectedPackage', ($SuiteGroup -replace 'AndQuality$', ''))
+        }
         & $engine -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot $suite) -RepositoryRoot $RepositoryRoot @options
         $suiteExit = $LASTEXITCODE
         if ($ReportSuiteEvidence) {

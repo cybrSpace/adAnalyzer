@@ -165,8 +165,22 @@ internal static class ForegroundClientHost
         var control = new StreamReader(Console.OpenStandardInput());
         bool display = args[1] == "detail" || args[1] == "repeat" || args[1] == "closed";
         bool interrupt = args[1] == "interrupt" || (display && args[1] != "closed");
-        if (interrupt ? !ReadSignal(control, "start") : control.ReadLine() != "start")
-            return 90;
+        if (interrupt)
+        {
+            if (!ReadSignal(control, "start")) return 90;
+        }
+        else
+        {
+            var signal = control.ReadLine();
+            if (signal == "prepare")
+            {
+                // Complete the alternate logon before the active scan, without starting the shell.
+                Console.Out.WriteLine("Host ready");
+                Console.Out.Flush();
+                signal = control.ReadLine();
+            }
+            if (signal != "start") return 90;
+        }
         string engine = args[0];
         string entry = display ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ForegroundDisplayFixture.ps1") :
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bin", "Invoke-ADAnalyzerForeground.ps1");

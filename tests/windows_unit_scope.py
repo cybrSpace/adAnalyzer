@@ -10,6 +10,7 @@ three exact Full receipts before promotion. A partial rerun cannot qualify.
 import os
 import re
 import subprocess
+from typing import NamedTuple
 
 import windows_suite_pilot as evidence
 
@@ -22,7 +23,7 @@ FIXTURES = {
                        "RegistryReplayConversion"),
     "DirectoryAnalysis": ("AccountClassifierClass", "DirectoryObjectProjector", "DirectoryPolicyClass", "MembershipGraph"),
     "Operations": ("DtdProjection", "XmlNodeBoundary", "XmlConsumerProjection", "XmlNativeProperty", "GenericDictionary"),
-    "Assessment": ("ProfileClass", "CheckFactory", "SavedReportDirectoryAlias", "DirectoryUsersComparison"),
+    "Assessment": ("AssessmentCollectorClass", "ProfileClass", "CheckFactory", "SavedReportDirectoryAlias", "DirectoryUsersComparison"),
     "HostAnalysis": ("HostPolicyClass",),
     "Auxiliary": ("Retry", "Formatter", "ConnectionCsv", "LocalGroup", "PrincipalGroup"),
 }
@@ -33,16 +34,33 @@ for owner, fixtures in FIXTURES.items():
     for fixture in fixtures:
         OWNERS[f"tests/{fixture}Fixture.ps1"] = (suite,)
 
-# Packaged clients and their fixtures retain the complete distribution suite, including all real
-# clients, both signing modes, storage and recovery. Other regression is independent.
-for path in (
-    "tests/PackagedScanCoordinatorFixture.ps1", "tests/PackagedScanCoordinatorClientFixture.ps1",
-    "tests/ScanCoordinatorFixtureState.cs", "tests/ForegroundClientFixture.cs",
-    "tests/ScanCoordinatorDesktopClient.cs", "tests/CoordinatorFamilyIntentFixture.ps1",
-    "tests/installer/SignedCoordinatorFixture.ps1",
-    "bin/Invoke-ADAnalyzerForeground.ps1", "bin/ForegroundClient.cs",
-):
-    OWNERS[path] = (evidence.SERIAL[0],)
+# Each package route includes fresh boot and both loaders. Always take the
+# union for mixed edits. Changes to storage and signing need physical limits.
+PACKAGE = {
+    "Assessment": (
+        "tests/AssessmentCollectorClassFixture.ps1",
+        "tests/CatalogScanFixture.ps1", "tests/InventoryApprovalFixture.ps1",
+        "tests/ReadmePlanFixture.ps1", "tests/AccountAssessmentFixture.ps1",
+        "tests/SavedAccountEvidenceFixture.ps1", "tests/CompareAccountEvidenceFixture.ps1",
+        "tests/ComparePreparedAccountPairFixture.ps1", "tests/PreparedAccountEvidenceFixture.ps1",
+        "tests/PreparedDisabledEvidenceColdFixture.ps1", "tests/RawAccountAssessmentFixture.ps1",
+        "tests/PackagedDomainAssessmentFixture.ps1", "tests/PackagedDomainPagingFixture.ps1",
+        "tests/DomainPagingCases.cs", "tests/PackagedScanWorkerFixture.ps1",
+        "tests/PackagedScanWorkerStopFixture.ps1", "tests/PackagedCopiedPreferenceFixture.ps1",
+    ),
+    "Coordinator": (
+        "tests/PackagedScanCoordinatorClientFixture.ps1", "tests/ForegroundClientFixture.cs",
+        "tests/ScanCoordinatorDesktopClient.cs", "tests/CoordinatorFamilyIntentFixture.ps1",
+        "bin/Invoke-ADAnalyzerForeground.ps1",
+    ),
+    "Combined": ("tests/CatalogWorkerFixture.ps1", "bin/ForegroundClient.cs",
+                 "bin/DomainAssessment.cs", "bin/AssessmentDocuments.cs"),
+    "Full": ("tests/installer/SignedCoordinatorFixture.ps1", "bin/AssessmentCoordinator.cs",
+             "tests/ScanCoordinatorFixtureState.cs", "tests/PackagedCheckpointFixture.ps1",
+             "tests/PackagedCheckpointResumeFixture.ps1", "tests/PackagedArtifactSaveRecoveryFixture.ps1",
+             "tests/PackageInventoryFixture.ps1"),
+}
+ROUTES = {path: owner for owner, paths in PACKAGE.items() for path in paths}
 
 # These helpers are consumed by the standalone etc scripts in Auxiliary.
 for helper in ("ADHostScanState", "ADPrincipalGroupReader", "ADLocalGroupReader"):
@@ -72,6 +90,82 @@ def _commit(sha):
     return tree, evidence.prefixed(header.split("\n"), "parent "), message.removesuffix("\n")
 
 
+class Unit(NamedTuple):
+    suites: tuple
+    package: str
+
+
+def _section(text, start, end):
+    # Fail closed when the ownership boundary drifts or becomes ambiguous.
+    if text.count(start) != 1 or text.count(end) != 1 or text.index(start) >= text.index(end):
+        raise ValueError("unrecognized section")
+    return text[text.index(start):text.index(end)]
+
+
+def _route(path, old, new):
+    if path in ROUTES:
+        return ROUTES[path]
+    if path not in {"README.md", "bin/AssessmentRules.cs", "bin/AssessmentCatalog.cs",
+                    "tests/PackagedScanCoordinatorFixture.ps1", "tests/Invoke-PackagedDistributionTests.ps1"}:
+        return None
+    before, after = (_git("cat-file", "blob", sha) for sha in (old, new))
+    if path == "README.md":
+        # The packaged README is also an executable contract for foreground clients.
+        def clients(text):
+            return [line for line in text.splitlines() if "invoke-adanalyzerforeground" in line.lower()]
+        return "Assessment" if clients(before) == clients(after) else "Combined"
+    if path == "tests/Invoke-PackagedDistributionTests.ps1":
+        # Adding expected cases is routine. Any executable harness change needs the full package.
+        return _added_cases(before, after)
+    if path == "tests/PackagedScanCoordinatorFixture.ps1":
+        def stress(text):
+            return (_section(text, "function Add-IssuedHistory(", "function Assert-ScheduledStorageCutover("),
+                    _section(text, "    $pair = Get-IssuedFixturePair $lostId $freshId", "    [string]$verifiedIssued"),
+                    [line for line in text.splitlines() if re.search("DevelopmentChecks|16384|8192|HistoryFill", line)])
+        return "Coordinator" if stress(before) == stress(after) else "Full"
+    # The consolidated sources also contain broker persistence and shared evidence.
+    if path == "bin/AssessmentRules.cs":
+        def retained(text):
+            return text.replace(_section(text, "    internal sealed class CatalogMembership\n",
+                                         "    internal sealed class DomainRoles\n"), "", 1)
+        return "Assessment" if retained(before) == retained(after) else "Full"
+    def shared(text):
+        for start, end in (("internal sealed class CatalogRule", "internal static class CatalogMemory"),
+                           ("internal static class DomainDefaults", "public sealed class InventoryPlan")):
+            text = text.replace(_section(text, "    " + start + "\n", "    " + end + "\n"), "", 1)
+        return text
+    return "Assessment" if shared(before) == shared(after) else "Combined"
+
+
+def _added_cases(before, after):
+    # Only positive literal additions inside an existing assertion list can narrow the package.
+    tables = (
+        ("Assessment", "$catalogExit = $LASTEXITCODE", "            foreach ($marker in @(\n", "\n            )) {",
+         r'                "PASS [A-Za-z0-9 ,./:()-]+\$case[A-Za-z0-9 ,./:()-]*"'),
+        ("Coordinator", "$workerWitnesses['PackagedScanCoordinatorFixture.ps1'] = @(", "\n", "\n                    )",
+         r"                        'PASS [A-Za-z0-9 ,./:()-]+'"),
+        ("Assessment", "$readmeMarkers = @(", "\n", "\n                    foreach ($marker in $readmeMarkers)",
+         r"                        \$readmeMarkers \+= 'PASS [A-Za-z0-9 ,./:()-]+'"),
+    )
+    for owner, anchor, start, end, literal in tables:
+        if before.count(anchor) != 1:
+            continue
+        left = before.find(start, before.index(anchor))
+        right = before.find(end, left)
+        if left < 0 or right < 0:
+            continue
+        left += len(start)
+        if not after.startswith(before[:left]) or not after.endswith(before[right:]):
+            continue
+        original = before[left:right].split("\n")
+        lines = after[left:len(after) - len(before[right:])].split("\n")
+        additions = [line for line in lines if line not in original]
+        if (additions and all(re.fullmatch(literal, line) for line in additions)
+                and [line for line in lines if line in original] == original):
+            return owner
+    return "Full"
+
+
 def _affected(parent, head):
     # No rename heuristics. Only edits to existing regular files can narrow coverage.
     raw = _git("diff-tree", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
@@ -81,16 +175,31 @@ def _affected(parent, head):
         return None
     paths = set()
     selected = set()
+    routes = set()
     for status, path in zip(records[::2], records[1::2]):
         edit = re.fullmatch(r":100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M", status)
         if not edit or edit[1] == edit[2] or "0" * 40 in edit.groups():
             return None
-        if path not in OWNERS or path in paths:
+        if path in paths:
             return None
         paths.add(path)
-        selected.update(OWNERS[path])
+        if path in OWNERS:
+            selected.update(OWNERS[path])
+            if path not in ROUTES:
+                continue
+        route = _route(path, *edit.groups())
+        if route is None:
+            return None
+        routes.add(route)
+        selected.add(evidence.SERIAL[0])
     plan = tuple(suite for suite in evidence.SERIAL[:-1] if suite in selected)
-    return plan if plan and len(plan) == len(selected) else None
+    if not plan or len(plan) != len(selected):
+        return None
+    if "Full" in routes:
+        return Unit(plan, "Full")
+    if len(routes) > 1:
+        return Unit(plan, "Combined")
+    return Unit(plan, next(iter(routes), "FastSmoke"))
 
 
 def verified_offline(parent, head, checkout, base, *, number, expected_tree):
