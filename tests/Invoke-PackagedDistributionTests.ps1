@@ -1131,6 +1131,7 @@ try {
                     'COPIED-PREFERENCE-OWNED-READ'
                     'COPIED-PREFERENCE-FRESH-APPROVAL'
                     'COPIED-PREFERENCE-RECORDED-MARKER'
+                    'COPIED-PREFERENCE-MISSING-AND-REPLACED'
                     'COPIED-PREFERENCE-BOUND-VERSIONS'
                     'COPIED-PREFERENCE-REFUSALS'
                 )
@@ -1143,6 +1144,7 @@ try {
                     }
                 }
                 Write-Host "PASS copied local input versions and scope via $case"
+                Write-Host "PASS missing and substituted copied policy identity with original restored via $case"
             }
 
             if ($case -ceq 'Command') {

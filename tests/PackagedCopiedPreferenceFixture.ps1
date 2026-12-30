@@ -22,7 +22,7 @@ if ($Mode -ceq 'Class') {
     }
 }
 else {
-    Import-Module -Name (Join-Path $PackageRoot 'ADEnvironment.psd1') -ErrorAction Stop
+    $copyModule = Import-Module -Name (Join-Path $PackageRoot 'ADEnvironment.psd1') -ErrorAction Stop -PassThru
     $evaluate = {
         param($Path, $Digest, $Approval)
         if ($null -ne $Approval) {
@@ -37,6 +37,32 @@ function Assert-Fixture([bool]$Condition, [string]$Message) {
         throw $Message
     }
 }
+
+# Observe caught fallback attempts in the scope that owns the packaged evaluator.
+$fallback = @{ Attempts = 0 }
+$guard = {
+    param($Counter)
+    $script:copyFallback = $Counter
+    Set-Item -LiteralPath 'Function:script:Stop-CopyFallback' -Value {
+        $script:copyFallback.Attempts++
+        throw 'Unexpected policy or directory lookup for one approved local copy.'
+    }
+    foreach ($name in 'Read-ADAnalyzerGpo', 'Get-ADAnalyzerGpo', 'Get-ADAnalyzerGpoReport',
+        'Get-ADDomain', 'Get-ADObject', 'Get-ADRootDSE', 'New-PSDrive') {
+        Set-Alias -Scope Script -Name $name -Value Stop-CopyFallback -Force
+        $resolved = Get-Command -Name $name -ErrorAction Stop
+        if ($resolved.CommandType -ne 'Alias' -or $resolved.Definition -cne 'Stop-CopyFallback') {
+            throw 'Missing copied policy guard.'
+        }
+    }
+    Set-Alias -Scope Script -Name Invoke-CopyGuardProbe -Value Stop-CopyFallback
+    try { Invoke-CopyGuardProbe } catch {}
+    Remove-Item -LiteralPath 'Alias:Invoke-CopyGuardProbe'
+    if ($Counter.Attempts -ne 1) { throw 'Copied policy guard missed a caught attempt.' }
+    $Counter.Attempts = 0
+}
+if ($Mode -ceq 'Class') { . $guard $fallback }
+else { & $copyModule $guard $fallback }
 
 function Get-FixtureDigest([byte[]]$Bytes) {
     $sha256 = [Security.Cryptography.SHA256]::Create()
@@ -69,6 +95,8 @@ function Assert-ScopedCopy($Approval, $Expected, $Agreement, $Gap) {
     $row = $rows[0]
     $proof = $row.Provenance
     Assert-Fixture ($rows.Count -eq 1 -and $row.Scope -ceq 'ApprovedCopiedFile' -and
+        $row.RuleId -ceq 'GPO.Preferences.CPassword' -and $row.Artifact -ceq 'Groups.xml' -and
+        @($row.PSObject.Properties).Count -eq 8 -and
         $row.PhysicalFileId -ceq $opened[1] -and $row.Status -ceq $Expected -and
         $proof.VersionStatus -ceq $Agreement -and $proof.Reason -ceq $Gap -and
         $proof.FullFileCoverage -eq $Approval.FullFileCoverage -and
@@ -200,6 +228,24 @@ try {
     Assert-Refused $path $digest ([IO.InvalidDataException]) $wrongSource $wrong
     Assert-Refused $other[0] $digest ([IO.InvalidDataException]) 'The approved copied policy does not match this selection.' $approval
 
+    # Both files carry the approved bytes. Keep the selected object alive while
+    # its name is absent, then put the other object at that exact name.
+    $parked = Join-Path $working 'held-original.xml'
+    [IO.File]::Move($file, $parked)
+    try {
+        Assert-Refused $path $digest ([IO.IOException]) 'The approved preference file or its physical identity could not be read.' $approval
+        [IO.File]::Move($sibling, $file)
+        try {
+            $replacement = [FixtureCopiedFileIdentity]::Observe($file)
+            Assert-Fixture ($replacement[0] -ceq $path -and $replacement[1] -cne $opened[1] -and
+                (Get-FixtureDigest ([IO.File]::ReadAllBytes($file))) -ceq $digest) 'The identical-byte replacement did not isolate file identity.'
+            Assert-Refused $path $digest ([IO.InvalidDataException]) $wrongSource $approval
+        }
+        finally { [IO.File]::Move($file, $sibling) }
+    }
+    finally { [IO.File]::Move($parked, $file) }
+    Assert-ScopedCopy $approval Present Match $null
+
     # Change only the decisive bytes. The independently recorded versions and physical file stay fixed.
     $absent = $utf8.GetBytes($content.Replace('A_COPY_ONLY_SECRET', ''))
     $approvedEmpty = $approval.Clone()
@@ -216,6 +262,12 @@ try {
     $stale = $approvedEmpty.Clone()
     $stale.ValidThrough = $now.AddMinutes(-1)
     Assert-ScopedCopy $stale Unknown Match CopyIntervalUnverified
+    $future = $approvedEmpty.Clone()
+    $future.ValidFrom = $now.AddMinutes(3)
+    Assert-ScopedCopy $future Unknown Match CopyIntervalUnverified
+    $missingMetadata = $approvedEmpty.Clone()
+    $missingMetadata.DirectoryVersion = $null
+    Assert-ScopedCopy $missingMetadata Unknown Unverified CopyVersionUnverified
     foreach ($bad in @($null, 'INVALID_COPY_TOKEN', '4294967296', '65537 ', 65537, @('65537','65537'))) {
         $uncertain = $approvedEmpty.Clone()
         $uncertain.CopyVersion = $bad
@@ -234,6 +286,7 @@ try {
 
     $substitute = $utf8.GetBytes($content.Replace('A_COPY_ONLY_SECRET', 'B_COPY_ONLY_SECRET'))
     [IO.File]::WriteAllBytes($file, $substitute)
+    Assert-Refused $path $digest ([IO.InvalidDataException]) 'The copied preference file does not match the approved bytes.' $approval
     Assert-Refused $path $digest ([IO.InvalidDataException]) 'The copied preference file does not match the approved bytes.'
 
     $utf16 = [Text.UnicodeEncoding]::new($false, $true)
@@ -298,6 +351,8 @@ try {
     Set-Acl -LiteralPath $working -AclObject $directoryAcl
     Assert-Refused $path $digest ([UnauthorizedAccessException]) 'Access to the approved preference file was denied.'
     Assert-Refused $path $digest ([UnauthorizedAccessException]) 'Access to the approved preference file was denied.' $approval
+    Assert-Fixture ($fallback.Attempts -eq 0) 'A copied-file evaluation attempted a policy or directory fallback.'
+    Write-Output 'COPIED-PREFERENCE-MISSING-AND-REPLACED'
     Write-Output 'COPIED-PREFERENCE-BOUND-VERSIONS'
     Write-Output 'COPIED-PREFERENCE-REFUSALS'
 }
