@@ -126,6 +126,12 @@ function Invoke-PreparedAccountEvidenceFixture {
             $childOutput = @(& $engine @arguments)
             $childExit = $LASTEXITCODE
             $marker = 'PASS detached prepared account evidence cold route ' + $mode
+            if ($mode -ceq 'Clear') {
+                Assert-AccountFixture (@($childOutput -ceq 'PASS prepared schema type and 65536 versus 65537 bytes').Count -eq 1) (
+                    'The cold reader missed a type or byte boundary.'
+                )
+                "PASS prepared schema type and byte boundaries via $Loader"
+            }
             Assert-AccountFixture ($childExit -eq 0 -and @($childOutput | Where-Object { $_ -ceq $marker }).Count -eq 1 -and
                 (Get-PreparedFixtureDigest ([IO.File]::ReadAllBytes($sourcePath))) -ceq $digest -and
                 $Fixture.Trace.Count -eq 2 -and $Fixture.ResponseCount -eq 2 -and $Fixture.AmbientAttempts.Count -eq 0) (
@@ -148,17 +154,33 @@ function Invoke-PreparedAccountEvidenceFixture {
                 'The original finding was not issued by the approved two-read producer.'
             )
             [IO.File]::WriteAllBytes((Join-Path $fixtureRoot 'Set.json'), $setBytes)
+            Reset-AssessmentFixtureObserver
+            $Fixture.ObservedAt = $observed.AddMinutes(1)
+            $Fixture.Response = 'Set'
+            $returnScan = $operations.Evaluate($plan, $operations.Collect($plan, $Fixture.Credential))
+            $returned = [ADAnalyzer.Assessment.Documents]::Prepare($returnScan, $selected, $artifactId, 'v2')
+            $returnBytes = $returned.GetBytes()
+            $returnDigest = Get-PreparedFixtureDigest $returnBytes
+            Assert-AccountFixture ($returnScan.Results.Count -eq 1 -and $returnScan.Results[0].Outcome -ceq 'Finding' -and
+                $returnScan.Results[0].Reason -ceq 'PasswordNeverExpiresSet' -and $returned.Sha256 -ceq $returnDigest -and
+                $Fixture.Trace.Count -eq 2 -and $Fixture.ResponseCount -eq 2 -and $Fixture.AmbientAttempts.Count -eq 0) (
+                'The later finding was not issued from its own authorized observation.'
+            )
+            [IO.File]::WriteAllBytes((Join-Path $fixtureRoot 'Returned.json'), $returnBytes)
             $pairScript = Join-Path $PSScriptRoot 'CompareAccountEvidenceFixture.ps1'
             $pairArguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $pairScript,
                 '-RepositoryRoot', $RepositoryRoot, '-PairRoot', $fixtureRoot,
                 '-SetDigest', $setDigest, '-SetLength', $setBytes.Length,
+                '-ReturnedDigest', $returnDigest, '-ReturnedLength', $returnBytes.Length,
                 '-ClearDigest', $pairClear.Sha256, '-ClearLength', $pairClear.GetBytes().Length,
                 '-GapDigest', $pairGap.Sha256, '-GapLength', $pairGap.GetBytes().Length)
             foreach ($kind in 'Class','Observer') {
                 $pairOutput = @(& $engine @pairArguments -PairMode $kind)
                 $marker = "PASS paired original admission via $kind"
                 $batchMarker = "PASS selected originals preflight and missing decisive fact via $kind"
+                $replayMarker = "PASS newly observed finding and sealed replay via $kind"
                 Assert-AccountFixture ($LASTEXITCODE -eq 0 -and @($pairOutput | Where-Object { $_ -ceq $marker }).Count -eq 1 -and
+                    @($pairOutput -ceq $replayMarker).Count -eq 1 -and
                     @($pairOutput | Where-Object { $_ -ceq $batchMarker }).Count -eq 1) (
                     'The fresh consumer did not verify the comparison and separate batch.'
                 )
@@ -166,6 +188,7 @@ function Invoke-PreparedAccountEvidenceFixture {
             $Fixture.ObservedAt = $observed
             'PASS unpacked ' + $Loader + ' prepared originals compared cold via Class with separate attempt observer'
             'PASS cold batch preflight after ' + $Loader + ' via Class with separate rule and ID observer'
+            "PASS cold comparison, second-input refusal and sealed replay after $Loader"
         }
 
         Reset-AssessmentFixtureObserver

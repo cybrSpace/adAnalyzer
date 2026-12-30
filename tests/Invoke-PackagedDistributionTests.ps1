@@ -691,6 +691,14 @@ try {
                 if ($childExit -ne 0 -or $matched.Count -ne 1) {
                     throw ('The unpacked account assessment {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
                 }
+                if ($scopeCase -ceq 'PreparedEvidencePackaged') {
+                    if (@($childOutput -ceq "PASS prepared schema type and byte boundaries via $case").Count -ne 1) {
+                        throw "Missing prepared reader boundaries via $case"
+                    }
+                    if ($windows -and @($childOutput -ceq "PASS cold comparison, second-input refusal and sealed replay after $case").Count -ne 1) {
+                        throw "Missing cold pair replay via $case"
+                    }
+                }
                 if ($scopeCase -ceq 'PreparedDisabledEvidencePackaged' -and @($childOutput | Where-Object {
                             $_ -ceq 'PASS cold disabled-state explicit Evaluate and Open, six single selections and version refusal'
                         }).Count -ne 1) {

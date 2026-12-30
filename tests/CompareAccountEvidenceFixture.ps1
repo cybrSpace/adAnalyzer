@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$RepositoryRoot,
     [string]$PairRoot,
     [string]$SetDigest, [int]$SetLength,
+    [string]$ReturnedDigest, [int]$ReturnedLength,
     [string]$ClearDigest, [int]$ClearLength,
     [string]$GapDigest, [int]$GapLength,
     [ValidateSet('Class','Observer')][string]$PairMode
