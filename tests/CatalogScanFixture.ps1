@@ -10324,6 +10324,98 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
         Write-Host "PASS domain service age and expiry alongside managed checks via $Loader"
     }
 
+    # Compare reader metadata only against this subject's independent approval.
+    # The interval is a separate observed setting, even when the join is unverified.
+    & {
+        $rules = [ADAnalyzer.Assessment.DomainProfile]::ManagedAccountChecks(30)
+        $profile = [ADAnalyzer.Assessment.DomainProfile]::Create('reader-proof', 'test.invalid', 'reader', $rules)
+        $profile.DomainPolicy.InventorySourceId = 'independent'
+        $profile.DomainPolicy.InventoryVersion = 3
+        $binding = @{ User = @{ SourceId = 'dc1'; AuthorityId = 'roster' } }
+        $roster = @{ User = [string[]]@('allowed','selected') }
+        $fields = 'acctType|managedReaderSids|managedReadersComplete|managedRotationDays|managedServiceIdentity|manualServiceIdentity'
+        $total = 0
+        foreach ($arm in 'Approved','Unexpected','Partial','Hidden','OtherAccount','Denied','WrongSource','WrongCohort','WrongView') {
+            $grant = $inventory.Clone()
+            $grant.ManagedAccounts = @{ allowed = @($approved); selected = @($approved) }
+            $tail = $samples.User[1].Clone()
+            $tail.SubjectId = 'selected'
+            $tail.EvidenceId = 'identity-selected'
+            $tail.Facts = $tail.Facts.Clone()
+            $pages = @{
+                'User/' = @{ Reply = 'ContinueFrom'; Source = 'dc1'; Next = 'tail'; Rows = [hashtable[]]@($samples.User[0]) }
+                'User/tail' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]@($tail) }
+            }
+            if ($arm -cin 'Approved','WrongSource') { $tail.Facts.managedReaderSids = @($approved) }
+            switch ($arm) {
+                'Partial' { $tail.Facts.managedReadersComplete = $false }
+                'Hidden' { $tail.Facts.Remove('managedReaderSids') }
+                'OtherAccount' {
+                    $grant.ManagedAccounts.Remove('selected')
+                    $grant.ManagedAccounts.another = @($approved, $other)
+                }
+                'Denied' { $pages['User/tail'] = @{ Reply = 'Denied' } }
+                'WrongSource' { $pages['User/tail'].Source = 'dc2' }
+                'WrongCohort' { $pages['User/tail'].Cohort = 'other' }
+            }
+            $job = New-CatalogWorkerCase $profile $binding $roster $pages $grant 'test.invalid' 'reader'
+            if ($arm -ceq 'WrongView') { $job.Proofs.Inputs.User.Grant.ReaderViewId = 'different' }
+            if (($job.Plan.RequiredFacts('User') -join '|') -cne $fields) { throw "Unexpected reader fields in $arm." }
+            $report = Invoke-CatalogWorkerCase $job @('User/','User/tail')
+            $answer = $report.Evaluation
+            $coverage = $answer.Evidence.Population['User']
+            $reason = if ($arm -ceq 'Denied') { 'Denied' }
+                elseif ($arm -cin 'WrongSource','WrongCohort','WrongView') { 'PopulationCoverageUnverified' }
+                else { 'Complete' }
+            $population = if ($reason -ceq 'Complete') { 'Complete' } else { 'Limited' }
+            $end = if ($arm -ceq 'Denied') { 'Denied' } else { 'Terminal' }
+            if ($coverage.Reason -cne $reason -or $answer.PopulationCoverage -cne $population -or
+                $answer.Evidence.FamilyStatus['User'] -cne $end -or $answer.BlockedChecks.Count -or $ambient.Count -or
+                ($reason -ceq 'PopulationCoverageUnverified' -and ($null -ne $coverage.Expected -or $null -ne $coverage.Matched)) -or
+                ($reason -ceq 'Complete' -and ($coverage.Expected -ne 2 -or $coverage.Matched -ne 2))) {
+                throw "Wrong reader coverage in $arm."
+            }
+            $expected = @{
+                'allowed/account.managed.rotation' = 'ConditionNotMet'
+                'allowed/account.managed.readers' = if ($arm -ceq 'WrongView') { 'ReaderCoverageUnverified' } else { 'ConditionNotMet' }
+            }
+            Assert-IssuedDetail $report User allowed 2
+            if ($arm -ceq 'Denied') {
+                if ($coverage.Expected -ne 2 -or $coverage.Matched -ne 1 -or $null -ne $report.InspectObject('User','selected')) {
+                    throw 'A denied page supplied a managed account.'
+                }
+            } else {
+                Assert-IssuedDetail $report User selected 2
+                $expected['selected/account.managed.rotation'] = 'ConditionMet'
+                $expected['selected/account.managed.readers'] = switch ($arm) {
+                    'Approved' { 'ConditionNotMet' }
+                    'Unexpected' { 'ConditionMet' }
+                    'OtherAccount' { 'ReaderApprovalUnverified' }
+                    default { 'ReaderCoverageUnverified' }
+                }
+            }
+            foreach ($item in $answer.Decisions) {
+                $key = "$($item.SubjectId)/$($item.CheckId)"
+                $outcome = switch ($expected[$key]) {
+                    'ConditionMet' { 'Finding' }
+                    'ConditionNotMet' { 'ScopedNonfinding' }
+                    default { 'Unknown' }
+                }
+                $evidence = if ($outcome -cne 'Unknown') { "identity-$($item.SubjectId)" }
+                if ($expected.Keys -cnotcontains $key -or $item.Family -cne 'User' -or $item.RuleId -cne $item.CheckId -or
+                    $item.DefinitionVersion -ne 1 -or $item.Outcome -cne $outcome -or
+                    $item.Reason -cne $expected[$key] -or $item.EvidenceId -cne $evidence) {
+                    throw "Wrong reader decision in $arm/$key ($($item.Outcome)/$($item.Reason))."
+                }
+                $expected.Remove($key)
+                $total++
+            }
+            if ($expected.Count -or $job.Order.Count -ne 3) { throw "Missing decision or extra reader call in $arm." }
+        }
+        if ($total -ne 34) { throw 'Incomplete reader controls.' }
+        Write-Host "PASS CatalogWorkerManagedReaders $Loader 9 metadata controls, 34 decisions, isolated reader approval and rotation"
+    }
+
     $calls = [Collections.Generic.List[string]]::new()
     $source = {
         param($request)

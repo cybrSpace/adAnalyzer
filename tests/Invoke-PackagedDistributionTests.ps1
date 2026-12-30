@@ -879,6 +879,7 @@ try {
                 "PASS catalog role paths via $case, GUID and SID disputes, 2 page orders, 24 evaluations, exact and rejected page limits"
                 "PASS domain lifecycle and managed identity evidence via $case"
                 "PASS domain service age and expiry alongside managed checks via $case"
+                "PASS CatalogWorkerManagedReaders $case 9 metadata controls, 34 decisions, isolated reader approval and rotation"
                 "PASS current inventory and unambiguous approvals via $case"
                 "PASS domain exception scope and retained findings via $case"
                 "PASS default catalog scan and findings by object via $case"
