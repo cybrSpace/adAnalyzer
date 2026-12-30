@@ -53,7 +53,10 @@ $report.InspectObject('User', 'demo-two').Decisions
 | `demo-two` | `ScopedNonfinding` | The flag is explicitly clear. The last command shows the check and evidence reference even though the object has no finding. |
 | `demo-three` | `Unknown` | The observation omits the flag. No decisive reference can be issued for this check. |
 
-Here `Status` and `PopulationCoverage` are both `Limited` for different reasons. The missing flag prevents a decision for one account. The three supplied observations also lack an independent roster proving that every expected account was seen. Keep the other two decisions and their scope.
+Both `Status` and `PopulationCoverage` show `Limited`. The decisions for `demo-one` and `demo-two` still stand. Investigate the two gaps separately.
+
+* **Unknown check.** The missing flag gives `demo-three` the reason `InsufficientEvidence`. For a real assessment, check whether the approved reader can see that field. A missing flag cannot prove that it was clear.
+* **Limited population coverage.** The three observations have no independent roster. To tell whether an account was missed, [compare observed identities with an approved reference](#check-population-coverage) for the same scope, reader view and collection period.
 
 ### Choose your next task
 
@@ -63,7 +66,7 @@ Here `Status` and `PopulationCoverage` are both `Limited` for different reasons.
 | Review an assessment on the synthetic Windows host | [Start a foreground scan](#run-a-shared-foreground-scan-on-the-synthetic-host), [save it](#save-a-shared-report) or [launch in the background](#start-a-shared-scan-in-the-background) |
 | Understand a gap | [Check the population](#check-population-coverage), [check missing rule contexts](#check-for-missing-rule-contexts) and [review the playbook limits](#playbook-coverage) |
 | Work with existing evidence | [Read, compare or explicitly reevaluate](#prepare-open-and-compare-cold-evidence) |
-| Recover interrupted work | [Check the broker record](#coordinate-scans-on-a-shared-windows-host) or [resume a private checkpoint](#resume-a-bounded-checkpoint-scan) |
+| Recover interrupted work | If a shared launch is uncertain, keep the `RecoveryId` and [ask the broker operator to check its status](#confirm-the-start-and-handle-interruptions). Do not resubmit. For a private scan, [check the checkpoint](#resume-a-bounded-checkpoint-scan). |
 | Check package requirements | [Choose the loader](#choose-a-route) and [review installation requirements](#install-a-pinned-windows-package) |
 
 The examples below describe separate workflows. Read the prerequisites for your selected route before running a block. Keep reports, identifiers and evidence private.
@@ -72,7 +75,9 @@ The examples below describe separate workflows. Read the prerequisites for your 
 
 Use one approved profile per domain. Its selected families, enabled checks and settings apply automatically to every applicable object the reader returns. The host supplies the reader and its authority separately. The profile contains no list of expected subjects.
 
-**Before running this example**, load the package and supply your approved normalized page reader as `$readPage`. The scan invokes that reader. It has no implicit directory connection. For a self-contained alternative, use [supplied observations](#evaluate-a-catalog-of-supplied-observations) and the [synthetic page example](#read-the-selected-families-in-pages).
+**Before running this example**, load the package in a fresh shell. Replace the sample profile ID `baseline`, scope `example.invalid` and reader view `unit` with the approved selection. Confirm authorization for all enabled families. Supply the approved normalized page reader as `$readPage`. Calling `ScanReport()` invokes that reader. The package makes no implicit directory connection.
+
+This example supplies no independent roster, so population coverage stays `Limited`. For an offline exercise, use the [supplied observations](#evaluate-a-catalog-of-supplied-observations) and [synthetic page reader](#read-the-selected-families-in-pages) together. That reader handles only User and Computer requests.
 
 ```powershell
 $catalogProfile = New-ADAnalyzerDomainProfile -ProfileId 'baseline' -ScopeId 'example.invalid' -ReaderViewId 'unit'
@@ -111,7 +116,7 @@ The reader must provide observed member and parent counts, including explicit ze
 
 ## Tactical Hardening Playbook
 
-Use the [17-topic guide](#playbook-coverage) to interpret the limits of a result. The [five evidence stages](#a82-evidence-stages) distinguish a documented rule, an exercised implementation, saved evidence, separate action approval and release qualification.
+The [coverage guide](#playbook-coverage) traces 18 source topics and 155 entries. Excluding Change Control and its six entries leaves 17 topics and 149 entries for assessment. The package ships 171 playbook templates. A check can address several entries. Inspect the Plan to see what was selected and the report to see which checks ran. The [five A82 stages](#a82-evidence-stages) distinguish source traceability, implementation, saved evidence, action approval and release qualification.
 
 1. **Confirm scope.** Use an [approved recorded report](#view-an-approved-recorded-report) or inspect an [inert Plan](#plan-a-bounded-account-assessment). Keep the source, reader view, subject, rule, time and coverage together. A wider assessment, host collection or ACL collection needs its own reviewed scope and permissions.
 2. **Read the underlying decisions.** A scoped result applies only to the subject and evidence shown. General assessments have separate check statuses. Review collection errors and individual results even when the aggregate says `Complete`.
@@ -1594,6 +1599,8 @@ Use the ordinary Plan and Start workflow and inspect the issued Domain decision.
 ## Verification and reference
 
 The standard Windows workflow verifies the selected runtime and package without RSAT. Its synthetic fixtures exercise the Class and manifest routes, directory and policy projections, offline artifacts, and the recorded launcher in a fresh process. Verify a proposed package's exact revision in its own run. Native reader visibility, live SYSVOL provenance, and effectful operations require independently qualified evidence.
+
+Report suspected vulnerabilities through your organization's established private security channel. Include the affected package revision, PowerShell version and a synthetic reproduction when possible. Keep credentials, directory identifiers and report contents out of public issues.
 
 Edit the C# files directly in `bin/`. The package runs those same files. Start a fresh process after changing them. The loader rejects a different assessment version in an existing process.
 
