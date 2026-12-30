@@ -1197,6 +1197,7 @@ try {
                         if ($developmentChecks) { 'COORDINATOR_DEPTH=Development' }
                         'PASS packaged Windows coordinator rejected detached offers and recovered an issued request after reply loss'
                         'PASS packaged Windows coordinator bound two authenticated pipe clients to direct synthetic operator approvals'
+                        'Restricted coordinator streams isolated=4 exited=2'
                         'PASS packaged Windows coordinator refused withdrawn offers, stale authority, and unapproved receipt disclosure'
                         'PASS packaged Windows coordinator rechecked operator approval after admission and denied worker dispatch before any reads'
                         'PASS packaged Windows catalog rejected late authorization withdrawal before roster and page reads with one failed receipt'

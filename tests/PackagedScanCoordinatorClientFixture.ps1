@@ -994,12 +994,30 @@ try {
             Assert-EmptyReply ($client.StatusWithCleanup($id)) Denied
         }
         'RestrictedPeer' {
-            foreach ($result in ($client.Status($Request)), ($client.StatusWithCleanup($Request)), ($client.Cancel($Request))) {
-                Assert-EmptyReply $result Denied
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                $step = 'Status'
+                $statusReply = $client.Status($Request)
+                $step = 'StatusWithCleanup'
+                $cleanupReply = $client.StatusWithCleanup($Request)
+                $step = 'Cancel'
+                $cancelReply = $client.Cancel($Request)
+                $step = 'denial assertions'
+                foreach ($result in $statusReply, $cleanupReply, $cancelReply) { Assert-EmptyReply $result Denied }
+                $step = 'Start'
+                Assert-EmptyReply ($client.Start($Route, $ForeignRequest)) Denied
+                $step = 'StartNew'
+                $record = [Action[guid]]{ param([guid]$Id) throw 'The peer received an offer on a different route.' }
+                Assert-EmptyReply ($client.StartNew($Route, $record)) Denied
             }
-            Assert-EmptyReply ($client.Start($Route, $ForeignRequest)) Denied
-            $record = [Action[guid]]{ param([guid]$Id) throw 'The peer received an offer on a different route.' }
-            Assert-EmptyReply ($client.StartNew($Route, $record)) Denied
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                $frame = if ($cause.StackTrace -match 'WriteFrame') { 'write' }
+                    elseif ($cause.StackTrace -match 'ReadFrame') { 'read' } else { 'unknown' }
+                [Console]::Error.WriteLine(('Restricted peer failed at {0} after {1} ms total, frame={2}, cause={3}.' -f
+                    $step, $watch.ElapsedMilliseconds, $frame, $cause.GetType().Name))
+                throw
+            }
         }
         'RestrictedCurrent' {
             $status = $client.StatusWithCleanup($Request)

@@ -6115,8 +6115,12 @@ function Test-RestrictedOperators {
             Assert-SyntheticTrace 'Domain.Identity|Domain.Page1'
             $reserved = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
             # Both clients are on the synthetic direct roster. The route still belongs to A.
-            Assert-CoordinatorClientExit (Start-CoordinatorClient $b RestrictedPeer $pathB $pathA $left.Id $leftId $right.Id)
+            $phase = 'restricted peer refusal during held page'
+            $peer = Start-CoordinatorClient $b RestrictedPeer $pathB $pathA $left.Id $leftId $right.Id
+            Assert-CoordinatorClientExit $peer
             Assert-RosterReads ''
+            Assert-IsolatedClientStreams @($first, $peer)
+            $phase = 'owner control during held page'
             Send-ControlSignal $first held
             Wait-ControlSignal $first qualified
             Assert-RosterReads 'A.Status|A.Disclose'
@@ -6808,24 +6812,27 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
     $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $Root $cache
     $process = [Diagnostics.Process]::Start($startup)
     if ($ClientRole -cnotin 'SharedStarter','IndexedContender') { $process.StandardInput.Close() }
-    # Clients held at barriers must not consume the pool serving the broker's pipe continuations.
-    $held = $ClientRole -cin 'IndexedOwner','IndexedContender','ProfileEditor','ProfileContender',
-        'HistoryRead','HistoryPeer','FramePeer','HistoryOwner','FrameOwner','IdleOwner',
-        'CombinedHistory','CombinedStatus','CombinedCancel','CombinedOwner'
+    # Even a short-lived peer can depend on the broker pool while both streams are open.
     $entryRecord = [pscustomobject]@{
         Process = $process
         Role = $ClientRole
         Sid = $Account.Sid.Value
         PhaseFile = Join-Path $Root ('phase-' + $ClientRole + '-' + $Request.ToString('N'))
-        Out = if ($held) {
-            [ScanCoordinatorFixtureState]::ReadClientStream($process.StandardOutput, ($ClientRole -ceq 'IndexedContender'))
-        } else { $process.StandardOutput.ReadToEndAsync() }
-        Error = if ($held) {
-            [ScanCoordinatorFixtureState]::ReadClientStream($process.StandardError, $false)
-        } else { $process.StandardError.ReadToEndAsync() }
+        Out = [ScanCoordinatorFixtureState]::ReadClientStream($process.StandardOutput, ($ClientRole -ceq 'IndexedContender'))
+        Error = [ScanCoordinatorFixtureState]::ReadClientStream($process.StandardError, $false)
     }
     $children.Add($entryRecord)
     $entryRecord
+}
+
+function Assert-IsolatedClientStreams($Clients) {
+    foreach ($client in $Clients) {
+        foreach ($stream in $client.Out,$client.Error) {
+            Assert-CoordinatorFixture (($stream.CreationOptions -band [Threading.Tasks.TaskCreationOptions]::LongRunning) -ne 0) (
+                'A held coordinator stream used a broker worker.'
+            )
+        }
+    }
 }
 
 function Assert-CoordinatorClientExit($Entry) {
@@ -7295,13 +7302,7 @@ function Test-CoordinatorStall([string]$Mode, [string]$ExpectedTrace) {
     if ($Mode -ceq 'Combined') {
         Assert-CoordinatorClientExit $statusClient
         Assert-CoordinatorClientExit $cancelClient
-        foreach ($client in $history,$owner,$statusClient,$cancelClient) {
-            foreach ($stream in $client.Out,$client.Error) {
-                Assert-CoordinatorFixture (($stream.CreationOptions -band [Threading.Tasks.TaskCreationOptions]::LongRunning) -ne 0) (
-                    'A held coordinator stream used a broker worker.'
-                )
-            }
-        }
+        Assert-IsolatedClientStreams @($history, $owner, $statusClient, $cancelClient)
         Write-Host 'Combined coordinator streams isolated=8 exited=4'
         $times = [IO.File]::ReadAllText($statusClient.PhaseFile + '.ticks') + '|' +
             [IO.File]::ReadAllText($cancelClient.PhaseFile + '.ticks')
@@ -8313,6 +8314,7 @@ function Invoke-CoordinatorUserReply {
         # Drain the two asserted operator-bound executions before the ordinary scenarios.
     }
     'PASS packaged Windows coordinator bound two authenticated pipe clients to direct synthetic operator approvals'
+    'Restricted coordinator streams isolated=4 exited=2'
     'PASS packaged Windows coordinator refused withdrawn offers, stale authority, and unapproved receipt disclosure'
     'PASS packaged Windows coordinator rechecked operator approval after admission and denied worker dispatch before any reads'
     'PASS packaged Windows coordinator kept raw storage and checkpoint Resume private across operator mode and revision changes'
@@ -9670,11 +9672,17 @@ finally {
     $cleanup = [Collections.Generic.List[string]]::new()
     $clientsExited = $foregroundClients.Count -eq 0
     if (-not $clientsExited) { $cleanup.Add('unsettled foreground clients') }
+    $drains = [Collections.Generic.List[Threading.Tasks.Task]]::new()
     foreach ($entry in $children) {
         try {
             if (-not $entry.Process.HasExited) {
                 $entry.Process.Kill()
                 Assert-CoordinatorFixture ($entry.Process.WaitForExit(5000)) 'A fixture-owned child remains active.'
+            }
+            if ($null -ne $primaryFailure) {
+                # A failed assertion may have bypassed the normal exit and stream join.
+                $drains.Add($entry.Out)
+                $drains.Add($entry.Error)
             }
         }
         catch {
@@ -9682,6 +9690,12 @@ finally {
             $cleanup.Add('client process cleanup')
         }
         finally { $entry.Process.Dispose() }
+    }
+    if ($drains.Count) {
+        try {
+            if (-not [Threading.Tasks.Task]::WaitAll($drains.ToArray(), 2000)) { $cleanup.Add('client stream drain') }
+        }
+        catch { $cleanup.Add('client stream failure') }
     }
     if ($null -ne $coordinator) {
         if ($stallPending) {
