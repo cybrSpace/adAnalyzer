@@ -1492,15 +1492,23 @@ namespace ADAnalyzer.Assessment
             return true;
         }
 
-        internal CatalogRow(Dictionary<string, object> input, CatalogPlan plan, CatalogPageRequest request,
+        internal static void RequireView(Dictionary<string, object> input, CatalogPlan plan)
+        {
+            if (CatalogInput.Name(CatalogInput.Require(input, "ScopeId")) != plan.ScopeId ||
+                CatalogInput.Name(CatalogInput.Require(input, "ReaderViewId")) != plan.ReaderViewId)
+                throw CatalogInput.Invalid();
+        }
+
+        internal CatalogRow(Dictionary<string, object> input, string family, CatalogPlan plan, CatalogPageRequest request,
             PolicyVersions versions, HashSet<string> keys)
         {
+            RequireView(input, plan);
             Family = CatalogInput.Name(CatalogInput.Require(input, "Family"));
+            if (family != null && Family != family)
+                throw CatalogInput.Invalid();
             Subject = CatalogInput.Name(CatalogInput.Require(input, "SubjectId"), 256);
             EvidenceId = CatalogInput.Name(CatalogInput.Require(input, "EvidenceId"));
-            if (!plan.Rules.ContainsKey(Family) || !(CatalogInput.Require(input, "Qualified") is bool) ||
-                CatalogInput.Name(CatalogInput.Require(input, "ScopeId")) != plan.ScopeId ||
-                CatalogInput.Name(CatalogInput.Require(input, "ReaderViewId")) != plan.ReaderViewId)
+            if (!plan.Rules.ContainsKey(Family) || !(CatalogInput.Require(input, "Qualified") is bool))
                 throw CatalogInput.Invalid();
             Dimensions = NoDimensions;
             if (input.ContainsKey("Dimensions"))
@@ -2895,13 +2903,11 @@ namespace ADAnalyzer.Assessment
                         !(name == "Membership" && request != null && request.MembershipAuthority != null))
                         throw CatalogInput.Invalid();
                 }
-                if (CatalogInput.Name(CatalogInput.Require(fields, "ScopeId")) != plan.ScopeId ||
-                    CatalogInput.Name(CatalogInput.Require(fields, "ReaderViewId")) != plan.ReaderViewId)
-                    throw CatalogInput.Invalid();
-                if (family != null && CatalogInput.Name(CatalogInput.Require(fields, "Family")) != family)
-                    throw CatalogInput.Invalid();
                 if (fields.ContainsKey("Role"))
                 {
+                    CatalogRow.RequireView(fields, plan);
+                    if (family != null && CatalogInput.Name(CatalogInput.Require(fields, "Family")) != family)
+                        throw CatalogInput.Invalid();
                     string role = CatalogInput.Name(fields["Role"]);
                     if (role == "Excluded")
                         Excluded++;
@@ -2911,7 +2917,7 @@ namespace ADAnalyzer.Assessment
                         throw CatalogInput.Invalid();
                     continue;
                 }
-                var row = new CatalogRow(fields, plan, request, pagePolicies, keys);
+                var row = new CatalogRow(fields, family, plan, request, pagePolicies, keys);
                 if (pageGroups != null)
                     pageGroups.Observe(row.Links);
                 bool temporary = request != null && plan.PopulationBindings.Count != 0;

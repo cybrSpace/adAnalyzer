@@ -13,6 +13,7 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
     public ConcurrentQueue<string> Order;
     public Hashtable Inputs;
     public int HoldAt, ConfiguredReads;
+    public int SuppliedRows, SuppliedFacts, FactTextBytes;
     public bool HoldAfterCapture;
     public string LastHeldReply;
     public int HoldSeconds = 45;
@@ -112,8 +113,10 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
         else
         {
             var projection = (string)response["Projection"];
+            var measure = (string)response["MeasureFacts"];
             var requested = (System.Collections.Generic.IEnumerable<string>)Field(request, "RequiredFacts");
-            if (projection != null && String.Join("|", requested) != projection)
+            if ((projection != null && String.Join("|", requested) != projection) ||
+                (measure != null && String.Join("|", requested) != measure))
                 throw new InvalidOperationException("Unexpected synthetic field request.");
             var rows = (Hashtable[])response["Rows"];
             object[] bound = new object[rows.Length];
@@ -141,6 +144,20 @@ public sealed class SyntheticCatalogSource<TRequest, TReply>
                     detail["ObservedFrom"] = Field(request, "StartedAt");
                     detail["ObservedThrough"] = DateTimeOffset.UtcNow;
                     row[name] = detail;
+                }
+                // Count only opted-in passive replies. Measure the fixture's UTF-8 name=value lines
+                // before capture so a rejected late row still costs a read.
+                if (measure != null)
+                {
+                    SuppliedRows++;
+                    foreach (DictionaryEntry field in (Hashtable)row["Facts"])
+                    {
+                        if (!System.Linq.Enumerable.Contains(requested, (string)field.Key))
+                            throw new InvalidOperationException("Unrequested synthetic fact.");
+                        SuppliedFacts++;
+                        FactTextBytes += System.Text.Encoding.UTF8.GetByteCount((string)field.Key + "=" +
+                            Convert.ToString(field.Value, System.Globalization.CultureInfo.InvariantCulture) + "\n");
+                    }
                 }
                 bound[i] = row;
             }
@@ -263,6 +280,7 @@ function Invoke-CatalogWorkerCase($Case, [string[]]$Pages, [switch]$Overlap) {
     try {
         $result = $owner.GetResult($op)
         $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+        if ($Case.ContainsKey('Timing')) { $Case.ReportMs = $Case.Timing.Elapsed.TotalMilliseconds }
         # Scheduling can serialize eligible work. A reservation is deterministic, an observed overlap is not.
         $eligible = $Overlap -and $result.Decisions.Count -gt 1 -and
             $result.Evidence.EstimatedResultBytes + 2MB -le $result.Evidence.RetainedByteLimit

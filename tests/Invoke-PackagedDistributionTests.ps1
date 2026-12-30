@@ -904,6 +904,7 @@ try {
                 "PASS CatalogWorkerPairs $case 52 families, 264 default and 267 configured pairs, two synthetic roster authorities"
                 "PASS CatalogWorkerThresholds $case one observed setting, two configured outcomes, zero target suppressed"
                 "PASS CatalogWorkerDetail $case exact objects, gaps, annotations and severity without new reads"
+                "PASS shared projection and independent late-page controls via $case"
                 "PASS scoped catalog evidence via $case, 9 decisions, 3 Unknown, no supplementary reads"
                 "PASS CatalogWorkerRoster $case 52 families, omission, substitution, denial and matched peer"
                 "PASS CatalogWorkerEndpoints $case 11 checks, 96 unapproved variants, changed grant, selectors, facts and expiry"

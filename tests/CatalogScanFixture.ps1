@@ -2568,6 +2568,145 @@ foreach ($rule in $templates) {
         }
     }
     & {
+        # Compare two independent managed plans with one authorized union over the same synthetic rows.
+        # A page belongs to its own collection. Nothing is reused across plans or attempts.
+        $requests = [Collections.Generic.HashSet[guid]]::new()
+        $collections = [Collections.Generic.HashSet[guid]]::new()
+        $checks = 'account.expiry.flag','user.personal.password.expiration.flag'
+        $binding = @{ User = @{ SourceId = 'source'; AuthorityId = 'issuer' } }
+        $roster = @{ User = [string[]]@('first','later') }
+        $attempts = [Collections.Generic.List[string]]::new()
+        function Stop-UnplannedRead { $attempts.Add($MyInvocation.InvocationName); throw 'Unplanned acquisition.' }
+        foreach ($name in 'Get-ADUser','Read-ADAnalyzerUserPage','Get-ADUserResultantPasswordPolicy') {
+            Set-Alias -Scope Local -Name $name -Value Stop-UnplannedRead -Force
+            if ((Get-Command -Name $name -CommandType Alias).Definition -cne 'Stop-UnplannedRead') {
+                throw "Could not guard $name."
+            }
+        }
+        try { Get-ADUser } catch { }
+        try { Read-ADAnalyzerUserPage } catch { }
+        try { Get-ADUserResultantPasswordPolicy } catch { }
+        if (($attempts -join '|') -cne 'Get-ADUser|Read-ADAnalyzerUserPage|Get-ADUserResultantPasswordPolicy') {
+            throw 'A caught acquisition escaped the shared-read guard.'
+        }
+        $attempts.Clear()
+        foreach ($mode in 'expiry','personal','combined','source','cohort','reader','denied','repeat','cap') {
+            $selected = @(switch ($mode) {
+                'expiry'   { $checks[0] }
+                'personal' { $checks[1] }
+                default    { $checks }
+            })
+            $definition = $single.Clone()
+            $definition.Rules = @(foreach ($check in $selected) { $source[$check] }) + @($disabledPageCheck)
+            $definition.MaximumPageAttempts = if ($mode -ceq 'cap') { 1 } else { 2 }
+            $fields = 'enabled|passwordNeverExpires'
+            $left = $firstUser.Clone()
+            $right = $laterUser.Clone()
+            $left.Facts = @{ enabled = $true; passwordNeverExpires = $true }
+            $right.Facts = @{ enabled = $true; passwordNeverExpires = $false }
+            if ($mode -cne 'expiry') {
+                $fields = 'acctType|' + $fields
+                $left.Facts.acctType = $right.Facts.acctType = 'personal'
+            }
+            $tail = @{ Reply = 'CompleteFrom'; Source = 'source'; MeasureFacts = $fields; Rows = [hashtable[]]@($right) }
+            switch ($mode) {
+                'source' { $tail.Source = 'other' }
+                'cohort' { $tail.Cohort = 'other' }
+                'reader' { $right.ReaderViewId = 'other' }
+                'denied' { $tail = @{ Reply = 'Denied' } }
+                'repeat' { $tail.Reply = 'ContinueFrom'; $tail.Next = 'next' }
+            }
+            $pages = @{
+                'User/' = @{ Reply = 'ContinueFrom'; Next = 'next'; Source = 'source'
+                    MeasureFacts = $fields; Rows = [hashtable[]]@($left) }
+                'User/next' = $tail
+            }
+            $work = New-CatalogWorkerCase $definition $binding $roster $pages
+            if ($mode -ceq 'expiry') { $otherPlan = $work.Plan }
+            if ($mode -ceq 'combined') {
+                Assert-CatalogRefusal {
+                    $unexpected = $work.Owner.Start($otherPlan)
+                    $unexpected.Dispose()
+                } 'another worker plan for shared acquisition'
+            }
+            if ($work.Order.Count -or ($work.Plan.RequiredFacts('User') -join '|') -cne $fields -or
+                ($work.Plan.ActiveChecks -join '|') -cne ($selected -join '|') -or
+                ($work.Plan.DisabledChecks -join '|') -cne 'playbook.attributes.password.not.required') {
+                throw "Wrong shared acquisition plan or early read in $mode."
+            }
+            $expectedPages = @('User/')
+            if ($mode -cne 'cap') { $expectedPages += 'User/next' }
+            $work.Timing = [Diagnostics.Stopwatch]::StartNew()
+            $report = Invoke-CatalogWorkerCase $work $expectedPages
+            $work.Timing.Stop()
+            $result = $report.Evaluation
+            $evidence = $result.Evidence
+            $population = $evidence.Population['User']
+            $end = switch ($mode) {
+                'reader' { 'InvalidPage' }
+                'denied' { 'Denied' }
+                'repeat' { 'RepeatedContinuation' }
+                'cap'    { 'PageAttemptLimitExceeded' }
+                default  { 'Terminal' }
+            }
+            $unbound = $mode -cin 'source','cohort'
+            # A foreign source or cohort cannot prove population closure. These two checks use
+            # only qualified row facts, with no cross-record joins or authority fallback.
+            $reason = if ($unbound) { 'PopulationCoverageUnverified' } elseif ($end -ceq 'Terminal') { 'Complete' } else { $end }
+            $status = if ($end -ceq 'Terminal') { 'Complete' } else { 'Limited' }
+            $coverage = if ($reason -ceq 'Complete') { 'Complete' } else { 'Limited' }
+            $admitted = if ($end -ceq 'Terminal') { 2 } else { 1 }
+            $supplied = if ($mode -cin 'denied','cap') { 1 } else { 2 }
+            $facts = if ($mode -ceq 'expiry') { 4 } else { 3 * $supplied }
+            $bytes = if ($mode -ceq 'expiry') { 79 } elseif ($supplied -eq 1) { 57 } else { 115 }
+            if (-not $collections.Add($evidence.CollectionId) -or $work.Pages.SuppliedRows -ne $supplied -or
+                $work.Pages.SuppliedFacts -ne $facts -or $work.Pages.FactTextBytes -ne $bytes -or
+                $evidence.Observed -ne $admitted -or $population.AdmittedRows -ne $admitted -or
+                $population.Observed -ne $admitted -or $population.Reason -cne $reason -or
+                $evidence.FamilyStatus['User'] -cne $end -or $evidence.DuplicateObservations -or
+                $result.Status -cne $status -or $result.PopulationCoverage -cne $coverage -or
+                ($unbound -and ($null -ne $population.Expected -or $null -ne $population.Matched)) -or
+                (-not $unbound -and ($population.Expected -ne 2 -or $population.Matched -ne $admitted)) -or
+                $evidence.EstimatedBytes -gt $evidence.RetainedByteLimit -or $result.Decisions.Count -ne $admitted * $selected.Count) {
+                throw "Shared read cost or population changed in $mode."
+            }
+            foreach ($page in $work.Pages.Calls) {
+                if (($page.RequiredFacts -join '|') -cne $fields -or -not $requests.Add($page.RequestId)) {
+                    throw "Unexpected projection or repeated request in $mode."
+                }
+            }
+            $index = 0
+            foreach ($row in $left,$right) {
+                if ($index -eq $result.Decisions.Count) {
+                    if ($null -ne $report.InspectObject('User','later')) { throw 'An unadmitted row acquired a result.' }
+                    break
+                }
+                $finding = $index -eq 0
+                $outcome = if ($finding) { 'Finding' } else { 'ScopedNonfinding' }
+                $why = if ($finding) { 'ConditionMet' } else { 'ConditionNotMet' }
+                Assert-IssuedDetail $report User $row.SubjectId $selected.Count
+                foreach ($check in $selected) {
+                    $decision = $result.Decisions[$index++]
+                    if ($decision.CheckId -cne $check -or $decision.RuleId -cne $check -or
+                        $decision.SubjectId -cne $row.SubjectId -or $decision.EvidenceId -cne $row.EvidenceId -or
+                        $decision.Outcome -cne $outcome -or $decision.Reason -cne $why) {
+                        throw "Shared read changed an issued position in $mode."
+                    }
+                }
+            }
+            if ($attempts.Count -or $work.Pages.Calls.Count -ne $expectedPages.Count -or $work.Proofs.Calls.Count -ne 1) {
+                throw "Report triggered extra acquisition in $mode."
+            }
+            $format = 'Managed read {0} {1} proof=1 pages={2} supplied={3} facts={4} factTextBytes={5} ' +
+                'admitted={6} peakEstimateBytes={7} throughReportMs={8:F2} throughChecksAndDisposeMs={9:F2}'
+            Write-Host ($format -f
+                $Loader,$mode,$work.Pages.Calls.Count,$work.Pages.SuppliedRows,$work.Pages.SuppliedFacts,
+                $work.Pages.FactTextBytes,$population.AdmittedRows,$evidence.EstimatedCollectionPeakBytes,
+                $work.ReportMs,$work.Timing.Elapsed.TotalMilliseconds)
+        }
+        Write-Host "PASS shared projection and independent late-page controls via $Loader"
+    }
+    & {
         # A severity label is independent of the issued outcome. Include a case-only distinction.
         $profile = $single.Clone()
         $labels = 'Review','review','Unknown'
