@@ -1066,6 +1066,7 @@ foreach ($rule in $templates) {
             throw "Catalog accepted $Field with $Label."
         }
         Assert-InvalidField Dimensions $null 'explicit null'
+        Assert-InvalidField Dimensions @() 'empty array instead of a map'
         Assert-InvalidField Dimensions @{ axis = $null } 'null value'
         Assert-InvalidField SubjectId ('s' * 257) 'oversize subject'
         foreach ($code in 0, 9, 31, 127, 128, 159) {
@@ -2413,6 +2414,13 @@ foreach ($rule in $templates) {
     $machine.SubjectId = 'machine'
     $machine.EvidenceId = 'machine-input'
     $machine.Facts = @{enabled = $false}
+    # Duplicate detection belongs to one map. These unused fact names also occur
+    # in the enclosing row and in the next row, with different casing.
+    $flatReplay = $firstUser.Clone()
+    $flatReplay.Dimensions = [ordered]@{}
+    $flatReplay.Facts = $firstUser.Facts.Clone()
+    $flatReplay.Facts['family'] = 'ignored'
+    $flatReplay.Facts['FACTS'] = 'ignored'
     $trace = [Collections.Generic.List[string]]::new()
     $severalPages = {
         param($request)
@@ -2422,7 +2430,7 @@ foreach ($rule in $templates) {
         if ($key -ceq 'User/a') { return $request.ContinueWith(@(), 'b') }
         if ($key -ceq 'User/b') {
             return $request.Complete(@(
-                $firstUser
+                $flatReplay
                 $lastUser
                 @{Family = 'User'; ScopeId = 'approved'; ReaderViewId = 'reader'; Role = 'Dependency'}
                 @{Family = 'User'; ScopeId = 'approved'; ReaderViewId = 'reader'; Role = 'Excluded'}
@@ -2451,6 +2459,7 @@ foreach ($rule in $templates) {
             $result.Evidence.FamilyStatus['Computer'] -cne 'Terminal' -or
             ($result.Decisions.SubjectId -join ',') -cne 'first,last,machine' -or
             ($result.Decisions.Outcome -join ',') -cne 'Finding,Unknown,Observed' -or
+            $result.Decisions[0].Dimensions.Count -ne 0 -or $result.Decisions[0].EvidenceId -cne 'first-input' -or
             $result.Decisions[1].Reason -cne 'UnqualifiedEvidence' -or $null -ne $result.Decisions[1].EvidenceId -or
             $result.Status -cne 'Limited' -or $result.PopulationCoverage -cne 'Limited') {
             throw 'The page split changed evidence, decisions, visibility or report identity.'
@@ -2473,6 +2482,28 @@ foreach ($rule in $templates) {
     $swapUser.EvidenceId = 'substitute-input'
     $clearUser = $firstUser.Clone()
     $clearUser.Facts = @{ enabled = $true; passwordNeverExpires = $false }
+    & {
+        # A second plan prepends acctType. Replaying the first must still use its own columns.
+        $wide = $single.Clone()
+        $wide.Rules = @($source['account.expiry.flag'], $source['user.personal.password.expiration.flag'])
+        $narrow = (New-ADAnalyzer -CatalogProfile $single).Assessment
+        $plan = $narrow.Plan()
+        $rows = @($firstUser, $clearUser.Clone())
+        $rows[1].SubjectId = 'clear'
+        $rows[1].EvidenceId = 'clear-input'
+        $capture = $narrow.Collect($plan, $rows)
+        $other = (New-ADAnalyzer -CatalogProfile $wide).Assessment
+        $expanded = $other.Plan()
+        $mixed = $other.Scan($expanded, $rows)
+        $replay = $narrow.Evaluate($plan, $capture)
+        if (($plan.RequiredFacts('User') -join '|') -cne 'enabled|passwordNeverExpires' -or
+            ($expanded.RequiredFacts('User') -join '|') -cne 'acctType|enabled|passwordNeverExpires' -or
+            ($mixed.Decisions.Outcome -join '|') -cne 'Finding|Unknown|ScopedNonfinding|Unknown' -or
+            ($replay.Decisions.Outcome -join '|') -cne 'Finding|ScopedNonfinding' -or
+            ($replay.Decisions.EvidenceId -join '|') -cne 'first-input|clear-input') {
+            throw 'A field position escaped its own configured projection.'
+        }
+    }
     & {
         # A severity label is independent of the issued outcome. Include a case-only distinction.
         $profile = $single.Clone()
@@ -3571,9 +3602,22 @@ foreach ($rule in $templates) {
 
 
 
-    foreach ($fault in 'Denied', 'Family', 'ScopeId', 'ReaderViewId', 'MissingRoleFamily', 'WrongRoleFamily', 'Replay', 'RepeatedContinuation') {
+    foreach ($fault in 'Denied', 'Family', 'ScopeId', 'ReaderViewId', 'MissingRoleFamily', 'WrongRoleFamily',
+        'Replay', 'RepeatedContinuation', 'DuplicateField', 'DuplicateFact') {
         $state = @{Calls = 0; First = $null}
         $badRow = $laterUser.Clone()
+        # The second page starts with a valid row. A collision in its replay
+        # must reject the entire page before any row or duplicate is counted.
+        if ($fault -ceq 'DuplicateField') {
+            $badRow = [hashtable]::new([StringComparer]::Ordinal)
+            foreach ($key in $laterUser.Keys) { $badRow.Add($key, $laterUser[$key]) }
+            $badRow.Add('family', 'User')
+        }
+        if ($fault -ceq 'DuplicateFact') {
+            $badRow.Facts = [hashtable]::new([StringComparer]::Ordinal)
+            foreach ($key in $laterUser.Facts.Keys) { $badRow.Facts.Add($key, $laterUser.Facts[$key]) }
+            $badRow.Facts.Add('ENABLED', $true)
+        }
         if ($fault -ceq 'Family') { $badRow.Family = 'Computer' }
         if ($fault -ceq 'MissingRoleFamily') {
             $badRow = @{ScopeId = 'approved'; ReaderViewId = 'reader'; Role = 'Excluded'}
@@ -3608,6 +3652,7 @@ foreach ($rule in $templates) {
             throw "Invalid partial admission, dispatch count or coverage for $fault."
         }
     }
+    Write-Host "PASS catalog page keys and per-plan field positions via $Loader"
     $trace.Clear()
     $limitedProfile = $single.Clone()
     foreach ($invalidLimit in 0, -1, ([long]2147483648), '2', $true, 1.5) {

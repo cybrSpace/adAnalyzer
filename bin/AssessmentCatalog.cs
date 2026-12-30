@@ -40,7 +40,8 @@ namespace ADAnalyzer.Assessment
             return text;
         }
 
-        internal static Dictionary<string, object> Map(object value, int limit, int keyLength = 128)
+        internal static Dictionary<string, object> Map(object value, int limit, int keyLength = 128,
+            HashSet<string> scratch = null)
         {
             if (value != null && value.GetType() == typeof(System.Management.Automation.PSObject))
                 value = ((System.Management.Automation.PSObject)value).ImmediateBaseObject;
@@ -51,7 +52,9 @@ namespace ADAnalyzer.Assessment
             if (count > limit)
                 throw Invalid();
             var result = new Dictionary<string, object>(count, StringComparer.Ordinal);
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seen = scratch ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (scratch != null)
+                seen.Clear();
             foreach (DictionaryEntry item in data)
             {
                 var key = Name(item.Key, keyLength);
@@ -859,6 +862,27 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        private Dictionary<string, int> layout;
+        private KeyValuePair<string, int>[] slots;
+
+        // Bind only the rule's authorized fields once the family projection is final.
+        internal void BindColumns(Dictionary<string, int> columns)
+        {
+            if (Fields.Count == 0)
+                return;
+            var selected = new KeyValuePair<string, int>[Fields.Count];
+            int next = 0;
+            foreach (string name in Fields)
+            {
+                int position;
+                if (!columns.TryGetValue(name, out position))
+                    return;
+                selected[next++] = new KeyValuePair<string, int>(name, position);
+            }
+            layout = columns;
+            slots = selected;
+        }
+
         internal CatalogDecision Decide(CatalogRow row, Dictionary<string, object> scratch = null,
             bool ignoreRoles = false, DateTimeOffset at = default(DateTimeOffset), string blocked = null)
         {
@@ -877,11 +901,14 @@ namespace ADAnalyzer.Assessment
             facts.Clear();
             foreach (var binding in bindings)
                 facts.Add(binding.Key, binding.Value);
-            foreach (string key in Fields)
+            if (!row.CopyColumns(layout, slots, facts))
             {
-                object value;
-                if (row.TryRead(key, out value))
-                    facts.Add(key, value);
+                foreach (string key in Fields)
+                {
+                    object value;
+                    if (row.TryRead(key, out value))
+                        facts.Add(key, value);
+                }
             }
             if (privilegedSids != null)
             {
@@ -1303,6 +1330,8 @@ namespace ADAnalyzer.Assessment
                 foreach (string field in fields)
                     positions.Add(field, positions.Count);
                 columns.Add(family.Key, positions);
+                foreach (var rule in family.Value)
+                    rule.BindColumns(positions);
             }
         }
 
@@ -1433,17 +1462,36 @@ namespace ADAnalyzer.Assessment
             if (domainFacts != null)
                 return domainFacts.TryGetValue(name, out value);
             int position;
-            if (columns.TryGetValue(name, out position) && cells[position] != null)
-            {
-                value = Object.ReferenceEquals(cells[position], ExplicitNull) ? null : cells[position];
-                return true;
-            }
+            if (columns.TryGetValue(name, out position))
+                return ReadCell(position, out value);
             value = null;
             return false;
         }
 
+        private bool ReadCell(int position, out object value)
+        {
+            object cell = cells[position];
+            value = Object.ReferenceEquals(cell, ExplicitNull) ? null : cell;
+            return cell != null;
+        }
+
+        internal bool CopyColumns(Dictionary<string, int> layout, KeyValuePair<string, int>[] slots,
+            Dictionary<string, object> facts)
+        {
+            // Standalone Domain rows and role variants can lack a bound layout.
+            if (slots == null || !Object.ReferenceEquals(columns, layout))
+                return false;
+            foreach (var slot in slots)
+            {
+                object value;
+                if (ReadCell(slot.Value, out value))
+                    facts.Add(slot.Key, value);
+            }
+            return true;
+        }
+
         internal CatalogRow(Dictionary<string, object> input, CatalogPlan plan, CatalogPageRequest request,
-            PolicyVersions versions)
+            PolicyVersions versions, HashSet<string> keys)
         {
             Family = CatalogInput.Name(CatalogInput.Require(input, "Family"));
             Subject = CatalogInput.Name(CatalogInput.Require(input, "SubjectId"), 256);
@@ -1452,18 +1500,21 @@ namespace ADAnalyzer.Assessment
                 CatalogInput.Name(CatalogInput.Require(input, "ScopeId")) != plan.ScopeId ||
                 CatalogInput.Name(CatalogInput.Require(input, "ReaderViewId")) != plan.ReaderViewId)
                 throw CatalogInput.Invalid();
-            var dimensions = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            Dimensions = NoDimensions;
             if (input.ContainsKey("Dimensions"))
             {
+                var dimensions = new SortedDictionary<string, string>(StringComparer.Ordinal);
                 foreach (var pair in CatalogInput.Map(input["Dimensions"], 64))
                     dimensions.Add(pair.Key, CatalogInput.Name(pair.Value));
+                if (dimensions.Count != 0)
+                    Dimensions = new ReadOnlyDictionary<string, string>(dimensions);
             }
-            Dimensions = dimensions.Count == 0 ? NoDimensions : new ReadOnlyDictionary<string, string>(dimensions);
             // Names cannot contain NUL. The tuple retains assignment and setting positions.
-            InstanceKey = Family + "\0" + Subject + "\0" +
-                String.Join("\0", dimensions.Select(pair => pair.Key + "\0" + pair.Value));
+            InstanceKey = Family + "\0" + Subject + "\0";
+            if (Dimensions.Count != 0)
+                InstanceKey += String.Join("\0", Dimensions.Select(pair => pair.Key + "\0" + pair.Value));
             Qualified = (bool)input["Qualified"];
-            var observed = CatalogInput.Map(CatalogInput.Require(input, "Facts"), CatalogInput.MaximumFacts);
+            var observed = CatalogInput.Map(CatalogInput.Require(input, "Facts"), CatalogInput.MaximumFacts, scratch: keys);
             columns = plan.Columns(Family);
             cells = new object[columns.Count];
             if (!Qualified)
@@ -2827,10 +2878,12 @@ namespace ADAnalyzer.Assessment
             if (observations == null)
                 throw CatalogInput.Invalid();
             var seen = new Dictionary<string, CatalogRow>(StringComparer.Ordinal);
+            // Reuse only the key collision check within this page. Each admitted map owns its data.
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (object observation in observations)
             {
                 cancellation.ThrowIfCancellationRequested();
-                var fields = CatalogInput.Map(observation, 11);
+                var fields = CatalogInput.Map(observation, 11, scratch: keys);
                 foreach (string name in fields.Keys)
                 {
                     if (name != "Family" && name != "SubjectId" && name != "EvidenceId" &&
@@ -2856,7 +2909,7 @@ namespace ADAnalyzer.Assessment
                         throw CatalogInput.Invalid();
                     continue;
                 }
-                var row = new CatalogRow(fields, plan, request, pagePolicies);
+                var row = new CatalogRow(fields, plan, request, pagePolicies, keys);
                 if (pageGroups != null)
                     pageGroups.Observe(row.Links);
                 bool temporary = request != null && plan.PopulationBindings.Count != 0;
