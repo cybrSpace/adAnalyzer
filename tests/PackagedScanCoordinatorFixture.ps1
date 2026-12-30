@@ -3345,6 +3345,40 @@ function Test-DormantCharge($Store, $Custody, $History, $Editions, $Route, $Revi
     [IO.File]::Delete($config)
 }
 
+# Model a stop immediately before removing the final claim. Use a real retired
+# ticket from this store. No surviving report, stage or receipt is replaced.
+function Add-RetirementFixtureClaim($Store, $Custody, $Approval, $Retention, [guid]$Request, [byte[]]$Ticket, [switch]$WrongDone) {
+    $static = [Reflection.BindingFlags]'NonPublic,Static'
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $type = [ADAnalyzer.Assessment.ScanCoordinator].Assembly.GetType('ADAnalyzer.Assessment.CatalogPublication', $true)
+    $key = 'report-' + $Retention.Partition.ToString('N') + '-' + $Request.ToString('N')
+    $name = $key + '.retiring'
+    $files = Get-PublicationFixtureFiles $Retention.Root $Retention.Remaining
+    Assert-CoordinatorFixture (@($files | Where-Object { $_.Name.StartsWith($key, [StringComparison]::Ordinal) }).Count -eq 0 -and
+        [ADAnalyzer.Assessment.ScanCoordinator]::InspectReportStore($Store) -ceq $Custody) 'Expected an already retired request.'
+    $binding = $type.GetMethod('PartitionBinding', $static).Invoke($null, [object[]]@($Custody, $key, $Approval))
+    $fields = $type.GetMethod('Fields', $static).Invoke($null, [object[]]@($Ticket, 'Settled', $binding, 11))
+    $encode = $type.GetMethod('Encode', $static)
+    if ($WrongDone) {
+        # Substitute another well-formed digest, changing only the final required member.
+        Assert-CoordinatorFixture ($fields.Length -eq 9 -and $fields[8] -cne $fields[4]) 'Expected a distinct Done digest.'
+        $fields[8] = $fields[4]
+        [string[]]$changed = @('Settled', $binding) + $fields
+        $Ticket = $encode.Invoke($null, [object[]]@(,$changed))
+    }
+    [string[]]$claim = @('Retiring', $binding, [Convert]::ToBase64String($Ticket))
+    $payload = $encode.Invoke($null, [object[]]@(,$claim))
+    $directory = $Store.GetType().GetMethod('Open', $instance).Invoke($Store, $null)
+    try {
+        $lease = $directory.GetType().GetMethod('TryAcquireScanLease', $instance).Invoke($directory, [object[]]@($false))
+        Assert-CoordinatorFixture ($null -ne $lease) 'No retirement fixture lease.'
+        try { $null = $type.GetMethod('Confirm', $static).Invoke($null, [object[]]@($directory, $name, $payload)) }
+        finally { $lease.Dispose() }
+    }
+    finally { $directory.Dispose() }
+    @{ Name = $name; Identity = Get-PublicationFixtureIdentity $Store $name }
+}
+
 function Test-ReportHistory($store, $custody, $partition, $route, $revision, $approval, $savedCapture, $Retention) {
     $sample = New-SharedDetailCase
     $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
@@ -3403,6 +3437,10 @@ function Test-ReportHistory($store, $custody, $partition, $route, $revision, $ap
     }
     finally { $broker.Dispose(); $script:pilotDrained = $true }
     Assert-ReportTurnover $store $custody $partition $history $editions $route $latest $savedCapture $Retention
+    $bad = Add-RetirementFixtureClaim $store $custody $approval $Retention $Retention.Short $Retention.ShortTicket -WrongDone
+    $badPath = Join-Path $Retention.Root $bad.Name
+    $Retention.Remaining += $bad.Name
+    $Retention.Original[$bad.Name] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($badPath))
     # Same host and restored profile. Only the approved partition can claim the first report at equality.
     $roster.Revision = $latest
     $roster.Mode = 'Removed'
@@ -3419,7 +3457,24 @@ function Test-ReportHistory($store, $custody, $partition, $route, $revision, $ap
             $broker.StartListening()
             Assert-CoordinatorFixture ($clock.Reads -gt 0 -and $job.Order.Count -eq 0 -and
                 $roster.Dispatches.Count -eq 0 -and $roster.Calls.Count -eq $calls) 'Retirement skipped maintenance or replayed work.'
-            if ($registered -eq $partition) { Assert-RetainedFiles $Retention $savedCapture.RequestId }
+            if ($registered -eq $partition) {
+                # Startup must preserve the malformed claim while retiring the other due publication.
+                Assert-CoordinatorFixture ([IO.File]::Exists($badPath)) 'Startup discarded a claim with a contradictory Done digest.'
+                Assert-RetainedFiles $Retention $savedCapture.RequestId
+                $good = Add-RetirementFixtureClaim $store $custody $approval $Retention $savedCapture.RequestId $Retention.DefaultTicket
+                Assert-CoordinatorFixture ($good.Identity -cne $bad.Identity) 'Retirement controls shared an identity.'
+                $sweep = $broker.GetType().GetMethod('SweepExpiredReports', [Reflection.BindingFlags]'NonPublic,Instance')
+                foreach ($pass in 1, 2) {
+                    $reads = $clock.Reads
+                    $null = $sweep.Invoke($broker, $null)
+                    Assert-CoordinatorFixture ($clock.Reads -gt $reads -and -not [IO.File]::Exists((Join-Path $Retention.Root $good.Name))) (
+                        "The valid final claim was not cleared at retirement pass $pass."
+                    )
+                    Assert-RetainedFiles $Retention
+                    Assert-CoordinatorFixture ($job.Order.Count -eq 0 -and $roster.Dispatches.Count -eq 0 -and
+                        $roster.Calls.Count -eq $calls) 'Pending retirement replayed a scan or requested operator access.'
+                }
+            }
             else {
                 Assert-RetainedFiles $Retention
                 if ($registered -eq $Retention.OtherPartition) {
@@ -3434,6 +3489,14 @@ function Test-ReportHistory($store, $custody, $partition, $route, $revision, $ap
         }
         finally { $broker.Dispose(); $script:pilotDrained = $true }
     }
+    # Remove only our injected malformed claim after all listeners close.
+    Assert-RetainedFiles $Retention
+    Assert-CoordinatorFixture ((Get-PublicationFixtureIdentity $store $bad.Name) -ceq $bad.Identity -and
+        [ADAnalyzer.Assessment.ScanCoordinator]::InspectReportStore($store) -ceq $custody) 'The malformed claim was replaced.'
+    [IO.File]::Delete($badPath)
+    $Retention.Remaining = @($Retention.Remaining | Where-Object { $_ -cne $bad.Name })
+    $Retention.Original.Remove($bad.Name)
+    Assert-RetainedFiles $Retention
     $expected = $retention.Remaining
     Assert-CoordinatorFixture ($expected.Count -eq 16 -and @($expected -clike '*.failed').Count -eq 4 -and
         @($expected -clike '*.catalog').Count -eq 1) (
@@ -3776,8 +3839,14 @@ function Test-SharedSave {
     )
     $beforeRead[$ticketName] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($ticketPath))
     Assert-RestartedReport $root $custody $partition $route $revision $lostRequest $savedCapture -Observe
+    $defaultName = 'report-' + $partition.ToString('N') + '-' + $savedCapture.RequestId.ToString('N') + '.settled'
+    $null = Get-PublicationFixtureIdentity $store $defaultName
+    $stream = [IO.File]::OpenRead((Join-Path $root $defaultName))
+    try { $defaultTicket = $readTicket.Invoke($null, [object[]]@($stream, 4096, $true)) }
+    finally { $stream.Dispose() }
     $retention = @{
         Root = $root; Partition = $partition; Short = $lostRequest; Evaluation = $evaluation
+        ShortTicket = $restoredTicket; DefaultTicket = $defaultTicket
         OtherPartition = $otherPartition; OtherRequest = $otherRequest; OtherRefusal = $otherRefusal
         Original = $beforeRead; Remaining = $expected; DefaultDue = $savedCapture.CompletedAt.AddDays(30)
         DormantDue = $otherCapture.CompletedAt.AddDays(60); DormantBytes = $otherBytes
@@ -8643,6 +8712,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged report retirement preserved a published result while its terminal journal was held'
     'PASS packaged report expiry enforced seven and thirty days across revision changes and refused further disclosure while pinned'
     'PASS packaged broker startup removed only the due settled report in its approved partition and preserved quota refusals'
+    'PASS packaged retirement preserved a contradictory Done digest while clearing a due publication and a valid final claim'
     'PASS packaged same-label report partition retained its exact report and quota refusal through original expiry'
     'PASS packaged dormant report stayed charged through two host quota refusals and the next Save succeeded after authorized retirement'
     'PASS fresh packaged broker reconciled the lost reply twice by exact request without restarting work'

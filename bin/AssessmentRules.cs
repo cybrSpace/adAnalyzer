@@ -2943,6 +2943,18 @@ namespace ADAnalyzer.Assessment
                 approval.ProfileId, approval.Route.ToString("D")));
         }
 
+        // The ticket must still identify the same receipt chain when a restart finds
+        // only the retirement claim. Derive the last three digests on both paths.
+        private static byte[] SettlementTicket(string binding, DateTimeOffset due, string selection,
+            string identity, Guid attempt, string choiceDigest, string intentDigest, string destination)
+        {
+            string owned = Digest(Encode("Owned", intentDigest, identity));
+            string prepared = Digest(Encode("Prepared", owned, destination));
+            return Encode("Settled", binding, due.ToString("o", CultureInfo.InvariantCulture), selection,
+                identity, attempt.ToString("N"), choiceDigest, intentDigest, owned, prepared,
+                Digest(Encode("Done", prepared, "Published")));
+        }
+
         // This ticket survives request-batch turnover. Each digest binds the receipt for this
         // exact publication, including its original edition and attempt, even after partial removal.
         internal void ConfirmSettlement()
@@ -2958,12 +2970,8 @@ namespace ADAnalyzer.Assessment
                 if (ReadOutcome(directory, "Retention", out intent, out content, out identity) != "Published" ||
                     !content.Expires.HasValue || Read(directory, prefix + ".retiring") != null)
                     return;
-                string owned = Digest(Encode("Owned", Digest(intent), identity));
-                string prepared = Digest(Encode("Prepared", owned, destination));
-                var ticket = Encode("Settled", PartitionBinding(Custody, prefix, Original),
-                    content.Expires.Value.ToString("o", CultureInfo.InvariantCulture), content.Selection,
-                    identity, Attempt.ToString("N"), Digest(choice), Digest(intent), owned, prepared,
-                    Digest(Encode("Done", prepared, "Published")));
+                var ticket = SettlementTicket(PartitionBinding(Custody, prefix, Original), content.Expires.Value,
+                    content.Selection, identity, Attempt, Digest(choice), Digest(intent), destination);
                 Require(directory, "Retention", content.Selection);
                 Confirm(directory, prefix + ".settled", ticket);
             }
@@ -3037,6 +3045,17 @@ namespace ADAnalyzer.Assessment
                 return;
             var content = new Content(fields[1]);
             var attempt = Guid.ParseExact(fields[3], "N");
+            if (attempt == Guid.Empty)
+                return;
+            for (int i = 4; i <= 5; ++i)
+            {
+                var digest = Convert.FromBase64String(fields[i]);
+                if (digest.Length != 32 || Convert.ToBase64String(digest) != fields[i])
+                    return;
+            }
+            string destination = key + ".catalog";
+            Match(ticket, SettlementTicket(binding, due, content.Selection, fields[2], attempt,
+                fields[4], fields[5], destination));
             using (var stage = CheckpointStore.OpenExisting(directory, key + "-" + attempt.ToString("N") + ".stage"))
                 if (stage != null)
                     return;
@@ -3054,10 +3073,15 @@ namespace ADAnalyzer.Assessment
                 var record = Read(directory, key + children[i]);
                 if (record == null ? !resume : Digest(record) != fields[4 + i])
                     return;
+                if (record != null && children[i] == ".intent")
+                {
+                    var original = new Content(Fields(record, "Intent", fields[4], 7));
+                    if (original.Expires != due || original.Selection != content.Selection)
+                        return;
+                }
             }
             // An active reader denies this exclusive open. A durable retirement claim is
             // required before deleting the original and for every restart with missing children.
-            string destination = key + ".catalog";
             if (!directory.DiscardAuthenticatedChild(destination, file =>
             {
                 if (directory.GetProtectedChildIdentity(file, destination) != fields[2] || !content.Matches(file))
