@@ -5,12 +5,16 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Management.Automation;
 using System.Runtime.InteropServices;
+using System.Runtime.Serialization.Json;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 
 namespace ADAnalyzer.Assessment
 {
@@ -3800,9 +3804,280 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // A catalog is passive data. Read once, refuse ambiguous keys before building
+    // dictionaries and leave role, approval and evidence admission to the Plan.
+    internal static class CatalogFile
+    {
+        private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+
+        private static InvalidDataException Invalid(string reason)
+        {
+            return new InvalidDataException("Invalid ADEnvironment catalog: " + reason + ".");
+        }
+
+        private static FileStream Open(string path)
+        {
+            bool windows = Environment.OSVersion.Platform == PlatformID.Win32NT;
+            if (String.IsNullOrEmpty(path) || !path.EndsWith(".json", StringComparison.Ordinal) ||
+                !(windows ? Regex.IsMatch(path, @"\A[A-Za-z]:[\\/][^:]+\z") :
+                    path.StartsWith("/", StringComparison.Ordinal) && !path.StartsWith("//", StringComparison.Ordinal)))
+                throw Invalid("expected an absolute local .json path");
+            path = Path.GetFullPath(path);
+            if (windows)
+                return ApprovedLocalFile.Open(path);
+            string component = "/";
+            foreach (string part in path.Substring(1).Split('/'))
+            {
+                component = Path.Combine(component, part);
+                if (LocalFileAdmission.IsReparsePoint(File.GetAttributes(component)))
+                    throw Invalid("symbolic link");
+            }
+            if (!LocalFileAdmission.IsOrdinaryFile(File.GetAttributes(path)))
+                throw Invalid("expected an ordinary file");
+            return File.OpenRead(path);
+        }
+
+        private static Hashtable Read(string path)
+        {
+            byte[] bytes;
+            using (var stream = Open(path))
+            using (var input = new BinaryReader(stream))
+            {
+                long size = stream.Length;
+                if (size == 0 || size > 1024 * 1024)
+                    throw Invalid("expected 1 to 1048576 bytes");
+                int length = (int)size;
+                bytes = input.ReadBytes(length);
+                if (bytes.Length != length || stream.ReadByte() != -1)
+                    throw Invalid("length changed during read");
+            }
+            var quotas = new XmlDictionaryReaderQuotas {
+                MaxDepth = 32, MaxStringContentLength = 4096, MaxNameTableCharCount = 65536
+            };
+            try
+            {
+                int start = bytes.Length >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 ? 3 : 0;
+                int length = bytes.Length - start;
+                Utf8.GetCharCount(bytes, start, length);
+                // The framework reader can stop at the first object or accept a trailing comma.
+                int depth = 0;
+                bool quoted = false;
+                byte previous = 0;
+                for (int i = start; i < bytes.Length; i++)
+                {
+                    byte b = bytes[i];
+                    if (quoted && b == '\\') { i++; continue; }
+                    if (quoted && b < 32) throw Invalid("control character");
+                    if (b == '"') quoted = !quoted;
+                    if (quoted || b == ' ' || b == 9 || b == 10 || b == 13) continue;
+                    if (depth == 0 && (previous != 0 || b != '{')) throw Invalid("expected one object");
+                    if (b == '{' || b == '[') depth++;
+                    if (b == '}' || b == ']')
+                    {
+                        if (previous == ',') throw Invalid("trailing comma");
+                        depth--;
+                    }
+                    previous = b;
+                }
+                if (depth != 0 || quoted || previous != '}') throw Invalid("incomplete object");
+                using (var reader = JsonReaderWriterFactory.CreateJsonReader(bytes, start, length, Utf8, quotas, null))
+                {
+                    reader.MoveToContent();
+                    int remaining = 524288;
+                    var root = Value(reader, ref remaining) as Hashtable;
+                    if (root == null || reader.MoveToContent() != XmlNodeType.None) throw Invalid("expected one object");
+                    return root;
+                }
+            }
+            catch (XmlException) { throw Invalid("malformed or over-limit JSON"); }
+            catch (EncoderFallbackException) { throw Invalid("unpaired Unicode surrogate"); }
+            catch (DecoderFallbackException) { throw Invalid("invalid UTF-8"); }
+        }
+
+        private static object Value(XmlDictionaryReader reader, ref int remaining)
+        {
+            if (--remaining < 0 || reader.NamespaceURI.Length != 0 || reader.AttributeCount != 1)
+                throw Invalid("unexpected property or excessive input");
+            string type = reader.GetAttribute("type");
+            if (type == "object")
+            {
+                var map = new Hashtable(StringComparer.Ordinal);
+                var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                reader.ReadStartElement();
+                while (reader.MoveToContent() == XmlNodeType.Element)
+                {
+                    string key = CatalogInput.Name(reader.LocalName);
+                    if (!keys.Add(key) || keys.Count > 256) throw Invalid("duplicate or excessive properties");
+                    map.Add(key, Value(reader, ref remaining));
+                }
+                reader.ReadEndElement();
+                return map;
+            }
+            if (type == "array")
+            {
+                var items = new List<object>();
+                reader.ReadStartElement();
+                while (reader.MoveToContent() == XmlNodeType.Element)
+                {
+                    if (items.Count == 4096) throw Invalid("excessive list");
+                    items.Add(Value(reader, ref remaining));
+                }
+                reader.ReadEndElement();
+                return items.ToArray();
+            }
+            string value = reader.ReadElementContentAsString();
+            if (type == "string" && value.Length <= 4096)
+            {
+                Utf8.GetByteCount(value);
+                return value;
+            }
+            if (type == "boolean" && (value == "true" || value == "false")) return value == "true";
+            if (type == "null") return null;
+            int number;
+            if (type == "number" && Int32.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out number)
+                && number.ToString(CultureInfo.InvariantCulture) == value) return number;
+            throw Invalid("expected a string, Boolean, null or 32-bit integer");
+        }
+
+        private static object[] List(object input)
+        {
+            var items = input as object[];
+            if (items == null || items.Length == 0) throw Invalid("expected a nonempty list");
+            return items;
+        }
+
+        internal static HashSet<string> PolicyInputs(Hashtable rule, RulePredicate applies, RulePredicate when)
+        {
+            var inputs = new HashSet<string>(applies.Parameters, StringComparer.Ordinal);
+            inputs.UnionWith(when.Parameters);
+            if (rule.ContainsKey("disabledWhen"))
+                inputs.UnionWith(RulePredicate.Compile(rule["disabledWhen"]).Parameters);
+            return inputs;
+        }
+
+        internal static object[] Load(string path, Dictionary<string, Hashtable> overrides)
+        {
+            var root = Read(path);
+            if (root.Count != 3 || !"ADEnvironment".Equals(root["catalog"]) || !CatalogLabels.Version.Equals(root["version"]))
+                throw Invalid("expected ADEnvironment version 1 and families");
+            var result = new List<object>();
+            var families = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (object block in List(root["families"]))
+            {
+                var group = CatalogInput.Map(block, 4);
+                string family = CatalogInput.Name(CatalogInput.Require(group, "family"));
+                string guidance = CatalogInput.Name(CatalogInput.Require(group, "guidance"), 1024);
+                if (!families.Add(family) || families.Count > 128 ||
+                    group.Keys.Any(k => k != "family" && k != "guidance" && k != "each" && k != "checks"))
+                    throw Invalid("unknown field or duplicate family");
+                if (group.ContainsKey("each")) CatalogInput.Names(group["each"]);
+                foreach (object item in List(CatalogInput.Require(group, "checks")))
+                {
+                    var rule = item as Hashtable;
+                    if (rule == null || rule.Keys.Cast<string>().Any(k => !Allowed.Contains(k)))
+                        throw Invalid("unknown check field");
+                    string id = CatalogInput.Name(rule["id"]);
+                    if (!ids.Add(id) || ids.Count > 4096) throw Invalid("duplicate or excessive checks");
+                    rule.Add("catalog", "ADEnvironment");
+                    rule.Add("definitionVersion", CatalogLabels.Version);
+                    rule.Add("family", family);
+                    rule.Add("configuredCheckId", id);
+                    rule.Add("needsBinding", new object[0]);
+                    if (!rule.ContainsKey("enabled")) rule.Add("enabled", true);
+                    if (!rule.ContainsKey("kind")) rule.Add("kind", "decision");
+                    if (!rule.ContainsKey("severity")) rule.Add("severity", "Defect");
+                    if (!rule.ContainsKey("guidance")) rule.Add("guidance", guidance);
+                    if (!rule.ContainsKey("each") && group.ContainsKey("each")) rule.Add("each", ((object[])group["each"]).Clone());
+                    if (rule.ContainsKey("unit")) CatalogInput.Name(rule["unit"]);
+                    if (rule.ContainsKey("evidenceGate")) CatalogInput.Name(rule["evidenceGate"], 1024);
+                    CatalogInput.Names(rule["requires"]);
+                    var applies = RulePredicate.Compile(rule["applies"]);
+                    var when = RulePredicate.Compile(rule["when"]);
+                    var fields = new SortedSet<string>(applies.Fields, StringComparer.Ordinal);
+                    fields.UnionWith(when.Fields);
+                    if (rule.ContainsKey("extraFacts"))
+                    {
+                        fields.UnionWith(CatalogInput.Names(rule["extraFacts"]));
+                        rule.Remove("extraFacts");
+                    }
+                    rule.Add("facts", fields.ToArray());
+                    var operands = PolicyInputs(rule, applies, when);
+                    if (rule.ContainsKey("options"))
+                    {
+                        var selected = CatalogInput.Map(rule["options"], 64);
+                        if (overrides == null || rule.ContainsKey("parameters") || selected.Count == 0 ||
+                            !operands.IsSupersetOf(selected.Keys))
+                            throw Invalid("expected only referenced options in a selected profile");
+                        rule.Add("parameters", rule["options"]);
+                        overrides.Add(id, (Hashtable)rule["options"]);
+                        rule.Remove("options");
+                    }
+                    if (!rule.ContainsKey("parameters")) rule.Add("parameters", new Hashtable(StringComparer.Ordinal));
+                    // Some policy inputs feed evidence projection before the predicate runs.
+                    if (fields.Contains("privilegedGroup.count") || fields.Contains("privilegeResolution") ||
+                        id == "group.privileged.foreign.member") operands.Add("Policy.PrivilegedSids");
+                    if (id.StartsWith("gpo.right.", StringComparison.Ordinal)) operands.Add("Policy.AllowedUserRightSids");
+                    if (!operands.SetEquals(CatalogInput.Map(rule["parameters"], 64).Keys))
+                        throw Invalid("missing or unrecognized policy parameter");
+
+                    // Validate before starter defaults can mask malformed input, even when disabled.
+                    if (!(rule["enabled"] is bool)) throw Invalid("enabled must be Boolean");
+                    bool enabled = (bool)rule["enabled"];
+                    rule["enabled"] = true;
+                    new CatalogRule(rule);
+                    rule["enabled"] = enabled;
+                    result.Add(rule);
+                }
+            }
+            return result.ToArray();
+        }
+
+        private static readonly HashSet<string> Allowed = new HashSet<string>(StringComparer.Ordinal) {
+            "id", "when", "applies", "requires", "disabledWhen", "unit", "parameters", "options", "extraFacts",
+            "each", "severity", "kind", "guidance", "enabled", "evidenceGate"
+        };
+    }
+
     // Starter expansion is explicit. Opening an existing profile never reapplies defaults.
     public static class DomainProfile
     {
+        public static object[] ReadTemplates(string catalogPath)
+        {
+            return CatalogFile.Load(catalogPath, null);
+        }
+
+        public static Hashtable FromCatalog(string profileId, string scopeId, string readerViewId, string catalogPath)
+        {
+            var options = new Dictionary<string, Hashtable>(StringComparer.Ordinal);
+            var profile = Create(profileId, scopeId, readerViewId, CatalogFile.Load(catalogPath, options));
+            foreach (Hashtable rule in (object[])profile["Rules"])
+            {
+                string id = (string)rule["id"];
+                // Domain defaults can replace a predicate while leaving its old parameter in the map.
+                var applies = RulePredicate.Compile(rule["applies"]);
+                var when = RulePredicate.Compile(rule["when"]);
+                var used = CatalogFile.PolicyInputs(rule, applies, when);
+                var targets = (Hashtable)rule["parameters"];
+                var fields = CatalogInput.Names(rule["facts"]);
+                if (used.Any(key => !targets.ContainsKey(key)) ||
+                    applies.Fields.Concat(when.Fields).Except(fields, StringComparer.Ordinal).Any())
+                    throw new ArgumentException("Missing catalog input after domain defaults.");
+                Hashtable changes;
+                if (!options.TryGetValue(id, out changes)) continue;
+                foreach (DictionaryEntry change in changes)
+                {
+                    string name = (string)change.Key;
+                    if (!used.Contains(name))
+                        throw new ArgumentException("Catalog option is unused after domain defaults.");
+                    if (!targets.ContainsKey(name) || DomainInventory.IsExternal(id, name))
+                        throw new ArgumentException("Unknown or externally approved catalog option.");
+                    targets[name] = CatalogRule.PolicyValue(id, name, change.Value);
+                }
+            }
+            return profile;
+        }
+
         public static Hashtable Create(string profileId, string scopeId, string readerViewId, object[] templates)
         {
             var rules = CopyRules(templates);

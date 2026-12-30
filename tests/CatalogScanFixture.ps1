@@ -56,6 +56,7 @@ function Assert-IssuedDetail($Report, $Family, $Subject, [int]$Count, [int]$Exce
 }
 
 $templates = @(
+    [ADAnalyzer.Assessment.DomainProfile]::ReadTemplates((Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment.json'))
     foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $PackageRoot 'profiles') -Filter 'Catalog-*.psd1' | Sort-Object Name)) {
         $part = Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $file.FullName
         if ($part.FormatVersion -ne 1) { throw 'Unexpected catalog format.' }
@@ -67,6 +68,248 @@ foreach ($template in $templates) {
     $lookup.Add($template.id, $template)
 }
 if ($lookup.Count -ne 268) { throw 'Incomplete rule inventory.' }
+
+& {
+    # Pin the reviewed example as data, never as executable Markdown.
+    $example = @'
+{
+  "catalog": "ADEnvironment",
+  "version": 1,
+  "families": [{
+    "family": "User",
+    "guidance": "Confirm the observation with the account owner.",
+    "checks": [{
+      "id": "example.account.review",
+      "requires": ["enabled", "lastLogonDate", "assessmentTime"],
+      "applies": {"field": "enabled", "op": "eq", "value": true},
+      "when": {"field": "days.lastlogon", "op": "gte", "value": {"parameter": "Policy.UserInactivityDays"}},
+      "options": {"Policy.UserInactivityDays": 45}
+    }]
+  }]
+}
+'@
+    $run = {
+        $definition = New-ADAnalyzerDomainProfile -ProfileId 'review' -ScopeId 'example.invalid' -ReaderViewId 'audit' -CatalogPath $catalogPath
+        $review = (New-ADAnalyzer -CatalogProfile $definition).Assessment
+        $plan = $review.Plan()
+        $row = @{
+            Family = 'User'
+            SubjectId = 'sample'
+            EvidenceId = 'observed'
+            ScopeId = 'example.invalid'
+            ReaderViewId = 'audit'
+            Qualified = $true
+            Facts = @{ enabled = $true; 'days.lastlogon' = 45 }
+        }
+        $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($review.Scan($plan, @($row)))
+        $report.InspectObject('User', 'sample').Decisions | Select-Object CheckId, Outcome
+    }
+    $doc = [IO.File]::ReadAllText((Join-Path $PackageRoot 'README.md')).Replace([string][char]13, '')
+    $reviewed = $run.ToString().Trim().Replace([string][char]13, '') -replace '(?m)^        ', ''
+    if (!$doc.Contains($example.Replace([string][char]13, '')) -or !$doc.Contains($reviewed)) {
+        throw 'Review the one-file README example.'
+    }
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $catalogPath = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('catalog-' + [guid]::NewGuid().ToString('N') + '.json'))
+    $attempts = [Collections.Generic.List[string]]::new()
+    function Refuse-CatalogProvider { $attempts.Add('unexpected'); throw 'Unexpected acquisition.' }
+    foreach ($name in 'Get-ADObject','Get-ADUser','Get-ADRootDSE','Get-ADDomain','New-PSDrive',
+        'Get-CimInstance','Resolve-DnsName','Invoke-WebRequest','Invoke-RestMethod','Invoke-Command') {
+        Set-Alias -Scope Local -Name $name -Value Refuse-CatalogProvider
+    }
+    try {
+        [IO.File]::WriteAllText($catalogPath, $example, $utf8)
+        $answer = . $run
+        if ($answer.CheckId -cne 'example.account.review' -or $answer.Outcome -cne 'Finding' -or
+            $report.Evaluation.Decisions.Count -ne 1 -or $definition.Rules[0].parameters.'Policy.UserInactivityDays' -ne 45) {
+            throw 'Wrong threshold or result in the one-file README example.'
+        }
+        $roster = @{ User = [string[]]@('sample') }
+        $sources = @{ User = @{ SourceId = 'directory'; AuthorityId = 'independent' } }
+        $pages = @{ 'User/' = @{ Reply = 'CompleteFrom'; Source = 'directory'; Rows = [hashtable[]]@($row) } }
+        $job = New-CatalogWorkerCase $definition $sources $roster $pages -Scope 'example.invalid' -View 'audit'
+        $definition.Rules[0].parameters.'Policy.UserInactivityDays' = 91
+        [IO.File]::WriteAllText($catalogPath, $example.Replace(': 45', ': 46'), $utf8)
+        $later = [ADAnalyzer.Assessment.DomainProfile]::FromCatalog('review', 'example.invalid', 'audit', $catalogPath)
+        $worker = Invoke-CatalogWorkerCase $job @('User/')
+        $new = (New-ADAnalyzer -CatalogProfile $later).Assessment
+        if ($worker.Evaluation.Decisions.Count -ne 1 -or $worker.Evaluation.Decisions[0].Outcome -cne 'Finding' -or
+            $worker.Evaluation.Decisions[0].CheckId -cne 'example.account.review' -or
+            $new.Scan($new.Plan(), @($row)).Decisions[0].Outcome -cne 'ScopedNonfinding') {
+            throw 'The worker lost the admitted option or the next profile reused stale policy.'
+        }
+        $observation = @{
+            Family = 'User'
+            SubjectId = 'employee-1'
+            EvidenceId = 'sample-1'
+            ScopeId = 'contoso.invalid'
+            ReaderViewId = 'audit'
+            Qualified = $true
+        }
+        $roles = {
+            $templates = [ADAnalyzer.Assessment.DomainProfile]::ReadTemplates((Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment.json'))
+            $definition = New-ADAnalyzerDomainProfile -ProfileId 'roles' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -Templates @(
+                $templates | Where-Object id -CEQ 'user.inactivity.logon'
+            )
+            $definition.DomainPolicy.Roles = @(
+                @{
+                    Id = 'Support'
+                    Family = 'User'
+                    Selector = @{ NamePrefix = 'SUP-' }
+                    Overrides = @(
+                        @{ CheckId = 'user.inactivity.logon'; Parameter = 'Policy.UserInactivityDays'; Value = 45 }
+                    )
+                }
+            )
+            $account = $observation.Clone()
+            $account.Facts = @{
+                enabled = $true
+                wellKnownSid = $false
+                acctType = 'personal'
+                'role.name' = 'SUP-example'
+                'days.whenCreated' = 180
+                'days.lastlogon' = 45
+                'range.lastlogon' = 'known'
+            }
+            $service = (New-ADAnalyzer -CatalogProfile $definition).Assessment
+            $service.Scan($service.Plan(), @($account)).Decisions
+        }
+        $services = {
+            $computerCatalog = [ADAnalyzer.Assessment.DomainProfile]::ReadTemplates((Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment.json'))
+            $managed = New-ADAnalyzerDomainProfile -ProfileId 'services' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -ManagedRotationDays 30 -Templates @(
+                $computerCatalog | Where-Object id -CEQ 'computer.os.lifecycle'
+            )
+            $managed.DomainPolicy.InventorySourceId = 'domain-approvals'
+            $managed.DomainPolicy.InventoryVersion = 1
+            $inventory = @{
+                Approved = $true
+                ApprovalId = 'fixture-approval'
+                SourceId = 'domain-approvals'
+                DomainId = 'contoso.invalid'
+                ScopeId = 'contoso.invalid'
+                Version = 1
+                ExpiresUtc = [DateTimeOffset]::UtcNow.AddDays(1)
+                ManagedAccounts = @{ 'svc-1' = @('S-1-5-32-544') }
+            }
+            $api = (New-ADAnalyzer -CatalogProfile $managed -ApprovedInventory $inventory).Assessment
+            $sample = @{
+                Family = 'User'
+                ScopeId = 'contoso.invalid'
+                ReaderViewId = 'audit'
+                SubjectId = 'svc-1'
+                EvidenceId = 'fixture-1'
+                Qualified = $true
+                Facts = @{
+                    managedServiceIdentity = $true
+                    managedRotationDays = 30
+                    managedReaderSids = @('S-1-5-32-544')
+                    managedReadersComplete = $true
+                }
+            }
+            $api.Scan($api.Plan(), @($sample)).Decisions
+        }
+        foreach ($block in $roles, $services) {
+            $reviewed = $block.ToString().Trim().Replace([string][char]13, '') -replace '(?m)^            ', ''
+            if (!$doc.Contains($reviewed)) { throw 'Review the template selection in the README.' }
+        }
+        $role = @(& $roles)
+        $managed = @(& $services)
+        if ($role.Count -ne 1 -or $role[0].Outcome -cne 'Finding' -or
+            ($managed.Outcome -join ',') -cne 'ScopedNonfinding,ScopedNonfinding') {
+            throw 'Wrong results for the two packaged template selection examples.'
+        }
+        $selected = $example.Replace('example.account.review', 'user.inactivity.logon')
+        foreach ($source in 'parameters', 'options') {
+            [IO.File]::WriteAllText($catalogPath, $selected.Replace('"options"', '"' + $source + '"'), $utf8)
+            $effective = [ADAnalyzer.Assessment.DomainProfile]::FromCatalog('review', 'example.invalid', 'audit', $catalogPath)
+            $assessment = (New-ADAnalyzer -CatalogProfile $effective).Assessment
+            $decision = $assessment.Scan($assessment.Plan(), @($row)).Decisions
+            $days = if ($source -ceq 'options') { 45 } else { 90 }
+            $expected = if ($source -ceq 'options') { 'Finding' } else { 'ScopedNonfinding' }
+            if ($effective.Rules[0].parameters.'Policy.UserInactivityDays' -ne $days -or
+                $decision.Count -ne 1 -or $decision[0].CheckId -cne 'user.inactivity.logon' -or
+                $decision[0].Outcome -cne $expected) { throw "Wrong effective inactivity target for $source." }
+        }
+        $off = $example.Replace('"applies":', '"enabled": false, "applies":')
+        [IO.File]::WriteAllText($catalogPath, $off, $utf8)
+        $inactive = New-ADAnalyzerDomainProfile -ProfileId 'review' -ScopeId 'example.invalid' -ReaderViewId 'audit' -CatalogPath $catalogPath
+        if ($inactive.Rules.Count -ne 1 -or $inactive.Rules[0].enabled -isnot [bool] -or $inactive.Rules[0].enabled) {
+            throw 'Explicitly disabled selection was changed.'
+        }
+        $check = $example.Substring($example.IndexOf('"checks": [') + 11)
+        $check = $check.Substring(0, $check.IndexOf('}]') + 1)
+        $ignored = $example.Replace('example.account.review', 'user.service.password.expiration.flag')
+        $ignored = $ignored.Replace('days.lastlogon', 'passwordNeverExpires').Replace('"gte"', '"eq"')
+        $ignored = $ignored.Replace('Policy.UserInactivityDays', 'allowNeverExpires').Replace(': 45', ': false')
+        $bad = [ordered]@{
+            UnusedAfterDefaults = $ignored
+            MissingAfterDefaults = $example.Replace('example.account.review', 'policy.lockout.duration').Replace('"options":', '"parameters":')
+            DuplicateCheck = $example.Replace($check, $check + ',' + $check)
+            DuplicateKey = $example.Replace('"version":', '"version": 1, "version":')
+            NestedAlias = $example.Replace('"field": "enabled"', '"field": "enabled", "Field": "different"')
+            Unrecognized = $example.Replace('"version":', '"grant": true, "version":')
+            UnknownCheckField = $example.Replace('"requires":', '"bindings": {}, "requires":')
+            WrongType = $example.Replace(': 45', ': "45"')
+            MissingBinding = $example.Replace('"options":', '"parameters":').Replace('"Policy.UserInactivityDays": 45', '')
+            Oversize = $example + (' ' * 1048576)
+            Malformed = $example.Substring(0, $example.Length - 1)
+            TrailingComma = $example.Replace(': 45}', ': 45,}')
+            AnotherObject = $example + '{}'
+            Overflow = $example.Replace(': 45', ': 2147483648')
+            NullSelection = $example.Replace('"applies":', '"enabled": null, "applies":')
+            UnknownParameter = $example.Replace('"options"', '"parameters"').Replace(': 45}', ': 45, "typo": 1}')
+            DisabledType = $example.Replace('"applies":', '"enabled": false, "applies":').Replace('"options"', '"parameters"').Replace(': 45}', ': "45"}')
+            InvalidText = $example.Replace('account owner.', 'account owner.\ud800')
+            UnsupportedVersion = $example.Replace('"version": 1', '"version": 2')
+        }
+        foreach ($case in $bad.Keys) {
+            if ($example -ceq $bad[$case]) { throw "Unchanged $case control." }
+            [IO.File]::WriteAllText($catalogPath, $bad[$case], $utf8)
+            $failure = $null
+            try {
+                $null = New-ADAnalyzerDomainProfile -ProfileId 'review' -ScopeId 'example.invalid' -ReaderViewId 'audit' -CatalogPath $catalogPath
+            }
+            catch { $failure = $_.Exception.GetBaseException() }
+            if ($case -ceq 'UnusedAfterDefaults' -and $failure.Message -notmatch 'unused after domain defaults') {
+                throw 'An explicit option was silently ignored after starter expansion.'
+            }
+            if ($case -ceq 'MissingAfterDefaults' -and $failure.Message -notmatch 'missing catalog input after domain defaults') {
+                throw 'Starter expansion accepted a predicate with missing inputs.'
+            }
+            if ($case -cin 'DuplicateKey', 'NestedAlias' -and $failure.Message -notmatch 'duplicate or excessive properties') {
+                throw "Did not detect duplicate keys in $case."
+            }
+            if (($failure -isnot [ArgumentException] -and $failure -isnot [IO.InvalidDataException]) -or
+                $failure.Message -notmatch 'catalog|predicate') { throw "Unverified refusal for $case. $failure" }
+        }
+        [IO.File]::WriteAllText($catalogPath, $example, $utf8)
+        foreach ($path in [IO.Path]::GetFileName($catalogPath), ($catalogPath + '.JSON'), ($catalogPath + '.missing.json')) {
+            $failure = $null
+            try { $null = [ADAnalyzer.Assessment.DomainProfile]::ReadTemplates($path) }
+            catch { $failure = $_.Exception.GetBaseException() }
+            if ($path.EndsWith('.missing.json')) {
+                if ($failure -isnot [IO.FileNotFoundException]) { throw 'Missing local catalog did not fail closed.' }
+            }
+            elseif ($failure.Message -notmatch 'absolute local') { throw 'Expected exact local JSON path rejection.' }
+        }
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+            $alias = [IO.Path]::Combine([IO.Path]::GetDirectoryName($catalogPath),
+                ([IO.Path]::GetFileNameWithoutExtension($catalogPath).ToUpperInvariant() + '.json'))
+            if ($alias -ceq $catalogPath) { throw 'Need a case-variant file name.' }
+            $failure = $null
+            try { $null = [ADAnalyzer.Assessment.DomainProfile]::ReadTemplates($alias) }
+            catch { $failure = $_.Exception.GetBaseException() }
+            if ($failure -isnot [IO.IOException]) { throw 'A case alias selected an unintended catalog.' }
+        }
+        if ($attempts.Count -or $job.Pages.Calls.Count -ne 1 -or $job.Proofs.Calls.Count -ne 1) {
+            throw 'Unexpected acquisition on local file admission.'
+        }
+        Write-Host "PASS one-file catalog README, frozen worker options and admission refusals via $Loader"
+    }
+    finally {
+        [IO.File]::Delete($catalogPath)
+    }
+}
 
 & {
     param($Loader,$ComputerRule)
@@ -9408,6 +9651,159 @@ Write-Host "PASS domain inventory admission and check isolation via $Loader"
 & {
     # Two families deliberately use the same subject label.
     $profile = New-ADAnalyzerDomainProfile -ProfileId 'all' -ScopeId 'example.invalid' -ReaderViewId 'unit'
+    # Check the unmodified default returned by New-ADAnalyzerDomainProfile before Plan or Scan.
+    # The ordered checks below were frozen independently from the seven original ADEnvironment parts.
+    # They include the starter defaults, external inventory placeholders and every returned field.
+    & {
+        param($BuiltIn)
+        function ConvertTo-DefinitionText($Value) {
+            # Keep absence, null, empty collections, scalar types and sequence order distinct.
+            # Sort dictionary keys ordinally. String lengths count UTF-16 code units.
+            if ($null -eq $Value) { return 'N' }
+            if ($Value -is [bool]) {
+                if ($Value) { return 'T' }
+                return 'F'
+            }
+            if ($Value -is [int]) { return 'I' + $Value.ToString([Globalization.CultureInfo]::InvariantCulture) + ';' }
+            if ($Value -is [string]) { return 'S' + $Value.Length.ToString([Globalization.CultureInfo]::InvariantCulture) + ':' + $Value }
+            if ($Value -is [array]) {
+                $items = foreach ($item in $Value) { ConvertTo-DefinitionText $item }
+                return '[' + ($items -join '') + ']'
+            }
+            if ($Value -is [Collections.IDictionary]) {
+                [string[]]$keys = @($Value.Keys)
+                [Array]::Sort($keys, [StringComparer]::Ordinal)
+                $fields = foreach ($key in $keys) {
+                    ConvertTo-DefinitionText $key
+                    ConvertTo-DefinitionText $Value[$key]
+                }
+                return '{' + ($fields -join '') + '}'
+            }
+            throw 'Unexpected value type in the default catalog.'
+        }
+
+        function Get-DefinitionDigest([string]$Text) {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { [Convert]::ToBase64String($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))) }
+            finally { $sha.Dispose() }
+        }
+
+        $expected = @'
+policy.setting.invalid 1FX/BSYzlmGWKd8i+yNI2F3fDQRLjpg3J0fDjJfggTc=
+policy.setting.secret z8khH1MKIibgr1kOfHE96HQU30Ghp/B+rKADkZk72nE=
+policy.lockout.threshold wnQ4iM+jYh92VtnQgF8krjIhRpfc03gjCTaB2RH/GXI=
+policy.lockout.duration WB9ZyLHrngzjMgxqSUkienCx0sNTSxK7mmFwUPQvXLA=
+policy.lockout.reset ODlbgQCKAmxWFLnWCwKGOGBGDyncgd6p+TUP6c9CGzw=
+policy.password.reversible CCLk9cmPcSmUEXZgYIurZQRVX2pQTj5glshO2LM+MEM=
+policy.password.maximum.age /t0+pVxWpumMlkd4t6rMN90bSsmhpl3coJkY+NFgZr0=
+policy.password.minimum.age EDROsIXeu5M1+D5JzWPQzjMg8gNihvH4tCZCdZhG4uI=
+policy.password.minimum.length hG5dcYs/4o/LPHigGKJIqaTGB4eVE75+3vBiSJKSXJI=
+policy.password.history 9jD4T8FOmwqZi6EZz1hunlli3pNg5jfohkQ97rUCYGc=
+policy.password.complexity 4uG6IWtTZ26zgcEq+tdX/8IOA130WISatgd0KqluZUI=
+user.disabled.stale KVG2KQdbIQBT1Vg2cZ0uvm99qMLFoGLbHiqdY3F0xhs=
+user.personal.expiration.remaining.1 fBucwW3TTqrUAZRwXu6o5gG1egU0g0L+qU5PYfzNo20=
+user.personal.expiration.remaining.2 mHvqWIUjIKYZHN6BhG1IjqEryQlJ62yski/gPa+/Tgo=
+user.personal.expiration.remaining.7 ro7xx2/Yh8c51fvlCFWXP/4BfTNlnmw2uXbFvCS7ybA=
+user.personal.expiration.remaining.21 WcgwytMXkeb69G6Yxu6582r2shuEgjUKHx9CnhiApCk=
+user.service.expiration.remaining.1.30 q4pLh03P6pW1xh8h1HVC/cnj4LmpdBMhxwp646FhGqQ=
+user.service.expiration.remaining.31.60 hHT4p846zkx7O2Cf5BDpBUZA2W2tozvaRl833jhbEiA=
+user.service.expiration.remaining.61.90 phplsiSxA4dK9M4CablfABYi3M71NkvLHp82sua+nUA=
+user.personal.password.age 3FtHYjp5uch4M5JxvVCUFcXQU37HQ6Bk8zL6zDhdfso=
+user.service.password.age PHyLH+dYhd+iJpJXxv9umNQXXTX2B1sTe4MZxa1LQZU=
+user.inactivity.logon ZsnHZGP16EmXgLnNC0AwbiYbJOoaL0RBL8X2s/YfhZE=
+user.personal.password.expiration.flag XW3Y925PmZVbOHVtojSyebTrtBfSy6lf1p+7ZsYX+B8=
+user.service.password.expiration.flag Tpe1868Xmb8o7VDvhq6r66D+Kcw3Yk8m9o6xGqIVECg=
+user.password.reversible Ooe0HxqJarxy3YpGEtU3v6k4XofFq4dGM4b0uWWb//0=
+user.encryption.des OCf134YyS431gvbOY2Zc1WHHXpYl/xlSYQwe6c85X6I=
+user.password.optional X3T9K0dxp8lAajVt2/B6dJxELjxaRIX1YzieTLbrdvw=
+user.kerberos.preauth.optional 19yeGNnOeWNlxN+zs+tsveXGpPPo5/T7TSHGOegbNuQ=
+user.delegation.protocol.transition Vn15QU/HjWY6S/+nUpPZiJedREFuRiiIXDwxovar1UA=
+user.delegation.unconstrained rPbR6zNfokK2pyfZ6Xw+mfrhI4WwvrMGDespiIe4G8o=
+user.personal.privileged.membership QntWzFmYb0Gxbmb4bhv6tzANOjXhdRFqncaOIYdxhXQ=
+user.service.privileged.membership LFNrZ++PDRZKyX9TOgBhcTG6XzeoHRge2As/+Gxro0I=
+user.admincount.without.privileged.membership Uil3nOgk+vEbPa+0Ly0xF0C6P2PxzLlTE30c4En82BY=
+user.password.change.denied Sd+pQHPdr2FBrCCGi+nqis2g8O6RVEsb/d878U/xrLk=
+user.personal.spn.present /f6gpAXdDAJadl5zSzuhrBsOTZqYFdhwz3TaJsPVcnU=
+user.service.spn.present dDXzWSaqROuKwZqO57wDDPZhTf/j9dm0xqz5b4nmbik=
+user.password.change.next.logon 7x+ZwgzKqmHBzY0CXJ+BhuQjG/nbgKUivJkaBzzDViM=
+user.sid.history sl6wRlUjkYU1+QjyLd+j85FG72DOTvtkbrztbshvwaA=
+user.deletion.protected oqsfVrD6QBGi1af1wQLzwqhD+kISIg0WUtILWBYpZR0=
+group.owner.missing w4AQsfMRCqCc7z1E1l732c+p2urgrjafTgJm/VZilX8=
+group.privileged.foreign.member XHP/xI8D5q3PX32s/MpgJ1oVmJbJfuNOy9aC/fNZNk0=
+group.builtin.operators.members Lmyu0w4HAPyfbEX7wIro816eLcXnX9iV96KKDfmqAYQ=
+group.nested 79kceXrHsl9GQN9r/HUpuA/XFZwvPPTIIRVZ+iQC5c0=
+group.empty Si0jnK1DehMDQ/66SgtQjBPV1kpsF5eGxe83OSlpiZc=
+computer.disabled.stale +Ab9KK7DvTTNuxxosLJP611JD9F+XTcaj3vOofTp/k4=
+computer.inactivity.logon /yE/zMSHBBtEByc8DLJ+cOZJA+lOqDZds4YyaGW6LfU=
+computer.inactivity.password eHI7ug7lD4d625c1/FRQ6a456+TlUTqQTDxVtxHYuwo=
+computer.os.lifecycle OFbmXMbtCGJb2ujIvvjqGoXge2jxRmRHQ+AyhNlSATw=
+gpo.report.unreadable fPa2xE9ANhplfT1kxf26AzDhdj0aTQyyyDx7cipuQ+4=
+gpo.setting.invalid uir62HEYrdrAWji1n//iyGM21bFQjFQaYMIbhxa00nk=
+gpo.setting.secret Gpty1LYkWNw0755zWpLwutInAaSMbcsXcux1Rp0ZaOE=
+gpo.account.password.maximum.age UOyD4pgFgsJCoIs02pKRelq5L7gpak6OvK74VRBu/es=
+gpo.account.password.minimum.age RijJvIdF6XNcAKn/zeo95NKmGl4qNJRitHKnzgWej7M=
+gpo.account.password.minimum.length r1apprYzcXxHecKbdnwY0dHxCyEbz77Nx1IXRyLdbG0=
+gpo.account.password.complexity P4Lic6+SRJbYWDmZCse9xelrlwThoKRCGxkiXSC3Jms=
+gpo.account.password.history 4e/pEeWHD3Jo1DrjOMu0BHC0qxiUB8fXhY81HOSyR3Q=
+gpo.account.password.reversible 2vYqecq8cdzsPhmvCo56F4Tl5TK8piA90BcFQEifTUc=
+gpo.account.lockout.threshold lOfDAkSKn5p0eunFYhK/mzKYt7do7w9NQfXxl2FtkEw=
+gpo.account.lockout.duration q6vSKvHulj/i+tpb2P4foT5IpfbCLQ5LuGQl6sWJUjM=
+gpo.account.lockout.reset f8eGM8THrMk4Z0Rer07xhk7uHHQGpD831SfWP4H33Iw=
+gpo.lm.compatibility BUtugc7V9q3upCI67BhGrGXbW/NvhpB0e8gDsbtB7LA=
+gpo.smb.server.sign.negotiated tVVz3UZkMtvRl78EUcVfqBR41rI6yktuONSPD1sHtzY=
+gpo.smb.server.sign.always gRkataw9v9hw+suc1/ZdH/yYDv9AkQ9I7KwAFWEzbzA=
+gpo.smb.client.unencrypted 30Cny/tisc080FVMeDPQuLPMmEtuFSHkq+TpLeqq84Y=
+gpo.anonymous.sid.translation AsDdKTdQAEwuU/NbaSreaGxDsrACU3kKCoJJLlgx9y8=
+gpo.anonymous.everyone 2AlKwJKqiWlY6FvtbB+qySMY8iyOiHmTPEV82Pwx2mI=
+gpo.anonymous.pipe LNn5712LekoZiv6M29w9AuGoDwBO2ib8enBrVkXmLzU=
+gpo.anonymous.share 8OezPG+UryoA9cdKJfK2kLHA7VBPKYPZkeXkh6BIVZg=
+gpo.anonymous.restriction yUPF3qcVdZtIyNtqmFw/nnyEoFcqdrJX7z7b1LT1NcU=
+gpo.anonymous.sam YDPqQKD7DjkUVxtjr5X4IZ4W58RjlUnM7zxiIyPn+Tg=
+gpo.anonymous.sam.shares I7m/2FsrCEOsX/y6IJ6a24zPMSAIrTlXJqjcwuJrwhM=
+gpo.smb.client.sign.negotiated N4idsbM+qJnF7Y4EBXi7Azk/ZoX4KvJ0O1MTJZcfDuU=
+gpo.smb.client.sign.always Dtrg0Z8Xfs0gEepbFIVOI6di9yjiEDNSPHWB0wV6tJ0=
+gpo.channel.sign.or.encrypt KpVC+iZjCWwoxfdFGYEXo8JYl63bzIE0zl+YwlijCsI=
+gpo.channel.encrypt.possible 5j/Wu1d/xSXL+hzDWBI9nFoIHGeabBUoVVwDip6x8Hk=
+gpo.ldap.server.sign Rq+zbGQT1DN1+O+htb1v7g6xyID7qVf4EZZyCAkh7FI=
+gpo.ldap.client.sign SItAUFGQg38ASkbon/ovqmyxwuBS0fFkxUcX2QYMLTw=
+gpo.uac.builtin.approval KNa6g64q4+exQg/kMcZMzRDok0+Qbf3oI0suOXc6xKA=
+gpo.uac.uiaccess 7pYG7pduXetFDGWrMxPx7a+3nXuZ6KpzRhI5tt5O2kk=
+gpo.uac.elevation.prompt aqaesbAKm9yWS1HKoZM927xG2+I0wJtAIarIy8AYcIY=
+gpo.uac.installer.detection ayhEwREm1Pn1spDRT2qFYqe6S3jBbo2yOYXmwc6KV4o=
+gpo.uac.administrators.approval sRBKnnVt9/uXMuMgyzZFENxARWPfaLlZFgwnqwQf5xs=
+gpo.right.unconfigured tsT2knujkAavRPJgav8AsOeoLtLAwiH/xj08HV0tjF4=
+gpo.right.invalid J2y868/VvpvUE2iTEvtZmUlrYeP4OMVKzhGZ0v89qr0=
+gpo.right.sid.required yJ59dX724Xxd8XUfpXzYe6EA6CMwRcvt6tUBQQ68FKA=
+gpo.right.member.unapproved ZjvUwBiPLt3xE3k+DPVPJHqfYMcC7ZXVbDA0LJpEtJY=
+'@
+        $expected = $expected -split '\r?\n'
+        $catalog = Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment.json'
+        $single = New-ADAnalyzerDomainProfile -ProfileId 'one' -ScopeId 'example.invalid' -ReaderViewId 'audit' -CatalogPath $catalog
+        $one = (New-ADAnalyzer -CatalogProfile $single -PageSource { throw 'Unexpected catalog read during Plan.' }).Assessment
+        if ($BuiltIn.Rules.Count -ne 268 -or $BuiltIn.Families.Count -ne 52 -or $expected.Count -ne 86 -or
+            $single.Rules.Count -ne 86 -or $one.Plan().ActiveChecks.Count -ne 86) {
+            throw 'Unexpected built-in check or family count.'
+        }
+        for ($index = 0; $index -lt $expected.Count; $index++) {
+            $id, $digest = $expected[$index].Split([char]' ')
+            $rule = $BuiltIn.Rules[$index]
+            if ($rule.configuredCheckId -cne $id -or $rule.id -cne $id -or
+                (Get-DefinitionDigest (ConvertTo-DefinitionText $single.Rules[$index])) -cne $digest -or
+                (Get-DefinitionDigest (ConvertTo-DefinitionText $rule)) -cne $digest) {
+                throw "Default ADEnvironment definition changed at position $($index + 1) for $id."
+            }
+        }
+        # Freeze the family order and all 86 + 171 + 11 template identities, including opt-in and held states.
+        $membership = foreach ($rule in $BuiltIn.Rules) {
+            ConvertTo-DefinitionText @($rule.catalog, $rule.id, $rule.configuredCheckId, $rule.family,
+                $rule.enabled, $rule.ContainsKey('held'), $rule['held'])
+        }
+        $summary = (ConvertTo-DefinitionText $BuiltIn.Families) + ($membership -join '')
+        if ((Get-DefinitionDigest $summary) -cne 'ZuXovd5G5AL9+bxxWi2OjqNYLixeKQm4UG6EiSnvs+Y=') {
+            throw 'The ordered built-in families, check IDs, catalog membership or activation flags changed.'
+        }
+        Write-Host "PASS 86 normalized ADEnvironment definitions and 268 ordered templates via $Loader"
+    } $profile
     $trace = [Collections.Generic.List[string]]::new()
     $read = {
         param($request)

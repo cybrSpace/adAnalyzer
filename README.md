@@ -575,7 +575,48 @@ Inspect the exact family and subject ID to see all issued decisions for the pair
 
 For explicit phases, use `$evidence = $assessment.Collect($plan, @($observation))` and pass the captured evidence to `$assessment.Evaluate($plan, $evidence)` on the same owner. This in-memory path performs no discovery, publication, remediation or automatic recheck.
 
-**Custom selections.** The files under `profiles/Catalog-*.psd1` contain 86 legacy, 171 playbook and 11 worked policy templates. Some overlap. Use a unique configured check ID for each declaration. Supply approved parameters and bindings before planning. Unresolved rule bindings stop planning. Keep the three held templates disabled. The separate backup role requires explicit selection. Sample values illustrate the format.
+**Custom selections.** `profiles/Catalog-ADEnvironment.json` groups 86 checks by object family. The 171 playbook and 11 worked policy templates remain in their own `Catalog-*.psd1` files. Some overlap. Use a unique configured check ID for each declaration. Supply approved parameters and bindings before planning. Unresolved rule bindings stop planning. Keep the three held templates disabled. The separate backup role requires explicit selection.
+
+#### Run one local catalog
+
+For a standalone assessment, save this example as one UTF-8 JSON file. In a fresh shell load the packaged Class or Command route above and set `$catalogPath` to the file's absolute local path. This synthetic rule flags an enabled user after 45 days of inactivity. It assumes qualified activity evidence. This example uses its own check ID. The packaged inactivity rule has additional scope and account-age checks.
+
+```json
+{
+  "catalog": "ADEnvironment",
+  "version": 1,
+  "families": [{
+    "family": "User",
+    "guidance": "Confirm the observation with the account owner.",
+    "checks": [{
+      "id": "example.account.review",
+      "requires": ["enabled", "lastLogonDate", "assessmentTime"],
+      "applies": {"field": "enabled", "op": "eq", "value": true},
+      "when": {"field": "days.lastlogon", "op": "gte", "value": {"parameter": "Policy.UserInactivityDays"}},
+      "options": {"Policy.UserInactivityDays": 45}
+    }]
+  }]
+}
+```
+
+```powershell
+$definition = New-ADAnalyzerDomainProfile -ProfileId 'review' -ScopeId 'example.invalid' -ReaderViewId 'audit' -CatalogPath $catalogPath
+$review = (New-ADAnalyzer -CatalogProfile $definition).Assessment
+$plan = $review.Plan()
+$row = @{
+    Family = 'User'
+    SubjectId = 'sample'
+    EvidenceId = 'observed'
+    ScopeId = 'example.invalid'
+    ReaderViewId = 'audit'
+    Qualified = $true
+    Facts = @{ enabled = $true; 'days.lastlogon' = 45 }
+}
+$report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($review.Scan($plan, @($row)))
+$report.InspectObject('User', 'sample').Decisions | Select-Object CheckId, Outcome
+```
+
+Expect one `example.account.review` finding. The file selects its families and checks directly. No other catalog is searched. Use `options` for explicit policy targets in place of a template's `parameters`, which use the domain starter defaults. If a starter rule would ignore an explicit option or needs an input the file omits, loading fails. Keep credentials, grants and inventory approvals separate. Omitted `enabled`, `kind` and `severity` mean `true`, `decision` and `Defect`. Keep explicit applicability and outcome predicates. A check inherits its family's guidance and position fields unless it supplies its own. The reader accepts one local file up to 1 MiB and 4,096 checks. Missing evidence cannot prove compliance.
 
 **Evidence.** Before marking an observation qualified, its importer must establish source, subject, field visibility, observation interval and applicable policy. Use stable setting or assignment positions in `Dimensions` for rules that declare `each`. Missing evidence stays unknown. Never include credentials or secret values.
 
@@ -759,9 +800,9 @@ Keep approvals outside the profile. The trusted caller verifies the inventory in
 Set `DomainPolicy.Roles` before creating the analyzer. Each role names a family, one selector and the configured checks it changes. Reusing the observation above, this explicit naming convention replaces its 90-day threshold with 45 days for matching accounts.
 
 ```powershell
-$templates = Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment-02.psd1')
+$templates = [ADAnalyzer.Assessment.DomainProfile]::ReadTemplates((Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment.json'))
 $definition = New-ADAnalyzerDomainProfile -ProfileId 'roles' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -Templates @(
-    $templates.Rules | Where-Object id -CEQ 'user.inactivity.logon'
+    $templates | Where-Object id -CEQ 'user.inactivity.logon'
 )
 $definition.DomainPolicy.Roles = @(
     @{
@@ -797,12 +838,12 @@ Overrides apply to editable comparison targets, with a numeric bound or Boolean 
 
 When selected in a new domain profile, the three service expiry warnings, service password age and both never-expire checks also apply to enabled managed service accounts. The warnings use the service password age setting. A verified rotation interval and approved readers do not suppress an explicit never-expire finding. Each configured check keeps its own result.
 
-The domain chooses the managed rotation interval. To add both managed checks, supply the required number of days to the domain profile constructor. This synthetic example uses 30 days. In C#, append the declarations from `DomainProfile.ManagedAccountChecks(30)` before calling `Create`.
+Run the independent domain profile example first to load the packaged types. The domain chooses the managed rotation interval. To add both managed checks, supply the required number of days to the domain profile constructor. This synthetic example uses 30 days. In C#, append the declarations from `DomainProfile.ManagedAccountChecks(30)` before calling `Create`.
 
 ```powershell
-$computerCatalog = Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment-04.psd1')
+$computerCatalog = [ADAnalyzer.Assessment.DomainProfile]::ReadTemplates((Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment.json'))
 $managed = New-ADAnalyzerDomainProfile -ProfileId 'services' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -ManagedRotationDays 30 -Templates @(
-    $computerCatalog.Rules | Where-Object id -CEQ 'computer.os.lifecycle'
+    $computerCatalog | Where-Object id -CEQ 'computer.os.lifecycle'
 )
 $managed.DomainPolicy.InventorySourceId = 'domain-approvals'
 $managed.DomainPolicy.InventoryVersion = 1

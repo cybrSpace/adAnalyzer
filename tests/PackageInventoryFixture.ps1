@@ -24,7 +24,7 @@ $shipment = @(
         'LocalFileAdmission.cs', 'RuntimeSupport.cs', 'Start-ADAnalyzer.ps1'
     )) { 'bin/' + $name }
     'profiles/default.psd1', 'profiles/example.psd1', 'profiles/Catalog-ResultantPolicy-01.psd1'
-    foreach ($part in 1..7) { "profiles/Catalog-ADEnvironment-0$part.psd1" }
+    'profiles/Catalog-ADEnvironment.json'
     foreach ($part in 1..9) { "profiles/Catalog-HardeningPlaybook-0$part.psd1" }
 )
 

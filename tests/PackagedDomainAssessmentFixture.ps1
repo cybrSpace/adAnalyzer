@@ -1822,6 +1822,16 @@ function Edit-GroupCallerInputs($Selected, $Inventory) {
 }
 
 function Test-GroupCatalog($Module, $Credential, [scriptblock]$Create) {
+    # Read the typed catalog only after the first packaged factory call on each loader.
+    $templates = [ADAnalyzer.Assessment.DomainProfile]::ReadTemplates(
+        [IO.Path]::Combine($temporary, 'profiles', 'Catalog-ADEnvironment.json'))
+    $groupCatalog = $domainCatalog.Clone()
+    foreach ($rule in $templates) {
+        if ($rule.family -ceq 'Group') { $groupCatalog.Add($rule.id, $rule) }
+    }
+    Assert-DomainFixture ($templates.Count -eq 86 -and $groupCatalog.Count -eq ($domainCatalog.Count + 5)) (
+        'The packaged ADEnvironment catalog must supply all five Group definitions.'
+    )
     $route = if ($Create) { "$Loader direct" } else { 'Command worker' }
     $collections = [Collections.Generic.HashSet[guid]]::new()
     [DomainAssessmentFixture]::GroupAnchor = [datetimeoffset]::UtcNow
@@ -1841,11 +1851,11 @@ function Test-GroupCatalog($Module, $Credential, [scriptblock]$Create) {
         else { $selected.ObjectFamilies += 'Groups' }
         foreach ($check in $expected.SelectedGroups) {
             if ($arm -ceq 'TwoApprovals') {
-                $configured = $domainCatalog['playbook.hygiene.recorded.group.owner'].Clone()
+                $configured = $groupCatalog['playbook.hygiene.recorded.group.owner'].Clone()
                 $configured.configuredCheckId = $check
                 $selected.Checks += $configured
             }
-            else { $selected.Checks += $domainCatalog[$check].Clone() }
+            else { $selected.Checks += $groupCatalog[$check].Clone() }
         }
         $mode = "MixedGroups$arm"
         [DomainAssessmentFixture]::Reset($mode, 2)
@@ -3692,7 +3702,7 @@ function Read-ADAnalyzerGpoPage {
     $second = [guid]'43d48a22-b8cc-4e0d-94c2-aeca6a185a77'
     # Exercise the first factory call with exact templates from the packaged profiles.
     $domainCatalog = @{}
-    foreach ($shard in 'ResultantPolicy-01', 'HardeningPlaybook-06', 'HardeningPlaybook-07', 'ADEnvironment-03', 'ADEnvironment-04') {
+    foreach ($shard in 'ResultantPolicy-01', 'HardeningPlaybook-06', 'HardeningPlaybook-07') {
         $path = Join-Path $temporary "profiles/Catalog-$shard.psd1"
         foreach ($rule in (Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $path).Rules) {
             $domainCatalog.Add($rule.id, $rule)

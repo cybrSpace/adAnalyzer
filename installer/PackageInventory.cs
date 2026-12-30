@@ -129,7 +129,8 @@ namespace ADAnalyzer.Packaging
 
         private static bool IsPackageFile(string path)
         {
-            if (path == "ADEnvironment.psd1" || path == "README.md" || path == ProviderPath)
+            if (path == "ADEnvironment.psd1" || path == "README.md" || path == ProviderPath ||
+                path == "profiles/Catalog-ADEnvironment.json")
                 return true;
             int slash = path.IndexOf('/');
             if (slash <= 0 || slash != path.LastIndexOf('/') || path.Length > 120)

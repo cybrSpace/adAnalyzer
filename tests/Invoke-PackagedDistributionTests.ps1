@@ -56,8 +56,8 @@ foreach ($line in (Invoke-PackageGit (@('ls-tree', '-r', '--full-tree', $SourceT
 [string[]]$expectedPaths = @($expectedBlobs.Keys)
 [Array]::Sort($expectedPaths, [StringComparer]::Ordinal)
 $shippedBinFiles = @($expectedPaths.Where({ $_.StartsWith('bin/', [StringComparison]::Ordinal) }))
-if ($shippedBinFiles.Count -ne 37 -or $expectedPaths.Count -ne 59) {
-    throw 'The direct-source package must contain 37 files in bin/ and 59 shipped files in total.'
+if ($shippedBinFiles.Count -ne 37 -or $expectedPaths.Count -ne 53) {
+    throw 'The direct-source package must contain 37 files in bin/ and 53 shipped files in total.'
 }
 
 function Get-VerifiedPackageInventory {
@@ -936,6 +936,8 @@ try {
                 "PASS catalog input names, maps and position identity via $case"
                 "PASS missing dimension before qualification on either axis via $case"
                 "PASS CatalogResultantProof $case 11 definitions, 9 example decisions, 13 isolated omissions"
+                "PASS 86 normalized ADEnvironment definitions and 268 ordered templates via $case"
+                "PASS one-file catalog README, frozen worker options and admission refusals via $case"
                 "PASS CatalogControls $case 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
             )) {
                 if (@($catalogOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {

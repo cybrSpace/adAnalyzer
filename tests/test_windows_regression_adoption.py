@@ -401,7 +401,7 @@ class CompletionTests(unittest.TestCase):
             ci.verify_completion(packaged, (unit[0], groups[1]), affected=affected)
 
         smoke = ["PACKAGE_CHECK_SCOPE=FastSmoke", "PACKAGE_SMOKE_LOADERS=Class,Command",
-                 "COLD_CLIENT=StandaloneMixedCaseFile", "PACKAGE_FILES=59", f"PACKAGE_TREE={TREE}",
+                 "COLD_CLIENT=StandaloneMixedCaseFile", "PACKAGE_FILES=53", f"PACKAGE_TREE={TREE}",
                  "PACKAGE_INVENTORY_SHA256=" + "f" * 64,
                  "PASS unpacked package inventory matches tracked Git bytes",
                  "PASS unpacked Windows bundled assembly identity via Manifest and Binary"]
