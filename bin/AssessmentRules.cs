@@ -1171,6 +1171,11 @@ namespace ADAnalyzer.Assessment
         internal IEnumerable<string> Fields { get { foreach (string key in fields) yield return key; } }
         internal IEnumerable<string> Parameters { get { foreach (string key in parameters) yield return key; } }
 
+        internal bool TestsDifferentReference(string field, string reference)
+        {
+            return root.Op == "ne" && !root.Policy && root.Field == field && !root.Parameter && root.Key == reference;
+        }
+
         private RulePredicate(object expression)
         {
             int remaining = 128;

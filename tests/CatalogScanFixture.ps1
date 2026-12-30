@@ -5983,12 +5983,15 @@ foreach ($rule in $templates) {
                 Candidates = @($trial.Candidate)
             }
         }
+        if ($trial.ContainsKey('PolicyOverride')) {
+            foreach ($key in $trial.PolicyOverride.Keys) { $row.Policy[$key] = $trial.PolicyOverride[$key] }
+        }
         return $request.Complete(@($row))
     }.GetNewClosure()
 
-    function Assert-PolicyOracle($Owner, $Plan, [string]$Id, [string]$Expected) {
+    function Assert-PolicyOracle($Owner, $Plan, [string]$Id, [string]$Expected, [switch]$Split, [string]$Reason) {
         $trial.Reads = 0
-        $answer = $Owner.Scan($Plan)
+        $answer = if ($Split) { $Owner.Evaluate($Plan,$Owner.Collect($Plan)) } else { $Owner.Scan($Plan) }
         $report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($answer)
         if ($trial.Reads -ne 1 -or $ambient.Count -or $answer.Evidence.PagesAttempted -ne 1 -or
             $answer.Evidence.FamilyStatus[$trial.Row.Family] -cne 'Terminal' -or
@@ -5996,7 +5999,8 @@ foreach ($rule in $templates) {
             throw "Unexpected acquisition or decision count for $Id."
         }
         $decision = $report.Evaluation.Decisions[0]
-        if ($decision.RuleId -cne $Id -or $decision.CheckId -cne $Id -or $decision.Family -cne $trial.Row.Family -or
+        if (($Reason -and $decision.Reason -cne $Reason) -or
+            $decision.RuleId -cne $Id -or $decision.CheckId -cne $Id -or $decision.Family -cne $trial.Row.Family -or
             $decision.SubjectId -cne 'subject' -or $decision.Outcome -cne $Expected -or
             ($Expected -ceq 'Unknown' -and $null -ne $decision.EvidenceId) -or
             ($Expected -cne 'Unknown' -and $decision.EvidenceId -cne 'evidence')) {
@@ -6101,6 +6105,53 @@ foreach ($rule in $templates) {
                 # The domain default has a different identity from the required assignment.
                 $trial.Candidate.PolicyId = [guid]'99999999-1111-3333-0000-000000000002'
                 Assert-PolicyOracle $owner $plan $id 'Finding'
+            }
+            if ($id -ceq 'playbook.service.fine.grained.password.policy') {
+                $trial.Candidate.PolicyId = [guid]'99999999-1111-3333-0000-000000000002'
+                foreach ($split in $false,$true) {
+                    Assert-PolicyOracle $owner $plan $id Finding -Reason RequiredPolicyAbsent -Split:$split
+                    foreach ($override in @(
+                        @{SubjectId='SUBJECT'}, @{DomainId='elsewhere'}, @{SourceId='dc2'},
+                        @{ReaderViewId='other'}, @{MembershipComplete=$false}, @{DefaultProven=$false},
+                        @{CandidatesComplete=$false}, @{Visible=$false}, @{Eligible=$false}
+                    )) {
+                        $trial.PolicyOverride = $override
+                        Assert-PolicyOracle $owner $plan $id Unknown -Split:$split
+                    }
+                    $trial.Remove('PolicyOverride')
+                    foreach ($key in 'manualServiceIdentity','manualFineGrainedRequirement') {
+                        $trial.Row.Facts[$key] = $false
+                        Assert-PolicyOracle $owner $plan $id NotApplicable -Split:$split
+                        $trial.Row.Facts.Remove($key)
+                        Assert-PolicyOracle $owner $plan $id Unknown -Split:$split
+                        $trial.Row.Facts[$key] = $true
+                    }
+                }
+                # A field-like parameter, altered condition or weaker role test cannot stand in for qualified facts.
+                foreach ($shape in 'parameter','equal','no-role','no-requirement') {
+                    $custom = $rule.Clone()
+                    $custom.when = $rule.when.Clone()
+                    $custom.parameters = @{}
+                    $customProfile = $profile.Clone()
+                    $customProfile.Rules = @($custom)
+                    if ($shape -ceq 'parameter') {
+                        $custom.when.field = 'parameters.resultant.policyId'
+                        $custom.parameters['resultant.policyId'] = 1
+                    } elseif ($shape -ceq 'equal') {
+                        $custom.when.op = 'eq'
+                    } else {
+                        $custom.applies = $true
+                        $absent = if ($shape -ceq 'no-role') { 'manualServiceIdentity' } else { 'manualFineGrainedRequirement' }
+                        $trial.Row.Facts.Remove($absent)
+                    }
+                    $trial.Reads = 0
+                    $alternate = (New-ADAnalyzer -CatalogProfile $customProfile -PageSource $source).Assessment
+                    $intent = $alternate.Plan()
+                    if ($trial.Reads -or $ambient.Count) { throw 'Unexpected custom policy lookup.' }
+                    Assert-PolicyOracle $alternate $intent $id Unknown
+                    if ($shape.StartsWith('no-')) { $trial.Row.Facts[$absent] = $true }
+                }
+                Write-Host "PASS service policy default and scoped applicability via $Loader"
             }
             $defaults++
         }
@@ -7469,6 +7520,83 @@ foreach ($rule in $templates) {
             }
         }
         Write-Host "PASS CatalogWorkerLockout $Loader 16 users, 2 page orders, starter bounds and exact playbook, 384 decisions"
+    }
+
+    # Bind approval by configured check. A missing assignment must not hide a separate complexity decision.
+    & {
+        $id = 'playbook.service.fine.grained.password.policy'
+        $check = 'service.approved-assignment'
+        $peer = 'playbook.service.credential.complexity.policy'
+        $template = $Lookup[$id].Clone()
+        $template.configuredCheckId = $check
+        $definition = [ADAnalyzer.Assessment.DomainProfile]::Create('service-policy', 'approved', 'reader',
+            @($template, $Lookup[$peer]))
+        $definition.DomainPolicy.DomainId = 'domain'
+        $definition.DomainPolicy.InventorySourceId = 'fixture'
+        $definition.DomainPolicy.InventoryVersion = 1
+        $definition.PolicyAuthority = $authority
+        $enrollment = @{ ServiceIdentity = @{ SourceId = 'dc1'; AuthorityId = 'services' } }
+        $roster = @{ ServiceIdentity = [string[]]@('manual') }
+        $row = New-ControlRow manual Default 8511
+        $row.Remove('Membership')
+        $row.Family = $row.Policy.Family = 'ServiceIdentity'
+        $row.Facts = @{ manualServiceIdentity = $true; manualFineGrainedRequirement = $true; approvedSpnInScope = $true }
+        $row.Policy.Candidates[0].Values = @{ 'resultant.complexityRequired' = $false }
+        $pages = @{ 'ServiceIdentity/' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]@($row) } }
+        foreach ($mode in 'approved','missing','invalid','default') {
+            # The worker cannot close a ServiceIdentity membership graph. A default must stay unverified there.
+            $row.Policy.DefaultProven = $mode -ceq 'default'
+            $row.Policy.Candidates[0].Kind = if ($row.Policy.DefaultProven) { 'Default' } else { 'Direct' }
+            $inventory = @{
+                SourceId = 'fixture'; DomainId = 'domain'; ScopeId = 'approved'; Version = 1; Approved = $true
+                ApprovalId = 'synthetic'; ExpiresUtc = [datetimeoffset]::UtcNow.AddMinutes(5); Checks = @{}
+            }
+            $assignment = @{ approvedServicePolicyId = (New-LinkId 8512).ToString('D') }
+            if ($mode -ceq 'invalid') { $assignment.approvedServicePolicyId = [guid]::Empty.ToString('D') }
+            if ($mode -cne 'missing') { $inventory.Checks[$check] = @{ Bindings = $assignment } }
+            $job = New-CatalogWorkerCase $definition $enrollment $roster $pages $inventory
+            $assignment.approvedServicePolicyId = (New-LinkId 8511).ToString('D')
+            $answer = (Invoke-CatalogWorkerCase $job @('ServiceIdentity/')).Evaluation
+            $admitted = $mode -cin 'approved','default'
+            $fields = $job.Pages.Calls.ToArray()[0].RequiredFacts
+            if ($answer.PopulationCoverage -cne 'Complete' -or $answer.Decisions.Count -ne 2 -or
+                $answer.BlockedChecks.Count -ne [int](!$admitted) -or
+                ($fields -ccontains 'resultant.policyId') -ne $admitted -or
+                ($fields -ccontains 'manualFineGrainedRequirement') -ne $admitted -or
+                $fields -ccontains 'approvedServicePolicyId' -or $fields -cnotcontains 'resultant.complexityRequired') {
+                throw "Unexpected service assignment scope in $mode."
+            }
+            $outcomes = @{}
+            foreach ($item in $answer.Decisions) { $outcomes.Add($item.CheckId, $item) }
+            foreach ($key in $check,$peer) {
+                $item = $outcomes[$key]
+                $ruleId = if ($key -ceq $peer) { $peer } else { $id }
+                if ($item.RuleId -cne $ruleId -or $item.Family -cne 'ServiceIdentity' -or $item.SubjectId -cne 'manual') {
+                    throw "Unexpected service identity for $key in $mode."
+                }
+                if ($key -ceq $check -and !$admitted) {
+                    $reason = if ($mode -ceq 'missing') { 'InventoryCheckMissing' } else { 'InventoryCheckInvalid' }
+                    if ($answer.BlockedChecks[$key] -cne $reason -or $item.Outcome -cne 'Unknown' -or
+                        $item.Reason -cne $reason -or $null -ne $item.EvidenceId -or $null -ne $item.Policy) {
+                        throw "Unapproved service assignment in $mode."
+                    }
+                    continue
+                }
+                if ($mode -ceq 'default') {
+                    if ($item.Outcome -cne 'Unknown' -or $item.Reason -cne 'PolicyUnverified' -or
+                        $null -ne $item.Policy -or $null -ne $item.EvidenceId) {
+                        throw "An attestation alone qualified $key."
+                    }
+                    continue
+                }
+                if ($item.Outcome -cne 'Finding' -or $item.Reason -cne 'ConditionMet' -or $item.EvidenceId -cne 'input-manual' -or
+                    $item.Policy.Basis -cne 'Direct' -or $item.Policy.PolicyId -ne (New-LinkId 8511) -or
+                    $item.Policy.CollectionId -ne $answer.Evidence.CollectionId) {
+                    throw "Unexpected service result for $key in $mode ($($item.Outcome)/$($item.Reason))."
+                }
+            }
+        }
+        Write-Host "PASS CatalogWorkerServicePolicy $Loader approved, missing, invalid and unverified default, 8 decisions"
     }
 
     # Equal numeric settings or matching labels never establish an assignment.

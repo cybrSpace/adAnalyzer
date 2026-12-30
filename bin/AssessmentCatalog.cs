@@ -205,6 +205,7 @@ namespace ADAnalyzer.Assessment
         private readonly RulePredicate applies, when;
         private readonly UserRightPolicy rights;
         private string policyProperty;
+        private Guid? requiredServicePolicy;
         private readonly string countdown;
         private readonly int passwordAge;
         private readonly Dictionary<string, string[]> prohibitedRoles =
@@ -834,6 +835,10 @@ namespace ADAnalyzer.Assessment
                 if (!Guid.TryParseExact(value as string, "D", out id) || id == Guid.Empty)
                     throw CatalogInput.Invalid();
                 bindings[name] = id.ToString("D");
+                if (name == "approvedServicePolicyId" && Family == "ServiceIdentity" && Kind == "decision" &&
+                    Id == "playbook.service.fine.grained.password.policy" &&
+                    when.TestsDifferentReference("resultant.policyId", name))
+                    requiredServicePolicy = id;
             }
             // The dimension identifies the exact property. A generic propertyValue
             // in a reply cannot stand in for that field.
@@ -961,6 +966,13 @@ namespace ADAnalyzer.Assessment
                 if (issue != null)
                     return new CatalogDecision(this, row, "Unknown", issue);
             }
+            // A proven default excludes a distinct required assignment. It supplies no fine-grained policy ID.
+            object manual, required;
+            if (requiredServicePolicy.HasValue && row.Policy != null && row.Policy.Basis == "Default" &&
+                row.Policy.PolicyId != requiredServicePolicy.Value &&
+                facts.TryGetValue("manualServiceIdentity", out manual) && true.Equals(manual) &&
+                facts.TryGetValue("manualFineGrainedRequirement", out required) && true.Equals(required))
+                return new CatalogDecision(this, row, "Finding", "RequiredPolicyAbsent");
             if (Id == "policy.lockout.threshold" || Id == "gpo.account.lockout.threshold")
             {
                 // Match the stored LockoutBadCount range in ADAnalyzerGpoPolicyEvaluator.EvaluateAccount.

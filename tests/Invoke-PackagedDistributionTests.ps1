@@ -885,6 +885,8 @@ try {
                 "PASS CatalogStoredLockout $case 2 families, 40 settings, 80 decisions"
                 "PASS CatalogPolicyDisputes $case 2 page orders, 36 decisions, replay, candidate rank and tier default"
                 "PASS CatalogAuthority $case 20 rules, 66 oracle cases, 2 default controls"
+                "PASS service policy default and scoped applicability via $case"
+                "PASS CatalogWorkerServicePolicy $case approved, missing, invalid and unverified default, 8 decisions"
                 "PASS CatalogGroupIdentity $case 2 page orders, 54 decisions, alias and path isolation"
                 "PASS CatalogWorkerGroups $case 9 users, 2 assessed groups, one range change and 62 decisions"
                 "PASS CatalogWorkerPrimaryBudget $case 4 incomplete primary controls, Group tail denial and 30 decisions"
