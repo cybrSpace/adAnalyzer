@@ -1528,6 +1528,12 @@ Expect `ConditionPresent / InheritanceEnabled` with one read and an evidence ID,
 
 The trusted transport must attest the bound host, selected domain and reader, honor the remaining budget and cancellation, and release its session. The reader requests only the GUID, distinguished name and DACL. It accepts a self-relative DACL-only descriptor with standard or object-specific allow and deny entries. Unsupported layouts remain Unknown. This synthetic check sits outside A82. Native directory access and evaluation of individual permissions remain separate.
 
+#### Include the check in a managed profile
+
+The managed host can add `DomainProfile.DaclInheritance(true)` to a profile that assesses the selected domain. Use the five-argument `CatalogAnalyzer.CreateManagedWorker` with the matching DACL review and independent page and population sources. Choose one enabled inventory operation per profile. The worker rejects an identity-only review for the DACL rule. Keep session delegates on the managed worker free of PowerShell callbacks.
+
+Use the ordinary Plan and Start workflow and inspect the issued Domain decision. Standalone Collect cannot perform the managed read. A qualified result reports `Finding / InheritanceEnabled` or `ScopedNonfinding / DaclProtected` with the read reference. An unverified roster, missing approval or insufficient evidence leaves that decision Unknown. Other qualified decisions remain available. Disabling this rule skips its approval and record reads.
+
 ### A82 evidence stages
 
 | Stage | Current evidence limit |

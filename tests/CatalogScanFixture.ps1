@@ -173,6 +173,159 @@ if ($lookup.Count -ne 268) { throw 'Incomplete rule inventory.' }
     Write-Host "PASS managed profile inventory observation and independent peer via $Loader"
 } $Loader $lookup['computer.disabled.flag']
 
+& {
+    param($Loader,$ComputerRule)
+    $operation = 'AdminSDHolder.DaclInheritance'
+    $domain = 'north.example.invalid'
+    $guid = [guid]'22506306-9e4b-4056-9994-632984197831'
+    $dn = 'CN=AdminSDHolder,CN=System,DC=north,DC=example,DC=invalid'
+    $common = @{
+        DomainId=$domain; ScopeId='north'; SourceId='onboarding'; AuthorityId='records'
+        ReaderId='reviewer'; ReaderViewId='read-only'; Version=3
+    }
+    $selection = $common + @{Operation=$operation; DomainGuid=$guid; DirectoryHost='dc1.north.example.invalid'}
+    $approval = @{
+        Approved=$true; ApprovalId='dacl-3'; ExpiresUtc=[DateTimeOffset]::UtcNow.AddMinutes(5)
+        MaximumDuration=[TimeSpan]::FromSeconds(10); ObjectId=[guid]'6fad4e1d-5e16-4d6e-8801-b7fa768aeccc'
+    }
+    $grantType = ('CatalogApprovalSource`1' -as [type]).MakeGenericType([ADAnalyzer.Assessment.InventoryRequest])
+    $sourceType = ('CatalogDaclSource`2' -as [type]).MakeGenericType(
+        [ADAnalyzer.Assessment.InventoryRequest],[ADAnalyzer.Assessment.DaclSession])
+    $issued = [Collections.Generic.HashSet[guid]]::new()
+    $read = 'approve open search close'
+    foreach ($sample in @(
+        @{Name='clear'; Calls=$read; Outcome='Finding'; Reason='InheritanceEnabled'}
+        @{Name='protected'; Calls=$read; Outcome='ScopedNonfinding'; Reason='DaclProtected'}
+        @{Name='truncated'; Calls=$read; Outcome='Unknown'; Reason='DaclUnreadable'}
+        @{Name='wrong-source'; Calls='approve open close'; Outcome='Unknown'; Reason='SourceUnverified'}
+        @{Name='withdrawn'; Calls='approve'; Outcome='Unknown'; Reason='ApprovalNotCurrent'}
+        @{Name='identity-only'; Calls='approve'; Outcome='Unknown'; Reason='ApprovalNotCurrent'}
+        @{Name='missing'; Calls=''; Outcome='Unknown'; Reason='ApprovalRequired'}
+        @{Name='disabled'; Calls=''}
+    )) {
+        $mode = $sample.Name
+        $enabled = $mode -cne 'disabled'
+        $grant = [Activator]::CreateInstance($grantType)
+        $source = [Activator]::CreateInstance($sourceType)
+        $grant.ApprovalTrace = $source.Trace
+        $grant.Reply = $selection + $approval
+        $source.Binding = @{
+            Authenticated=$true; DomainGuid=$guid; DirectoryHost='dc1.north.example.invalid'
+            NamingContext='DC=north,DC=example,DC=invalid'; SourceId='onboarding'; ReaderId='reviewer'; ReaderViewId='read-only'
+        }
+        # A present empty ACL is decisive in either state. Keep the protected flag on the truncated input.
+        $bytes = [byte[]]@(1,0,4,128, 0,0,0,0, 0,0,0,0, 0,0,0,0, 20,0,0,0, 2,0,8,0,0,0,0,0)
+        if ($mode -cin 'protected','truncated') { $bytes[3] = 0x90 }
+        if ($mode -ceq 'truncated') { $bytes = [byte[]]$bytes[0..26] }
+        $source.Rows.Reply = @{
+            Visible=$true; Complete=$true; DistinguishedName=$dn; SecurityDescriptor=$bytes
+            ObjectGuid=([guid]'6fad4e1d-5e16-4d6e-8801-b7fa768aeccc').ToByteArray()
+        }
+        $review = [ADAnalyzer.Assessment.InventoryReview]::new(
+            $selection,($selection + $approval),$grant.Callback,$source.Callback)
+        $rule = [ADAnalyzer.Assessment.DomainProfile]::DaclInheritance($enabled)
+        $profile = [ADAnalyzer.Assessment.DomainProfile]::Create('demo','north','read-only',@($rule,$ComputerRule))
+        $profile.DomainPolicy.DomainId = $domain
+        $subjects = @{Domain=[string[]]@($domain); Computer=[string[]]@('peer')}
+        $enrollment = @{}
+        $pages = @{}
+        foreach ($family in 'Domain','Computer') {
+            $enrollment[$family] = @{SourceId='dc1'; AuthorityId="roster-$family"}
+            $facts = if ($family -ceq 'Computer') { @{enabled=$false} } else { @{} }
+            $pages["$family/"] = @{ Reply='CompleteFrom'; Source='dc1'; Rows=[hashtable[]]@(@{
+                Family=$family; SubjectId=$subjects[$family][0]; Qualified=$true; ScopeId='north'; ReaderViewId='read-only'
+                Facts=$facts; EvidenceId="input-$family"
+            }) }
+        }
+        $job = New-CatalogWorkerCase $profile $enrollment $subjects $pages -Scope north -View read-only
+        if ($mode -ceq 'clear') {
+            # No identity-only approval can authorize descriptor acquisition, or vice versa.
+            $identity = [ADAnalyzer.Assessment.DomainProfile]::IdentityObservation($true)
+            $legacy = $common + @{Operation='AdminSDHolder.Identity'}
+            $legacyReview = [ADAnalyzer.Assessment.InventoryReview]::new(
+                $legacy,($legacy + $approval),$grant.Callback,$source.Callback)
+            foreach ($bad in @(
+                @{Rules=@($rule,$ComputerRule); Review=$legacyReview}
+                @{Rules=@($identity,$ComputerRule); Review=$review}
+                @{Rules=@($identity,$rule,$ComputerRule); Review=$review}
+            )) {
+                $mixed = [ADAnalyzer.Assessment.DomainProfile]::Create('demo','north','read-only',$bad.Rules)
+                $mixed.DomainPolicy.DomainId = $domain
+                $refused = $false
+                try {
+                    $null = [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker(
+                        $mixed,$job.Pages.Callback,$job.Proofs.Callback,$enrollment,$bad.Review)
+                } catch { $refused = $_.Exception.GetBaseException() -is [ArgumentException] }
+                if (!$refused) { throw 'A review authorized a different or additional operation.' }
+            }
+        }
+        if ($mode -cne 'missing') {
+            $job.Owner = [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker(
+                $profile,$job.Pages.Callback,$job.Proofs.Callback,$enrollment,$review).Assessment
+            $job.Plan = $job.Owner.Plan()
+        }
+        try { $null = $job.Owner.Collect($job.Plan); throw 'Managed DACL Collect was accepted.' }
+        catch { if ($_.Exception.GetBaseException() -isnot [ArgumentException]) { throw } }
+        if ($job.Order.Count -or $grant.Calls.Count -or $source.Trace.Count -or
+            $job.Plan.ScopeId -cne 'north' -or $job.Plan.ReaderViewId -cne 'read-only' -or
+            $job.Plan.ActiveChecksFor('Domain').Count -ne [int]$enabled -or
+            $job.Plan.ActiveChecks.Contains($operation) -ne $enabled -or $job.Plan.DisabledChecks.Contains($operation) -eq $enabled -or
+            $job.Plan.RequiredFacts('Domain').Count -or ($job.Plan.RequiredFacts('Computer') -join '|') -cne 'enabled') {
+            throw "Plan or refused Collect changed the approved scope for $mode."
+        }
+        if ($mode -ceq 'withdrawn') { $grant.Reply.Approved = $false }
+        if ($mode -ceq 'identity-only') { $grant.Reply.Operation = 'AdminSDHolder.Identity' }
+        if ($mode -ceq 'wrong-source') { $source.Binding.SourceId = 'copy' }
+        $report = Invoke-CatalogWorkerCase $job @('Domain/','Computer/') -Overlap
+        Assert-IssuedDetail $report Domain $domain ([int]$enabled)
+        Assert-IssuedDetail $report Computer peer 1
+        $peer = @($report.InspectObject('Computer','peer').Decisions)[0]
+        $unknown = $sample.Outcome -ceq 'Unknown'
+        $finding = $sample.Outcome -ceq 'Finding'
+        $status = if ($unknown) { 'Limited' } else { 'Complete' }
+        if ($peer.CheckId -cne 'computer.disabled.flag' -or $peer.Outcome -cne 'Observed' -or
+            $peer.Reason -cne 'ConditionMet' -or $peer.EvidenceId -cne 'input-Computer' -or
+            $report.Evaluation.Status -cne $status -or $report.Evaluation.PopulationCoverage -cne 'Complete' -or
+            $report.Evaluation.Decisions.Count -ne (1 + [int]$enabled) -or $report.Totals['Observed'] -ne 1 -or
+            $report.Evaluation.BlockedChecks.Count -ne [int]$unknown -or
+            $report.FindingsByObject.Count -ne [int]$finding) { throw "Wrong managed coverage or peer for $mode." }
+        if ($enabled) {
+            $item = @($report.InspectObject('Domain',$domain).Decisions)[0]
+            $reference = if (!$unknown) { $source.Opens.ToArray()[0].RequestId.ToString('D') }
+            if ($item.RuleId -cne $operation -or $item.CheckId -cne $operation -or $item.Kind -cne 'decision' -or
+                $item.SubjectId -cne $domain -or $item.Outcome -cne $sample.Outcome -or $item.Reason -cne $sample.Reason -or
+                $item.EvidenceId -cne $reference -or $report.Totals[$sample.Outcome] -ne 1 -or
+                ($unknown -and $report.Evaluation.BlockedChecks[$operation] -cne $sample.Reason) -or
+                ($finding -and ($report.FindingsByObject[0].Findings.Count -ne 1 -or
+                    ![object]::ReferenceEquals($item,$report.FindingsByObject[0].Findings[0])))) {
+                throw "Wrong issued DACL verdict or evidence for $mode."
+            }
+        }
+        $approved = [int]($sample.Calls -cmatch 'approve')
+        $opened = [int]($sample.Calls -cmatch 'open')
+        $searched = [int]($sample.Calls -cmatch 'search')
+        if (($source.Trace.ToArray() -join ' ') -cne $sample.Calls -or $source.WrongThread -or
+            $grant.WrongThread -or $source.Rows.WrongThread -or $grant.Calls.Count -ne $approved -or
+            $job.Receipt.CatalogApprovalAttempts -ne $approved -or $job.Receipt.CatalogRecordAttempts -ne $opened -or
+            $source.Opens.Count -ne $opened -or $source.Rows.Calls.Count -ne $searched -or
+            ($searched -and ![object]::ReferenceEquals($source.Opens.ToArray()[0],$source.Rows.Calls.ToArray()[0]))) {
+            throw "Managed callback order, origin or attempts changed for $mode."
+        }
+        foreach ($r in @($grant.Calls.ToArray()) + @($source.Opens.ToArray())) {
+            if (!$issued.Add($r.RequestId) -or $r.RequestId -eq [guid]::Empty -or $r.Operation -cne $operation -or
+                $r.DomainId -cne $domain -or $r.SourceId -cne 'onboarding' -or $r.AuthorityId -cne 'records' -or
+                $r.ReaderId -cne 'reviewer' -or $r.ReaderViewId -cne 'read-only' -or $r.ScopeId -cne 'north' -or
+                $r.Target.DomainGuid -ne $guid -or $r.Target.DirectoryHost -cne 'dc1.north.example.invalid' -or
+                $r.Target.DistinguishedName -cne $dn -or $r.Target.SearchScope -cne 'Base' -or $r.Target.FollowReferrals -or
+                $r.Target.DescriptorSections -cne 'Dacl' -or $r.PSObject.Properties['ObjectId'] -or
+                ($r.Target.Fields -join '|') -cne 'objectGUID|distinguishedName|nTSecurityDescriptor') {
+                throw "Wrong approved managed request for $mode."
+            }
+        }
+    }
+    Write-Host "PASS managed AdminSDHolder DACL verdict and independent peer via $Loader"
+} $Loader $lookup['computer.disabled.flag']
+
 $example = @{
     ProfileId = 'example'
     ScopeId = 'example.invalid'

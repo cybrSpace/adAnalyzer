@@ -854,6 +854,7 @@ try {
             }
             foreach ($marker in @(
                 "PASS managed profile inventory observation and independent peer via $case"
+                "PASS managed AdminSDHolder DACL verdict and independent peer via $case"
                 "PASS current host approval at inventory dispatch via $case"
                 "PASS packaged DACL example and withdrawal via $case"
                 "PASS AdminSDHolder DACL approval and scoped verdicts via $case"

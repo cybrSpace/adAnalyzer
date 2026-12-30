@@ -189,7 +189,7 @@ namespace ADAnalyzer.Assessment
         internal string Kind { get { return Labels.Kind; } }
         internal string Severity { get { return Labels.Severity; } }
         internal string Guidance { get { return Labels.Guidance; } }
-        internal readonly bool ObservesIdentity;
+        internal readonly bool UsesInventoryReview;
         internal readonly bool Active;
         internal bool UsesPolicy { get; private set; }
         internal readonly HashSet<string> Fields;
@@ -285,16 +285,19 @@ namespace ADAnalyzer.Assessment
             }
             string source = CatalogInput.Name(CatalogInput.Require(rule, "catalog"));
             Labels = new CatalogLabels(rule);
-            if (Id == InventoryPlan.Identity || CheckId == InventoryPlan.Identity)
+            if (Id == InventoryPlan.Identity || CheckId == InventoryPlan.Identity ||
+                StringComparer.OrdinalIgnoreCase.Equals(Id, InventoryPlan.Dacl) ||
+                StringComparer.OrdinalIgnoreCase.Equals(CheckId, InventoryPlan.Dacl))
             {
-                // This fixed observation accepts no caller predicate, scalar fact or alternative identity.
-                if (!domainProfile || source != "Domain" || Id != InventoryPlan.Identity || CheckId != Id ||
-                    Family != "Domain" || Kind != "stateObservation" || rule.Count != 10 ||
+                // Only the approved reader can supply these facts. A page or caller predicate cannot.
+                if (!domainProfile || source != "Domain" || Family != "Domain" || CheckId != Id ||
+                    !(Id == InventoryPlan.Identity && Kind == "stateObservation" ||
+                      Id == InventoryPlan.Dacl && Kind == "decision") || rule.Count != 10 ||
                     !CatalogLabels.Version.Equals(CatalogInput.Require(rule, "definitionVersion")) ||
                     !(CatalogInput.Require(rule, "enabled") is bool) ||
                     CatalogInput.Map(CatalogInput.Require(rule, "parameters"), 1).Count != 0)
                     throw CatalogInput.Invalid();
-                ObservesIdentity = true;
+                UsesInventoryReview = true;
                 Active = (bool)rule["enabled"];
                 Fields = new HashSet<string>(StringComparer.Ordinal);
                 Dimensions = new string[0];
@@ -1139,7 +1142,7 @@ namespace ADAnalyzer.Assessment
         internal const int MaximumDeclarations = 4096;
 
         internal readonly DomainPolicy Domain;
-        internal readonly bool CheckIdentity;
+        internal readonly string InventoryOperation;
         internal readonly bool ManagedWorker;
         internal readonly Dictionary<string, CatalogLabels> CheckOwners =
             new Dictionary<string, CatalogLabels>(StringComparer.OrdinalIgnoreCase);
@@ -1220,11 +1223,12 @@ namespace ADAnalyzer.Assessment
                     disabled.Add(rule.CheckId);
                     continue;
                 }
-                if (rule.ObservesIdentity)
+                if (rule.UsesInventoryReview)
                 {
-                    if (!managedWorker)
+                    // One independent review authorizes exactly one enabled operation.
+                    if (!managedWorker || InventoryOperation != null)
                         throw CatalogInput.Invalid();
-                    CheckIdentity = true;
+                    InventoryOperation = rule.Id;
                 }
                 if (!Rules.ContainsKey(rule.Family))
                     throw CatalogInput.Invalid();
@@ -2469,9 +2473,9 @@ namespace ADAnalyzer.Assessment
         public long EstimatedCollectionPeakBytes { get; private set; }
         public long EstimatedResultBytes { get; private set; }
         private readonly CatalogMembership.Bindings pageGroups;
-        internal readonly InventoryResult Identity;
+        internal readonly InventoryResult Inventory;
 
-        private InventoryResult ObserveIdentity(InventoryReview review, ScanOperation operation,
+        private InventoryResult ObserveInventory(InventoryReview review, ScanOperation operation,
             CatalogCoverage domain, CatalogRow selected, CatalogDeadline deadline, CancellationToken cancellation)
         {
             if (review == null)
@@ -2593,7 +2597,7 @@ namespace ADAnalyzer.Assessment
                     string gap;
                     if (!gaps.TryGetValue(family, out gap))
                         gap = "PopulationCoverageUnverified";
-                    if (plan.CheckIdentity && family == "Domain" && Rows.Count == offset + 1)
+                    if (plan.InventoryOperation != null && family == "Domain" && Rows.Count == offset + 1)
                         domainRow = Rows[offset];
                     coverage.Add(family, new CatalogCoverage(reference, end, gap, Rows, offset,
                         DuplicateObservations - priorRepeats, cancellation));
@@ -2612,8 +2616,8 @@ namespace ADAnalyzer.Assessment
                         row.ReleaseInstanceKey();
                 }
             }
-            if (plan.CheckIdentity)
-                Identity = ObserveIdentity(review, operation, coverage["Domain"], domainRow, deadline, cancellation);
+            if (plan.InventoryOperation != null)
+                Inventory = ObserveInventory(review, operation, coverage["Domain"], domainRow, deadline, cancellation);
             // The reference index dies with Collect, before any decision is
             // constructed. Preserve the greater of the two simultaneous charges.
             EstimatedResultBytes = EstimatedBytes;
@@ -3166,14 +3170,16 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        private readonly string inventoryOutcome;
+
         private CatalogDecision Decide(CatalogRule rule, CatalogRow row, Dictionary<string, object> facts,
             DateTimeOffset at)
         {
             string block = null;
             if (BlockedChecks.Count != 0)
                 BlockedChecks.TryGetValue(rule.CheckId, out block);
-            if (rule.ObservesIdentity && block == null)
-                return new CatalogDecision(rule, row, "Observed", Evidence.Identity.Reason, Evidence.Identity.ReferenceId);
+            if (rule.UsesInventoryReview && block == null)
+                return new CatalogDecision(rule, row, inventoryOutcome, Evidence.Inventory.Reason, Evidence.Inventory.ReferenceId);
             return rule.Decide(row, facts, false, at, block);
         }
 
@@ -3199,14 +3205,25 @@ namespace ADAnalyzer.Assessment
                 foreach (CatalogRule rule in Plan.Rules.Values.SelectMany(list => list))
                 {
                     string reason = rule.ApprovalFailure(!inventoryActive);
-                    if (rule.ObservesIdentity)
+                    if (rule.UsesInventoryReview)
                     {
-                        if (evidence.Identity == null)
+                        var receipt = evidence.Inventory;
+                        if (receipt == null)
                             reason = "ApprovalRequired";
-                        else if (evidence.Identity.Status != "IdentityMatched")
-                            reason = evidence.Identity.Reason;
+                        else if (receipt.Status == "Unknown")
+                            reason = receipt.Reason;
                         else if (evidence.Population["Domain"].Reason != "Complete")
                             reason = "DomainUnverified";
+                        else if (String.IsNullOrEmpty(receipt.ReferenceId))
+                            reason = "UnqualifiedObservation";
+                        else if (rule.Id == InventoryPlan.Identity && receipt.Status == "IdentityMatched")
+                            inventoryOutcome = "Observed";
+                        else if (rule.Id == InventoryPlan.Dacl && receipt.Status == "ConditionPresent")
+                            inventoryOutcome = "Finding";
+                        else if (rule.Id == InventoryPlan.Dacl && receipt.Status == "ConditionAbsent")
+                            inventoryOutcome = "ScopedNonfinding";
+                        else
+                            reason = "UnqualifiedObservation";
                     }
                     if (reason != null)
                         blocked.Add(rule.CheckId, reason);
@@ -3644,7 +3661,7 @@ namespace ADAnalyzer.Assessment
             plan = new CatalogPlan(profileId, scopeId, readerViewId, families, definitions,
                 maximumPageAttempts, maximumRetainedBytes, authority, membership, domain, bindings, managedWorker);
             this.source = source;
-            if (plan.CheckIdentity && review != null)
+            if (plan.InventoryOperation != null && review != null)
             {
                 review.RequireManaged(plan, source.Target, populationSource.Target);
                 this.review = review;
@@ -3820,13 +3837,25 @@ namespace ADAnalyzer.Assessment
 
         public static Hashtable IdentityObservation(bool enabled)
         {
+            return InventoryRule(InventoryPlan.Identity, "stateObservation", enabled,
+                "Confirm the current approved identity and reader for this domain. Review a replacement separately.");
+        }
+
+        public static Hashtable DaclInheritance(bool enabled)
+        {
+            return InventoryRule(InventoryPlan.Dacl, "decision", enabled,
+                "Review inheritance on the approved AdminSDHolder object with the domain owner.");
+        }
+
+        private static Hashtable InventoryRule(string operation, string kind, bool enabled, string guidance)
+        {
             return new Hashtable(StringComparer.Ordinal)
             {
-                { "catalog", "Domain" }, { "family", "Domain" }, { "kind", "stateObservation" },
-                { "id", InventoryPlan.Identity }, { "configuredCheckId", InventoryPlan.Identity },
+                { "catalog", "Domain" }, { "family", "Domain" }, { "kind", kind },
+                { "id", operation }, { "configuredCheckId", operation },
                 { "definitionVersion", CatalogLabels.Version }, { "enabled", enabled },
                 { "severity", "Review" }, { "parameters", new Hashtable() },
-                { "guidance", "Confirm the current approved identity and reader for this domain. Review a replacement separately." }
+                { "guidance", guidance }
             };
         }
 
@@ -4487,7 +4516,7 @@ namespace ADAnalyzer.Assessment
         {
             CatalogAnalyzer.RequireAdapter(current);
             CatalogAnalyzer.RequireAdapter(read);
-            if (plan.Operation != InventoryPlan.Identity || plan.DomainId != owner.Domain.DomainId || plan.ScopeId != owner.ScopeId ||
+            if (plan.Operation != owner.InventoryOperation || plan.DomainId != owner.Domain.DomainId || plan.ScopeId != owner.ScopeId ||
                 !plan.Selection["ReaderViewId"].Equals(owner.ReaderViewId) ||
                 Object.ReferenceEquals(current.Target, read.Target) ||
                 Object.ReferenceEquals(current.Target, pages) || Object.ReferenceEquals(current.Target, populations) ||

@@ -163,10 +163,15 @@ public sealed class CatalogApprovalSource<T>
     public DateTimeOffset? HoldUntil;
     public Hashtable Reply;
     public readonly ConcurrentQueue<T> Calls = new ConcurrentQueue<T>();
+    private readonly int caller = Thread.CurrentThread.ManagedThreadId;
+    public ConcurrentQueue<string> ApprovalTrace;
+    public bool WrongThread;
     public Func<T, object> Callback { get { return Read; } }
     public object Read(T request)
     {
         Calls.Enqueue(request);
+        if (Thread.CurrentThread.ManagedThreadId == caller) WrongThread = true;
+        if (ApprovalTrace != null) ApprovalTrace.Enqueue("approve");
         if (HoldUntil.HasValue)
         {
             TimeSpan interval = HoldUntil.Value - DateTimeOffset.UtcNow;
@@ -177,6 +182,42 @@ public sealed class CatalogApprovalSource<T>
         result.Add("RequestId", typeof(T).GetProperty("RequestId").GetValue(request, null));
         result.Add("ObservedAt", DateTimeOffset.UtcNow);
         return result;
+    }
+}
+
+// Close both generic types over the loaded package. Only the binding and raw row are synthetic.
+public sealed class CatalogDaclSource<TRequest, TSession>
+{
+    private readonly int caller = Thread.CurrentThread.ManagedThreadId;
+    public readonly ConcurrentQueue<string> Trace = new ConcurrentQueue<string>();
+    public readonly ConcurrentQueue<TRequest> Opens = new ConcurrentQueue<TRequest>();
+    public readonly CatalogApprovalSource<TRequest> Rows = new CatalogApprovalSource<TRequest>();
+    public Hashtable Binding;
+    public bool WrongThread;
+    public Func<TRequest, object> Callback { get { return Open; } }
+
+    public object Open(TRequest request)
+    {
+        Opens.Enqueue(request);
+        Trace.Enqueue("open");
+        if (Thread.CurrentThread.ManagedThreadId == caller) WrongThread = true;
+        var bound = (Hashtable)Binding.Clone();
+        bound.Add("RequestId", typeof(TRequest).GetProperty("RequestId").GetValue(request, null));
+        return Activator.CreateInstance(typeof(TSession), new object[] {
+            bound, new Func<TRequest, object>(Search), new Action(Close)
+        });
+    }
+
+    private object Search(TRequest request)
+    {
+        Trace.Enqueue("search");
+        return Rows.Read(request);
+    }
+
+    private void Close()
+    {
+        Trace.Enqueue("close");
+        if (Thread.CurrentThread.ManagedThreadId == caller) WrongThread = true;
     }
 }
 
