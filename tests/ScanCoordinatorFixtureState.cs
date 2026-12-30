@@ -321,6 +321,91 @@ public sealed class InterruptedStartReply
     }
 }
 
+// One dedicated stdout reader for the cold indexed CLI only. Observe the first raw
+// byte even without a newline. Bound each ASCII frame and the entire selection
+// before retaining it (header, two families, 40 checks, 40 decisions, waiver, trailer).
+public sealed class IndexedReportProbe
+{
+    private const int Rows = 85;
+    private const int Frame = 4093;
+    private readonly TaskCompletionSource<bool> started = new TaskCompletionSource<bool>();
+    private readonly TaskCompletionSource<int> first = new TaskCompletionSource<int>();
+    private readonly TaskCompletionSource<string>[] lines = new TaskCompletionSource<string>[Rows + 1];
+
+    public Task Started { get { return started.Task; } }
+    public Task<int> FirstByte { get { return first.Task; } }
+    public Task<string> Line(int index) { return lines[index].Task; }
+    public Task Completion { get; private set; }
+    public long HeaderAt { get; private set; }
+    public long FirstDecisionAt { get; private set; }
+    public int RowsThroughDecision { get; private set; }
+    public int BytesThroughDecision { get; private set; }
+    public int BytesRead { get; private set; }
+
+    public IndexedReportProbe(System.IO.Stream output)
+    {
+        for (int i = 0; i < lines.Length; i++)
+            lines[i] = new TaskCompletionSource<string>();
+        Completion = Task.Factory.StartNew(() => Read(output), CancellationToken.None,
+            TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+    }
+
+    private void Read(System.IO.Stream output)
+    {
+        int row = 0;
+        try
+        {
+            var line = new System.Text.StringBuilder(Frame);
+            started.SetResult(true);
+            int value = output.ReadByte();
+            first.SetResult(value);
+            while (value != -1)
+            {
+                if (row == Rows)
+                    throw new System.IO.InvalidDataException("Unexpected output after indexed selection.");
+                BytesRead++;
+                if (value == '\r')
+                {
+                    value = output.ReadByte();
+                    if (value != '\n')
+                        throw new System.IO.InvalidDataException("Invalid indexed line ending.");
+                    BytesRead++;
+                }
+                if (value == '\n')
+                {
+                    string text = line.ToString();
+                    if (row == 0) HeaderAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                    if (RowsThroughDecision == 0 && text.StartsWith("Decision ", StringComparison.Ordinal))
+                    {
+                        FirstDecisionAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                        RowsThroughDecision = row + 1;
+                        BytesThroughDecision = BytesRead;
+                    }
+                    lines[row++].SetResult(text);
+                    line.Clear();
+                }
+                else
+                {
+                    if (value < 32 || value > 126 || line.Length == Frame)
+                        throw new System.IO.InvalidDataException("Unbounded or invalid indexed output.");
+                    line.Append((char)value);
+                }
+                value = output.ReadByte();
+            }
+            if (line.Length != 0)
+                throw new System.IO.InvalidDataException("Incomplete indexed line.");
+            lines[row].SetResult(null);
+        }
+        catch (Exception error)
+        {
+            started.TrySetException(error);
+            first.TrySetException(error);
+            lines[row].TrySetException(error);
+            throw;
+        }
+    }
+}
+
 // Report time is private to one broker and independent of the scheduler and approval timestamps.
 public sealed class SyntheticReportClock
 {

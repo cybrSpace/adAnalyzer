@@ -1250,6 +1250,7 @@ try {
                         'PASS packaged CLI selected exact object rows and links from small and oversized indexed reports'
                         'PASS packaged indexed report refused raw access for both operators and refused both reads after peer revocation'
                         'PASS packaged indexed report bounded the second reader during validation and row ACK while controls stayed responsive'
+                        'PASS packaged cold indexed peer reopened 40 exact decisions after a held lookup with no dispatch'
                         'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
                         'PASS packaged README shared CLI without Verbose saved Limited detail, detached and reopened by confirmed ID'
                         'PASS packaged background refused missing Save, stale consent and unavailable grants without replay'
