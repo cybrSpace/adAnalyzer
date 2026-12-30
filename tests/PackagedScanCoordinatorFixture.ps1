@@ -2319,7 +2319,7 @@ function Assert-PublicationRefusal([scriptblock]$Action, [type]$Kind, [string]$R
         if (-not $Kind.IsInstanceOfType($cause) -or $cause.Message -cne $Reason) { throw }
         return
     }
-    throw "Expected a report refusal. $Reason"
+    throw "Expected a publication refusal. $Reason"
 }
 
 function Get-PublicationFixtureIdentity($Store, [string]$Name, [byte[]]$Create) {
@@ -5855,14 +5855,18 @@ function Test-ProfileEdits {
     $reader = 'S-1-5-21-1-2-3-1190'
     $operators = [string[]]@($a.Sid.Value, $b.Sid.Value)
     $r7, $r8, $r9 = [guid]::NewGuid(), [guid]::NewGuid(), [guid]::NewGuid()
+    function New-ProfileEdition([guid]$Revision) {
+        $source = New-SharedDetailCase
+        if ($Revision -eq $r8) {
+            $source.Definition.ScopeId = 'edited'
+            $source.Definition.Rules[0].parameters.allowNeverExpires = $true
+        }
+        $source
+    }
     $editions = [ADAnalyzer.Assessment.CatalogApproval[]]@(
         foreach ($revision in $r7, $r8, $r9) {
             # Rebuild the approved inputs independently of the listening registration.
-            $source = New-SharedDetailCase
-            if ($revision -eq $r8) {
-                $source.Definition.ScopeId = 'edited'
-                $source.Definition.Rules[0].parameters.allowNeverExpires = $true
-            }
+            $source = New-ProfileEdition $revision
             [ADAnalyzer.Assessment.CatalogApproval]::Prepare($ownerSid.Value, $job.Id, $revision, $reader,
                 $source.Definition, $job.Pages.Callback, $job.Proofs.Callback, $source.Bindings)
         }
@@ -6170,6 +6174,66 @@ function Test-ProfileEdits {
         $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
             $_.Name -cnotin @('profile.origin', $next7, $next8)
     }).Count -eq 0) 'Unexpected profile edition store contents.'
+
+    # Both listeners have drained. Check registration without starting another listener.
+    function Assert-ProfilePin([guid]$Pin, $Approval, [switch]$Refuse) {
+        $registration = New-ProfileEdition $Pin
+        $authority = New-OperatorRoster $job $job
+        $authority.ReaderSid = $reader
+        $authority.Revision = $Pin
+        $authority.Approval = $Approval
+        $authority.EditApprovals = $editions
+        $pinned = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($Pin, $authority.Callback)
+        try {
+            $null = $pinned.RegisterSharedCatalog($job.Id, $operators, $reader, $registration.Definition,
+                $job.Pages.Callback, $job.Proofs.Callback, $registration.Bindings)
+            if ($Refuse) {
+                Assert-PublicationRefusal { $pinned.EnableProfileEdits($store, $editions) } (
+                    [IO.InvalidDataException]) 'Register the exact selected profile and revision.'
+            }
+            else {
+                $pinned.EnableProfileEdits($store, $editions)
+                Assert-CoordinatorFixture ($pinned.SelectedProfileRevision -eq $Pin) 'Profile pin changed.'
+            }
+        }
+        finally { $pinned.Dispose() }
+        Assert-CoordinatorFixture ($authority.Calls.Count -eq 0 -and $authority.Dispatches.Count -eq 0) (
+            'Checking the profile pin requested operator approval or dispatched a scan.'
+        )
+    }
+
+    $reads = $job.Order.Count
+    $earlier = Join-Path $profileRoot $next7
+    $latest = Join-Path $profileRoot $next8
+    $stage = Join-Path $profileRoot ([guid]::NewGuid().ToString('N') + '.stage')
+    # A surviving r8-to-r9 record contradicts r7 even if the caller omits r8.
+    [IO.File]::Move($earlier, $stage)
+    try {
+        $originalOnly = [ADAnalyzer.Assessment.CatalogApproval[]]@($editions[0])
+        $skipped = [ADAnalyzer.Assessment.CatalogApproval[]]@($editions[0], $editions[2])
+        foreach ($supplied in $originalOnly, $skipped, $editions) {
+            Assert-PublicationRefusal {
+                [ADAnalyzer.Assessment.ScanCoordinator]::ReadSelectedProfileRevision($store, $supplied)
+            } ([IO.InvalidDataException]) 'The profile change history is incomplete or inconsistent.'
+        }
+    }
+    finally { [IO.File]::Move($stage, $earlier) }
+
+    # The same committed prefix exists before r9 publication and after loss of its final record.
+    # Only an independently pinned r9 host can distinguish its expectation from this r8 prefix.
+    [IO.File]::Move($latest, $stage)
+    try {
+        $prefix = [ADAnalyzer.Assessment.ScanCoordinator]::ReadSelectedProfileRevision($store, $editions)
+        Assert-CoordinatorFixture ($prefix -eq $r8) 'An unpublished stage affected the committed selection.'
+        Assert-ProfilePin $r9 $editions[2] -Refuse
+    }
+    finally { [IO.File]::Move($stage, $latest) }
+    $restored = [ADAnalyzer.Assessment.ScanCoordinator]::ReadSelectedProfileRevision($store, $editions)
+    Assert-ProfilePin $r8 $editions[1] -Refuse
+    Assert-ProfilePin $r9 $editions[2]
+    Assert-CoordinatorFixture ($restored -eq $r9 -and $job.Order.Count -eq $reads) (
+        'Profile history recovery changed the selected revision or caused a provider read.'
+    )
     foreach ($file in $entries) { [IO.File]::Delete($file.FullName) }
     [IO.Directory]::Delete($profileRoot)
     foreach ($file in $receipts.Files) { [IO.File]::Delete($file.FullName) }
@@ -8926,6 +8990,8 @@ function Invoke-CoordinatorUserReply {
     $storageOwned = $false
     $foregroundStorage = $false
     'PASS packaged shared profile edits serialized two operators, refused a stale waiter and reopened the restored revision'
+    'PASS packaged profile history refused an orphan transition with stale, skipped and complete approvals'
+    'PASS packaged profile registration refused r9 with the final transition missing and stale r8 after restoration without dispatch'
     'PASS packaged shared status required both current and original approval for an earlier terminal receipt'
     'PASS packaged shared foreground checked the 1800 default and exact session expiry boundaries'
     'PASS packaged shared foreground lost the confirming cmd tree and checked its recovery ID without a reservation'

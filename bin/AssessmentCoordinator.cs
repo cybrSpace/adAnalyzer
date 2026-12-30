@@ -740,17 +740,32 @@ namespace ADAnalyzer.Assessment
                 var anchor = CheckpointStore.ReadProtected(directory, Anchor, 1024);
                 if (anchor == null || !anchor.SequenceEqual(Binding(directory, editions[0])))
                     throw new InvalidDataException("The original profile approval is unavailable.");
+
+                // Stale approvals may omit a surviving transition. Open only names derived from approvals.
+                const string inconsistent = "The profile change history is incomplete or inconsistent.";
+                var unverified = new HashSet<string>(StringComparer.Ordinal);
+                foreach (string path in Directory.EnumerateFileSystemEntries(directory.Root, "profile-*.next"))
+                {
+                    unverified.Add(Path.GetFileName(path));
+                    if (unverified.Count >= editions.Length)
+                        throw new InvalidDataException(inconsistent);
+                }
+
                 int selected = 0;
                 for (int i = 0; i < editions.Length; i++)
                 {
-                    byte[] bytes = CheckpointStore.ReadProtected(directory, Name(editions[i]), 1024);
+                    string name = Name(editions[i]);
+                    byte[] bytes = CheckpointStore.ReadProtected(directory, name, 1024);
                     if (bytes == null)
                         continue;
                     if (i != selected || i + 1 >= editions.Length ||
                         !Matches(bytes, directory, editions[i], editions[i + 1]))
-                        throw new InvalidDataException("The profile change history is incomplete or inconsistent.");
+                        throw new InvalidDataException(inconsistent);
+                    unverified.Remove(name);
                     selected = i + 1;
                 }
+                if (unverified.Count != 0)
+                    throw new InvalidDataException(inconsistent);
                 return selected;
             }
 
