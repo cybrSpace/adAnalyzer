@@ -1629,7 +1629,7 @@ namespace ADAnalyzer.Assessment
 
             internal static RecordedReport CreateIndexed(IssuedCatalog issued, long budget)
             {
-                using (var output = new Measure(budget))
+                using (var output = new MeasuringStream(budget))
                 {
                     var authority = Encode(issued, output, new DirectoryIndex(output));
                     string selection = "Catalog2:" + Text(output.Length) + ":" + output.Finish() +
@@ -1638,12 +1638,12 @@ namespace ADAnalyzer.Assessment
                 }
             }
 
-            private sealed class Measure : Stream
+            private sealed class MeasuringStream : Stream
             {
                 private readonly SHA256 hash = SHA256.Create();
                 private readonly long budget;
                 private long written;
-                internal Measure(long budget) { this.budget = budget; }
+                internal MeasuringStream(long budget) { this.budget = budget; }
                 public override bool CanRead { get { return false; } }
                 public override bool CanSeek { get { return false; } }
                 public override bool CanWrite { get { return true; } }
@@ -1876,9 +1876,9 @@ namespace ADAnalyzer.Assessment
             internal sealed class LimitExceeded : IOException { }
 
             // Allocate once on explicit selection. Keep the owned array and exact length, not a second full copy.
-            private sealed class Buffer : MemoryStream
+            private sealed class CaptureBuffer : MemoryStream
             {
-                internal Buffer(int budget) : base(new byte[budget], 0, budget, true, true)
+                internal CaptureBuffer(int budget) : base(new byte[budget], 0, budget, true, true)
                 {
                     SetLength(0);
                 }
@@ -1952,7 +1952,7 @@ namespace ADAnalyzer.Assessment
 
             internal static RecordedReport Create(IssuedCatalog issued, int budget)
             {
-                using (var buffer = new Buffer(budget))
+                using (var buffer = new CaptureBuffer(budget))
                 {
                     string authority = Encode(issued, buffer, null);
                     int length = checked((int)buffer.Length);
@@ -2126,13 +2126,13 @@ namespace ADAnalyzer.Assessment
                 return Reader(bytes, length);
             }
 
-            private sealed class Order : IDisposable
+            private sealed class PositionDigest : IDisposable
             {
                 private readonly SHA256 hash = SHA256.Create();
                 private readonly CryptoStream stream;
                 private readonly BinaryWriter writer;
 
-                internal Order()
+                internal PositionDigest()
                 {
                     stream = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write);
                     writer = new BinaryWriter(stream, Utf8);
@@ -2167,7 +2167,7 @@ namespace ADAnalyzer.Assessment
             // Compute the independent position commitment from the final evaluation, never from XML.
             private static string IssuedPositions(IssuedCatalog issued, string authority)
             {
-                using (var keys = new Order())
+                using (var keys = new PositionDigest())
                 {
                     var answer = issued.Result;
                     var plan = answer.Plan;
@@ -2221,7 +2221,7 @@ namespace ADAnalyzer.Assessment
             private static string DecodedPositions(XmlReader xml)
             {
                 using (xml)
-                using (var keys = new Order())
+                using (var keys = new PositionDigest())
                 {
                     if (!xml.Read() || xml.Name != "Catalog" || xml["Version"] != "1")
                         throw Invalid();
