@@ -3419,6 +3419,98 @@ foreach ($rule in $templates) {
     } $firstUser $single
     Write-Host "PASS catalog same-label scopes and crossed pages via $Loader"
 
+    # Each domain owns its own issued report. The same local key is meaningful
+    # only within the approved plan and its independent population reference.
+    & {
+        $issued = @{}
+        $collections = [Collections.Generic.HashSet[guid]]::new()
+        foreach ($scenario in 'alpha', 'beta', 'denied', 'wrongView', 'late') {
+            $isAlpha = $scenario -ceq 'alpha'
+            $scope = if ($isAlpha) { 'alpha' } else { 'beta' }
+            $view = "reader-$scope"
+            $sourceId = "source-$scope"
+            $rule = $single.Rules[0].Clone()
+            $rule.configuredCheckId = "expiry-$scope"
+            $profile = @{
+                ProfileId = 'pair'; ScopeId = $scope; ReaderViewId = $view; Families = @('User'); Rules = @($rule)
+                DomainPolicy = @{ Version = 1; DomainId = "$scope.example.invalid" }
+            }
+            $binding = @{ User = @{ SourceId = $sourceId; AuthorityId = "issuer-$scope" } }
+            $row = @{
+                Family = 'User'; SubjectId = 'first'; ScopeId = $scope; ReaderViewId = $view
+                EvidenceId = "input-$scope"; Qualified = $true
+                Facts = @{ enabled = $true; passwordNeverExpires = $isAlpha }
+            }
+            $pages = @{ 'User/' = @{ Reply = 'CompleteFrom'; Source = $sourceId; Rows = [hashtable[]]@($row) } }
+            $order = @('User/')
+            $reason = 'Complete'
+            switch ($scenario) {
+                'denied' { $pages['User/'] = @{ Reply = 'Denied' }; $reason = 'Denied' }
+                'wrongView' { $row.ReaderViewId = 'reader-alpha'; $reason = 'InvalidPage' }
+                'late' {
+                    $pages['User/'].Reply = 'ContinueFrom'
+                    $pages['User/'].Next = 'tail'
+                    $later = $row.Clone()
+                    $later.SubjectId = 'later'
+                    $later.EvidenceId = 'late-beta'
+                    $later.Facts = @{ enabled = $true; passwordNeverExpires = $true }
+                    $pages['User/tail'] = @{ Reply = 'CompleteFrom'; Source = $sourceId; Rows = [hashtable[]]@($later) }
+                    $order += 'User/tail'
+                    $reason = 'PopulationRosterMismatch'
+                }
+            }
+            $work = New-CatalogWorkerCase $profile $binding @{User = @('first')} $pages $null $scope $view
+            $report = Invoke-CatalogWorkerCase $work $order
+            $answer = $report.Evaluation
+            $record = $answer.Evidence.Population['User']
+            $missing = [int]($scenario -in 'denied', 'wrongView')
+            $extra = [int]($scenario -ceq 'late')
+            $coverage = if ($reason -ceq 'Complete') { 'Complete' } else { 'Limited' }
+            if (-not $collections.Add($answer.Evidence.CollectionId) -or $answer.Plan.DomainId -cne "$scope.example.invalid" -or
+                $answer.Plan.ScopeId -cne $scope -or $answer.Plan.ReaderViewId -cne $view -or
+                $answer.Plan.PopulationBindings['User'].SourceId -cne $sourceId -or
+                ($answer.Plan.RequiredFacts('User') -join '|') -cne 'enabled|passwordNeverExpires' -or
+                ($answer.Plan.ActiveChecks -join '|') -cne "expiry-$scope" -or $answer.PopulationCoverage -cne $coverage -or
+                $record.Reason -cne $reason -or $record.Expected -ne 1 -or $record.Matched -ne (1 - $missing) -or
+                $record.Missing -ne $missing -or $record.Unexpected -ne $extra -or $answer.Decisions.Count -ne (1 - $missing + $extra)) {
+                throw "Wrong scope, issuance or frozen population for $scenario."
+            }
+            if ($missing) {
+                if ($answer.Status -cne 'Limited' -or $null -ne $report.InspectObject('User', 'first')) {
+                    throw "An unavailable beta observation borrowed the alpha answer for $scenario."
+                }
+            }
+            else {
+                Assert-IssuedDetail $report User first 1
+                $expected = if ($isAlpha) { 'Finding' } else { 'ScopedNonfinding' }
+                $decision = $answer.Decisions[0]
+                if ($decision.SubjectId -cne 'first' -or $decision.RuleId -cne 'account.expiry.flag' -or
+                    $decision.CheckId -cne "expiry-$scope" -or $decision.EvidenceId -cne "input-$scope" -or
+                    $decision.Outcome -cne $expected) { throw "Misattributed local subject in $scenario." }
+            }
+            if ($extra) {
+                Assert-IssuedDetail $report User later 1
+                $tail = $answer.Decisions[1]
+                if ($tail.SubjectId -cne 'later' -or $tail.CheckId -cne 'expiry-beta' -or
+                    $tail.EvidenceId -cne 'late-beta' -or $tail.Outcome -cne 'Finding') { throw 'Lost late beta position.' }
+            }
+            if ($work.Order.Count -ne (1 + $order.Count)) { throw 'Inspecting domain detail reacquired evidence.' }
+            if ($reason -ceq 'Complete') {
+                $issued[$scope] = @{ Report = $report; Work = $work; First = $decision; Outcome = $expected }
+            }
+        }
+        $alpha = $issued.alpha
+        $beta = $issued.beta
+        Assert-CatalogRefusal { $beta.Work.Owner.Evaluate($beta.Work.Plan, $alpha.Report.Evaluation.Evidence) } 'alpha evidence in beta'
+        foreach ($entry in $alpha, $beta) {
+            Assert-IssuedDetail $entry.Report User first 1
+            if ($null -ne $entry.Report.InspectObject('User', 'later') -or $entry.Work.Order.Count -ne 2 -or
+                -not [object]::ReferenceEquals($entry.First, $entry.Report.Evaluation.Decisions[0]) -or
+                $entry.First.Outcome -cne $entry.Outcome -or
+                $entry.Report.Evaluation.PopulationCoverage -cne 'Complete') { throw 'A later beta scan changed an issued view.' }
+        }
+    }
+    Write-Host "PASS catalog two domain views, same local user, denied peer and late identity via $Loader"
 
     # The issuer and reader generate independent sequences in opposite orders.
     $boundary = @{ Calls = 0; Proofs = 0; Collection = $null }

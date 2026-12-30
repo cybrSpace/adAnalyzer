@@ -938,6 +938,7 @@ try {
                 "PASS catalog 52 independent family rosters and inventory gaps via $case"
                 "PASS catalog admitted identity counts and rejected pages via $case"
                 "PASS catalog same-label scopes and crossed pages via $case"
+                "PASS catalog two domain views, same local user, denied peer and late identity via $case"
                 "PASS catalog population boundaries 127-129 and 255-257 via $case"
                 "PASS catalog collection and result reserves via $case"
                 "PASS CatalogWorkerOverlap $case 264 mixed decisions, 110 endpoint positions, expiry, reserve fallback and first refusal"
@@ -1270,6 +1271,7 @@ try {
                         'PASS packaged cold indexed peer reopened 40 exact decisions after a held lookup with no dispatch'
                         'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
                         'PASS packaged README shared CLI without Verbose saved Limited detail, detached and reopened by confirmed ID'
+                        'PASS packaged indexed reports isolated the same local user across two domain registrations without dispatch on reopen'
                         'PASS packaged background refused missing Save, stale consent and unavailable grants without replay'
                         'PASS packaged detached Save exited during the first page, kept its charge through the journal and reopened the exact report'
                         'PASS packaged detached scan refused foreground and direct starts through held page and journal while retaining peer control'

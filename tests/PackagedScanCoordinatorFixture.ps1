@@ -3955,7 +3955,7 @@ function Start-ReadmeSharedClient($Account, $Root, [string]$Options, [guid]$Repo
     $client
 }
 
-function Assert-IndexedReportFile($Store, [guid]$Partition, [guid]$Request, [switch]$ReturnSelection) {
+function Assert-IndexedReportFile($Store, [guid]$Partition, [guid]$Request, [switch]$ReturnSelection, [switch]$Compact) {
     $key = 'report-' + $Partition.ToString('N') + '-' + $Request.ToString('N')
     $flags = [Reflection.BindingFlags]'NonPublic,Instance'
     $type = [ADAnalyzer.Assessment.ScanCoordinator].Assembly.GetType('ADAnalyzer.Assessment.CatalogPublication', $true)
@@ -3987,8 +3987,12 @@ function Assert-IndexedReportFile($Store, [guid]$Partition, [guid]$Request, [swi
             try { $footer = $reader.ReadBytes(32) }
             finally { $reader.Dispose() }
             $xmlBytes = [BitConverter]::ToInt64($footer, 0)
-            Assert-CoordinatorFixture ($xmlBytes -gt 16MB -and $xmlBytes -lt $file.Length - 32 -and
-                [Text.Encoding]::ASCII.GetString($footer, 28, 4) -ceq 'IDX2') 'Missing oversized XML or in-file index.'
+            if ($Compact) {
+                Assert-CoordinatorFixture ($xmlBytes -gt 1 -and $file.Length -le 1MB) 'Wrong compact indexed report size.'
+            }
+            else { Assert-CoordinatorFixture ($xmlBytes -gt 16MB) 'Missing oversized XML.' }
+            Assert-CoordinatorFixture ($xmlBytes -lt $file.Length - 32 -and
+                [Text.Encoding]::ASCII.GetString($footer, 28, 4) -ceq 'IDX2') 'Missing in-file index.'
             if ($ReturnSelection) { $selection -join ':' }
         }
         finally { $file.Dispose() }
@@ -4311,6 +4315,204 @@ function Get-IndexedReceiptDigest([string]$Name) {
     Assert-CoordinatorFixture ($Name -cmatch '^complete-[a-f0-9]{32}-[a-f0-9]{32}\.receipt$' -and
         ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'Unexpected indexed receipt path.'
     (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash
+}
+
+function New-IndexedDomainCase([string]$Scope) {
+    $sample = New-OperatorCatalog
+    $sample.Definition.ScopeId = $Scope
+    $sample.Definition.ReaderViewId = "reader-$Scope"
+    $sample.Definition.DomainPolicy = @{ Version = 1; DomainId = "$Scope.example.invalid" }
+    $sample.Definition.Rules[0].configuredCheckId = "expiry-$Scope"
+    $sample.Bindings.User = @{ SourceId = "source-$Scope"; AuthorityId = "issuer-$Scope" }
+    $page = $sample.Data['User/']
+    $page.Source = "source-$Scope"
+    # Equal totals. u1 is a finding at position 1 in alpha and clear at position 2 in beta.
+    $first = $page.Rows[0]
+    $first.ScopeId = $Scope
+    $first.ReaderViewId = "reader-$Scope"
+    $first.SubjectId = if ($Scope -ceq 'alpha') { 'u1' } else { 'peer' }
+    $first.EvidenceId = "first-$Scope"
+    $second = $first.Clone()
+    $second.SubjectId = if ($Scope -ceq 'alpha') { 'peer' } else { 'u1' }
+    $second.EvidenceId = "second-$Scope"
+    $second.Facts = @{ enabled = $true; passwordNeverExpires = $false }
+    $page.Rows = [hashtable[]]@($first, $second)
+    $sample
+}
+
+function Assert-IndexedDomainPeer($Broker, $Roster, $Record, [guid]$OtherRequest) {
+    $scope = $Record.Scope
+    $capture = $Record.Capture
+    $id = $capture.RequestId
+    $slot = $Broker.GetType().GetField('readingReport', [Reflection.BindingFlags]'NonPublic,Instance')
+    $peer = Start-ReadmeSharedClient $b $pathB '-Profile synthetic -Report' $id -SelectedUser
+    $peer.Output = $peer.Process.StandardOutput.ReadToEndAsync()
+    Assert-ForegroundExit $peer 0 "indexed $scope peer" 15000
+    Wait-ReportIdle $Broker $slot
+    $header = $peer.First.Result
+    $rows = @($peer.Output.Result -split '\r?\n' | Where-Object { $_ })
+    $expected = "Catalog Version=1 Route=$($Record.Route) Request=$id Operation=$($capture.OperationId) " +
+        "Authority=opaque Profile=synthetic Revision=$($Record.Revision) Domain=$scope.example.invalid Scope=$scope ReaderView=reader-$scope " +
+        "Collection=$($capture.CollectionId) CompletedAt=$(Get-IndexedTimestamp $capture.CompletedAt) " +
+        "SealedAt=$(Get-IndexedTimestamp $Record.Sealed) Evaluation=$($capture.EvaluationId) " +
+        "EvaluatedAt=$(Get-IndexedTimestamp $Record.Evaluated) Status=Complete Coverage=Complete " +
+        'Families=1 Checks=1 Disabled=0 Pages=1 Excluded=0 Dependencies=0 Repeated=0 Blocked=0 Gaps=0 ' +
+        'Decisions=2 Findings=1 Unknown=0 Diagnostics=0 Exceptions=0'
+    $masked = $header -creplace ' Authority=(?:[A-Za-z0-9]|~002B|~002F){43}~003D ', ' Authority=opaque '
+    $family = "Family Family=User State=Terminal Checks=1 Reason=Complete ApprovedSource=source-$scope " +
+        "Authority=issuer-$scope Source=source-$scope Cohort=sample ValidFrom=$(Get-IndexedTimestamp $Record.From) " +
+        "ValidUntil=$(Get-IndexedTimestamp $Record.Until) Admitted=2 Repeated=0 Conflicts=0 Unqualified=0 " +
+        'Expected=2 Observed=2 Matched=2 Missing=0 Unexpected=0'
+    $decision = "Decision Index=$($Record.Index) Family=User Subject=u1 Check=expiry-$scope Rule=account.expiry.flag " +
+        "Version=1 Kind=decision Outcome=$($Record.Outcome) Reason=$($Record.Reason) Severity=Review " +
+        "Evidence=$($Record.Evidence) GuidanceDisclosure=Withheld"
+    Assert-CoordinatorFixture ($masked -cne $header -and [string]::Equals($masked, $expected, [StringComparison]::Ordinal) -and
+        $rows.Count -eq 4 -and $rows[0] -ceq $family -and
+        $rows[1] -ceq "Check Family=User Check=expiry-$scope Rule=account.expiry.flag Version=1" -and
+        $rows[2] -ceq $decision -and $rows[3] -ceq "ReportTransfer=Complete Request=$id") (
+        "Indexed $scope selection changed its authority, position or verdict."
+    )
+    $calls = $Roster.Calls.ToArray()
+    Assert-CoordinatorFixture ($calls -ccontains 'B.ReportLookup' -and $calls -ccontains 'B.ReportRead' -and
+        $calls -ccontains 'B.ReportDisclose') 'The approved peer did not pass the real report checks.'
+    $miss = Start-ForegroundPilotClient $b $pathB "-Shared -Profile synthetic -Report $OtherRequest -Family User -Subject u1" -ObserveRequest
+    Assert-CoordinatorFixture ($miss.First.Wait(60000)) 'Foreign domain lookup did not settle.'
+    $miss.Output = $miss.Process.StandardOutput.ReadToEndAsync()
+    Assert-ForegroundExit $miss 1 'foreign domain report' 15000 ('Saved report unavailable.' + [Environment]::NewLine)
+    Wait-ReportIdle $Broker $slot
+    $denied = @($Roster.Calls.ToArray() | Select-Object -Skip $calls.Length)
+    Assert-CoordinatorFixture ($null -eq $miss.First.Result -and $miss.Output.Result.Length -eq 0 -and
+        $denied -ccontains 'B.ReportLookup' -and $denied -cnotcontains 'B.ReportDisclose') 'A foreign request disclosed a domain report.'
+}
+
+function Test-IndexedDomainReports {
+    $root = Join-Path $FixtureRoot 'domain-index'
+    New-CoordinatorDirectory $root @() $null
+    $store = [ADAnalyzer.Assessment.CheckpointProfile]::new($root)
+    $custody = [ADAnalyzer.Assessment.ScanCoordinator]::InspectReportStore($store)
+    $config = Join-Path $assets 'ADAnalyzer.foreground'
+    $expected = @('scan.lease')
+    $alpha = @{ Scope = 'alpha'; Index = 1; Outcome = 'Finding'; Reason = 'ConditionMet'; Evidence = 'first-alpha' }
+    $beta = @{ Scope = 'beta'; Index = 2; Outcome = 'ScopedNonfinding'; Reason = 'ConditionNotMet'; Evidence = 'second-beta' }
+    foreach ($record in $alpha, $beta) {
+        $record.Route = [guid]::NewGuid()
+        $record.Revision = [guid]::NewGuid()
+        $record.Partition = [guid]::NewGuid()
+    }
+    # Settle both original issuers before opening either report on a fresh listener.
+    foreach ($record in $alpha, $beta, $beta, $alpha) {
+        $reopen = $record.ContainsKey('Capture')
+        $scope = $record.Scope
+        $sample = New-IndexedDomainCase $scope
+        $approved = New-IndexedDomainCase $scope
+        $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings @{ User = @('u1','peer') } $sample.Data $null $scope "reader-$scope"
+        $job.Id = $record.Route
+        $roster = New-OperatorRoster $job $job
+        $roster.Revision = $record.Revision
+        $roster.ReaderSid = 'S-1-5-21-1-2-3-1190'
+        $roster.Approval = [ADAnalyzer.Assessment.CatalogApproval]::Prepare($ownerSid.Value, $job.Id, $roster.Revision,
+            $roster.ReaderSid, $approved.Definition, $job.Pages.Callback, $job.Proofs.Callback, $approved.Bindings)
+        $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+        $script:pilotDrained = $false
+        $scan = $failure = $null
+        try {
+            $plan = $broker.RegisterSharedCatalog($job.Id, [string[]]@($a.Sid.Value,$b.Sid.Value), $roster.ReaderSid,
+                $sample.Definition, $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+            $roster.IntentA = $roster.IntentB = $broker.GetApprovedIntent($job.Id)
+            # This limit is for in-memory capture only. Save retains the ordinary protected quota.
+            if (-not $reopen) { $broker.EnableCatalogCapture($job.Id, 1) }
+            $broker.EnableReportStore($store, $custody, $record.Partition, $roster.Approval, 1MB, 1MB)
+            $binding = $broker.EnableSharedForeground($job.Id)
+            $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            try { $stream.Write($binding, 0, $binding.Length) }
+            finally { $stream.Dispose() }
+            $broker.StartListening()
+            if ($reopen) {
+                $roster.DirectMembers = [string[]]@($b.Sid.Value)
+                $other = if ($scope -ceq 'alpha') { $beta } else { $alpha }
+                Assert-IndexedDomainPeer $broker $roster $record $other.Capture.RequestId
+                Assert-CoordinatorFixture ($job.Order.Count -eq 0 -and $roster.Dispatches.Count -eq 0 -and
+                    $roster.Calls.ToArray() -cnotcontains 'Unexpected') 'A domain report read dispatched work or changed authority.'
+            }
+            else {
+                $scan = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Save' -SharedPhase "indexed-$scope"
+                $id = Read-SharedStart $scan "indexed-$scope"
+                Assert-ForegroundExit $scan 0 "indexed-$scope" 15000
+                Wait-SharedCatalogDrain $broker
+                $result = $broker.GetCatalogResult($id)
+                $evaluation = Assert-CatalogCapture $broker $result $id $job
+                $capture = $broker.GetCatalogCapture($job.Id, $roster.Revision, $id)
+                $selected = $result.Decisions[$record.Index - 1]
+                $calls = $roster.Calls.ToArray()
+                Assert-CoordinatorFixture (($scan.Output.Result -split '\r?\n') -ccontains "Save=Published Request=$id" -and
+                    $broker.ReconcileReport($id) -ceq 'Published/OriginalBytes' -and $capture.Status -ceq 'CaptureLimitExceeded' -and
+                    $capture.CollectionId -eq $result.Evidence.CollectionId -and $capture.EvaluationId -eq $evaluation -and
+                    [object]::ReferenceEquals($result.Plan, $plan) -and $plan.DomainId -ceq "$scope.example.invalid" -and
+                    $result.Decisions.Count -eq 2 -and $result.PopulationCoverage -ceq 'Complete' -and
+                    $selected.SubjectId -ceq 'u1' -and $selected.CheckId -ceq "expiry-$scope" -and
+                    $selected.Outcome -ceq $record.Outcome -and $selected.EvidenceId -ceq $record.Evidence -and
+                    ($job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/' -and
+                    $calls -cnotcontains 'Unexpected' -and $calls -ccontains 'A.SaveReserve' -and
+                    @($calls -ceq 'A.SavePublish').Count -eq 1 -and @($calls -ceq 'A.SaveCommit').Count -eq 1 -and
+                    @($calls -ceq 'A.SaveSettle').Count -eq 1 -and @($calls -ceq 'A.SaveRelease').Count -eq 1 -and
+                    ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch') 'The indexed domain issue lost its scoped evidence.'
+                $record.Capture = $capture
+                $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+                $record.Sealed = $result.Evidence.GetType().GetField('SealedAt', $flags).GetValue($result.Evidence)
+                $record.Evaluated = $result.GetType().GetField('EvaluatedAt', $flags).GetValue($result)
+                $record.From = $job.Proofs.Inputs.User.Grant.ValidFrom
+                $record.Until = $job.Proofs.Inputs.User.Grant.ValidUntil
+                $record.Selection = Assert-IndexedReportFile $store $record.Partition $id -Compact -ReturnSelection
+                $prefix = 'report-' + $record.Partition.ToString('N') + '-' + $id.ToString('N')
+                foreach ($suffix in '.choice','.intent','.owned','.prepared','.catalog','.done','.settled') { $expected += $prefix + $suffix }
+                $record.File = $prefix + '.catalog'
+                $record.Identity = Get-PublicationFixtureIdentity $store $record.File
+            }
+            Assert-SyntheticTrace ''
+        }
+        catch { $failure = $_; throw }
+        finally {
+            try {
+                Close-ForegroundClients
+                Wait-SharedCatalogDrain $broker
+                if ($null -ne $scan) {
+                    $script:foregroundReceipts += @(Get-ForegroundReceiptNames $broker $job.Id $a.Sid.Value $roster.IntentA @($scan) -Shared)
+                }
+            }
+            catch {
+                if ($null -eq $failure) { throw }
+                [Console]::Error.WriteLine('Indexed domain clients or receipts did not settle.')
+            }
+            finally {
+                try { $broker.Dispose(); $script:pilotDrained = $true }
+                catch {
+                    if ($null -eq $failure) { throw }
+                    [Console]::Error.WriteLine('Indexed domain listener did not settle.')
+                }
+            }
+        }
+        Assert-CoordinatorFixture (([IO.File]::GetAttributes($config) -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) -ceq [Convert]::ToBase64String($binding)) 'Wrong domain binding.'
+        [IO.File]::Delete($config)
+        if (-not $reopen) {
+            $record.Receipt = $foregroundReceipts[-1]
+            $record.Digest = Get-IndexedReceiptDigest $record.Receipt
+        }
+    }
+    $pair = Get-IssuedFixturePair $alpha.Capture.RequestId $beta.Capture.RequestId
+    Assert-CoordinatorFixture ($alpha.Capture.CollectionId -ne $beta.Capture.CollectionId -and
+        $alpha.Capture.EvaluationId -ne $beta.Capture.EvaluationId -and $alpha.Capture.RequestId -ne $beta.Capture.RequestId -and
+        $foregroundReceipts.Count -eq 2 -and $alpha.Receipt -cne $beta.Receipt) 'The domain pair lost independent issuance.'
+    foreach ($record in $alpha, $beta) {
+        Assert-CoordinatorFixture ($record.Receipt -cin $pair.Names -and
+            (Get-IndexedReceiptDigest $record.Receipt) -ceq $record.Digest -and
+            (Get-PublicationFixtureIdentity $store $record.File) -ceq $record.Identity -and
+            (Assert-IndexedReportFile $store $record.Partition $record.Capture.RequestId -Compact -ReturnSelection) -ceq $record.Selection) (
+            'Indexed selection changed the original domain report or settled receipt.'
+        )
+    }
+    Remove-PublicationFixtureStore $store $custody $root $expected
+    Remove-CoordinatorFixtureStorage
 }
 
 function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$Oversized) {
@@ -8873,6 +9075,16 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged indexed report refused raw access for both operators and refused both reads after peer revocation'
     'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
     'PASS packaged README shared CLI without Verbose saved Limited detail, detached and reopened by confirmed ID'
+
+    New-CoordinatorDirectory $storagePath @() $null
+    $storageOwned = $true
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
+    $foregroundStorage = $true
+    $foregroundReceipts = @()
+    Test-IndexedDomainReports
+    $storageOwned = $false
+    $foregroundStorage = $false
+    'PASS packaged indexed reports isolated the same local user across two domain registrations without dispatch on reopen'
 
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true
