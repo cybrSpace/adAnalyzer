@@ -1379,6 +1379,23 @@ function Invoke-HeldCancellation($Child, $Roster) {
     Write-Host "Shared Cancel barrier calls=$calls elapsedMs=$elapsed"
 }
 
+function Wait-ApprovalCharge($Broker, [int]$Expected) {
+    # The fixture signals from inside the callback. Check the broker's accounting too.
+    $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+    $pool = $Broker.GetType().GetField('approvals', $flags).GetValue($Broker)
+    $poolGate = $pool.GetType().GetField('readers', $flags).GetValue($pool)
+    $charged = $pool.GetType().GetField('outstanding', $flags)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Assert-CoordinatorFixture ([Threading.Monitor]::TryEnter($poolGate, 500)) 'Reader accounting stalled.'
+        try { $remaining = $charged.GetValue($pool) }
+        finally { [Threading.Monitor]::Exit($poolGate) }
+        if ($remaining -eq $Expected) { break }
+        Assert-CoordinatorFixture ($timer.ElapsedMilliseconds -lt 3500) "Expected $Expected charged authorization readers."
+        [Threading.Thread]::Sleep(10)
+    } while ($true)
+}
+
 function Test-SharedCatalog {
     $sample = New-OperatorCatalog
     $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings @{ User = [string[]]@('u1') } $sample.Data
@@ -1496,20 +1513,7 @@ function Test-SharedCatalog {
         Assert-CoordinatorFixture ($roster.Drained.Wait(4500) -and -not $roster.TimedOut) (
             'Shared readers did not all return after release.'
         )
-        # The fixture signals from inside the callback. Wait for the broker's actual retirement too.
-        $flags = [Reflection.BindingFlags]'NonPublic,Instance'
-        $pool = $broker.GetType().GetField('approvals', $flags).GetValue($broker)
-        $poolGate = $pool.GetType().GetField('readers', $flags).GetValue($pool)
-        $charged = $pool.GetType().GetField('outstanding', $flags)
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        do {
-            Assert-CoordinatorFixture ([Threading.Monitor]::TryEnter($poolGate, 500)) 'Reader accounting stalled.'
-            try { $remaining = $charged.GetValue($pool) }
-            finally { [Threading.Monitor]::Exit($poolGate) }
-            if ($remaining -eq 0) { break }
-            Assert-CoordinatorFixture ($timer.ElapsedMilliseconds -lt 3500) 'Authorization charge leaked.'
-            [Threading.Thread]::Sleep(10)
-        } while ($true)
+        Wait-ApprovalCharge $broker 0
         $job.Pages.Release.Set()
         Send-ControlSignal $peer settle
         Assert-CoordinatorClientExit $peer
@@ -6284,6 +6288,9 @@ function Test-RestrictedOperators {
     $script:pilotDrained = $false
     $phase = 'register'
     try {
+        $roster.Held = [Threading.ManualResetEventSlim]::new()
+        $roster.Release = [Threading.ManualResetEventSlim]::new()
+        $roster.Drained = [Threading.CountdownEvent]::new(1)
         $broker.RegisterScan($left.Id, $a.Sid.Value, $left.Assessment, $left.Plan, $left.Credential)
         $broker.RegisterScan($right.Id, $b.Sid.Value, $right.Assessment, $right.Plan, $right.Credential)
         $roster.IntentA = $broker.GetApprovedIntent($left.Id)
@@ -6369,15 +6376,70 @@ function Test-RestrictedOperators {
             Send-ControlSignal $first revoked
             Wait-ControlSignal $first refused
             Assert-RosterReads 'A.Status|A.Cancel'
-            $roster.Mode = 'Allow'
+            $phase = 'held private cancellation approval'
+            $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+            $pool = $broker.GetType().GetField('approvals', $flags).GetValue($broker)
+            Assert-CoordinatorFixture ($pool.GetType().GetField('budget', $flags).GetValue($pool) -eq 5000) (
+                'Private cancellation must retain its own five-second authorization deadline.'
+            )
+            $roster.Mode = 'HoldCancelA'
+            $roster.Drained.Reset(2)
+            Send-ControlSignal $first lateCancel
+            Assert-CoordinatorFixture ($roster.Held.Wait(4500)) 'Private Cancel missed the held authority.'
+            Wait-ControlSignal $first lateDenied 12000
+            Assert-RosterReads 'A.Cancel|A.Status|A.Disclose'
+            Wait-ApprovalCharge $broker 1
+            $phase = 'public cancellation with a held reader'
+            $roster.Held.Reset()
+            Send-ControlSignal $first publicHeld
+            Assert-CoordinatorFixture ($roster.Held.Wait(4500)) 'Private client did not reach the held reader.'
+            Wait-ControlSignal $first publicReconciled 12000
+            Assert-RosterReads 'A.Cancel|A.Status|A.Disclose'
+            Wait-ApprovalCharge $broker 2
+            Assert-CoordinatorFixture (-not $roster.Release.IsSet -and -not $roster.Drained.IsSet -and
+                -not $roster.TimedOut -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $reserved -and
+                [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 1) (
+                'Private Cancel changed the held reservation or relinquished its late reader.'
+            )
+            Assert-SyntheticTrace 'Domain.Identity|Domain.Page1'
+            $roster.Release.Set()
+            Assert-CoordinatorFixture ($roster.Drained.Wait(4500) -and -not $roster.TimedOut) 'Late private grant did not drain.'
+            Wait-ApprovalCharge $broker 0
+
+            # The original owner checks Status after the late positive grant. Keep the
+            # next valid private Cancel pending beyond the shorter shared grant limit.
+            $phase = 'timely private cancellation approval'
+            $roster.Held.Reset()
+            $roster.Release.Reset()
+            $roster.Drained.Reset(1)
             Send-ControlSignal $first restored
+            Assert-CoordinatorFixture ($roster.Held.Wait(4500)) 'Missing the new private cancellation request.'
+            $delay = [Diagnostics.Stopwatch]::StartNew()
+            while ($delay.ElapsedMilliseconds -lt 1250) { [Threading.Thread]::Sleep(10) }
+            $roster.Release.Set()
             Wait-ControlSignal $first cancelled
+            Assert-CoordinatorFixture ($roster.Drained.IsSet -and -not $roster.TimedOut) 'The timely reader did not drain.'
+            Wait-ApprovalCharge $broker 0
+            $roster.Mode = 'Allow'
             Assert-RosterReads 'A.Status|A.Disclose|A.Cancel|A.Disclose'
+            # Denying the reply to an explicit repeat cannot undo a cancellation.
+            $roster.Mode = 'RemoveAtDisclose'
+            Send-ControlSignal $first withholdDisclosure
+            Wait-ControlSignal $first withheld
+            Assert-RosterReads 'A.Cancel|A.Disclose'
+            $roster.Mode = 'Allow'
+            Send-ControlSignal $first reconfirm
+            Wait-ControlSignal $first confirmedCancel
+            Assert-RosterReads 'A.Status|A.Disclose'
+            Wait-ApprovalCharge $broker 0
             Assert-SyntheticTrace 'Domain.Identity|Domain.Page1'
             Assert-CoordinatorFixture ([Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $reserved -and
                 [IO.Directory]::GetFiles($storagePath, '*.receipt').Length -eq 1) 'The held operation lost its reservation.'
         }
-        finally { [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage() }
+        finally {
+            $roster.Release.Set()
+            [ScanCoordinatorFixtureState]::ReleaseHeldDomainPage()
+        }
 
         $phase = 'cancelled operator settlement'
         Send-ControlSignal $first settled
@@ -6437,6 +6499,11 @@ function Test-RestrictedOperators {
         catch {
             if ($null -eq $failure) { throw }
             [Console]::Error.WriteLine('Restricted operator shutdown did not settle.')
+        }
+        if ($script:pilotDrained) {
+            foreach ($barrier in $roster.Held, $roster.Release, $roster.Drained) {
+                if ($null -ne $barrier) { $barrier.Dispose() }
+            }
         }
     }
 
@@ -8618,6 +8685,7 @@ function Invoke-CoordinatorUserReply {
     'Restricted coordinator streams isolated=4 exited=2'
     'PASS packaged Windows coordinator refused withdrawn offers, stale authority, and unapproved receipt disclosure'
     'PASS packaged Windows coordinator rechecked operator approval after admission and denied worker dispatch before any reads'
+    'PASS packaged private Cancel refused a held grant without losing its charge and accepted a timely fresh grant'
     'PASS packaged Windows coordinator kept raw storage and checkpoint Resume private across operator mode and revision changes'
 
     New-CoordinatorDirectory $storagePath @() $null

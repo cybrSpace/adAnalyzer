@@ -228,6 +228,38 @@ public sealed class CoordinatorOutputFixture : StringWriter
 '@
 }
 
+function Assert-PrivateCancelRefusal([guid]$Id) {
+    # The client read and the private grant both expire at five seconds. Observe
+    # the broker's actual Cancel reply on the same authenticated protocol with a
+    # longer fixture-only read deadline. A client timeout cannot pass this check.
+    $pipe = $client.GetType().Assembly.GetType('ADAnalyzer.Assessment.CoordinatorPipe', $true)
+    $connect = New-ClientPipeDelegate $pipe 'Connect'
+    $write = New-ClientPipeDelegate $pipe 'WriteFrame'
+    $decode = New-ClientPipeDelegate ([ADAnalyzer.Assessment.CoordinatorProgress]) 'FromFrame'
+    $frame = [byte[]]::new(34)
+    $frame[0] = 1
+    $frame[1] = 3
+    $Id.ToByteArray().CopyTo($frame, 18)
+    $stream = $connect.Invoke([Security.Principal.SecurityIdentifier]::new($CoordinatorSid))
+    try {
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $null = $write.Invoke($stream, $frame, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+        $reply = [byte[]]::new(7)
+        $offset = 0
+        while ($offset -lt $reply.Length) {
+            $read = $stream.ReadAsync($reply, $offset, ($reply.Length - $offset))
+            $left = 10000 - $watch.ElapsedMilliseconds
+            Assert-ClientFixture ($left -gt 0 -and $read.Wait([int]$left) -and $read.Result -gt 0) (
+                'The broker did not answer while private cancellation approval was held.'
+            )
+            $offset += $read.Result
+        }
+        Assert-ClientFixture ($watch.ElapsedMilliseconds -lt 10000) 'The private cancellation refusal stalled.'
+        Assert-EmptyReply ($decode.Invoke($reply, $false)) Denied
+    }
+    finally { $stream.Dispose() }
+}
+
 function Assert-HeldControl($View, [bool]$Cancelled) {
     $phase = if ($Cancelled) { 'Cancelling' } else { 'Collecting' }
     Assert-ClientFixture ($View.Phase -ceq $phase -and $View.DirectoryReadAttempts -eq 2 -and
@@ -980,10 +1012,30 @@ try {
             Assert-EmptyReply ($client.Status($id)) Denied
             Assert-EmptyReply ($client.Cancel($id)) Denied
             [IO.File]::WriteAllText($phaseFile + '.refused', '')
+            Wait-ClientSignal lateCancel
+            Assert-PrivateCancelRefusal $id
+            Assert-HeldControl ($client.StatusWithCleanup($id)) $false
+            [IO.File]::WriteAllText($phaseFile + '.lateDenied', '')
+            # A separate operator request uses the unmodified public client. Its
+            # read deadline can win the race with the broker's empty denial.
+            Wait-ClientSignal publicHeld
+            try { Assert-EmptyReply ($client.Cancel($id)) Denied }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause -isnot [OperationCanceledException] -or $cause.StackTrace -notmatch 'ReadFrame') { throw }
+            }
+            Assert-HeldControl ($client.StatusWithCleanup($id)) $false
+            [IO.File]::WriteAllText($phaseFile + '.publicReconciled', '')
             Wait-ClientSignal restored
             Assert-HeldControl ($client.StatusWithCleanup($id)) $false
             Assert-HeldControl ($client.Cancel($id)) $true
             [IO.File]::WriteAllText($phaseFile + '.cancelled', '')
+            Wait-ClientSignal withholdDisclosure
+            Assert-EmptyReply ($client.Cancel($id)) Denied
+            [IO.File]::WriteAllText($phaseFile + '.withheld', '')
+            Wait-ClientSignal reconfirm
+            Assert-HeldControl ($client.StatusWithCleanup($id)) $true
+            [IO.File]::WriteAllText($phaseFile + '.confirmedCancel', '')
             Wait-ClientSignal settled
             $terminal = Wait-ClientSettlement $id
             Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and $terminal.Settled -and

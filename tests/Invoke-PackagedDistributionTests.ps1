@@ -1204,6 +1204,7 @@ try {
                         'Restricted coordinator streams isolated=4 exited=2'
                         'PASS packaged Windows coordinator refused withdrawn offers, stale authority, and unapproved receipt disclosure'
                         'PASS packaged Windows coordinator rechecked operator approval after admission and denied worker dispatch before any reads'
+                        'PASS packaged private Cancel refused a held grant without losing its charge and accepted a timely fresh grant'
                         'PASS packaged Windows catalog rejected late authorization withdrawal before roster and page reads with one failed receipt'
                         'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
                         'PASS packaged Windows catalog retained only the exact approved receipt after restart'

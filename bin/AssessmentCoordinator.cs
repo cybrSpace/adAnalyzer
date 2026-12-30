@@ -842,7 +842,7 @@ namespace ADAnalyzer.Assessment
 
         // Only the server calls this reader. Never run it while holding the journal or active-control lock.
         private bool Approved(Route route, string caller, string purpose, CatalogApproval prior = null,
-            CancellationToken busyDeadline = default(CancellationToken))
+            CancellationToken busyDeadline = default(CancellationToken), bool cancellationControl = false)
         {
             if (!route.Admits(caller))
                 return false;
@@ -863,8 +863,9 @@ namespace ADAnalyzer.Assessment
                     () => ReadApproval(new OperatorRequest(caller, prior.Route, prior.Revision, prior.Intent,
                         "Receipt" + purpose, prior.Reader, brokerSid)));
             }
-            bool allowed = route.Shared ? approvals.Check(() => ReadApproval(request), null, busyDeadline) :
-                ReadApproval(request);
+            bool allowed = route.Shared || cancellationControl
+                ? approvals.Check(() => ReadApproval(request), null, busyDeadline)
+                : ReadApproval(request);
             return allowed && (!admission || CurrentEdition);
         }
 
@@ -895,11 +896,17 @@ namespace ADAnalyzer.Assessment
         private sealed class SharedApprovals
         {
             private const int Capacity = CoordinatorPipe.Instances + 1;
-            private const int Budget = CoordinatorPipe.TimeoutMilliseconds / 5;
+            private readonly int budget;
             private readonly BlockingCollection<Action> work = new BlockingCollection<Action>(Capacity);
             private readonly List<Task> readers = new List<Task>();
             private int outstanding;
             private bool checkingBusy;
+
+            internal SharedApprovals(bool shared)
+            {
+                // Private Cancel keeps its five-second approval cutoff including scheduling.
+                budget = shared ? CoordinatorPipe.TimeoutMilliseconds / 5 : CoordinatorPipe.TimeoutMilliseconds;
+            }
 
             internal bool Check(Func<bool> read, Func<bool> second = null,
                 CancellationToken busyDeadline = default(CancellationToken))
@@ -923,8 +930,8 @@ namespace ADAnalyzer.Assessment
                         bool allowed = false;
                         try
                         {
-                            allowed = elapsed.ElapsedMilliseconds < Budget && !busyDeadline.IsCancellationRequested && read() &&
-                                (second == null || (elapsed.ElapsedMilliseconds < Budget && second()));
+                            allowed = elapsed.ElapsedMilliseconds < budget && !busyDeadline.IsCancellationRequested && read() &&
+                                (second == null || (elapsed.ElapsedMilliseconds < budget && second()));
                         }
                         finally
                         {
@@ -938,9 +945,9 @@ namespace ADAnalyzer.Assessment
                         }
                     });
                 }
-                var remaining = Budget - (int)Math.Min(Budget, elapsed.ElapsedMilliseconds);
+                var remaining = budget - (int)Math.Min(budget, elapsed.ElapsedMilliseconds);
                 return remaining > 0 && answer.Task.Wait(remaining, busyDeadline) &&
-                    elapsed.ElapsedMilliseconds < Budget && answer.Task.Result;
+                    elapsed.ElapsedMilliseconds < budget && answer.Task.Result;
             }
 
             private void Consume()
@@ -1179,13 +1186,16 @@ namespace ADAnalyzer.Assessment
                     if (sharedRoute != null || (route.Shared && routes.Count != 0))
                         throw new InvalidOperationException("Use one shared catalog on a separate restricted coordinator.");
                     if (operatorReader != null)
+                    {
                         route.BindRevision(operatorRevision);
+                        // One pool per restricted listener, even with multiple private routes.
+                        // Register forbids mixing shared and private registrations.
+                        if (approvals == null)
+                            approvals = new SharedApprovals(route.Shared);
+                    }
                     routes.Add(route.Id, route);
                     if (route.Shared)
-                    {
                         sharedRoute = route;
-                        approvals = new SharedApprovals();
-                    }
                 }
                 catch
                 {
@@ -1781,7 +1791,7 @@ namespace ADAnalyzer.Assessment
                     profileHistory == null || !profileHistory.TryPrior(request.Intent, out prior))
                     return denied;
             }
-            if (!Approved(route, caller, cancel ? "Cancel" : "Status", prior))
+            if (!Approved(route, caller, cancel ? "Cancel" : "Status", prior, cancellationControl: cancel))
                 return denied;
 
             if (response == null)
@@ -1794,7 +1804,7 @@ namespace ADAnalyzer.Assessment
                     response = ObserveActive(cancel);
                 }
             }
-            if (!Approved(route, caller, "Disclose", prior))
+            if (!Approved(route, caller, "Disclose", prior, cancellationControl: cancel))
                 return denied;
             if (prior == null)
                 return response;
