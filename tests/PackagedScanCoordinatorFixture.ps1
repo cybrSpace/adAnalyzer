@@ -118,6 +118,7 @@ $storagePath = $null
 $storageOwned = $false
 $rootOwned = $false
 $settlementObserved = $false
+$stallPending = $false
 $crashAttempted = $false
 $orphanObserved = $false
 $scheduledCrashStorage = $false
@@ -6807,8 +6808,10 @@ function Start-CoordinatorClient($Account, [string]$ClientRole, [string]$Root, [
     $startup.EnvironmentVariables['PSModuleAnalysisCachePath'] = Join-Path $Root $cache
     $process = [Diagnostics.Process]::Start($startup)
     if ($ClientRole -cnotin 'SharedStarter','IndexedContender') { $process.StandardInput.Close() }
-    # Both profile editors wait for a signal sent only after the finite waiter exits.
-    $held = $ClientRole -cin 'IndexedOwner','IndexedContender','ProfileEditor','ProfileContender'
+    # Clients held at barriers must not consume the pool serving the broker's pipe continuations.
+    $held = $ClientRole -cin 'IndexedOwner','IndexedContender','ProfileEditor','ProfileContender',
+        'HistoryRead','HistoryPeer','FramePeer','HistoryOwner','FrameOwner','IdleOwner',
+        'CombinedHistory','CombinedStatus','CombinedCancel','CombinedOwner'
     $entryRecord = [pscustomobject]@{
         Process = $process
         Role = $ClientRole
@@ -7217,6 +7220,7 @@ function Test-CoordinatorStall([string]$Mode, [string]$ExpectedTrace) {
         Wait-ControlSignal $peer ready
     }
     $barrier = $null
+    $primaryStall = $null
     [ScanCoordinatorFixtureState]::HoldNextDomainPage()
     try {
         $owner = Start-CoordinatorClient $b ($Mode + 'Owner') $pathB $pathA $domain.Id $id ([guid]::NewGuid())
@@ -7259,9 +7263,17 @@ function Test-CoordinatorStall([string]$Mode, [string]$ExpectedTrace) {
         Assert-SyntheticTrace $ExpectedTrace
         if ($null -ne $history) { Assert-HistoryHeld $barrier $history }
     }
+    catch {
+        $primaryStall = $_
+        throw
+    }
     finally {
         try {
             if ($null -ne $barrier) { Close-HistoryBarrier $barrier }
+        }
+        catch {
+            if ($null -eq $primaryStall) { throw }
+            [Console]::Error.WriteLine('History barrier cleanup also failed.')
         }
         finally {
             $drain = [Diagnostics.Stopwatch]::StartNew()
@@ -7283,6 +7295,14 @@ function Test-CoordinatorStall([string]$Mode, [string]$ExpectedTrace) {
     if ($Mode -ceq 'Combined') {
         Assert-CoordinatorClientExit $statusClient
         Assert-CoordinatorClientExit $cancelClient
+        foreach ($client in $history,$owner,$statusClient,$cancelClient) {
+            foreach ($stream in $client.Out,$client.Error) {
+                Assert-CoordinatorFixture (($stream.CreationOptions -band [Threading.Tasks.TaskCreationOptions]::LongRunning) -ne 0) (
+                    'A held coordinator stream used a broker worker.'
+                )
+            }
+        }
+        Write-Host 'Combined coordinator streams isolated=8 exited=4'
         $times = [IO.File]::ReadAllText($statusClient.PhaseFile + '.ticks') + '|' +
             [IO.File]::ReadAllText($cancelClient.PhaseFile + '.ticks')
     }
@@ -8679,7 +8699,9 @@ function Invoke-CoordinatorUserReply {
     $domainActive = Join-Path $storagePath 'coordinator.active'
     foreach ($mode in 'History', 'Frame', 'Idle', 'Combined') {
         $domainTrace += '|Domain.Identity|Domain.Page1'
+        $stallPending = $true
         Test-CoordinatorStall $mode $domainTrace
+        $stallPending = $false
     }
 
     # Readmit after the control cases, then hold the real journal while the issued result awaits its receipt.
@@ -9662,6 +9684,11 @@ finally {
         finally { $entry.Process.Dispose() }
     }
     if ($null -ne $coordinator) {
+        if ($stallPending) {
+            # A lost Start reply may still own a reservation. Join it after releasing both barriers.
+            try { Wait-SharedCatalogDrain $coordinator }
+            catch { $cleanup.Add('stall reservation drain') }
+        }
         try { $coordinator.Dispose() }
         catch {
             $cleanup.Add('coordinator cleanup')

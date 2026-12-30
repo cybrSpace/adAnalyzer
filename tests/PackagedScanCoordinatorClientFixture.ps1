@@ -1265,7 +1265,16 @@ try {
             [IO.File]::WriteAllText($phaseFile + '.checked', '')
         }
         { $_ -cin 'HistoryOwner', 'FrameOwner', 'IdleOwner', 'CombinedOwner' } {
-            $first = $client.Start($Route, $Request)
+            function Invoke-StallStart([string]$Stage, [guid]$Id) {
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                try { $client.Start($Route, $Id) }
+                catch {
+                    [Console]::Error.WriteLine(('Coordinator {0} Start stage={1} elapsedMs={2}' -f
+                        $Role, $Stage, $clock.ElapsedMilliseconds))
+                    throw
+                }
+            }
+            $first = Invoke-StallStart admission $Request
             Assert-ClientFixture ($first.Phase -cin 'Preparing', 'Collecting' -and -not $first.Settled) (
                 'The stall control failed to start the bounded Domain route.'
             )
@@ -1304,7 +1313,7 @@ try {
                 $detail = $client.StatusWithCleanup($Request)
                 Assert-HeldControl $detail $true
                 Assert-ClientFixture ($detail.CleanupState -ceq 'NotStarted' -and $detail.ReadOutstanding -eq $true) 'The outstanding page reported premature cleanup.'
-                Assert-EmptyReply ($client.Start($Route, $ForeignRequest)) Busy
+                Assert-EmptyReply (Invoke-StallStart competing $ForeignRequest) Busy
                 if ($null -ne $partial) {
                     $partial.Write($bytes, 1, $bytes.Length - 1)
                     $read = $readFrame.Invoke($partial, 7, [Threading.CancellationToken]::None)
@@ -1323,7 +1332,7 @@ try {
             Wait-ClientSignal settle
             $terminal = Wait-ClientSettlement
             [IO.File]::WriteAllText($phaseFile + '.settled', '')
-            $repeat = $client.Start($Route, $Request)
+            $repeat = Invoke-StallStart replay $Request
             foreach ($snapshot in $terminal, $repeat) {
                 Assert-ClientFixture ($snapshot.Phase -ceq 'Cancelled' -and $snapshot.DirectoryReadAttempts -eq 2 -and
                     $snapshot.CancellationRequested -and $snapshot.Settled -and -not $snapshot.ResultAvailable) (
