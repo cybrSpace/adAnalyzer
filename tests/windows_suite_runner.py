@@ -59,9 +59,10 @@ def wait_for_jobs(jobs, clock, deadline):
             finished = clock()
             pilot.require(finished < deadline, "suite execution exceeded its deadline")
             pilot.require(accounting["terminatedForLimits"] == 0, f"{group} hit its process limit")
+            # The first zero count must also be observed before the settlement deadline.
+            pilot.require(finished - root_exit < PROCESS_GRACE * 1_000_000_000,
+                          f"{group} did not settle after its root exited")
             if accounting["activeProcesses"] != 0:
-                pilot.require(finished - root_exit < PROCESS_GRACE * 1_000_000_000,
-                              f"{group} did not settle after its root exited")
                 continue
             records[group] = {"rootExited": root_exit, "finished": finished, "exitCode": result,
                               "jobAccounting": accounting}
