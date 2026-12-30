@@ -18,6 +18,9 @@ if ($observed) {
         'internal DirectoryCollector(' = 'PairProbe.Deny("Collect");'
         'internal AccountResult EvaluateSetting(AccountRule' = 'if (!PairProbe.Batch) PairProbe.Deny("Rule"); PairProbe.Rules++;'
         'private SavedEvaluation NewEvaluation(' = 'PairProbe.Identities++;'
+        'internal SavedEvaluation(' = 'if (PairProbe.Batch) PairProbe.Results++;'
+        'internal OpenedAccountEvidence(' = 'if (PairProbe.Batch) PairProbe.Positions++;'
+        'var rows = new OpenedAccountEvidence[inputs.Length];' = 'PairProbe.Buffers++;'
         'private bool HasEvaluator(' = 'if (PairProbe.Withhold && ArtifactVersion == "v1") return false;'
         'private AuthorizedDirectoryReader(' = 'PairProbe.Deny("Reader");'
     }
@@ -28,7 +31,9 @@ if ($observed) {
         $code = [IO.File]::ReadAllText($path)
         $before = $bound.Count
         foreach ($signature in $points.Keys) {
-            $hits = [regex]::Matches($code, ([regex]::Escape($signature) + '[^{};]*\)\s*\{'))
+            $pattern = [regex]::Escape($signature)
+            if (!$signature.EndsWith(';')) { $pattern += '[^{};]*\)\s*\{' }
+            $hits = [regex]::Matches($code, $pattern)
             foreach ($hit in $hits) {
                 Assert-AccountComparison ($hits.Count -eq 1 -and $bound.Add($signature)) ('Rebind the pair probe at ' + $signature)
                 $code = $code.Insert($hit.Index + $hit.Length, ' ' + $points[$signature])
@@ -52,6 +57,7 @@ namespace ADAnalyzer.Assessment
         public static readonly List<string> Denied = new List<string>();
         public static readonly List<FileStream> Reads = new List<FileStream>();
         public static int Decodes, Normalizations, Decisions, Rules, Identities;
+        public static int Buffers, Results, Positions;
         public static bool Batch, Withhold;
         private static Func<bool> contend;
         public static void Deny(string reason)
@@ -308,10 +314,18 @@ Assert-PairSettlement $setPath $clearPath 2 1
 'PASS paired original admission via ' + $PairMode
 
 # Measure each admission separately, including the independent missing-fact control.
-function Read-BatchOriginal($Path, $Digest, $Version) {
+function Read-BatchOriginal($Path, $Digest, $Version, [switch]$RecordedOpen) {
     if ($observed) { $expected = $probe::Reads.Count + 1 }
     $stream = [IO.File]::OpenRead($Path)
-    try { $admitted = [ADAnalyzer.Assessment.Documents]::Read($stream, $Path, $Digest, 'prepared-account', $Version) }
+    try {
+        if ($RecordedOpen) {
+            $opened = [ADAnalyzer.Assessment.Documents]::Open($stream, $Path, $Digest, 'prepared-account', $Version)
+            Assert-AccountComparison ($null -eq $opened.Evaluation) 'Recorded Open requested an evaluation.'
+            $admitted = $opened.Evidence
+        }
+        else { $admitted = [ADAnalyzer.Assessment.Documents]::Read($stream, $Path, $Digest, 'prepared-account', $Version) }
+        Assert-AccountComparison ($stream.CanRead -and $stream.Position -eq $stream.Length) 'Wrong borrowed stream lifetime.'
+    }
     finally { $stream.Dispose() }
     if ($observed) {
         Assert-AccountComparison ($probe::Reads.Count -eq $expected -and $probe::Decodes -eq $expected -and
@@ -323,7 +337,8 @@ function Read-BatchOriginal($Path, $Digest, $Version) {
 }
 $prior = Read-BatchOriginal $setPath $SetDigest 'v0'
 $laterClear = Read-BatchOriginal $clearPath $ClearDigest 'v1'
-$laterGap = Read-BatchOriginal $gapPath $GapDigest 'v1'
+$laterGap = Read-BatchOriginal $gapPath $GapDigest 'v1' -RecordedOpen
+$gapRecord = $laterGap.Recorded
 $returnedPath = Join-Path $PairRoot 'Returned.json'
 $returned = Read-BatchOriginal $returnedPath $ReturnedDigest 'v2'
 $when = $later.AddMinutes(1)
@@ -379,6 +394,9 @@ Assert-AccountComparison ($limited.Unknown -eq 1 -and $limited.Coverage -ceq 'Li
     $limited.Positions[0].Evaluation.EvaluationId) 'Missing terminal coverage established clearance.'
 if ($observed) {
     Assert-AccountComparison ($probe::Rules -eq 1 -and $probe::Identities -eq 1) 'Expected the original rule to withhold clearance.'
+    $probe::Buffers = 0
+    $probe::Results = 0
+    $probe::Positions = 0
     $probe::Rules = 0
     $probe::Identities = 0
 }
@@ -388,7 +406,8 @@ Assert-AccountComparison ($calibration.Execution -ceq 'Completed' -and $calibrat
     $calibration.Positions[0].Evaluation.Reason -ceq 'PasswordNeverExpiresSet' -and
     $calibration.Positions[1].Evaluation.Reason -ceq 'PasswordNeverExpiresClear') 'The positive batch was incomplete.'
 if ($observed) {
-    Assert-AccountComparison ($probe::Rules -eq 2 -and $probe::Identities -eq 2) 'Unbound rule or ID observer.'
+    Assert-AccountComparison ($probe::Rules -eq 2 -and $probe::Identities -eq 2 -and $probe::Buffers -eq 1 -and
+        $probe::Results -eq 2 -and $probe::Positions -eq 2) 'Unbound rule, ID or result observer.'
 }
 
 # v0 and v1 identify artifacts. Only expiry rule 1 is available. An absent implementation
@@ -469,6 +488,9 @@ if ($observed) {
     $probe::Rules = 0
     $probe::Identities = 0
     # Withdraw the later implementation while leaving its versioned evidence contract intact.
+    $probe::Buffers = 0
+    $probe::Results = 0
+    $probe::Positions = 0
     $probe::Withhold = $true
 }
 else {
@@ -484,8 +506,22 @@ Assert-AccountComparison ($refusal.Execution -ceq 'UnsupportedImplementation' -a
     $prior.Recorded.Outcome -ceq 'Finding' -and $laterClear.Recorded.Outcome -ceq 'ScopedNonfinding') (
     'A late missing evaluator issued a partial batch or changed an original.'
 )
+# The same missing fact cannot establish answerability under a different approved offset.
+# Also put a known gap first and withhold the final answerable row's local rule version.
+$version = if ($observed) { '1' } else { '' }
+$crossed = [ADAnalyzer.Assessment.AccountSelection]::new($laterGap, $profile, $version, $subject, $offset, $true, $true)
+$unavailable = [ADAnalyzer.Assessment.AccountSelection]::new($returned, $profile, '2', $subject, $when, $true, $true)
+$unclassified = [ADAnalyzer.Assessment.AccountBatch]::Evaluate(@($first, $crossed))
+$late = [ADAnalyzer.Assessment.AccountBatch]::Evaluate(@($missing, $first, $unavailable))
+foreach ($blocked in $unclassified, $late) {
+    Assert-AccountComparison ($blocked.Execution -ceq 'UnsupportedImplementation' -and $blocked.Coverage -ceq 'Limited' -and
+        $blocked.Positions.Count -eq 0 -and $blocked.Findings -eq 0 -and $blocked.Unknown -eq 0) (
+        'An unqualified gap or unavailable final rule issued a partial result.'
+    )
+}
 if ($observed) {
-    Assert-AccountComparison ($probe::Rules -eq 0 -and $probe::Identities -eq 0) 'The batch ran or issued IDs before refusal.'
+    Assert-AccountComparison ($probe::Rules -eq 0 -and $probe::Identities -eq 0 -and $probe::Buffers -eq 0 -and
+        $probe::Results -eq 0 -and $probe::Positions -eq 0) 'The batch ran or built results before refusal.'
 }
 $mixed = [ADAnalyzer.Assessment.AccountBatch]::Evaluate(@($first, $missing))
 $answer = [ADAnalyzer.Assessment.Reports]::ForOpened($mixed.Positions[0])
@@ -496,9 +532,20 @@ Assert-AccountComparison ($mixed.Execution -ceq 'Completed' -and $mixed.Coverage
     $answer.EvidenceSha256 -ceq $SetDigest -and $held.Outcome -ceq 'Unknown' -and $held.EvidenceSha256 -ceq $GapDigest -and
     $held.Reason -ceq 'DecisiveAccountFactUnavailable' -and $held.Execution -ceq 'NotEvaluated' -and
     $null -eq $held.EvaluationId -and $script:ForbiddenComparisonAttempts.Count -eq 0) 'Wrong batch gap or evidence.'
+$recordedGap = [ADAnalyzer.Assessment.Reports]::Generate($laterGap, $gapRecord)
+Assert-AccountComparison ([object]::ReferenceEquals($mixed.Positions[1].Evidence, $laterGap) -and
+    $held.ObjectGuid -eq $subject -and $held.ObservedAt.EqualsExact($later) -and $held.Coverage -ceq 'Limited' -and
+    $null -eq $held.Enabled -and $null -eq $held.PasswordNeverExpires -and $recordedGap.Execution -ceq 'Recorded' -and
+    $recordedGap.Outcome -ceq 'Unknown' -and $recordedGap.EvaluationId -ceq $gapRecord.EvaluationId -and
+    $gapRecord.Reason -ceq 'UserAccountControlMissing' -and (Get-AccountComparisonDigest ($laterGap.GetOriginalBytes())) -ceq $GapDigest -and
+    (Get-AccountComparisonDigest ($returned.GetOriginalBytes())) -ceq $ReturnedDigest -and
+    $reservation.GetValue($owner) -eq 0 -and $script:ForbiddenComparisonAttempts.Count -eq 0) 'Cold preflight changed a sealed original or retained custody.'
 if ($observed) {
     Assert-AccountComparison ($probe::Rules -eq 1 -and $probe::Identities -eq 1 -and $probe::Opens.Count -eq 0 -and
+        $probe::Buffers -eq 1 -and $probe::Results -eq 2 -and $probe::Positions -eq 2 -and
+        $probe::Decodes -eq 4 -and $probe::Normalizations -eq 4 -and
         $probe::Reads.Count -eq 0 -and $probe::Denied.Count -eq 0 -and $probe::Decisions -eq 0) 'Unexpected batch work.'
 }
+'PASS cold gap admission and refusal before result allocation via ' + $PairMode
 'PASS selected originals preflight and missing decisive fact via ' + $PairMode
 'PASS newly observed finding and sealed replay via ' + $PairMode

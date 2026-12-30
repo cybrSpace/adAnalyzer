@@ -698,6 +698,9 @@ try {
                     if ($windows -and @($childOutput -ceq "PASS cold comparison, second-input refusal and sealed replay after $case").Count -ne 1) {
                         throw "Missing cold pair replay via $case"
                     }
+                    if ($windows -and @($childOutput -ceq "PASS cold exact gap and two late refusals before result allocation after $case").Count -ne 1) {
+                        throw "Missing cold answerability controls via $case"
+                    }
                 }
                 if ($scopeCase -ceq 'PreparedDisabledEvidencePackaged' -and @($childOutput | Where-Object {
                             $_ -ceq 'PASS cold disabled-state explicit Evaluate and Open, six single selections and version refusal'

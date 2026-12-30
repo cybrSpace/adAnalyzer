@@ -178,9 +178,11 @@ function Invoke-PreparedAccountEvidenceFixture {
                 $pairOutput = @(& $engine @pairArguments -PairMode $kind)
                 $marker = "PASS paired original admission via $kind"
                 $batchMarker = "PASS selected originals preflight and missing decisive fact via $kind"
+                $gapMarker = "PASS cold gap admission and refusal before result allocation via $kind"
                 $replayMarker = "PASS newly observed finding and sealed replay via $kind"
                 Assert-AccountFixture ($LASTEXITCODE -eq 0 -and @($pairOutput | Where-Object { $_ -ceq $marker }).Count -eq 1 -and
                     @($pairOutput -ceq $replayMarker).Count -eq 1 -and
+                    @($pairOutput -ceq $gapMarker).Count -eq 1 -and
                     @($pairOutput | Where-Object { $_ -ceq $batchMarker }).Count -eq 1) (
                     'The fresh consumer did not verify the comparison and separate batch.'
                 )
@@ -188,6 +190,7 @@ function Invoke-PreparedAccountEvidenceFixture {
             $Fixture.ObservedAt = $observed
             'PASS unpacked ' + $Loader + ' prepared originals compared cold via Class with separate attempt observer'
             'PASS cold batch preflight after ' + $Loader + ' via Class with separate rule and ID observer'
+            "PASS cold exact gap and two late refusals before result allocation after $Loader"
             "PASS cold comparison, second-input refusal and sealed replay after $Loader"
         }
 
