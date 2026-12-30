@@ -1581,6 +1581,9 @@ function New-GroupApproval($Arm) {
             'approved-b' = @{ Parameters = @{ approvedOwnerIds = @('10000000-0000-4000-8000-000000000002') } }
         }
     }
+    if ($Arm.StartsWith('ParentOwner', [StringComparison]::Ordinal)) {
+        $inventory.Checks['approved-b'] = @{ Parameters = @{ approvedOwnerIds = @('10000000-0000-4000-8000-000000000002') } }
+    }
     if ($Arm -cin 'ExpiryPage','ExpiryDecision') {
         [DomainAssessmentFixture]::ApprovalDeadline = [datetimeoffset]::UtcNow.AddSeconds(4)
         $inventory.ExpiresUtc = [DomainAssessmentFixture]::ApprovalDeadline
@@ -1597,11 +1600,12 @@ function New-GroupExpectations([string]$Arm) {
     $only = $Arm -cin 'Only', 'Selectors', 'NoApproval', 'Expired', 'WrongScope', 'Incomplete',
         'SharedSid','OwnerAlias','NestedParent','TwoApprovals','Narrow','ExpiryPage','ExpiryDecision'
     $gap = $Arm -cin 'ControlMissing', 'OmitMissing', 'SubstituteMissing'
-    $swap = $Arm -cin 'Substitute', 'SubstituteMissing'
+    $parentOwner = $Arm.StartsWith('ParentOwner', [StringComparison]::Ordinal)
+    $swap = $Arm -cin 'Substitute', 'SubstituteMissing', 'ParentOwnerSubstitute'
     $omit = $Arm -cin 'Omit', 'OmitMissing'
     $reason = switch ($Arm) {
-        'Denied' { 'DirectoryReadDenied' }
-        'Replay' { 'DirectoryPageBindingMismatch' }
+        { $_ -cin 'Denied','ParentOwnerDenied' } { 'DirectoryReadDenied' }
+        { $_ -cin 'Replay','ParentOwnerReplay' } { 'DirectoryPageBindingMismatch' }
         default { if ($omit -or $swap) { 'PopulationRosterMismatch' } }
     }
     $policy = switch ($Arm) {
@@ -1616,6 +1620,7 @@ function New-GroupExpectations([string]$Arm) {
     $families = @('Groups')
     $selectedGroups = if ($Arm -cin 'Narrow','ExpiryPage') { 'group.owner.missing'; 'group.privileged.foreign.member' }
         elseif ($Arm -ceq 'TwoApprovals') { 'approved-a'; 'approved-b' }
+        elseif ($parentOwner) { $groupChecks + 'approved-b' }
         else { $groupChecks }
     $checks = $selectedGroups
     $trace = 'Identity|Proof/Group|Groups/|Groups/tail'
@@ -1634,7 +1639,21 @@ function New-GroupExpectations([string]$Arm) {
     foreach ($check in $selectedGroups) {
         foreach ($id in $g1, $g2) { $expected += "Groups/$id/$check/1/True" }
         foreach ($id in $groups) {
-            $answer = if ($policy -and $check -cin 'group.privileged.foreign.member','playbook.hygiene.recorded.group.owner') {
+            $answer = if ($parentOwner) {
+                # The first group is nested and owned by U1. The second and its
+                # replacement have the same empty membership and U2 owner.
+                # Only negative results need Group closure. No new roster entry is admitted.
+                if ($check -cin 'group.privileged.foreign.member','group.builtin.operators.members') {
+                    'NotApplicable|OutsideRuleScope'
+                }
+                elseif (($id -ceq $g1 -and $check -cin 'group.nested','approved-b') -or
+                    ($id -cne $g1 -and $check -cin 'group.empty','playbook.hygiene.recorded.group.owner')) {
+                    'Finding|ConditionMet'
+                }
+                elseif ($reason) { 'Unknown|PageIncomplete' }
+                else { 'ScopedNonfinding|ConditionNotMet' }
+            }
+            elseif ($policy -and $check -cin 'group.privileged.foreign.member','playbook.hygiene.recorded.group.owner') {
                 "Unknown|$policy"
             }
             elseif ($Arm -ceq 'SharedSid' -and $check -cin 'group.privileged.foreign.member','group.builtin.operators.members') {
@@ -1674,8 +1693,10 @@ function New-GroupExpectations([string]$Arm) {
         SelectedGroups = $selectedGroups
         Rows = $rows; Batches = $rows.Count + [int]$omit; Expected = $expected; Issued = $issued
         Missing = @($expected | Where-Object { $reason -and $_.StartsWith("Groups/$g2/", [StringComparison]::Ordinal) })
-        Extra = @(if ($swap) { foreach ($check in $groupChecks) { "Groups/$gx/$check/1/True" } })
-        Matched = if ($only) { 2 * $selectedGroups.Count } elseif ($reason) { 12 } else { 18 }
+        Extra = @(if ($swap) { foreach ($check in $selectedGroups) { "Groups/$gx/$check/1/True" } })
+        Matched = if ($only) { 2 * $selectedGroups.Count }
+            elseif ($parentOwner) { if ($reason) { 13 } else { 20 } }
+            elseif ($reason) { 12 } else { 18 }
         G2 = $g2; GX = $gx
     }
 }
@@ -1731,7 +1752,7 @@ function Assert-GroupEvaluation($Scan, $Expected, $Arm) {
         $check = $evaluation.Checks[$i]
         $definition = $definitions[$i]
         $rule = if ($Expected.Checks[$i] -cin 'strict','allow') { 'account.expiry.flag' }
-            elseif ($Arm -ceq 'TwoApprovals') { 'playbook.hygiene.recorded.group.owner' }
+            elseif ($Expected.Checks[$i] -cin 'approved-a','approved-b') { 'playbook.hygiene.recorded.group.owner' }
             else { $Expected.Checks[$i] }
         Assert-DomainFixture ($check.CheckId -ceq $Expected.Checks[$i] -and $check.RuleId -ceq $rule -and
             $definition.RuleId -ceq $rule -and $check.GetDefinitionVersion() -eq 1) "Wrong configured check in $Arm."
@@ -1748,6 +1769,14 @@ function Assert-GroupEvaluation($Scan, $Expected, $Arm) {
         ($positions.Missing -join '|') -ceq ($Expected.Missing -join '|') -and $positions.Repeated.Count -eq 0 -and
         ($positions.Extra -join '|') -ceq ($Expected.Extra -join '|')) "A Group key was lost, duplicated or misattributed in $Arm."
     Assert-DomainFixture ($actual.Count -eq $Expected.Issued.Count) "Unexpected result count in $Arm."
+    if ($Arm.StartsWith('ParentOwner', [StringComparison]::Ordinal)) {
+        $lost = if ($Arm -ceq 'ParentOwner') { 0 } else { 7 }
+        $added = if ($Arm -ceq 'ParentOwnerSubstitute') { 7 } else { 0 }
+        Assert-DomainFixture ($Expected.Expected.Count -eq 20 -and $definitions.Count -eq 10 -and
+            $actual.Count -eq (20 - $lost + $added) -and $positions.Matched -eq (20 - $lost) -and
+            $positions.Missing.Count -eq $lost -and $positions.Extra.Count -eq $added
+        ) "The mixed owner policies or admitted group population changed in $Arm."
+    }
     for ($i = 0; $i -lt $actual.Count; $i++) {
         Assert-DomainFixture ($actual[$i] -ceq $Expected.Issued[$i]) "Group $Arm expected '$($Expected.Issued[$i])', got '$($actual[$i])'."
     }
@@ -1837,7 +1866,8 @@ function Test-GroupCatalog($Module, $Credential, [scriptblock]$Create) {
     [DomainAssessmentFixture]::GroupAnchor = [datetimeoffset]::UtcNow
     $arms = @('Complete', 'Omit', 'Substitute', 'ControlMissing', 'OmitMissing', 'SubstituteMissing',
         'Denied', 'Replay', 'Only', 'Selectors', 'NoApproval', 'Expired', 'WrongScope', 'Incomplete',
-        'SharedSid', 'OwnerAlias', 'OwnerCrossed', 'NestedParent', 'TwoApprovals', 'Narrow', 'ExpiryPage')
+        'SharedSid', 'OwnerAlias', 'OwnerCrossed', 'NestedParent', 'TwoApprovals', 'Narrow', 'ExpiryPage',
+        'ParentOwner', 'ParentOwnerSubstitute', 'ParentOwnerReplay', 'ParentOwnerDenied')
     if ($Create) { $arms += 'ExpiryDecision' }
     foreach ($arm in $arms) {
         $expected = New-GroupExpectations $arm
@@ -1850,7 +1880,7 @@ function Test-GroupCatalog($Module, $Credential, [scriptblock]$Create) {
         }
         else { $selected.ObjectFamilies += 'Groups' }
         foreach ($check in $expected.SelectedGroups) {
-            if ($arm -ceq 'TwoApprovals') {
+            if ($check -cin 'approved-a','approved-b') {
                 $configured = $groupCatalog['playbook.hygiene.recorded.group.owner'].Clone()
                 $configured.configuredCheckId = $check
                 $selected.Checks += $configured
@@ -1865,8 +1895,9 @@ function Test-GroupCatalog($Module, $Credential, [scriptblock]$Create) {
         Assert-GroupEvaluation $scan $expected $arm
         Assert-GroupReport $scan $expected $arm
     }
-    Assert-DomainFixture ($collections.Count -eq (21 + [int][bool]$Create)) "Missing assessed Group controls on $route."
+    Assert-DomainFixture ($collections.Count -eq (25 + [int][bool]$Create)) "Missing assessed Group controls on $route."
     "PASS packaged Domain assessed Groups via $route (6 matched arms, 18 positions, duplicate trap, replay and denial)"
+    "PASS packaged Domain nested Groups and two owner policies via $route (20 expected, 20/20/13/13 issued, 20/13/13/13 matched)"
     "PASS packaged Domain Group-only via $route (6 checks, SID conflicts, independent policy and incomplete facts)"
     "PASS packaged Domain Group owner, SID and parent reconciliation, approval isolation and page expiry via $route"
     if ($Create) { "PASS packaged Domain Group approval expired between collection and evaluation via $route" }
@@ -3444,12 +3475,15 @@ function Read-MixedGroupFixturePage($Request, [pscredential]$Credential, [switch
         ($null -ne $cursor -and $cursor -cne 'tail')) {
         throw 'Unexpected assessed Group request.'
     }
-    if ($tail -and $mode -ceq 'MixedGroupsDenied') { return $Request.RefuseGroupPage($true) }
-    if ($tail -and $mode -ceq 'MixedGroupsReplay') { return [DomainAssessmentFixture]::GroupReceipt }
+    $replay = $mode -cin 'MixedGroupsReplay','MixedGroupsParentOwnerReplay'
+    if ($tail -and $mode -cin 'MixedGroupsDenied','MixedGroupsParentOwnerDenied') { return $Request.RefuseGroupPage($true) }
+    if ($tail -and $replay) { return [DomainAssessmentFixture]::GroupReceipt }
 
     $rows = @()
     if (-not $tail -or $mode -cnotin 'MixedGroupsOmit', 'MixedGroupsOmitMissing') {
-        $n = if (-not $tail) { 1 } elseif ($mode -cin 'MixedGroupsSubstitute', 'MixedGroupsSubstituteMissing') { 3 } else { 2 }
+        $n = if (-not $tail) { 1 }
+            elseif ($mode -cin 'MixedGroupsSubstitute','MixedGroupsSubstituteMissing','MixedGroupsParentOwnerSubstitute') { 3 }
+            else { 2 }
         $sid = "S-1-5-21-101-102-103-110$n"
         $facts = @{
             sid = $sid; groupSid = $sid
@@ -3470,6 +3504,14 @@ function Read-MixedGroupFixturePage($Request, [pscredential]$Credential, [switch
             }
         }
         $container = 'OU=Teams'
+        if ($mode.StartsWith('MixedGroupsParentOwner', [StringComparison]::Ordinal)) {
+            if (-not $tail) { $facts['memberOf.count'] = 1L }
+            else {
+                $facts['members.count'] = 0L
+                $facts.managedBy = 'CN=U2,OU=People,DC=domain,DC=fixture,DC=invalid'
+                $facts.managerId = '10000000-0000-4000-8000-000000000002'
+            }
+        }
         if ($mode -ceq 'MixedGroupsSelectors') {
             $facts.sid = 's-1-5-32-548'
             if ($tail) { $facts.groupSid = 'S-1-5-32-545' }
@@ -3508,7 +3550,7 @@ function Read-MixedGroupFixturePage($Request, [pscredential]$Credential, [switch
     $page = $Request.CaptureGroupPage($rows, $tail, $true, [DomainAssessmentFixture]::GroupAnchor, $next,
         'domain-fixture-source', 'cohort-one')
     if (-not $tail -and $mode -ceq 'MixedGroupsExpiryPage') { [DomainAssessmentFixture]::CrossApprovalDeadline() }
-    if (-not $tail -and $mode -ceq 'MixedGroupsReplay') { [DomainAssessmentFixture]::GroupReceipt = $page }
+    if (-not $tail -and $replay) { [DomainAssessmentFixture]::GroupReceipt = $page }
     $page
 }
 
