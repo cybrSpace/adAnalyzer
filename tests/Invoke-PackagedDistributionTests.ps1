@@ -921,6 +921,7 @@ try {
                 "PASS sealed catalog dimensions, totals and provenance via $case"
                 "PASS catalog right and protocol selectors via $case"
                 "PASS profile-derived expiration and unclassified accounts via $case"
+                "PASS elapsed password days via $case, 46 supplied and 46 worker decisions"
                 "PASS catalog membership closure and protected observations via $case"
                 "PASS catalog observed identities, omission and substitution via $case"
                 "PASS catalog independent population closure via $case"

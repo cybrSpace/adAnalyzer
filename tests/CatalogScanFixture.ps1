@@ -5933,6 +5933,102 @@ foreach ($rule in $templates) {
 
 & {
     param($Lookup, $Loader)
+    # Independent elapsed-day observations. Keep the personal >= 90 and playbook > 90 tests distinct.
+    $checks = @{
+        User = @('user.personal.password.age','user.service.password.age','playbook.hygiene.password.age',
+            'user.personal.expiration.remaining.1','account.expiry.flag')
+        Computer = @('computer.inactivity.password','computer.inactivity.logon')
+    }
+    $templates = foreach ($id in ($checks.User + $checks.Computer)) { $Lookup[$id] }
+    $profile = [ADAnalyzer.Assessment.DomainProfile]::Create('whole-days','approved','reader',$templates)
+    $hit = 'Finding'
+    $clear = 'ScopedNonfinding'
+    $gap = 'Unknown'
+    $skip = 'NotApplicable'
+    $reasons = @{Finding='ConditionMet'; ScopedNonfinding='ConditionNotMet'
+        Unknown='InsufficientEvidence'; NotApplicable='OutsideRuleScope'}
+    # Subject, days.pwdLastSet, passwordAgeDays and expected outcomes in declared check order.
+    $users = @(
+        @('below',    [decimal]89.5,  91,             @($gap,   $skip, $hit,   $gap,   $hit)),
+        @('above',    [decimal]90.5,  [decimal]90.5,  @($gap,   $skip, $gap,   $gap,   $hit)),
+        @('manual',   [decimal]365.5, [decimal]364.5, @($skip,  $gap,  $gap,   $skip,  $hit)),
+        @('whole',    [decimal]90,    [decimal]90,    @($hit,   $skip, $clear, $gap,   $hit)),
+        @('boundary', 89L,            89,             @($clear, $skip, $clear, $hit,   $hit)),
+        @('future',   -1,             91,             @($clear, $skip, $hit,   $clear, $hit)),
+        @('never',    $null,          91,             @($hit,   $skip, $hit,   $gap,   $hit)),
+        @('disabled', [decimal]90.5,  91,             @($skip,  $skip, $hit,   $skip,  $skip))
+    )
+    $computers = @(
+        @('below', [decimal]89.5, $null, @($gap, $hit)),
+        @('above', [decimal]90.5, $null, @($gap, $hit)),
+        @('whole', [decimal]90,   $null, @($hit, $hit))
+    )
+    $samples = @{User=$users; Computer=$computers}
+    $binding = @{}
+    $roster = @{}
+    $pages = @{}
+    foreach ($family in 'User','Computer') {
+        $binding[$family] = @{ SourceId='source'; AuthorityId="roster-$family" }
+        $roster[$family] = [string[]]@(foreach ($sample in $samples[$family]) { $sample[0] })
+        $rows = foreach ($sample in $samples[$family]) {
+            $name = $sample[0]
+            $facts = @{enabled=($name -cne 'disabled'); 'days.whenCreated'=500
+                'days.pwdLastSet'=$sample[1]; 'range.pwdLastSet'='known'}
+            if ($family -ceq 'User') {
+                $facts.acctType = if ($name -ceq 'manual') { 'non-personal' } else { 'personal' }
+                $facts.manualServiceIdentity = $name -ceq 'manual'
+                $facts.passwordAgeDays = $sample[2]
+                $facts.passwordNeverExpires = $true
+                if ($name -cin 'never','future') { $facts['range.pwdLastSet'] = $name }
+            } else {
+                $facts['days.lastlogon'] = 91
+                $facts['range.lastlogon'] = 'known'
+            }
+            @{Family=$family; SubjectId=$name; ScopeId='approved'; ReaderViewId='reader'
+                Qualified=$true; EvidenceId="age-$family-$name"; Facts=$facts}
+        }
+        $pages["$family/"] = @{Reply='CompleteFrom'; Source='source'; Rows=[hashtable[]]$rows}
+    }
+    $owner = (New-ADAnalyzer -CatalogProfile $profile).Assessment
+    $plan = $owner.Plan()
+    $inputRows = $pages['User/'].Rows + $pages['Computer/'].Rows
+    $sealed = $owner.Collect($plan, $inputRows)
+    $worker = New-CatalogWorkerCase $profile $binding $roster $pages
+    $managed = Invoke-CatalogWorkerCase $worker @('User/','Computer/')
+    foreach ($row in $inputRows) { $row.Facts.Clear() }
+    $supplied = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($owner.Evaluate($plan,$sealed))
+    if ($supplied.Evaluation.PopulationCoverage -cne 'Limited' -or $sealed.PagesAttempted -or
+        -not [object]::ReferenceEquals($sealed,$supplied.Evaluation.Evidence) -or
+        $managed.Evaluation.PopulationCoverage -cne 'Complete') { throw 'Changed age evidence coverage.' }
+    foreach ($report in $supplied,$managed) {
+        $result = $report.Evaluation
+        $position = 0
+        foreach ($family in 'User','Computer') {
+            foreach ($sample in $samples[$family]) {
+                $name = $sample[0]
+                Assert-IssuedDetail $report $family $name $checks[$family].Count
+                for ($i=0; $i -lt $checks[$family].Count; $i++) {
+                    $item = $result.Decisions[$position++]
+                    $want = $sample[3][$i]
+                    $reference = if ($want -cne 'Unknown') { "age-$family-$name" }
+                    if ($item.Family -cne $family -or $item.SubjectId -cne $name -or
+                        $item.CheckId -cne $checks[$family][$i] -or $item.Outcome -cne $want -or
+                        $item.Reason -cne $reasons[$want] -or $item.EvidenceId -cne $reference -or $null -ne $item.Policy) {
+                        throw "Wrong $family/$name/$($checks[$family][$i]) via $Loader, expected $want, got $($item.Outcome)/$($item.Reason)."
+                    }
+                }
+            }
+        }
+        if ($position -ne 46 -or $result.Decisions.Count -ne 46 -or $result.Status -cne 'Limited' -or
+            $result.Evidence.Observed -ne 11 -or $result.BlockedChecks.Count -or
+            $report.Totals['Unknown'] -ne 11 -or $report.Totals['Finding'] -ne 18) { throw 'Changed elapsed day totals.' }
+    }
+    if ($worker.Pages.Calls.Count -ne 2 -or $worker.Proofs.Calls.Count -ne 2) { throw 'Additional age read.' }
+    Write-Host "PASS elapsed password days via $Loader, 46 supplied and 46 worker decisions"
+} $lookup $Loader
+
+& {
+    param($Lookup, $Loader)
     $profile = @{
         ProfileId = 'membership'
         ScopeId = 'example.invalid'

@@ -1582,6 +1582,13 @@ namespace ADAnalyzer.Assessment
                     key == "distinctUsesWithinApplication" || key == "machineAccountQuota") &&
                     !(value is int && (int)value >= 0) && !(value is long && (long)value >= 0))
                     continue;
+                // A fractional password age proves neither side of a whole-day threshold.
+                // Keep independent facts such as a verified never-set marker available.
+                if (value is decimal &&
+                    ((Family == "User" && (key == "days.pwdLastSet" || key == "passwordAgeDays")) ||
+                     (Family == "Computer" && key == "days.pwdLastSet")) &&
+                    Decimal.Truncate((decimal)value) != (decimal)value)
+                    continue;
                 // These integer facts drive exact comparisons and duplicate detection.
                 if (value is long &&
                     ((Family == "Group" && key.EndsWith(".count", StringComparison.Ordinal)) ||
