@@ -56,8 +56,8 @@ foreach ($line in (Invoke-PackageGit (@('ls-tree', '-r', '--full-tree', $SourceT
 [string[]]$expectedPaths = @($expectedBlobs.Keys)
 [Array]::Sort($expectedPaths, [StringComparer]::Ordinal)
 $shippedBinFiles = @($expectedPaths.Where({ $_.StartsWith('bin/', [StringComparison]::Ordinal) }))
-if ($shippedBinFiles.Count -ne 37 -or $expectedPaths.Count -ne 53) {
-    throw 'The direct-source package must contain 37 files in bin/ and 53 shipped files in total.'
+if ($shippedBinFiles.Count -ne 36 -or $expectedPaths.Count -ne 52) {
+    throw 'The direct-source package must contain 36 files in bin/ and 52 shipped files in total.'
 }
 
 function Get-VerifiedPackageInventory {
@@ -360,7 +360,7 @@ try {
 
         if ($case -ceq 'Class') {
             & (Join-Path $PSScriptRoot 'PackageInventoryFixture.ps1') -Inventory ${function:Get-VerifiedPackageInventory} `
-                -OwnedRoot $temporaryRoot -ShippedPaths $expectedPaths -Distribution $package
+                -OwnedRoot $temporaryRoot -ShippedPaths $expectedPaths -Distribution $package -SourceTree $SourceTree
         }
         $inventory = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Initial')
         [IO.File]::WriteAllText($inventoryFile, $inventory + [char]10, $encoding)

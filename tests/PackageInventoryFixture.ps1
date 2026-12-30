@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][scriptblock]$Inventory,
     [Parameter(Mandatory)][string]$OwnedRoot,
     [Parameter(Mandatory)][string[]]$ShippedPaths,
-    [Parameter(Mandatory)][string]$Distribution
+    [Parameter(Mandatory)][string]$Distribution,
+    [Parameter(Mandatory)][string]$SourceTree
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,7 +18,7 @@ $shipment = @(
         'ADDirectoryPolicyEvaluation.ps1', 'ADEnvironment.psm1', 'ADFile.ps1', 'ADGpo.ps1'
         'ADHostAnalysis.ps1', 'ADHostCollection.ps1', 'ADHostScanState.ps1', 'ADLocalGroupReader.ps1'
         'ADOperations.ps1', 'ADPolicyAnalysis.ps1', 'ADPolicyValueSemantics.ps1', 'ADPrerequisites.ps1'
-        'ADPrincipalGroupReader.ps1', 'ADProfile.ps1', 'ADSecret.ps1', 'AssessmentEngine.cs'
+        'ADProfile.ps1', 'ADSecret.ps1', 'AssessmentEngine.cs'
         'AssessmentCatalog.cs', 'AssessmentRules.cs', 'DomainAssessment.cs', 'AssessmentEvidence.cs'
         'AssessmentDocuments.cs', 'AssessmentProgress.cs', 'AssessmentCoordinator.cs'
         'AssessmentHost.ps1', 'CheckpointProfile.cs', 'ForegroundClient.cs', 'Invoke-ADAnalyzerForeground.ps1'
@@ -46,6 +47,32 @@ function Assert-Refused([scriptblock]$Check, [string]$Reason) {
 }
 
 Assert-Paths $shipment $ShippedPaths
+
+# The archive is historical source, never a loader or a package root. Pin the
+# original d1aa03ca bin/ADPrincipalGroupReader.ps1 blob, independent of checkout EOL.
+$archivePath = 'tmp/retired-bin/ADPrincipalGroupReader.ps1'
+$originalBlob = '12bab79f05f675c387b4b4ec0a67876e22bd8b9f'
+function Assert-ReaderArchive([string[]]$Rows) {
+    if ($Rows.Count -ne 1) { throw 'Missing or duplicate retired reader.' }
+    $fields = $Rows[0].Split([char]9)
+    if ($fields.Length -ne 2 -or $fields[1] -cne $archivePath) { throw 'Substituted retired reader path.' }
+    if ($fields[0] -cne "100644 blob $originalBlob") { throw 'Changed retired reader source.' }
+}
+
+# Enumerate the entire subtree so a second script cannot hide beside the pinned
+# file. Git may quote the path. Existing retired C# sources are independent.
+$retired = @(Invoke-PackageGit @('ls-tree', '-r', '--full-tree', $SourceTree, '--', 'tmp/retired-bin/'))
+$scriptSuffix = '\.ps1"?\z'
+$archiveRows = @($retired -imatch $scriptSuffix)
+Assert-ReaderArchive $archiveRows
+Assert-Refused { Assert-ReaderArchive @() } 'Missing or duplicate retired reader.'
+$extraReader = $archiveRows[0].Replace($archivePath, 'tmp/retired-bin/other/Copy.PS1')
+Assert-Refused { Assert-ReaderArchive @(($retired + $extraReader) -imatch $scriptSuffix) } 'Missing or duplicate retired reader.'
+Assert-Refused { Assert-ReaderArchive ($archiveRows[0] + '.other') } 'Substituted retired reader path.'
+Assert-Refused { Assert-ReaderArchive ($archiveRows[0].Replace($originalBlob, ('0' * 40))) } 'Changed retired reader source.'
+$sentinel = 'tmp/ordinary-reader-sentinel.ps1'
+$ignored = @(Invoke-PackageGit @('check-ignore', '--no-index', '--', $archivePath, $sentinel))
+if ($ignored.Count -ne 1 -or $ignored[0] -cne $sentinel) { throw 'Unexpected retirement archive ignore rules.' }
 
 # Removing a source from the loader and package together must still fail.
 $copy = Join-Path $OwnedRoot 'source inventory'
