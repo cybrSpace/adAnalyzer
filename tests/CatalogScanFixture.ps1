@@ -7975,6 +7975,17 @@ foreach ($rule in $templates) {
             $row
         }
 
+        # Both versions prove AdministratorOnly. Omission is compatible with zero,
+        # but not with positive minutes on another subject in the same version.
+        $omitted = New-LockoutRow manual-omitted 8313 6 0 30
+        $omitted.Policy.Candidates[0]['Values'].Remove('resultant.durationMinutes')
+        $positive = New-LockoutRow manual-positive 8313 6 0 30
+        $positive.Policy.Candidates[0]['Values']['resultant.durationMinutes'] = 30
+        $laterOmitted = New-LockoutRow newer-omitted 8313 7 0 29
+        $laterOmitted.Policy.Candidates[0]['Values'].Remove('resultant.durationMinutes')
+        $laterOmitted.Policy.Candidates[0].Version = 2
+        $laterZero = New-LockoutRow newer-zero 8313 7 0 29
+        $laterZero.Policy.Candidates[0].Version = 2
         $firstPage = [hashtable[]]@(
             New-LockoutRow proven 8300 6 30 30 Default
             New-LockoutRow one 8301 1 30 30
@@ -7984,6 +7995,8 @@ foreach ($rule in $templates) {
             New-LockoutRow longer 8305 6 31 31
             New-LockoutRow manual 8306 6 0 30
             New-LockoutRow timed-dispute 8307 6 30 30
+            $omitted
+            $laterOmitted
         )
         $unproven = New-LockoutRow unproven 8300 6 30 30 Default
         $unproven.Policy.DefaultProven = $false
@@ -8007,15 +8020,19 @@ foreach ($rule in $templates) {
             $newer
             $winner
             $unresolved
+            $positive
+            $laterZero
         )
         $population = @{ User = [string[]]@(
             'proven','one','five','six','seven','longer','manual','timed-dispute',
-            'unproven','short','early-reset','no-reset','manual-dispute','newer','tied','no-tie-proof'
+            'unproven','short','early-reset','no-reset','manual-dispute','newer','tied','no-tie-proof',
+            'manual-omitted','manual-positive','newer-omitted','newer-zero'
         ) }
         $selected = @{
             proven = 8300; one = 8301; five = 8302; six = 8303; seven = 8304; longer = 8305; manual = 8306
             'timed-dispute' = 8307; 'manual-dispute' = 8307; newer = 8307; short = 8308
             'early-reset' = 8309; 'no-reset' = 8310; tied = 8311
+            'manual-omitted' = 8313; 'manual-positive' = 8313; 'newer-omitted' = 8313; 'newer-zero' = 8313
         }
         $checks = @('playbook.hygiene.membership.threshold', 'resultant.lockout.attempts',
             'resultant.lockout.duration', 'resultant.lockout.reset',
@@ -8028,18 +8045,19 @@ foreach ($rule in $templates) {
         $starter.DomainPolicy.DomainId = 'domain'
         $starter.PolicyAuthority = $authority
         $starter.MembershipAuthority = $authority
+        $laterUsers = @('newer-omitted','newer-zero')
         foreach ($profile in $catalog, $starter) {
             $findings = @{
-                'resultant.lockout.attempts' = @('seven')
+                'resultant.lockout.attempts' = @('seven') + $laterUsers
                 'resultant.lockout.duration' = @('short')
-                'resultant.lockout.reset' = @('short','early-reset')
-                'playbook.hygiene.lockout.threshold' = @('one','five','seven')
-                'playbook.hygiene.lockout.auto.unlock' = @('short','longer','manual')
+                'resultant.lockout.reset' = @('short','early-reset') + $laterUsers
+                'playbook.hygiene.lockout.threshold' = @('one','five','seven') + $laterUsers
+                'playbook.hygiene.lockout.auto.unlock' = @('short','longer','manual') + $laterUsers
             }
             if ($profile.ProfileId -ceq 'starter') {
-                $findings['resultant.lockout.duration'] = @('short','manual')
-                $findings['playbook.hygiene.lockout.threshold'] = @('seven')
-                $findings['playbook.hygiene.lockout.auto.unlock'] = @('short','manual')
+                $findings['resultant.lockout.duration'] = @('short','manual') + $laterUsers
+                $findings['playbook.hygiene.lockout.threshold'] = @('seven') + $laterUsers
+                $findings['playbook.hygiene.lockout.auto.unlock'] = @('short','manual') + $laterUsers
             }
             foreach ($reverse in $false, $true) {
                 $pages = @{
@@ -8054,7 +8072,7 @@ foreach ($rule in $templates) {
                 $report = Invoke-CatalogWorkerCase $work @('User/','User/tail')
                 $result = $report.Evaluation
                 if ($result.PopulationCoverage -cne 'Complete' -or $result.Status -cne 'Limited' -or
-                    $result.Evidence.Population['User'].Matched -ne 16 -or $result.Decisions.Count -ne 96 -or
+                    $result.Evidence.Population['User'].Matched -ne 20 -or $result.Decisions.Count -ne 120 -or
                     $result.BlockedChecks.Count -or $attempts.Count -or $reads.Count -ne 2) {
                     throw 'Lockout evaluation changed coverage, blocked checks or attempted another read.'
                 }
@@ -8072,7 +8090,7 @@ foreach ($rule in $templates) {
                             $outcome = 'Unknown'
                             $reason = 'PolicyUnverified'
                         }
-                        elseif (($unlock -and $name -cin 'timed-dispute','manual-dispute') -or
+                        elseif (($unlock -and $name -cin 'timed-dispute','manual-dispute','manual-omitted','manual-positive') -or
                             ($check -ceq $checks[3] -and $name -ceq 'no-reset')) {
                             $outcome = 'Unknown'
                             $reason = 'InsufficientEvidence'
@@ -8092,7 +8110,7 @@ foreach ($rule in $templates) {
                             continue
                         }
                         $basis = if ($name -ceq 'proven') { 'Default' } else { 'Direct' }
-                        $version = if ($name -ceq 'newer') { 2 } else { 1 }
+                        $version = if ($name -cin 'newer','newer-omitted','newer-zero') { 2 } else { 1 }
                         $reference = $item.Policy
                         if ($null -eq $reference -or $reference.PolicyId -ne (New-LinkId $selected[$name]) -or
                             $reference.Basis -cne $basis -or $reference.Version -ne $version -or
@@ -8104,7 +8122,7 @@ foreach ($rule in $templates) {
                 }
             }
         }
-        Write-Host "PASS CatalogWorkerLockout $Loader 16 users, 2 page orders, starter bounds and exact playbook, 384 decisions"
+        Write-Host "PASS CatalogWorkerLockout $Loader 20 users, 2 page orders, starter bounds and exact playbook, manual duration disputes, 480 decisions"
     }
 
     # Bind approval by configured check. A missing assignment must not hide a separate complexity decision.

@@ -1028,7 +1028,14 @@ namespace ADAnalyzer.Assessment
 
         internal IEnumerable<string> ConflictingFields(PolicyReference policy)
         {
-            foreach (var pair in versions[Tuple.Create(policy.PolicyId, policy.Version)])
+            var fields = versions[Tuple.Create(policy.PolicyId, policy.Version)];
+            // An administrator-only observation may omit minutes. A positive
+            // duration on the same revision contradicts that omission too.
+            object mode, minutes;
+            if (fields.TryGetValue("resultant.unlockMode", out mode) && "AdministratorOnly".Equals(mode) &&
+                fields.TryGetValue("resultant.durationMinutes", out minutes) && minutes is int && (int)minutes > 0)
+                yield return "resultant.durationMinutes";
+            foreach (var pair in fields)
                 if (pair.Key != Rank && Object.ReferenceEquals(pair.Value, Disputed))
                     yield return pair.Key;
         }
