@@ -835,13 +835,15 @@ try {
             if ($case -ceq 'Command') {
                 $linkedMarkers = @(
                     'PASS population exact selection and pre-dispatch refusals'
+                    'PASS population expired original approval refused before fresh I/O'
                     'PASS population wrong source refused before fresh I/O'
+                    'PASS population changed profile refused before fresh I/O'
                     'PASS population invalidation at worker dispatch'
                     'PASS population authority checked at settlement and report'
                     'PASS population issued Limited original with selected gap'
                     foreach ($scenario in 'LinkedClear', 'LinkedSet', 'ClearDenied', 'SetDenied', 'LinkedDenied',
                         'LinkedEmpty', 'LinkedOmitted', 'LinkedHidden', 'LinkedMissing', 'LinkedDisabled',
-                        'LinkedEarlier', 'LinkedOverlap', 'LinkedOtherView', 'LinkedStandalone', 'LinkedReplace') {
+                        'LinkedEarlier', 'LinkedOverlap', 'LinkedOtherView', 'LinkedStandalone', 'LinkedIncompletePeer', 'LinkedReplace') {
                         'PASS packaged population recheck ' + $scenario
                     }
                 )
@@ -990,6 +992,7 @@ try {
                 "PASS packaged Domain catalog definitions via $case"
                 "PASS packaged Domain catalog family coverage via $case"
                 "PASS packaged Domain direct cohort and family window admission via $case"
+                "PASS packaged Domain catalog findings without individual receipts refused as controlled originals via $case direct"
                 "PASS packaged Domain typed sufficiency via $case direct (23 scenarios, 630 scalar positions, 69 proofs)"
                 "PASS packaged Domain supplemental sufficiency via $case direct (13 controls and invalid account control)"
                 "PASS packaged Domain assessed Groups via $case direct (6 matched arms, 18 positions, duplicate trap, replay and denial)"
@@ -1032,6 +1035,7 @@ try {
                 $domainMarkers += 'PASS packaged Domain worker cohort and family window admission'
                 $domainMarkers += 'PASS packaged Domain worker exact allocation and one-byte refusal'
                 $domainMarkers += 'PASS packaged Domain worker mixed population and decisions'
+                $domainMarkers += 'PASS packaged Domain catalog findings without individual receipts refused as controlled originals via Command worker'
                 $domainMarkers += 'PASS packaged Domain typed sufficiency via Command worker (23 scenarios, 630 scalar positions, 69 proofs)'
                 $domainMarkers += 'PASS packaged Domain supplemental sufficiency via Command worker (13 controls and invalid account control)'
                 $domainMarkers += 'PASS packaged Domain assessed Groups via Command worker (6 matched arms, 18 positions, duplicate trap, replay and denial)'

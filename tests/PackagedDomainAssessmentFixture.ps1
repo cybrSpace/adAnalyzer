@@ -1503,9 +1503,36 @@ function Assert-MixedDomainResult($Scan, $Plan, $Expected, $Mode) {
                 $checks[2].GetCoverage().Reason -ceq 'PositionMismatch') 'Substitution did not fail both proofs.'
         }
     }
+    if ($Mode -cin 'MixedFull','MixedCross','MixedDenied') {
+        # A qualified positive survives an unrelated closure gap. Its catalog page time
+        # does not supply the controlled reader's individual observation and finding IDs.
+        $subject = [guid]'10000000-0000-4000-8000-000000000001'
+        $original = $checks[0].Results[0]
+        Assert-DomainFixture ($checks[0].CheckId -ceq 'strict' -and $original.ObjectGuid -eq $subject -and
+            $original.Outcome -ceq 'Finding' -and $original.Reason -ceq 'ConditionMet' -and
+            $null -eq $original.GetFindingId() -and $null -eq $original.GetObservationId() -and
+            $null -eq $original.GetObservationWindow()) "Unexpected original receipt in $Mode."
+        $failure = $null
+        try {
+            $null = [ADAnalyzer.Assessment.Documents]::PreparePopulation($Scan, 'strict', $subject, 'catalog-fixture', 'v1')
+        }
+        catch { $failure = $_.Exception.GetBaseException() }
+        Assert-DomainFixture ($failure -is [ArgumentException] -and
+            $failure.Message -ceq 'Select the approved population and its configured Password never expires check.' -and
+            [object]::ReferenceEquals($Scan.GetDomainEvaluation(), $evaluation) -and
+            [object]::ReferenceEquals($checks[0].Results[0], $original)
+        ) "The controlled original selector misclassified or replaced a catalog finding in $Mode."
+    }
     Assert-DomainReport $Scan $Expected.Trace
     Assert-MixedObjectReport $Scan $Expected $Mode
     [void]$script:MixedReportModes.Add($Mode)
+}
+
+function Assert-CatalogOriginRefusals([string]$Route) {
+    foreach ($mode in 'MixedFull','MixedCross','MixedDenied') {
+        Assert-DomainFixture ($script:MixedReportModes.Contains($mode)) "Missing catalog original refusal in $mode."
+    }
+    "PASS packaged Domain catalog findings without individual receipts refused as controlled originals via $Route"
 }
 
 function Assert-MixedReportStreams($Scan, [string]$Mode) {
@@ -4009,6 +4036,7 @@ function Read-ADAnalyzerGpoPage {
         'PASS packaged Domain phase reservations before evaluation via ' + $Loader
         'PASS packaged Domain mixed direct collection and owner isolation via ' + $Loader
         Assert-DomainFixture ($script:MixedReportModes.Count -eq 37) 'Missing direct mixed report cases.'
+        Assert-CatalogOriginRefusals "$Loader direct"
         'PASS packaged Domain direct cohort and family window admission via ' + $Loader
         Assert-DomainFixture ($script:MixedReportModes.Contains('MixedShort')) 'Missing direct page mutation probe.'
         'PASS packaged Domain captured page resisted input and synchronization root changes via ' + $Loader
@@ -5971,6 +5999,7 @@ function Read-ADAnalyzerGpoPage {
         Assert-MixedLedger $ledger 'Command worker'
         Test-GroupCatalog $module $credential
         Assert-DomainFixture ($script:MixedReportModes.Count -eq 37) 'Missing worker mixed report cases.'
+        Assert-CatalogOriginRefusals 'Command worker'
         'PASS packaged Domain worker cohort and family window admission'
         Assert-DomainFixture ($script:MixedReportModes.Contains('MixedShort')) 'Missing worker page mutation probe.'
         'PASS packaged Domain worker retained captured row decisions after mutation'
