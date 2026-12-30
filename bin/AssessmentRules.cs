@@ -1176,15 +1176,18 @@ namespace ADAnalyzer.Assessment
             return root.Op == "ne" && !root.Policy && root.Field == field && !root.Parameter && root.Key == reference;
         }
 
-        private RulePredicate(object expression)
+        private readonly bool user;
+
+        private RulePredicate(object expression, string family)
         {
+            user = family == "User";
             int remaining = 128;
             root = Parse(expression, 0, ref remaining);
         }
 
-        internal static RulePredicate Compile(object expression)
+        internal static RulePredicate Compile(object expression, string family = null)
         {
-            return new RulePredicate(expression);
+            return new RulePredicate(expression, family);
         }
 
         internal bool? Test(IDictionary<string, object> facts, IDictionary<string, object> parameters)
@@ -1283,6 +1286,8 @@ namespace ADAnalyzer.Assessment
             {
                 case "eq": case "ne":
                     if (node.Key == null && value != null && !Scalar(value)) throw Invalid();
+                    node.AdminCount = user && ((!policy && field == "adminCount") ||
+                        (!node.Parameter && node.Key == "adminCount"));
                     break;
                 case "lt": case "lte": case "gt": case "gte":
                     if (node.Key == null && !Number(value)) throw Invalid();
@@ -1329,7 +1334,7 @@ namespace ADAnalyzer.Assessment
         {
             internal bool? Constant;
             internal string Op, Field, Key;
-            internal bool Policy, Parameter, EmptySetting;
+            internal bool Policy, Parameter, EmptySetting, AdminCount;
             internal object Literal;
             internal Node[] Children;
 
@@ -1363,6 +1368,12 @@ namespace ADAnalyzer.Assessment
                 switch (Op)
                 {
                     case "eq": case "ne":
+                        // The row stores in-range adminCount as Int32. Respect an equivalent Int64 rule operand.
+                        if (AdminCount)
+                        {
+                            left = CatalogInput.NormalizeCount(left);
+                            right = CatalogInput.NormalizeCount(right);
+                        }
                         bool? equal = Equal(Field, left, right);
                         return Op == "eq" ? equal : !equal;
                     case "contains":

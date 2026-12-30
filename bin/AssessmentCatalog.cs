@@ -86,6 +86,13 @@ namespace ADAnalyzer.Assessment
             return ordered.ToArray();
         }
 
+        internal static object NormalizeCount(object value)
+        {
+            if (value is long && (long)value >= 0 && (long)value <= Int32.MaxValue)
+                return (int)(long)value;
+            return value;
+        }
+
         internal static object CopyValue(object value)
         {
             if (value == null || value is bool || value is int || value is long ||
@@ -330,8 +337,8 @@ namespace ADAnalyzer.Assessment
                     break;
                 default: throw CatalogInput.Invalid();
             }
-            applies = RulePredicate.Compile(CatalogInput.Require(rule, "applies"));
-            when = RulePredicate.Compile(CatalogInput.Require(rule, "when"));
+            applies = RulePredicate.Compile(CatalogInput.Require(rule, "applies"), Family);
+            when = RulePredicate.Compile(CatalogInput.Require(rule, "when"), Family);
             if (!(bool)rule["enabled"])
                 return;
             if (rule.ContainsKey("held") || StringComparer.OrdinalIgnoreCase.Equals(Id, "playbook.forest.recycle.bin") ||
@@ -1515,11 +1522,11 @@ namespace ADAnalyzer.Assessment
                     !(value is int && (int)value >= 0) && !(value is long && (long)value >= 0))
                     continue;
                 // These integer facts drive exact comparisons and duplicate detection.
-                if (value is long && (long)value >= 0 && (long)value <= Int32.MaxValue &&
+                if (value is long &&
                     ((Family == "Group" && key.EndsWith(".count", StringComparison.Ordinal)) ||
                     (Family == "Domain" && key == "machineAccountQuota") ||
-                    (Family == "User" && key == "days.pwdLastSet")))
-                    value = (int)(long)value;
+                    (Family == "User" && (key == "days.pwdLastSet" || key == "adminCount"))))
+                    value = CatalogInput.NormalizeCount(value);
                 if ((key.StartsWith("resultant.", StringComparison.Ordinal) ||
                     key == "distinctQualifyingGroupLowerBound") &&
                     (value is long || value is decimal || (value is int && (int)value < 0)))

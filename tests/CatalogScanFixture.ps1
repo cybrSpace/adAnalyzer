@@ -69,6 +69,107 @@ foreach ($template in $templates) {
 }
 if ($lookup.Count -ne 268) { throw 'Incomplete rule inventory.' }
 
+function Assert-ScopedCatalogEvidence($Rules) {
+    # Two configured checks require the same missing flag. The personal check also
+    # needs classification. A display path is not a decision dimension for any of them.
+    $first = $Rules['account.expiry.flag'].Clone()
+    $first.configuredCheckId = 'expiry-primary'
+    $second = $Rules['account.expiry.flag'].Clone()
+    $second.configuredCheckId = 'expiry-secondary'
+    $profile = @{
+        ProfileId = 'scoped-evidence'; ScopeId = 'approved'; ReaderViewId = 'reader'; Families = @('User')
+        Rules = @($first, $second, $Rules['user.personal.password.expiration.flag'])
+    }
+    function New-ScopedRow($Subject, $Facts) {
+        @{ Family = 'User'; SubjectId = $Subject; EvidenceId = "observation-$Subject"
+           Qualified = $true; ScopeId = 'approved'; ReaderViewId = 'reader'; Facts = $Facts }
+    }
+    $gap = New-ScopedRow 'gap' @{ enabled = $true }
+    $gap.Dimensions = @{ displayPath = 'left' }
+    $alternate = $gap.Clone()
+    $alternate.Dimensions = @{ displayPath = 'right' }
+    $flag = New-ScopedRow 'flag' @{ enabled = $true; acctType = 'personal'; passwordNeverExpires = $true }
+    $clear = New-ScopedRow 'clear' @{ enabled = $true; acctType = 'personal'; passwordNeverExpires = $false }
+    $hidden = New-ScopedRow 'hidden' @{ enabled = $true }
+    $hidden.Role = 'Excluded'
+    $pages = @{ 'User/' = @{ Reply = 'CompleteFrom'; Source = 'source'
+        Rows = [hashtable[]]@($gap, $flag, $hidden, $alternate, $clear) } }
+    $binding = @{ User = @{ SourceId = 'source'; AuthorityId = 'roster' } }
+    $work = New-CatalogWorkerCase $profile $binding @{ User = [string[]]@('clear','flag','gap') } $pages
+    $report = Invoke-CatalogWorkerCase $work @('User/')
+    $result = $report.Evaluation
+    $evidence = $result.Evidence
+    $population = $evidence.Population['User']
+    $issued = @($result.Decisions)
+    $collection = $evidence.CollectionId
+    if (($work.Plan.ActiveChecks -join '|') -cne 'expiry-primary|expiry-secondary|user.personal.password.expiration.flag' -or
+        ($work.Pages.Calls.ToArray()[0].RequiredFacts -join '|') -cne 'acctType|enabled|passwordNeverExpires' -or
+        $result.Status -cne 'Limited' -or $result.PopulationCoverage -cne 'Complete' -or
+        $result.BlockedChecks.Count -or $result.DimensionGaps.Count -or $result.ActiveExceptions.Count -or
+        $evidence.FamilyStatus['User'] -cne 'Terminal' -or $evidence.Observed -ne 4 -or $evidence.Excluded -ne 1 -or
+        $evidence.Dependencies -or $evidence.DuplicateObservations -or $population.AdmittedRows -ne 4 -or
+        $population.Reason -cne 'Complete' -or $population.Expected -ne 3 -or $population.Matched -ne 3 -or
+        $population.Observed -ne 3 -or $population.RepeatedRows -or $population.UnqualifiedPositions -or
+        $population.IdentityConflicts) { throw 'Wrong scoped catalog projection or population.' }
+
+    # Expect the configured checks in order for each subject, independently of the emitted positions.
+    $checks = 'expiry-primary','expiry-secondary','user.personal.password.expiration.flag'
+    $definitions = 'account.expiry.flag','account.expiry.flag','user.personal.password.expiration.flag'
+    $expected = @(
+        @('gap',   'Unknown',          'InsufficientEvidence',    $null),
+        @('gap',   'Unknown',          'InsufficientEvidence',    $null),
+        @('gap',   'Unknown',          'ApplicabilityUnverified', $null),
+        @('flag',  'Finding',          'ConditionMet',            'observation-flag'),
+        @('flag',  'Finding',          'ConditionMet',            'observation-flag'),
+        @('flag',  'Finding',          'ConditionMet',            'observation-flag'),
+        @('clear', 'ScopedNonfinding', 'ConditionNotMet',         'observation-clear'),
+        @('clear', 'ScopedNonfinding', 'ConditionNotMet',         'observation-clear'),
+        @('clear', 'ScopedNonfinding', 'ConditionNotMet',         'observation-clear')
+    )
+    if ($issued.Count -ne $expected.Count -or
+        -not [Collections.IList].GetProperty('IsReadOnly').GetValue($result.Decisions) -or
+        [Collections.ICollection].GetProperty('SyncRoot').GetValue($result.Decisions) -is [Collections.IList]) {
+        throw 'Wrong issued position count or mutable decision list.'
+    }
+    # Change the synthetic inputs after settlement. Neither report may consult them.
+    $work.Pages.Inputs['User/'].Reply = 'Throw'
+    $work.Proofs.Inputs.User.Reply = 'Throw'
+    $gap.Facts.passwordNeverExpires = $true
+    $gap.Facts.acctType = 'personal'
+    $flag.Facts.passwordNeverExpires = $false
+    $first.configuredCheckId = 'replacement'
+    $again = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($result)
+    foreach ($view in $report, $again) {
+        if (-not [object]::ReferenceEquals($view.Evaluation, $result) -or
+            -not [object]::ReferenceEquals($view.Evaluation.Evidence, $evidence) -or
+            $view.Evaluation.Evidence.CollectionId -ne $collection -or
+            $view.Totals.Count -ne 3 -or $view.Totals['Unknown'] -ne 3 -or $view.Totals['Finding'] -ne 3 -or
+            $view.Totals['ScopedNonfinding'] -ne 3 -or $view.FindingsByObject.Count -ne 1 -or
+            $view.FindingsByObject[0].SubjectId -cne 'flag' -or $view.FindingsByObject[0].Findings.Count -ne 3 -or
+            $null -ne $view.InspectObject('User','hidden')) { throw 'Changed scoped coverage or exposed excluded peer.' }
+        foreach ($subject in 'gap','flag','clear') { Assert-IssuedDetail $view User $subject 3 }
+        for ($i = 0; $i -lt $expected.Count; $i++) {
+            $decision = $view.Evaluation.Decisions[$i]
+            $position = $expected[$i]
+            $check = $i % 3
+            if (-not [object]::ReferenceEquals($issued[$i], $decision) -or
+                $decision.Family -cne 'User' -or $decision.SubjectId -cne $position[0] -or
+                $decision.CheckId -cne $checks[$check] -or $decision.RuleId -cne $definitions[$check] -or
+                $decision.DefinitionVersion -ne 1 -or $decision.Kind -cne 'decision' -or $decision.Dimensions.Count -or
+                $decision.Outcome -cne $position[1] -or $decision.Reason -cne $position[2] -or
+                $decision.EvidenceId -cne $position[3] -or $null -ne $decision.Policy -or
+                ($position[1] -ceq 'Finding' -and
+                    -not [object]::ReferenceEquals($view.FindingsByObject[0].Findings[$check], $decision))) {
+                throw "Changed scoped catalog decision at position $i."
+            }
+        }
+    }
+    if ($work.Pages.Calls.Count -ne 1 -or $work.Proofs.Calls.Count -ne 1 -or
+        ($work.Order.ToArray() -join '|') -cne 'proof/User|page/User/') { throw 'Supplementary catalog read.' }
+}
+Assert-ScopedCatalogEvidence $lookup
+Write-Host "PASS scoped catalog evidence via $Loader, 9 decisions, 3 Unknown, no supplementary reads"
+
 & {
     # Pin the reviewed example as data, never as executable Markdown.
     $example = @'
@@ -6715,6 +6816,147 @@ foreach ($rule in $templates) {
         }
     }
     Write-Host "PASS CatalogMembership $Loader 56 users and one computer, 281 decisions, dependency isolation"
+
+    # The two checks share adminCount but ask different questions. Keep their
+    # answers independent of the catalog order and of the report's totals.
+    & {
+        $legacyId = 'user.admincount.without.privileged.membership'
+        $playbookId = 'playbook.attributes.stale.admincount'
+        $legacy = $Lookup[$legacyId].Clone()
+        $legacy.configuredCheckId = 'legacy-admin'
+        $legacy.parameters = @{ 'Policy.PrivilegedSids' = @($target.Sid) }
+        $playbook = $Lookup[$playbookId].Clone()
+        $playbook.configuredCheckId = 'playbook-admin'
+        $selection = @{
+            ProfileId = 'admin-count'; ScopeId = 'approved'; ReaderViewId = 'reader'
+            Families = @('User'); Rules = @($legacy, $playbook)
+        }
+        $roster = [string[]]@('legacy32','legacy64','playbook32','playbook64','zero32','zero64',
+            'negative','text','fraction','wide','missing','forward','reverse','disputed')
+        $initial = [ordered]@{
+            legacy32 = 1; legacy64 = 1L; playbook32 = 1; playbook64 = 1L; zero32 = 0; zero64 = 0L
+            negative = -1L; text = '1'; fraction = [decimal]1.5; wide = 4294967297L; missing = $null
+            forward = 1; reverse = 1L; disputed = 1
+        }
+        $replays = [ordered]@{ forward = 1L; reverse = 1; disputed = 0L }
+        function New-AdminRows($Values, [switch]$Managed) {
+            foreach ($name in $Values.Keys) {
+                $member = $name -cin 'playbook32','playbook64','reverse'
+                $facts = @{
+                    enabled = $true; wellKnownSid = $false; 'days.whenChanged' = 30
+                    currentlyProtected = $name -cin 'legacy32','legacy64','forward'
+                }
+                if ($null -ne $Values[$name]) { $facts.adminCount = $Values[$name] }
+                $row = @{
+                    Family = 'User'; SubjectId = $name; EvidenceId = "input-$name"
+                    ScopeId = 'approved'; ReaderViewId = 'reader'; Qualified = $true; Facts = $facts
+                }
+                if ($Managed) {
+                    $row.Membership = @{
+                        Family = 'User'; SubjectId = $name; EvidenceId = "input-$name"
+                        ScopeId = 'approved'; ReaderViewId = 'reader'; Eligible = $true; Visible = $true
+                        ForestId = 'forest'; DomainId = 'domain'; SourceId = 'dc1'
+                        PrimaryComplete = $true; PrimaryId = $null; Nodes = @(); Ranges = @(New-Range @())
+                    }
+                    if ($member) {
+                        $row.Membership.PrimaryId = $target.Id
+                        $row.Membership.Nodes = @($target)
+                    }
+                } else {
+                    $facts.privilegeResolution = 'Complete'
+                    $facts['privilegedGroup.count'] = [int]$member
+                }
+                $row
+            }
+        }
+        function Assert-AdminReport($Report, [string]$Route) {
+            $issued = $Report.Evaluation
+            if ($issued.Status -cne 'Limited' -or $issued.BlockedChecks.Count -or
+                $issued.Evidence.Observed -ne 14 -or $issued.Evidence.DuplicateObservations -ne 3 -or
+                $issued.Decisions.Count -ne 28 -or ($issued.Plan.ActiveChecks -join '|') -cne 'legacy-admin|playbook-admin') {
+                throw "Changed adminCount selection or positions via $Route."
+            }
+            # Independently pinned by Oracle-003 and Oracle-015. Every positive pair
+            # has the same totals, so swapping checks must fail at the individual key.
+            $expected = @{
+                legacy32 = 'Finding|ScopedNonfinding'; legacy64 = 'Finding|ScopedNonfinding'
+                playbook32 = 'ScopedNonfinding|Finding'; playbook64 = 'ScopedNonfinding|Finding'
+                zero32 = 'NotApplicable|ScopedNonfinding'; zero64 = 'NotApplicable|ScopedNonfinding'
+                negative = 'Unknown|Unknown'; text = 'Unknown|Unknown'; fraction = 'Unknown|Unknown'
+                wide = 'Unknown|Unknown'; missing = 'Unknown|Unknown'; disputed = 'Unknown|Unknown'
+                forward = 'Finding|ScopedNonfinding'; reverse = 'ScopedNonfinding|Finding'
+            }
+            foreach ($name in $roster) {
+                Assert-IssuedDetail $Report User $name 2
+                $actual = @($Report.InspectObject('User', $name).Decisions)
+                $outcomes = $expected[$name].Split('|')
+                foreach ($i in 0,1) {
+                    $check = @('legacy-admin','playbook-admin')[$i]
+                    $answer = $actual[$i]
+                    $reason = switch ($outcomes[$i]) {
+                        'Finding' { 'ConditionMet' }
+                        'ScopedNonfinding' { 'ConditionNotMet' }
+                        'NotApplicable' { 'OutsideRuleScope' }
+                        'Unknown' {
+                            if ($name -ceq 'disputed') { 'ConflictingIdentity' }
+                            elseif ($i -eq 0) { 'ApplicabilityUnverified' }
+                            else { 'InsufficientEvidence' }
+                        }
+                    }
+                    $evidence = if ($outcomes[$i] -cne 'Unknown') { "input-$name" }
+                    if ($answer.CheckId -cne $check -or $answer.RuleId -cne @($legacyId,$playbookId)[$i] -or
+                        $answer.DefinitionVersion -ne 1 -or $answer.Outcome -cne $outcomes[$i] -or
+                        $answer.Reason -cne $reason -or $answer.EvidenceId -cne $evidence) {
+                        throw "adminCount $Route $name/$check expected $($outcomes[$i])/$reason, got $($answer.Outcome)/$($answer.Reason)."
+                    }
+                }
+            }
+            if ($Report.Totals['Finding'] -ne 6 -or $Report.Totals['ScopedNonfinding'] -ne 8 -or
+                $Report.Totals['NotApplicable'] -ne 2 -or $Report.Totals['Unknown'] -ne 12) {
+                throw "Changed adminCount report totals via $Route."
+            }
+        }
+        $owner = (New-ADAnalyzer -CatalogProfile $selection).Assessment
+        $inputRows = @(New-AdminRows $initial) + @(New-AdminRows $replays)
+        $direct = $owner.Scan($owner.Plan(), $inputRows)
+        Assert-AdminReport ([ADAnalyzer.Assessment.Reports]::ForCatalogScan($direct)) 'supplied'
+        if ($direct.PopulationCoverage -cne 'Limited' -or $direct.Evidence.PagesAttempted) {
+            throw 'Supplied adminCount evidence acquired a roster or made a read.'
+        }
+        $selection.MembershipAuthority = @{ ForestId = 'forest'; DomainId = 'domain'; SourceId = 'dc1' }
+        $binding = @{ User = @{ SourceId = 'dc1'; AuthorityId = 'user-inventory' } }
+        $inputs = @{
+            'User/' = @{ Reply = 'ContinueFrom'; Source = 'dc1'; Rows = [hashtable[]]@(New-AdminRows $initial -Managed); Next = 'again' }
+            'User/again' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]@(New-AdminRows $replays -Managed) }
+        }
+        $job = New-CatalogWorkerCase $selection $binding @{ User = $roster } $inputs
+        $fields = 'adminCount|currentlyProtected|days.whenChanged|enabled|privilegeResolution|privilegedGroup.count|wellKnownSid'
+        if (($job.Plan.RequiredFacts('User') -join '|') -cne $fields) { throw 'Unexpected adminCount field selection.' }
+        $report = Invoke-CatalogWorkerCase $job @('User/', 'User/again')
+        Assert-AdminReport $report 'worker'
+        $coverage = $report.Evaluation.Evidence.Population['User']
+        if ($report.Evaluation.PopulationCoverage -cne 'Complete' -or $coverage.Expected -ne 14 -or
+            $coverage.Matched -ne 14 -or $coverage.Observed -ne 14 -or $coverage.RepeatedRows -ne 3 -or
+            $job.Order.Count -ne 3 -or $attempts.Count) { throw 'Wrong adminCount roster or extra dispatch.' }
+        Write-Host "PASS CatalogAdminCount $Loader 14 users, 3 replays, 56 supplied and worker decisions"
+
+        # A custom Int64 literal must still match its Int64 input after canonicalizing duplicate rows.
+        $custom = $playbook.Clone()
+        $custom.when = @{ all = @(
+            @{ field = 'adminCount'; op = 'eq'; value = 1L }
+            @{ field = 'currentlyProtected'; op = 'eq'; value = $false }
+        ) }
+        $selection.Rules = @($custom)
+        $selection.Remove('MembershipAuthority')
+        $owner = (New-ADAnalyzer -CatalogProfile $selection).Assessment
+        $typed = $owner.Scan($owner.Plan(), @(New-AdminRows ([ordered]@{ playbook64 = 1L; playbook32 = 1 })))
+        if ($typed.Decisions.Count -ne 2 -or $typed.Evidence.PagesAttempted -or
+            ($typed.Decisions.Outcome -join '|') -cne 'Finding|Finding' -or
+            ($typed.Decisions.Reason -join '|') -cne 'ConditionMet|ConditionMet') {
+            throw 'Lost a configured Int64 adminCount comparison.'
+        }
+        Write-Host "PASS configured adminCount width via $Loader"
+    }
 
     # Reuse the guarded synthetic reader contract with both authorities active.
     foreach ($command in 'Get-ADUserResultantPasswordPolicy', 'Get-ADFineGrainedPasswordPolicy',
