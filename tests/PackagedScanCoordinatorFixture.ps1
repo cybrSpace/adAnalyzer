@@ -6211,6 +6211,9 @@ function Test-ProfileEdits {
             }
             else {
                 $phase = 'settled r7 status through r9'
+                $receipt = @($foregroundReceipts | Where-Object { $_.EndsWith('-' + $firstId.ToString('N') + '.receipt', [StringComparison]::Ordinal) })
+                Assert-CoordinatorFixture ($receipt.Count -eq 1) 'Missing original r7 receipt.'
+                $digest = Get-IndexedReceiptDigest $receipt[0]
                 $roster.ReceiptApproval = $editions[0]
                 $clientB = Start-CoordinatorClient $b PriorReceipt $pathB $pathA $job.Id $firstId ([guid]::NewGuid())
                 Wait-ControlSignal $clientB ready 60000
@@ -6237,10 +6240,45 @@ function Test-ProfileEdits {
                     Wait-ControlSignal $clientB ('done' + $stage)
                     Assert-RosterReads $cases[$stage]
                 }
-                Assert-CoordinatorClientExit $clientB
+                $phase = 'delayed original disclosure under restored r9'
+                $roster.Held = [Threading.ManualResetEventSlim]::new()
+                $roster.Release = [Threading.ManualResetEventSlim]::new()
+                $roster.Drained = [Threading.CountdownEvent]::new(1)
+                $roster.ReceiptApproval = $editions[0]
+                try {
+                    $roster.Mode = 'LateReceipt'
+                    Send-ControlSignal $clientB LateReceipt
+                    Assert-CoordinatorFixture ($roster.Held.Wait(4500)) 'The original disclosure grant never bound.'
+                    Wait-ControlSignal $clientB doneLateReceipt 4500
+                    Assert-RosterReads $complete
+                    Wait-ApprovalCharge $broker 1
+
+                    # A different control must reach the final check while the expired read is still charged.
+                    $roster.Mode = 'RestoredReceipt'
+                    Send-ControlSignal $clientB RestoredReceipt
+                    Wait-ControlSignal $clientB doneRestoredReceipt 4500
+                    Assert-RosterReads $complete
+                    Wait-ApprovalCharge $broker 1
+                    Assert-CoordinatorFixture ($roster.Refusals -eq 1 -and -not $roster.Drained.IsSet -and
+                        -not $roster.Release.IsSet -and $broker.SelectedProfileRevision -eq $r9) (
+                        'Restored r9 authorized original disclosure or the late reader escaped its charge.'
+                    )
+                }
+                finally { $roster.Release.Set() }
+                Assert-CoordinatorFixture ($roster.Drained.Wait(4500) -and -not $roster.TimedOut) 'Late r7 grant did not drain.'
+                Wait-ApprovalCharge $broker 0
+                $roster.Mode = 'ReplayReceipt'
+                Send-ControlSignal $clientB ReplayReceipt
+                Wait-ControlSignal $clientB doneReplayReceipt 4500
+                Assert-RosterReads $complete
                 $roster.Mode = 'Allow'
-                Assert-CoordinatorFixture ($roster.Dispatches.Count -eq 0 -and $null -eq $broker.GetCatalogResult($firstId)) (
-                    'An earlier receipt started work or revived a volatile result.'
+                Send-ControlSignal $clientB FreshReceipt
+                Assert-CoordinatorClientExit $clientB
+                Assert-RosterReads $complete
+                Assert-CoordinatorFixture ($roster.ReplayedDisclosures -eq 1 -and
+                    (Get-IndexedReceiptDigest $receipt[0]) -ceq $digest -and
+                    $roster.Dispatches.Count -eq 0 -and $null -eq $broker.GetCatalogResult($firstId)) (
+                    'A control missed the late grant, changed the r7 receipt, started work or revived a volatile result.'
                 )
                 $phase = 'fresh r9 command after broker restart'
                 Assert-CoordinatorFixture (($job.Order.ToArray() -join '|') -ceq $order -and
@@ -9205,6 +9243,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged profile history refused an orphan transition with stale, skipped and complete approvals'
     'PASS packaged profile registration refused r9 with the final transition missing and stale r8 after restoration without dispatch'
     'PASS packaged shared status required both current and original approval for an earlier terminal receipt'
+    'PASS packaged restored r9 refused late, substituted and replayed r7 disclosure before a fresh authorized status'
     'PASS packaged shared foreground checked the 1800 default and exact session expiry boundaries'
     'PASS packaged shared foreground lost the confirming cmd tree and checked its recovery ID without a reservation'
     'PASS packaged shared foreground refused a stale confirmation on a connected client before reservation'

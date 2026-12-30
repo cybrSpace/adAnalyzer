@@ -417,24 +417,29 @@ try {
             Assert-ClientFixture ($result.Phase -ceq 'Completed') 'The refreshed operation did not complete.'
         }
         'PriorReceipt' {
-            foreach ($view in $client.Status($Request), $client.StatusWithCleanup($Request)) {
+            function Assert-PriorStatus($view) {
                 Assert-ClientFixture ($view.Phase -ceq 'Completed' -and $view.Settled -and
                     $view.DirectoryReadAttempts -eq 0 -and -not $view.CancellationRequested -and
                     -not $view.ResultAvailable -and $null -eq $view.CleanupState -and $null -eq $view.ReadOutstanding) (
                     'The old receipt lost its terminal status or exposed live data.'
                 )
             }
+            Assert-PriorStatus ($client.Status($Request))
+            Assert-PriorStatus ($client.StatusWithCleanup($Request))
             Assert-EmptyReply ($client.Cancel($Request)) Denied
             Assert-EmptyReply ($client.Start($Route, $Request)) Denied
             Assert-EmptyReply ($client.Status($ForeignRequest)) Denied
             Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $Request)) 'A retired edition supplied a summary.'
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
-            foreach ($stage in 'WrongEdition', 'Status', 'ReceiptStatus', 'Disclose', 'ReceiptDisclose', 'Removed') {
+            foreach ($stage in 'WrongEdition', 'Status', 'ReceiptStatus', 'Disclose', 'ReceiptDisclose', 'Removed',
+                    'LateReceipt', 'RestoredReceipt', 'ReplayReceipt') {
                 Wait-ClientSignal $stage
                 Assert-EmptyReply ($client.StatusWithCleanup($Request)) Denied
                 if ($stage -ceq 'Removed') { Assert-EmptyReply ($client.Status($ForeignRequest)) Denied }
                 [IO.File]::WriteAllText($phaseFile + '.done' + $stage, '')
             }
+            Wait-ClientSignal FreshReceipt
+            Assert-PriorStatus ($client.StatusWithCleanup($Request))
         }
         { $_ -cin 'ProfileEditor', 'ProfileContender' } {
             # Both ordinary accounts select the same transition from the same predecessor.

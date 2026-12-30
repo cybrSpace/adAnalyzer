@@ -1301,6 +1301,7 @@ try {
                         'PASS packaged profile history refused an orphan transition with stale, skipped and complete approvals'
                         'PASS packaged profile registration refused r9 with the final transition missing and stale r8 after restoration without dispatch'
                         'PASS packaged shared status required both current and original approval for an earlier terminal receipt'
+                        'PASS packaged restored r9 refused late, substituted and replayed r7 disclosure before a fresh authorized status'
                         'PASS packaged shared foreground checked the 1800 default and exact session expiry boundaries'
                         'PASS packaged shared foreground lost the confirming cmd tree and checked its recovery ID without a reservation'
                         'PASS packaged shared foreground refused a stale confirmation on a connected client before reservation'

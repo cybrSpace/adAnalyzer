@@ -447,7 +447,7 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
     public string[] DirectMembers;
     public TApproval[] EditApprovals;
     public TApproval[] Mismatches;
-    public int Refusals;
+    public int Refusals, ReplayedDisclosures;
     public Guid Revision, RouteA, RouteB;
     public string SidA, SidB, IntentA, IntentB, ReaderSid;
     public ManualResetEventSlim Held, Release;
@@ -590,6 +590,33 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
             var bind = typeof(TApproval).GetMethod("Bind");
             var args = new object[] { request, group, members, mode != "Partial", observed };
             grant = (TGrant)bind.Invoke(receipt ? ReceiptApproval : Approval, args);
+            if (!primary && purpose == "ReceiptDisclose")
+            {
+                // Hold a real, already bound original grant. Never stall lookup or either status check.
+                if (mode == "LateReceipt" && (object)grant != null)
+                {
+                    previous = grant;
+                    Held.Set();
+                    if (!Release.Wait(30000))
+                    {
+                        TimedOut = true;
+                        throw new TimeoutException();
+                    }
+                    Drained.Signal();
+                }
+                else if (mode == "RestoredReceipt" && (object)grant != null)
+                {
+                    // The same direct roster and request must not bind against restored r9 content.
+                    grant = (TGrant)bind.Invoke(Approval, args);
+                    if ((object)grant == null)
+                        Interlocked.Increment(ref Refusals);
+                }
+                else if (mode == "ReplayReceipt" && (object)grant != null && (object)previous != null)
+                {
+                    Interlocked.Increment(ref ReplayedDisclosures);
+                    return previous;
+                }
+            }
             if (mode == "Independent")
             {
                 // Use one authenticated offer and exactly the same fresh roster for each comparison.
