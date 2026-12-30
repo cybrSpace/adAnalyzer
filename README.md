@@ -756,7 +756,7 @@ The `Membership` map uses the same request, subject, reader, time and visibility
 
 Count only reachable, unambiguous groups. Across admitted pages, conflicting identifiers invalidate dependent paths. An independent path can still establish a role. A role depending entirely on a disputed group stays unknown. A negative result requires closure. Dependency groups remain outside assessed subjects unless independently selected. Missing proof triggers no extra lookup.
 
-A non-null primary link counts toward the edge limit even if it also appears in a range. When a request asks for both membership and policy, a group assignment or domain default requires both a complete membership graph and the policy reader’s `MembershipComplete` attestation. A qualified direct assignment or constructed result remains usable independently.
+A non-null primary link counts toward the edge limit even if it also appears in a range. Count all supplied links for each visited group and the subject, including malformed or trailing segments. Only a contiguous range can establish additional membership. If the total exceeds the allowance, treat the membership evidence as unverified and keep independent checks available. When a request asks for both membership and policy, a group assignment or domain default requires both a complete membership graph and the policy reader’s `MembershipComplete` attestation. A qualified direct assignment or constructed result remains usable independently.
 
 #### Create an independent domain profile
 

@@ -319,34 +319,36 @@ namespace ADAnalyzer.Assessment
                     throw CatalogInput.Invalid();
                 rangesLeft -= ranges.Length;
                 int expected = 0;
+                bool follow = true;
                 for (int i = 0; i < ranges.Length; i++)
                 {
                     cancellation.ThrowIfCancellationRequested();
                     var range = CatalogInput.Map(ranges[i], 3);
                     object start, terminal;
                     var ids = range.TryGetValue("Ids", out raw) ? raw as Array : null;
-                    if (!range.TryGetValue("Start", out start) || !expected.Equals(start) ||
-                        !range.TryGetValue("Terminal", out terminal) || !(terminal is bool) ||
-                        (!(ids is object[]) && !(ids is Guid[])) || (ids.Length == 0 && !(bool)terminal))
-                    {
-                        Complete = false;
-                        return;
-                    }
-                    if (ids.Length > edgesLeft)
+                    // All supplied links consume capacity. Only a contiguous prefix proves membership.
+                    int count = ids == null ? 0 : ids.Length;
+                    if (count > edgesLeft)
                         throw CatalogInput.Invalid();
-                    edgesLeft -= ids.Length;
-                    // Offsets count returned links. The traversal counts unique groups.
+                    edgesLeft -= count;
+                    if (!follow || !range.TryGetValue("Start", out start) || !expected.Equals(start) ||
+                        !range.TryGetValue("Terminal", out terminal) || !(terminal is bool) ||
+                        (!(ids is object[]) && !(ids is Guid[])) || (count == 0 && !(bool)terminal))
+                    {
+                        follow = false;
+                        continue;
+                    }
                     foreach (object id in ids)
                     {
                         cancellation.ThrowIfCancellationRequested();
                         Add(from, id);
                     }
-                    expected += ids.Length;
+                    expected += count;
                     if ((bool)terminal)
                     {
-                        if (i != ranges.Length - 1)
-                            Complete = false;
-                        return;
+                        if (i == ranges.Length - 1)
+                            return;
+                        follow = false;
                     }
                 }
                 Complete = false;

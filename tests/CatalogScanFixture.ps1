@@ -6947,6 +6947,141 @@ foreach ($rule in $templates) {
             while ($job.Proofs.Calls.TryDequeue([ref]$entry)) {}
         }
         Write-Host "PASS CatalogWorkerPrimaryBudget $Loader 4 incomplete primary controls, Group tail denial and 30 decisions"
+
+        # The first segment repeats one ordinary identity. Only the final segment can
+        # supply the second distinct group. The primary consumes one of 16,384 edges.
+        $prefix = New-Range (@($ordinary.Id) * 16382) 0 $false
+        $rangeRoster = @{
+            User = [string[]]@('last', 'same-count', 'open', 'replay', 'hidden', 'wrong-view', 'over', 'primary-gap',
+                'offset-exact', 'offset-over', 'terminal-exact', 'terminal-over', 'trailing-exact', 'trailing-over',
+                'parent-exact', 'parent-over')
+            Group = [string[]]@('empty', 'nested-group')
+        }
+        $rangeRows = foreach ($name in $rangeRoster.User) {
+            $row = $users[0].Clone()
+            $graph = $row.Membership.Clone()
+            $row.SubjectId = $graph.SubjectId = $name
+            $row.EvidenceId = $graph.EvidenceId = "input-$name"
+            $graph.PrimaryId = $ordinary.Id
+            $graph.Nodes = @($ordinary, $target)
+            $tail = New-Range @($target.Id) 16382
+            switch ($name) {
+                'same-count' { $tail.Ids = @($ordinary.Id) }
+                'open' { $tail.Ids = @($ordinary.Id); $tail.Terminal = $false }
+                'replay' { $tail.Start = 0 }
+                'hidden' { $graph.Nodes = @($ordinary, $hidden); $tail.Ids = @($hidden.Id) }
+                'wrong-view' { $graph.ReaderViewId = 'other-reader' }
+                'over' { $tail.Ids = @($target.Id, $target.Id) }
+            }
+            $graph.Ranges = @($prefix, $tail)
+            if ($name -ceq 'primary-gap') {
+                # The only visible route is primary. The separate direct edge is unresolved.
+                $graph.PrimaryId = $target.Id
+                $graph.Ranges = @(New-Range @($missing) 0 $false)
+            }
+            if ($name -cmatch '^(offset|terminal|trailing)-(exact|over)$') {
+                # One independently qualified primary. Malformed ranges supply no
+                # second group but their physical links still consume the allowance.
+                $graph.PrimaryId = $target.Id
+                $count = if ($Matches[2] -ceq 'exact') { 16383 } else { 16384 }
+                $invalid = New-Range (@($ordinary.Id) * $count)
+                $graph.Ranges = @($invalid)
+                switch ($Matches[1]) {
+                    'offset' { $invalid.Start = 1 }
+                    'terminal' { $invalid.Remove('Terminal') }
+                    'trailing' { $graph.Ranges = @((New-Range @()), $invalid) }
+                }
+            }
+            if ($name -cin 'parent-exact', 'parent-over') {
+                # Primary and direct repeat one identity but consume two edges. The
+                # third reaches the target only through this group's terminal range.
+                $graph.Ranges = @(New-Range @($ordinary.Id))
+                $parentNode = $ordinary.Clone()
+                $repeats = if ($name -ceq 'parent-exact') { 16381 } else { 16382 }
+                $parentNode.Ranges = @(
+                    New-Range @($target.Id)
+                    New-Range (@($ordinary.Id) * $repeats) 1
+                )
+                $graph.Nodes = @($parentNode, $target)
+            }
+            $row.Membership = $graph
+            $row
+        }
+        $rangeInputs = @{
+            'User/' = @{ Reply = 'ContinueFrom'; Source = 'dc1'; Rows = [hashtable[]]($rangeRows[0..3]); Next = 'more' }
+            'User/more' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]($rangeRows[4..15]) }
+            'Group/' = @{ Reply = 'CompleteFrom'; Source = 'dc1'; Rows = [hashtable[]]($groups + $dependency) }
+        }
+        $rangeWork = New-CatalogWorkerCase $mixed $enrollment $rangeRoster $rangeInputs
+        $userFacts = 'acctType|distinctQualifyingGroupLowerBound|enabled|membershipComplete|privilegeResolution|privilegedGroup.count|sidHistory.count'
+        if (($rangeWork.Plan.RequiredFacts('User') -join '|') -cne $userFacts -or
+            ($rangeWork.Plan.RequiredFacts('Group') -join '|') -cne 'memberOf.count|members.count|orgUnit.L0') {
+            throw 'The ranged membership selection changed its field scope.'
+        }
+        $view = Invoke-CatalogWorkerCase $rangeWork @('User/', 'User/more', 'Group/')
+        $result = $view.Evaluation
+        $proof = $result.Evidence
+        if (-not $collections.Add($proof.CollectionId) -or $result.PopulationCoverage -cne 'Complete' -or
+            $result.Status -cne 'Limited' -or $result.Decisions.Count -ne 52 -or $result.BlockedChecks.Count -or
+            $proof.Population.Count -ne 2 -or $proof.Observed -ne 18 -or $proof.Dependencies -ne 1 -or
+            $proof.DuplicateObservations -or $attempts.Count -or $reads.Count -ne 2) {
+            throw 'Ranged links altered the admitted population, decisions or dispatch.'
+        }
+        foreach ($family in 'User', 'Group') {
+            $population = $proof.Population[$family]
+            $size = $rangeRoster[$family].Length
+            if ($population.Expected -ne $size -or $population.Matched -ne $size -or
+                $population.Observed -ne $size -or $population.Reason -cne 'Complete') {
+                throw "Ranged links altered $family coverage."
+            }
+        }
+        foreach ($id in $target.Id, $ordinary.Id, $hidden.Id, $missing) {
+            if ($null -ne $view.InspectObject('Group', $id.ToString('D'))) {
+                throw 'A membership dependency became a report subject.'
+            }
+        }
+        $expected = @{
+            'Group/empty/group.empty' = 'Finding'
+            'Group/empty/group.nested' = 'ScopedNonfinding'
+            'Group/nested-group/group.empty' = 'ScopedNonfinding'
+            'Group/nested-group/group.nested' = 'Finding'
+        }
+        foreach ($name in $rangeRoster.Group) { Assert-IssuedDetail $view Group $name 2 }
+        foreach ($name in $rangeRoster.User) {
+            Assert-IssuedDetail $view User $name 3
+            $expected["User/$name/user.sid.history"] = 'ScopedNonfinding'
+            $expected["User/$name/playbook.hygiene.membership.threshold"] = switch ($name) {
+                'last' { 'Finding' }
+                'parent-exact' { 'Finding' }
+                'parent-over' { 'Unknown' }
+                'same-count' { 'ScopedNonfinding' }
+                default { 'Unknown' }
+            }
+            $expected["User/$name/user.personal.privileged.membership"] = switch ($name) {
+                'parent-exact' { 'Finding' }
+                'parent-over' { 'Unknown' }
+                { $_ -cin 'last', 'primary-gap', 'offset-exact', 'terminal-exact', 'trailing-exact' } { 'Finding' }
+                'same-count' { 'ScopedNonfinding' }
+                default { 'Unknown' }
+            }
+        }
+        $reasons = @{ Finding = 'ConditionMet'; ScopedNonfinding = 'ConditionNotMet'; Unknown = 'InsufficientEvidence' }
+        foreach ($item in $result.Decisions) {
+            $key = "$($item.Family)/$($item.SubjectId)/$($item.CheckId)"
+            if (!$expected.ContainsKey($key)) { throw "Extra or repeated ranged decision $key." }
+            $outcome = $expected[$key]
+            $reference = if ($outcome -cne 'Unknown') { "input-$($item.SubjectId)" }
+            if ($item.RuleId -cne $item.CheckId -or $item.DefinitionVersion -ne 1 -or
+                $item.Outcome -cne $outcome -or $item.Reason -cne $reasons[$outcome] -or $item.EvidenceId -cne $reference) {
+                throw "Wrong ranged decision $key ($($item.Outcome)/$($item.Reason), expected $outcome)."
+            }
+            $expected.Remove($key)
+        }
+        if ($expected.Count -or $rangeWork.Order.Count -ne 5) { throw 'Missing ranged decision or extra report read.' }
+        if ($view.Totals['Finding'] -ne 10 -or $view.Totals['ScopedNonfinding'] -ne 20 -or $view.Totals['Unknown'] -ne 22) {
+            throw 'The report changed ranged membership totals.'
+        }
+        Write-Host "PASS CatalogWorkerRanges $Loader 16 users, 2 assessed groups, 52 decisions including 4 malformed range pairs across subjects and parents"
     }
 
     $bindings = @{ User = @{ SourceId = 'dc1'; AuthorityId = 'user-inventory' } }
