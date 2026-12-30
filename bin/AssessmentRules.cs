@@ -1195,6 +1195,13 @@ namespace ADAnalyzer.Assessment
             return root.Evaluate(facts, parameters);
         }
 
+        // Validate normalized profile operands even in branches that evaluation could skip.
+        // Observations and ref operands remain unknown until a row is evaluated.
+        internal void RequireParameters(Dictionary<string, object> values)
+        {
+            root.RequireParameters(values);
+        }
+
         private static ArgumentException Invalid()
         {
             return new ArgumentException("Invalid or unsupported rule predicate.", "expression");
@@ -1337,6 +1344,41 @@ namespace ADAnalyzer.Assessment
             internal bool Policy, Parameter, EmptySetting, AdminCount;
             internal object Literal;
             internal Node[] Children;
+
+            internal void RequireParameters(Dictionary<string, object> values)
+            {
+                if (Children != null)
+                    foreach (var child in Children) child.RequireParameters(values);
+                if (Policy) RequireOperand(values, Field, true);
+                if (Parameter) RequireOperand(values, Key, false);
+            }
+
+            private void RequireOperand(Dictionary<string, object> values, string name, bool left)
+            {
+                object value;
+                if (!values.TryGetValue(name, out value)) throw Invalid();
+                bool valid;
+                switch (Op)
+                {
+                    case "eq": case "ne":
+                        valid = Scalar(value);
+                        break;
+                    case "lt": case "lte": case "gt": case "gte":
+                        valid = Field.EndsWith("Utc", StringComparison.Ordinal) ? value is DateTimeOffset : Number(value);
+                        break;
+                    case "contains":
+                        valid = left ? value is string[] : Text(value);
+                        break;
+                    case "in": case "notIn":
+                        valid = left ? Text(value) : value is string[];
+                        break;
+                    case "setEq": case "subsetOf": case "intersects":
+                        valid = value is string[];
+                        break;
+                    default: throw Invalid();
+                }
+                if (!valid) throw Invalid();
+            }
 
             internal bool? Evaluate(IDictionary<string, object> facts, IDictionary<string, object> parameters)
             {

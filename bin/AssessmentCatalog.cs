@@ -417,6 +417,7 @@ namespace ADAnalyzer.Assessment
                 if (predicate.Parameters.Any(key => !parameters.ContainsKey(key)) ||
                     predicate.Fields.Any(key => !Fields.Contains(key) && !bindings.ContainsKey(key)))
                     throw CatalogInput.Invalid();
+                predicate.RequireParameters(parameters);
             }
             if (domainProfile)
             {
@@ -483,6 +484,7 @@ namespace ADAnalyzer.Assessment
                 var disabled = RulePredicate.Compile(rule["disabledWhen"]);
                 if (disabled.Fields.Any())
                     throw CatalogInput.Invalid();
+                disabled.RequireParameters(parameters);
                 bool? skip = disabled.Test(null, parameters);
                 if (!skip.HasValue)
                     throw CatalogInput.Invalid();

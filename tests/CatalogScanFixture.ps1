@@ -339,10 +339,64 @@ Write-Host "PASS scoped catalog evidence via $Loader, 9 decisions, 3 Unknown, no
         }
         $check = $example.Substring($example.IndexOf('"checks": [') + 11)
         $check = $check.Substring(0, $check.IndexOf('}]') + 1)
+        # One local list option changes only its own decision. Keep the threshold and row fixed.
+        $opaque = 'run/' + [char]0x03b2 + '|' + [char]0x6771 + [char]0x4eac + ':;,='
+        $channel = $check.Replace('example.account.review', 'example.channel.review').Replace('days.lastlogon', 'channel')
+        $channel = $channel.Replace('"lastLogonDate", "assessmentTime"', '"channel"').Replace('"gte"', '"in"')
+        $channel = $channel.Replace('Policy.UserInactivityDays', 'channels').Replace(': 45', ': ["run/\u03b2|\u6771\u4eac:;,="]')
+        $pair = $example.Replace($check, $check + ',' + $channel)
+        $sample = $row.Clone()
+        $sample.Facts = $row.Facts.Clone()
+        $sample.Facts.channel = $opaque
+        $typedPages = @{ 'User/' = @{ Reply = 'CompleteFrom'; Source = 'directory'; Rows = [hashtable[]]@($sample) } }
+        foreach ($match in $true, $false) {
+            $json = if ($match) { $pair } else { $pair.Replace('run/', 'other/') }
+            $option = if ($match) { $opaque } else { $opaque.Replace('run/', 'other/') }
+            $outcome = if ($match) { 'Finding' } else { 'ScopedNonfinding' }
+            $reason = if ($match) { 'ConditionMet' } else { 'ConditionNotMet' }
+            [IO.File]::WriteAllText($catalogPath, $json, $utf8)
+            $typed = New-ADAnalyzerDomainProfile -ProfileId 'review' -ScopeId 'example.invalid' -ReaderViewId 'audit' -CatalogPath $catalogPath
+            $list = $typed.Rules[1].parameters.channels
+            if ($list -isnot [string[]] -or $list.Length -ne 1 -or ![string]::Equals($list[0], $option, [StringComparison]::Ordinal)) {
+                throw 'The authorized list option lost its type or its exact value.'
+            }
+            $typedJob = New-CatalogWorkerCase $typed $sources $roster $typedPages -Scope 'example.invalid' -View 'audit'
+            if (($typedJob.Plan.RequiredFacts('User') -join '|') -cne 'channel|days.lastlogon|enabled') {
+                throw 'The list option changed the evidence projection.'
+            }
+            # A changed profile must fail fresh admission without changing the already admitted plan.
+            if ($match) { $typed.Rules[0].when.op = 'in' } else { $typed.Rules[1].when.op = 'gte' }
+            $failure = $null
+            try {
+                $invalid = [ADAnalyzer.Assessment.CatalogAnalyzer]::CreateManagedWorker(
+                    $typed, $typedJob.Pages.Callback, $typedJob.Proofs.Callback, $sources)
+                $null = $invalid.Assessment.Plan()
+            }
+            catch { $failure = $_.Exception.GetBaseException() }
+            if ($failure -isnot [ArgumentException] -or $failure.ParamName -cne 'expression' -or
+                $typedJob.Order.Count -or $typedJob.Pages.Calls.Count -or $typedJob.Proofs.Calls.Count) {
+                throw 'A mismatched parameter reached managed work or failed for the wrong reason.'
+            }
+            $list[0] = if ($match) { 'changed' } else { $opaque }
+            $issued = (Invoke-CatalogWorkerCase $typedJob @('User/')).Evaluation.Decisions
+            if ($issued.Count -ne 2 -or $issued[0].CheckId -cne 'example.account.review' -or
+                $issued[0].Outcome -cne 'Finding' -or $issued[0].Reason -cne 'ConditionMet' -or $issued[0].EvidenceId -cne 'observed' -or
+                $issued[1].CheckId -cne 'example.channel.review' -or $issued[1].Outcome -cne $outcome -or
+                $issued[1].Reason -cne $reason -or $issued[1].EvidenceId -cne 'observed') {
+                throw 'A typed option changed the wrong decision or lost its admitted value.'
+            }
+        }
         $ignored = $example.Replace('example.account.review', 'user.service.password.expiration.flag')
         $ignored = $ignored.Replace('days.lastlogon', 'passwordNeverExpires').Replace('"gte"', '"eq"')
         $ignored = $ignored.Replace('Policy.UserInactivityDays', 'allowNeverExpires').Replace(': 45', ': false')
         $bad = [ordered]@{
+            NumberAsList = $example.Replace('"gte"', '"in"')
+            ListAsNumber = $pair.Replace('"in"', '"gte"')
+            BooleanAsNumber = $example.Replace('Policy.UserInactivityDays', 'allowNeverExpires').Replace(': 45', ': false')
+            DisabledNumberAsList = $off.Replace('"gte"', '"in"')
+            MaskedApplies = $example.Replace('{"field": "enabled", "op": "eq", "value": true}', '{"all":[false,{"field":"enabled","op":"in","value":{"parameter":"Policy.UserInactivityDays"}}]}')
+            MaskedPolicy = $example.Replace('"applies":', '"disabledWhen": {"any":[true,{"field":"Policy.UserInactivityDays","op":"in","value":["45"]}]}, "applies":')
+            WrongCatalog = $example.Replace('"ADEnvironment"', '"HardeningPlaybook"')
             UnusedAfterDefaults = $ignored
             MissingAfterDefaults = $example.Replace('example.account.review', 'policy.lockout.duration').Replace('"options":', '"parameters":')
             DuplicateCheck = $example.Replace($check, $check + ',' + $check)
@@ -371,6 +425,14 @@ Write-Host "PASS scoped catalog evidence via $Loader, 9 decisions, 3 Unknown, no
                 $null = New-ADAnalyzerDomainProfile -ProfileId 'review' -ScopeId 'example.invalid' -ReaderViewId 'audit' -CatalogPath $catalogPath
             }
             catch { $failure = $_.Exception.GetBaseException() }
+            if ($case -cin 'NumberAsList','ListAsNumber','BooleanAsNumber','DisabledNumberAsList','MaskedApplies','MaskedPolicy' -and
+                ($failure -isnot [ArgumentException] -or $failure.ParamName -cne 'expression')) {
+                throw "The predicate type mismatch was not rejected at file admission for $case."
+            }
+            if (($case -ceq 'WrongCatalog' -and $failure.Message -cnotmatch 'expected ADEnvironment version 1 and families') -or
+                ($case -ceq 'Oversize' -and $failure.Message -cnotmatch 'expected 1 to 1048576 bytes')) {
+                throw "Wrong catalog declaration or size refusal for $case."
+            }
             if ($case -ceq 'UnusedAfterDefaults' -and $failure.Message -notmatch 'unused after domain defaults') {
                 throw 'An explicit option was silently ignored after starter expansion.'
             }
@@ -406,6 +468,7 @@ Write-Host "PASS scoped catalog evidence via $Loader, 9 decisions, 3 Unknown, no
             throw 'Unexpected acquisition on local file admission.'
         }
         Write-Host "PASS one-file catalog README, frozen worker options and admission refusals via $Loader"
+        Write-Host "PASS typed predicate admission and isolated Unicode list options via $Loader"
     }
     finally {
         [IO.File]::Delete($catalogPath)
