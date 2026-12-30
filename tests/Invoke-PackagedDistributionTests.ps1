@@ -1001,6 +1001,7 @@ try {
                 "PASS packaged Domain mixed direct collection and owner isolation via $case"
                 "PASS packaged Domain captured page resisted input and synchronization root changes via $case"
                 "PASS packaged Domain detached mixed object report and README via $case"
+                "PASS packaged Domain README ranked and unrated visible Unknown advice with bounded rows via $case direct"
                 "PASS packaged Domain incremental object streams via $case"
                 "PASS packaged Domain four catalog checks and sealed evaluation via $case"
                 "PASS packaged Domain configured settings and dependent facts via $case"
@@ -1039,6 +1040,7 @@ try {
                 $domainMarkers += 'PASS packaged Domain Group owner, SID and parent reconciliation, approval isolation and page expiry via Command worker'
                 $domainMarkers += 'PASS packaged Domain worker retained captured row decisions after mutation'
                 $domainMarkers += 'PASS packaged Domain worker detached mixed object report and README'
+                $domainMarkers += 'PASS packaged Domain README ranked and unrated visible Unknown advice with bounded rows via Command worker'
                 if ($windows) {
                     $domainMarkers += 'PASS packaged Domain worker fresh Resume preserved Users and read only pending Computers'
                     $domainMarkers += 'PASS packaged Domain worker checkpoint retained Users after Computer denial'

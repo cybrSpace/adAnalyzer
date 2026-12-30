@@ -468,7 +468,7 @@ $summary
 $report.GetFindingsByObject()
 ```
 
-Use only the summary and object views when presenting these results. The original scan, report wrapper, evaluation and raw guidance can contain identifiers withheld from these views. Keep them private. Protect the visible findings and identifiers too.
+Use only the summary, object views and observation advice when presenting these results to authorized readers. The original scan, report wrapper, evaluation and raw guidance can contain identifiers withheld from these views. Keep them private. Protect the visible findings and identifiers too.
 
 Read evaluation status and population coverage separately.
 
@@ -479,6 +479,17 @@ Read evaluation status and population coverage separately.
 | `WithheldObjects` | Counts positions by family. One disputed identity across two families counts twice. A visible object can still appear when missing from the approved roster. |
 | `FindingsBySeverity` | Counts findings only. |
 | `Affected` | Previews up to five visible objects with findings or uncertainty. |
+
+**Choose what to check next.** Reuse the same report for the mixed account scan or a population-bound assessment of Groups. Check that the reader may still see these objects and checks before displaying the advice.
+
+<!-- mixed-account-advice -->
+```powershell
+$report.GetObservationAdvice()
+```
+
+Read the evaluation and collection IDs with the advice. Each visible Unknown decision counts once. Two configured checks on the same object can need similar evidence. Their reasons alone cannot establish that one observation would resolve both. Check coverage separately even when the visible count is zero.
+
+Ranked lists Critical, High, Medium, Low and Review in that order. Unrated keeps other labels such as Warning and Defect. The report has no follow-up cost estimates. Ties use family, object GUID, check ID and version. Each section shows up to three whole suggestions and its exact visible count. The display is limited to 4 KiB in UTF-8. In labels and IDs, `~` followed by four hexadecimal digits encodes one escaped UTF-16 unit. Use the object view below for the original text and the full list. The advice starts no work. Obtain separate approval before a new Plan and Scan.
 
 For bulk inspection, stream `$report.GetObjects()` once. It includes visible objects with no findings. Repeated single-object lookups each search from the start of the report. To inspect a single object, set `$objectGuid` to its directory GUID and reuse the report.
 

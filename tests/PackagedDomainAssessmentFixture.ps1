@@ -541,12 +541,18 @@ function New-MixedExpectations([string]$Mode) {
     }
 }
 
-# Execute only report expressions from the two marked packaged examples.
+# Execute only report expressions from the marked packaged examples.
 function Read-MixedReportExample([string]$Name) {
     $readme = [IO.File]::ReadAllText((Join-Path $PackageRoot 'README.md'))
     $blocks = [regex]::Matches($readme, ('(?ms)^<!-- mixed-account-' + $Name + ' -->\r?\n```powershell\r?\n(?<body>.*?)^```\r?$'))
     Assert-DomainFixture ($blocks.Count -eq 1) "Missing or duplicate README report example $Name."
     $source = $blocks[0].Groups['body'].Value.Trim()
+    if ($Name -ceq 'advice') {
+        Assert-DomainFixture ([string]::Equals($source, '$report.GetObservationAdvice()', [StringComparison]::Ordinal)) (
+            'Unexpected expression in the packaged observation advice example.'
+        )
+        return [scriptblock]::Create($source)
+    }
     foreach ($line in ($source -split '\r?\n')) {
         Assert-DomainFixture ($line -cmatch (
             '^if \(\$null -ne \$object\) \{ \$object\.Checks \}$|' +
@@ -555,6 +561,79 @@ function Read-MixedReportExample([string]$Name) {
         )) 'Unexpected expression in the packaged report example.'
     }
     [scriptblock]::Create($source)
+}
+
+function Assert-ObservationAdvice($Scan, [string]$Mode) {
+    # Independent positions and labels. Do not derive expectations from the report or its totals.
+    $u1 = '10000000-0000-4000-8000-000000000001'
+    $u2 = '10000000-0000-4000-8000-000000000002'
+    $c1 = '20000000-0000-4000-8000-000000000001'
+    $c2 = '20000000-0000-4000-8000-000000000002'
+    $g1 = '30000000-0000-4000-8000-000000000001'
+    $g2 = '30000000-0000-4000-8000-000000000002'
+    $page = 'Establish terminal coverage for the same approved scope before drawing an absence conclusion.'
+    $ranked = @()
+    $unrated = @()
+    $omitted = 0
+    switch -CaseSensitive ($Mode) {
+        { $_ -cin 'MixedGap','MixedInvalidControl' } {
+            $why = if ($Mode -ceq 'MixedGap') { 'UserAccountControlMissing' } else { 'UserAccountControlInvalid' }
+            $next = 'Obtain a usable account-control fact for the same subject and approved reader view.'
+            foreach ($check in 'allow','strict') {
+                $ranked += "  Review Users/$u2 Check=$check Version=1 Reason=$why`r`n    $next"
+            }
+        }
+        'MixedInvisible' {
+            $ranked += "  Review Computers/$c1 Check=computer.disabled.flag Version=1 Reason=PageIncomplete`r`n    $page"
+        }
+        { $_ -cin 'MixedUnbound','Escaped' } {
+            $id = if ($Mode -ceq 'Escaped') { ('~007E' * 127) + 'C' } else { 'computer.disabled.flag' }
+            foreach ($computer in $c1,$c2) {
+                $ranked += "  Review Computers/$computer Check=$id Version=1 Reason=PageIncomplete`r`n    $page"
+            }
+            if ($Mode -ceq 'MixedUnbound') {
+                $ranked += "  Review Users/$u1 Check=allow Version=1 Reason=PageIncomplete`r`n    $page"
+            }
+            $omitted = 5 - $ranked.Count
+        }
+        { $_ -cin 'MixedGroupsNoApproval','MixedGroupsExpired' } {
+            $why = if ($Mode -ceq 'MixedGroupsExpired') { 'InventoryExpired' } else { 'InventoryMissing' }
+            $next = 'Confirm the current approved inventory for this check, domain and scope.'
+            foreach ($group in $g1,$g2) {
+                $ranked += "  Review Groups/$group Check=playbook.hygiene.recorded.group.owner Version=1 Reason=$why`r`n    $next"
+                $unrated += "  Defect Groups/$group Check=group.privileged.foreign.member Version=1 Reason=$why`r`n    $next"
+            }
+        }
+        'MixedGroupsIncomplete' {
+            $suffix = "Version=1 Reason=InsufficientEvidence`r`n    Verify that all required object fields are visible and complete."
+            $ranked += "  Review Groups/$g2 Check=playbook.hygiene.recorded.group.owner $suffix"
+            $unrated += "  Warning Groups/$g2 Check=group.empty $suffix"
+            $unrated += "  Defect Groups/$g2 Check=group.nested $suffix"
+            $unrated += "  Defect Groups/$g2 Check=group.owner.missing $suffix"
+        }
+        { $_ -cin 'MixedFull','MixedDispute' } { }
+        default { return }
+    }
+    $report = [ADAnalyzer.Assessment.Reports]::ForDomainScan($Scan)
+    $issued = $Scan.GetDomainEvaluation()
+    $total = $ranked.Count + $unrated.Count + $omitted
+    $expected = @(
+        "Visible Unknown=$total Evaluation=$($issued.EvaluationId) Collection=$($issued.Collection.CollectionId)"
+        'Cost unknown. Obtain separate approval before a new Plan and Scan.'
+        "Ranked $($ranked.Count) of $($ranked.Count + $omitted)"
+        $ranked
+        "Unrated $($unrated.Count) of $($unrated.Count)"
+        $unrated
+        ''
+    ) -join "`r`n"
+    $example = @(. $script:MixedAdviceExample)
+    Assert-DomainFixture ($example.Count -eq 1 -and $example[0] -is [string] -and
+        [string]::Equals($example[0], $expected, [StringComparison]::Ordinal) -and
+        [Text.Encoding]::UTF8.GetByteCount($example[0]) -le 4096 -and
+        [string]::Equals($report.GetObservationAdvice(), $expected, [StringComparison]::Ordinal) -and
+        [object]::ReferenceEquals($report.Evaluation, $issued) -and
+        [object]::ReferenceEquals($Scan.GetDomainEvaluation(), $issued)
+    ) "Changed visible advice, identity, order, limit or cost in $Mode."
 }
 
 function Assert-MixedObjectReport($Scan, $Expected, $Mode) {
@@ -660,6 +739,7 @@ function Assert-MixedObjectReport($Scan, $Expected, $Mode) {
         ($bySubject.ContainsKey('20000000-0000-4000-8000-000000000002') -or
             -not $wire.Contains('20000000-0000-4000-8000-000000000002'))
     ) "Unexpected report disclosure in $Mode."
+    Assert-ObservationAdvice $Scan $Mode
     Assert-DomainAttempts $Expected.Trace
 }
 
@@ -1840,6 +1920,7 @@ function Assert-GroupReport($Scan, $Expected, $Arm) {
             ($actual -join ';') -ceq ($details[$id] -join ';')
         ) "Lost subject, check order or evidence reference for $id in $Arm."
     }
+    Assert-ObservationAdvice $Scan "MixedGroups$Arm"
     Assert-DomainAttempts $Expected.Trace
 }
 
@@ -1976,6 +2057,16 @@ function Test-MixedReportStreams($Module,$Credential,[scriptblock]$Create) {
         Assert-MixedReportStreams $scan $mode
         Assert-DomainAttempts $trace
     }
+    # Expanded, escaped check IDs leave space for two whole rows in the ranked section.
+    $selected = New-MixedWorkerProfile 'MixedUnbound'
+    foreach ($i in 0..2) { $selected.Checks[$i].configuredCheckId = ('~' * 127) + 'ABC'[$i] }
+    $trace = 'Identity|Proof/User|Proof/Computer|Users/|Users/tail|Computers/|Computers/tail'
+    [DomainAssessmentFixture]::Reset('MixedUnbound', $selected.PageSize)
+    $scan = Invoke-MixedFixtureScan $Module $Credential $Create $selected $trace 'MixedUnbound'
+    Assert-ObservationAdvice $scan 'Escaped'
+    Assert-DomainAttempts $trace
+    $route = if ($Create) { "$Loader direct" } else { 'Command worker' }
+    "PASS packaged Domain README ranked and unrated visible Unknown advice with bounded rows via $route"
 }
 
 function Test-MixedDirectoryNames($Module, $Credential, [scriptblock]$Create) {
@@ -3764,6 +3855,7 @@ function Read-ADAnalyzerGpoPage {
         )
         $script:MixedSummaryExample = Read-MixedReportExample 'summary'
         $script:MixedDetailExample = Read-MixedReportExample 'detail'
+        $script:MixedAdviceExample = Read-MixedReportExample 'advice'
         $script:MixedReportModes = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $index = 0
         foreach ($case in $mixedCheckpointCases) {
@@ -3883,6 +3975,14 @@ function Read-ADAnalyzerGpoPage {
             try { $null = [ADAnalyzer.Assessment.Reports]::ForDomainScan($result).GetSummary() }
             catch { $failure = $_.Exception.GetBaseException() }
             Assert-DomainFixture ($failure -is [InvalidOperationException]) 'An unbound scan offered a mixed summary.'
+            $failure = $null
+            try { $null = [ADAnalyzer.Assessment.Reports]::ForDomainScan($result).GetObservationAdvice() }
+            catch { $failure = $_.Exception.GetBaseException() }
+            Assert-DomainFixture ($failure -is [InvalidOperationException] -and
+                $failure.Message -ceq 'Select a population-bound User and Computer assessment.') (
+                'An unbound report did not refuse observation advice.'
+            )
+            Assert-DomainAttempts 'Identity|Users|Computers'
             Assert-DomainAttempts 'Identity|Users|Computers'
 
             [DomainAssessmentFixture]::Reset('FamiliesDeniedUsers', 2)
@@ -3903,6 +4003,7 @@ function Read-ADAnalyzerGpoPage {
         'PASS packaged Domain catalog family coverage via ' + $Loader
         $script:MixedSummaryExample = Read-MixedReportExample 'summary'
         $script:MixedDetailExample = Read-MixedReportExample 'detail'
+        $script:MixedAdviceExample = Read-MixedReportExample 'advice'
         $script:MixedReportModes = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         Test-MixedDirectCollection $module $credential
         'PASS packaged Domain phase reservations before evaluation via ' + $Loader

@@ -3376,7 +3376,7 @@ namespace ADAnalyzer.Assessment
         }
 
         // Escape each unsafe UTF-16 code unit, including the escape prefix itself.
-        private static string Token(string value)
+        internal static string Token(string value)
         {
             if (value == null)
                 return "~missing";
