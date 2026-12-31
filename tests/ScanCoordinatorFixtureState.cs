@@ -439,6 +439,44 @@ public sealed class SyntheticReportClock
     }
 }
 
+// This witness survives broker restarts and never consults the broker's directory.
+public sealed class SyntheticProfileAuthority<T> where T : class
+{
+    public T[] Approved;
+    public int Index, Reads, Advances;
+    public volatile string Mode;
+    public T Substitute;
+    public Func<T> Reader { get { return Read; } }
+    public Func<T, T, bool> Publisher { get { return Advance; } }
+
+    public T Read()
+    {
+        lock (Approved)
+        {
+            Reads++;
+            if (Mode == "Error") throw new InvalidOperationException("Private host failure.");
+            if (Mode == "Missing") return null;
+            return Mode == "Substitute" ? Substitute : Approved[Index];
+        }
+    }
+
+    public bool Advance(T expected, T next)
+    {
+        lock (Approved)
+        {
+            Advances++;
+            var match = typeof(T).GetMethod("MatchesSelection");
+            if (Index + 1 >= Approved.Length ||
+                !(bool)match.Invoke(Approved[Index], new object[] { expected }) ||
+                !(bool)match.Invoke(Approved[Index + 1], new object[] { next }))
+                return false;
+            Index++;
+            if (Mode == "LostReply") throw new InvalidOperationException("Host reply lost.");
+            return true;
+        }
+    }
+}
+
 // The synthetic reader never changes Windows groups. The pipe must authenticate
 // each account and ask about its exact, independently registered route.
 public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApproval : class

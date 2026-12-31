@@ -296,6 +296,13 @@ namespace ADAnalyzer.Assessment
         internal string Reader { get { return readerSid; } }
         internal string Intent { get { return intent; } }
 
+        public bool MatchesSelection(CatalogApproval other)
+        {
+            return other != null && ProfileId != null && ProfileId == other.ProfileId &&
+                brokerSid == other.brokerSid && route == other.route && readerSid == other.readerSid &&
+                revision == other.revision && intent == other.intent;
+        }
+
         public CatalogApproval(string brokerSid, Guid route, Guid revision, string readerSid,
             object definition, object bindings)
         {
@@ -330,6 +337,39 @@ namespace ADAnalyzer.Assessment
             if (request == null || request.BrokerSid != brokerSid || request.ReaderSid != readerSid)
                 return null;
             return request.Bind(groupSid, route, revision, intent, directMembers, complete, observedAt);
+        }
+    }
+
+    // The host binds both callbacks to one independent, durable selection.
+    public sealed class ProfileAuthority
+    {
+        private readonly Func<CatalogApproval> read;
+        private readonly Func<CatalogApproval, CatalogApproval, bool> advance;
+
+        public ProfileAuthority(Func<CatalogApproval> read,
+            Func<CatalogApproval, CatalogApproval, bool> advance)
+        {
+            if (!Managed(read) || !Managed(advance) || !Object.ReferenceEquals(read.Target, advance.Target))
+                throw new ArgumentException("Use one trusted managed host for profile selection.");
+            this.read = read;
+            this.advance = advance;
+        }
+
+        private static bool Managed(Delegate callback)
+        {
+            if (callback == null || callback.Target == null || callback.GetInvocationList().Length != 1)
+                return false;
+            var type = callback.Target.GetType();
+            return type.IsClass && type.IsVisible && type.IsSealed && !type.Assembly.IsDynamic &&
+                callback.Method.DeclaringType == type && callback.Method.IsPublic && !callback.Method.IsStatic;
+        }
+
+        internal bool Confirm(CatalogApproval expected, CatalogApproval next)
+        {
+            // An identical readback alone cannot confirm that this caller won the edit.
+            if (next != null && !advance(expected, next))
+                return false;
+            return (next ?? expected).MatchesSelection(read());
         }
     }
 
@@ -593,13 +633,15 @@ namespace ADAnalyzer.Assessment
         }
 
         private ProfileHistory profileHistory;
+        private ProfileAuthority profileAuthority;
+        private bool profileSetupFailed;
 
         public static void InitializeProfileEdits(CheckpointProfile store, CatalogApproval original)
         {
             ProfileHistory.Initialize(store, original);
         }
 
-        // Reconcile an interrupted reply before registering a new listener.
+        // Diagnostic only. A valid prefix cannot prove that the last edit survived.
         public static Guid ReadSelectedProfileRevision(CheckpointProfile store, CatalogApproval[] editions)
         {
             return new ProfileHistory(store, editions).Selected;
@@ -608,13 +650,27 @@ namespace ADAnalyzer.Assessment
         // The host supplies the approved sequence. Clients can select the next edition only.
         public void EnableProfileEdits(CheckpointProfile store, CatalogApproval[] editions)
         {
+            EnableProfileEdits(store, editions, null);
+        }
+
+        public void EnableProfileEdits(CheckpointProfile store, CatalogApproval[] editions,
+            ProfileAuthority authority)
+        {
             lock (gate)
             {
-                if (server != null || closing || sharedRoute == null || profileHistory != null)
+                if (server != null || closing || profileHistory != null)
                     throw new InvalidOperationException("Configure the shared profile before listening.");
+                // A caught setup error must not turn this into an unpinned registration.
+                profileSetupFailed = true;
+                if (sharedRoute == null)
+                    throw new InvalidOperationException("Configure the shared profile before listening.");
+                if (authority == null)
+                    throw new ArgumentNullException("authority", "Supply an independent profile authority.");
                 var history = new ProfileHistory(store, editions);
                 history.RequireRegistration(sharedRoute, operatorRevision);
+                profileAuthority = authority;
                 profileHistory = history;
+                profileSetupFailed = false;
             }
         }
 
@@ -625,7 +681,20 @@ namespace ADAnalyzer.Assessment
 
         private bool CurrentEdition
         {
-            get { return profileHistory == null || profileHistory.Selected == operatorRevision; }
+            get { return !profileSetupFailed && (profileHistory == null || profileHistory.Selected == operatorRevision); }
+        }
+
+        private bool ConfirmProfile(CatalogApproval expected, CatalogApproval next = null)
+        {
+            if (expected == null || resolvingOperator.Value)
+                return false;
+            try
+            {
+                resolvingOperator.Value = true;
+                return profileAuthority.Confirm(expected, next);
+            }
+            catch (Exception) { return false; }
+            finally { resolvingOperator.Value = false; }
         }
 
         private bool ApproveEdit(string caller, CatalogApproval selected, string purpose)
@@ -645,6 +714,7 @@ namespace ADAnalyzer.Assessment
             {
                 CatalogApproval current, next;
                 if (!history.TrySelect(expected, proposed, out current, out next) ||
+                    !approvals.Check(() => ConfirmProfile(current)) ||
                     !ApproveEdit(caller, current, "EditCurrent") || !ApproveEdit(caller, next, "EditNext"))
                     return 0;
 
@@ -662,6 +732,10 @@ namespace ADAnalyzer.Assessment
                 try
                 {
                     history.Commit(current, next, caller);
+                    // A lost reply may leave the host ahead. Only a fresh reconciliation can resume.
+                    if (!approvals.Check(() => ConfirmProfile(current, next)))
+                        return 2;
+                    history.Activate(next);
                     return 1;
                 }
                 catch (Exception error)
@@ -669,7 +743,7 @@ namespace ADAnalyzer.Assessment
                     if (!IsJournalFailure(error) && !(error is InvalidOperationException) &&
                         !(error is ArgumentException))
                         throw;
-                    // Only reopening the protected history can resolve an uncertain write.
+                    // Leave admission suspended until both records can be reconciled.
                     return 2;
                 }
             }
@@ -686,13 +760,18 @@ namespace ADAnalyzer.Assessment
             private readonly string storeId;
             private volatile int index;
 
-            internal Guid Selected
+            internal CatalogApproval Current
             {
                 get
                 {
                     int current = index;
-                    return current < 0 ? Guid.Empty : editions[current].Revision;
+                    return current < 0 ? null : editions[current];
                 }
+            }
+
+            internal Guid Selected
+            {
+                get { var entry = Current; return entry == null ? Guid.Empty : entry.Revision; }
             }
 
             internal static void Initialize(CheckpointProfile store, CatalogApproval original)
@@ -799,6 +878,7 @@ namespace ADAnalyzer.Assessment
             }
 
             internal void Suspend() { index = -1; }
+            internal void Activate(CatalogApproval next) { index = Array.IndexOf(editions, next); }
 
             internal void Commit(CatalogApproval current, CatalogApproval next, string caller)
             {
@@ -809,7 +889,6 @@ namespace ADAnalyzer.Assessment
                         throw new InvalidDataException("The profile directory or selected revision changed.");
                     var change = Change(directory, current, next, caller, DateTimeOffset.UtcNow.UtcTicks);
                     CheckpointStore.EnsureProtected(directory, Name(current), change, 1024);
-                    index = Array.IndexOf(editions, next);
                 }
             }
 
@@ -878,8 +957,11 @@ namespace ADAnalyzer.Assessment
                     () => ReadApproval(new OperatorRequest(caller, prior.Route, prior.Revision, prior.Intent,
                         "Receipt" + purpose, prior.Reader, brokerSid)));
             }
+            Func<bool> confirm = null;
+            if (admission && profileHistory != null)
+                confirm = () => ConfirmProfile(profileHistory.Current);
             bool allowed = route.Shared || cancellationControl
-                ? approvals.Check(() => ReadApproval(request), null, busyDeadline)
+                ? approvals.Check(() => ReadApproval(request), confirm, busyDeadline)
                 : ReadApproval(request);
             return allowed && (!admission || CurrentEdition);
         }
@@ -1222,9 +1304,18 @@ namespace ADAnalyzer.Assessment
 
         public void StartListening()
         {
+            ProfileHistory history;
             lock (gate)
             {
-                if (closing || server != null || routes.Count == 0)
+                if (profileSetupFailed || closing || server != null)
+                    throw new InvalidOperationException("The coordinator requires approved routes and a fresh listener.");
+                history = profileHistory;
+            }
+            if (history != null && !approvals.Check(() => ConfirmProfile(history.Current)))
+                throw new InvalidOperationException("Cannot confirm the current approved profile. Reconcile the selection before starting.");
+            lock (gate)
+            {
+                if (profileSetupFailed || history != profileHistory || closing || server != null || routes.Count == 0)
                     throw new InvalidOperationException("The coordinator requires approved routes and a fresh listener.");
                 var storage = new CheckpointProfile(StoragePath);
                 using (var identity = WindowsIdentity.GetCurrent())

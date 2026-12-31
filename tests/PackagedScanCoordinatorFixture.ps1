@@ -185,6 +185,17 @@ function Get-IssuedFixturePair([guid]$FirstId, [guid]$SecondId) {
     [pscustomobject]@{ Batch = $batch; Files = $issuedFiles; First = $firstFile; Names = $expectedFiles }
 }
 
+function New-ProfileAuthority([ADAnalyzer.Assessment.CatalogApproval[]]$Approved) {
+    $type = [ScanCoordinatorFixtureState].Assembly.GetType('SyntheticProfileAuthority`1', $true)
+    $closed = $type.MakeGenericType([type[]]@([ADAnalyzer.Assessment.CatalogApproval]))
+    $witness = [Activator]::CreateInstance($closed)
+    $witness.Approved = $Approved
+    @{
+        Witness = $witness
+        Authority = [ADAnalyzer.Assessment.ProfileAuthority]::new($witness.Reader, $witness.Publisher)
+    }
+}
+
 function New-OperatorRoster($RouteA, $RouteB) {
     $type = [ScanCoordinatorFixtureState].Assembly.GetType('CoordinatorRoster`3', $true)
     $closed = $type.MakeGenericType([type[]]@(
@@ -3331,7 +3342,7 @@ function Test-SavedCutoff($Broker, $Clock, $Roster, $Route, $Capture, $Retention
     Assert-RetainedFiles $Retention
 }
 
-function Assert-ReportTurnover($Store, $Custody, $Partition, $History, $Editions, $Route, $Revision, $Capture, $Retention) {
+function Assert-ReportTurnover($Store, $Custody, $Partition, $History, $Editions, $Route, $Revision, $Capture, $Retention, $Selection) {
     $sample = New-SharedDetailCase
     $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
     $job.Id = $Route
@@ -3350,7 +3361,7 @@ function Assert-ReportTurnover($Store, $Custody, $Partition, $History, $Editions
         $null = $broker.RegisterSharedCatalog($Route, [string[]]@($a.Sid.Value, $b.Sid.Value), $roster.ReaderSid,
             $sample.Definition, $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
         $roster.IntentA = $roster.IntentB = $broker.GetApprovedIntent($Route)
-        $broker.EnableProfileEdits($History, $Editions)
+        $broker.EnableProfileEdits($History, $Editions, $Selection.Authority)
         $broker.EnableReportStore($Store, $Custody, $Partition, $Editions[2], 1MB, 1MB, 2)
         $reportClock = New-ReportClock $broker ([DateTimeOffset]::UtcNow)
         $binding = $broker.EnableSharedForeground($Route)
@@ -3407,7 +3418,7 @@ function Assert-ReportTurnover($Store, $Custody, $Partition, $History, $Editions
     [IO.File]::Delete($config)
 }
 
-function Test-DormantCharge($Store, $Custody, $History, $Editions, $Route, $Revision, $Retention, [ValidateSet('Refuse','Retire','Reclaimed')]$Trial) {
+function Test-DormantCharge($Store, $Custody, $History, $Editions, $Route, $Revision, $Retention, [ValidateSet('Refuse','Retire','Reclaimed')]$Trial, $Selection) {
     # Keep the same host limit and approved edition across both refusals, retirement and the next Save.
     $reclaimed = $Trial -ceq 'Reclaimed'
     $retire = $Trial -ceq 'Retire'
@@ -3428,7 +3439,7 @@ function Test-DormantCharge($Store, $Custody, $History, $Editions, $Route, $Revi
         $null = $broker.RegisterSharedCatalog($Route, [string[]]@($a.Sid.Value,$b.Sid.Value), $roster.ReaderSid,
             $sample.Definition, $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
         $roster.IntentA = $roster.IntentB = $broker.GetApprovedIntent($Route)
-        $broker.EnableProfileEdits($History, $Editions)
+        $broker.EnableProfileEdits($History, $Editions, $Selection.Authority)
         $limit = [long]$Retention.HostLimit
         $broker.EnableReportStore($Store, $Custody, $active, $Editions[2], $limit, $limit, 60)
         $clock = New-ReportClock $broker $Retention.DormantDue
@@ -3592,7 +3603,8 @@ function Test-ReportHistory($store, $custody, $partition, $route, $revision, $ap
             }
         )
         [ADAnalyzer.Assessment.ScanCoordinator]::InitializeProfileEdits($history, $approval)
-        $broker.EnableProfileEdits($history, $editions)
+        $selection = New-ProfileAuthority $editions
+        $broker.EnableProfileEdits($history, $editions, $selection.Authority)
         $roster.EditApprovals = $editions
         $roster.IntentA = $roster.IntentB = $broker.GetApprovedIntent($route)
         $roster.Approval = $approval
@@ -3623,7 +3635,7 @@ function Test-ReportHistory($store, $custody, $partition, $route, $revision, $ap
         )
     }
     finally { $broker.Dispose(); $script:pilotDrained = $true }
-    Assert-ReportTurnover $store $custody $partition $history $editions $route $latest $savedCapture $Retention
+    Assert-ReportTurnover $store $custody $partition $history $editions $route $latest $savedCapture $Retention $selection
     $bad = Add-RetirementFixtureClaim $store $custody $approval $Retention $Retention.Short $Retention.ShortTicket -WrongDone
     $badPath = Join-Path $Retention.Root $bad.Name
     $Retention.Remaining += $bad.Name
@@ -3638,7 +3650,7 @@ function Test-ReportHistory($store, $custody, $partition, $route, $revision, $ap
         try {
             $null = $broker.RegisterSharedCatalog($route, [string[]]@($a.Sid.Value,$b.Sid.Value), $roster.ReaderSid,
                 $sample.Definition, $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
-            $broker.EnableProfileEdits($history, $editions)
+            $broker.EnableProfileEdits($history, $editions, $selection.Authority)
             $broker.EnableReportStore($store, $custody, $registered, $editions[2], 1MB, 1MB, 60)
             $clock = New-ReportClock $broker $Retention.DefaultDue
             $broker.StartListening()
@@ -3691,7 +3703,7 @@ function Test-ReportHistory($store, $custody, $partition, $route, $revision, $ap
     )
     # Only the clock moves to the other partition's cutoff. Do not reactivate it until both refusals settle.
     foreach ($trial in 'Refuse','Refuse','Retire','Reclaimed') {
-        Test-DormantCharge $store $custody $history $editions $route $latest $Retention $trial
+        Test-DormantCharge $store $custody $history $editions $route $latest $Retention $trial $selection
     }
     Assert-OrdinaryDirectory $historyRoot
     $edits = @('profile.origin', ('profile-' + $revision.ToString('N') + '.next'), ('profile-' + $middle.ToString('N') + '.next'))
@@ -6473,6 +6485,12 @@ function Test-ProfileEdits {
                 $source.Definition, $job.Pages.Callback, $job.Proofs.Callback, $source.Bindings)
         }
     )
+    $approved = foreach ($revision in $r7, $r8, $r9) {
+        $source = New-ProfileEdition $revision
+        [ADAnalyzer.Assessment.CatalogApproval]::Prepare($ownerSid.Value, $job.Id, $revision, $reader,
+            $source.Definition, $job.Pages.Callback, $job.Proofs.Callback, $source.Bindings)
+    }
+    $selection = New-ProfileAuthority $approved
     [ADAnalyzer.Assessment.ScanCoordinator]::InitializeProfileEdits($store, $editions[0])
     $next7 = 'profile-' + $r7.ToString('N') + '.next'
     $next8 = 'profile-' + $r8.ToString('N') + '.next'
@@ -6517,7 +6535,7 @@ function Test-ProfileEdits {
                 $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
             $roster.IntentA = $broker.GetApprovedIntent($job.Id)
             $roster.IntentB = $roster.IntentA
-            $broker.EnableProfileEdits($store, $editions)
+            $broker.EnableProfileEdits($store, $editions, $selection.Authority)
             Assert-CoordinatorFixture ($broker.SelectedProfileRevision -eq $revision) (
                 'The broker failed to recover the selected profile revision.'
             )
@@ -6757,6 +6775,19 @@ function Test-ProfileEdits {
                     $roster.Calls.ToArray() -cnotcontains 'Unexpected' -and -not $job.Proofs.TimedOut) (
                     'Released r9 waiter did not complete one distinct, fully assessed scan.'
                 )
+                # Lose host confirmation after startup while membership still qualifies.
+                $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+                $route = $broker.GetType().GetField('sharedRoute', $flags).GetValue($broker)
+                $check = $broker.GetType().GetMethod('Approved', $flags)
+                foreach ($purpose in 'Offer', 'Admit', 'Dispatch') {
+                    $arguments = [object[]]@($route, $a.Sid.Value, $purpose, $null, [Threading.CancellationToken]::None, $false)
+                    $before = $selection.Witness.Reads
+                    $selection.Witness.Mode = 'Missing'
+                    $unsafe = $check.Invoke($broker, $arguments)
+                    $selection.Witness.Mode = 'Allow'
+                    Assert-CoordinatorFixture (-not $unsafe -and $check.Invoke($broker, $arguments) -and
+                        $selection.Witness.Reads -eq $before + 2) 'A scan permission reused stale confirmation.'
+                }
             }
             Assert-SyntheticTrace ''
         }
@@ -6815,8 +6846,8 @@ function Test-ProfileEdits {
             $_.Name -cnotin @('profile.origin', $next7, $next8)
     }).Count -eq 0) 'Unexpected profile edition store contents.'
 
-    # Both listeners have drained. Check registration without starting another listener.
-    function Assert-ProfilePin([guid]$Pin, $Approval, [switch]$Refuse) {
+    # Local registration and independent current selection must both agree.
+    function Assert-ProfilePin([guid]$Pin, $Approval, [switch]$Refuse, [switch]$RefuseHost) {
         $registration = New-ProfileEdition $Pin
         $authority = New-OperatorRoster $job $job
         $authority.ReaderSid = $reader
@@ -6825,15 +6856,36 @@ function Test-ProfileEdits {
         $authority.EditApprovals = $editions
         $pinned = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($Pin, $authority.Callback)
         try {
+            Assert-OperatorRefusal { $pinned.EnableProfileEdits($store, $editions, $selection.Authority) } (
+                'Configure the shared profile before listening.'
+            )
             $null = $pinned.RegisterSharedCatalog($job.Id, $operators, $reader, $registration.Definition,
                 $job.Pages.Callback, $job.Proofs.Callback, $registration.Bindings)
+            $unconfigured = 'The coordinator requires approved routes and a fresh listener.'
+            Assert-OperatorRefusal { $pinned.StartListening() } $unconfigured
+            $missing = $false
+            try { $pinned.EnableProfileEdits($store, $editions) }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                $missing = $cause -is [ArgumentNullException] -and $cause.ParamName -ceq 'authority'
+            }
+            Assert-CoordinatorFixture $missing 'Local-only setup accepted an unconfirmed profile.'
+            Assert-OperatorRefusal { $pinned.StartListening() } $unconfigured
             if ($Refuse) {
-                Assert-PublicationRefusal { $pinned.EnableProfileEdits($store, $editions) } (
+                Assert-PublicationRefusal { $pinned.EnableProfileEdits($store, $editions, $selection.Authority) } (
                     [IO.InvalidDataException]) 'Register the exact selected profile and revision.'
+                Assert-OperatorRefusal { $pinned.StartListening() } $unconfigured
             }
             else {
-                $pinned.EnableProfileEdits($store, $editions)
+                $pinned.EnableProfileEdits($store, $editions, $selection.Authority)
                 Assert-CoordinatorFixture ($pinned.SelectedProfileRevision -eq $Pin) 'Profile pin changed.'
+                if ($RefuseHost) {
+                    $before = $selection.Witness.Reads
+                    Assert-OperatorRefusal { $pinned.StartListening() } (
+                        'Cannot confirm the current approved profile. Reconcile the selection before starting.'
+                    )
+                    Assert-CoordinatorFixture ($selection.Witness.Reads -eq $before + 1) 'Missing independent startup check.'
+                }
             }
         }
         finally { $pinned.Dispose() }
@@ -6866,15 +6918,53 @@ function Test-ProfileEdits {
         $prefix = [ADAnalyzer.Assessment.ScanCoordinator]::ReadSelectedProfileRevision($store, $editions)
         Assert-CoordinatorFixture ($prefix -eq $r8) 'An unpublished stage affected the committed selection.'
         Assert-ProfilePin $r9 $editions[2] -Refuse
+        # Even the broker registration and member reader now agree with the rolled-back local copy.
+        Assert-ProfilePin $r8 $editions[1] -RefuseHost
     }
     finally { [IO.File]::Move($stage, $latest) }
     $restored = [ADAnalyzer.Assessment.ScanCoordinator]::ReadSelectedProfileRevision($store, $editions)
     Assert-ProfilePin $r8 $editions[1] -Refuse
+    $changed = New-ProfileEdition $r9
+    $changed.Definition.Rules[0].parameters.allowNeverExpires = $true
+    $selection.Witness.Substitute = [ADAnalyzer.Assessment.CatalogApproval]::Prepare(
+        $ownerSid.Value, $job.Id, $r9, $reader, $changed.Definition,
+        $job.Pages.Callback, $job.Proofs.Callback, $changed.Bindings)
+    foreach ($mode in 'Missing', 'Error', 'Substitute') {
+        $selection.Witness.Mode = $mode
+        Assert-ProfilePin $r9 $editions[2] -RefuseHost
+    }
+    $selection.Witness.Mode = 'Allow'
     Assert-ProfilePin $r9 $editions[2]
-    Assert-CoordinatorFixture ($restored -eq $r9 -and $job.Order.Count -eq $reads) (
+    Assert-CoordinatorFixture ($selection.Witness.Advances -eq 2 -and $selection.Witness.Index -eq 2 -and
+        $restored -eq $r9 -and $job.Order.Count -eq $reads) (
         'Profile history recovery changed the selected revision or caused a provider read.'
     )
     foreach ($file in $entries) { [IO.File]::Delete($file.FullName) }
+    # A lost acknowledgement after host commit leaves this listener suspended without a retry.
+    $selection = New-ProfileAuthority $approved
+    $selection.Witness.Mode = 'LostReply'
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeProfileEdits($store, $editions[0])
+    $roster = New-OperatorRoster $job $job
+    $roster.Revision = $r7
+    $roster.ReaderSid = $reader
+    $roster.EditApprovals = $editions
+    $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($r7, $roster.Callback)
+    try {
+        $null = $broker.RegisterSharedCatalog($job.Id, $operators, $reader, $sample.Definition,
+            $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+        $broker.EnableProfileEdits($store, $editions, $selection.Authority)
+        $broker.StartListening()
+        $edit = $broker.GetType().GetMethod('SelectRevision', [Reflection.BindingFlags]'NonPublic,Instance')
+        $reply = $edit.Invoke($broker, [object[]]@($a.Sid.Value, $job.Id, $r7, $r8))
+        Assert-CoordinatorFixture ($reply -eq 2 -and $broker.SelectedProfileRevision -eq [guid]::Empty -and
+            $selection.Witness.Index -eq 1 -and $selection.Witness.Advances -eq 1 -and
+            $job.Order.Count -eq $reads) 'A lost authority reply was retried or declared settled.'
+    }
+    finally { $broker.Dispose() }
+    Assert-CoordinatorFixture ([ADAnalyzer.Assessment.ScanCoordinator]::ReadSelectedProfileRevision(
+        $store, $editions) -eq $r8) 'Lost acknowledgement discarded the persisted edit.'
+    [IO.File]::Delete((Join-Path $profileRoot $next7))
+    [IO.File]::Delete((Join-Path $profileRoot 'profile.origin'))
     [IO.Directory]::Delete($profileRoot)
     foreach ($file in $receipts.Files) { [IO.File]::Delete($file.FullName) }
     [IO.Directory]::Delete($storagePath)
@@ -9652,6 +9742,7 @@ function Invoke-CoordinatorUserReply {
     $storageOwned = $false
     $foregroundStorage = $false
     'PASS packaged shared profile edits serialized two operators, refused a stale waiter and reopened the restored revision'
+    'PASS packaged editable profile required independent confirmation after rollback and before dispatch and suspended an uncertain edit'
     'PASS packaged profile history refused an orphan transition with stale, skipped and complete approvals'
     'PASS packaged profile registration refused r9 with the final transition missing and stale r8 after restoration without dispatch'
     'PASS packaged shared status required both current and original approval for an earlier terminal receipt'
