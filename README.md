@@ -1472,6 +1472,8 @@ The module function returns or throws without exiting the caller.
 
 Review a plan, its exact targets, and its proposed effects before any Apply. Apply requires an approved plan and journal destination. Undo uses guarded journal evidence. Both retain their own approval, scope, and postcondition checks. Preserve the reservation and journal after an uncertain operation. Reconcile the outcome before retrying or starting Undo. Report generation, evidence preparation, and Preview do not authorize effects. Protected artifact Save and durable recovery retain separate qualification.
 
+For an in-memory plan, `ExplainPreview` refuses the entire preview if different object IDs share a target distinguished name on the reviewed server, including names that differ only by case. Resolve the conflicting targets before requesting another preview. A successful explanation does not establish current directory identity or grant permission to apply changes.
+
 ## Playbook coverage
 
 The [pinned historical hardening playbook](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L8-L182) defines the A82 source inventory. Its 18 topics and 155 subordinate entries include six Change Control exclusions, leaving 17 topics in scope. Topic counts describe the source. Repeated entries can share one actual check. Inspect the selected profile and issued results to determine which checks ran.

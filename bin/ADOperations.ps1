@@ -3213,10 +3213,15 @@ class ADAnalyzerRemediationExecutor {
             $rowType = 'ADAnalyzer.Remediation.PreviewAction' -as [type]
         }
 
+        # One reviewed server cannot identify two different objects by the same target name.
+        $targets = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $rows = [Collections.Generic.List[object]]::new()
         foreach ($action in @($target.Plan.Actions)) {
             if ($null -eq $action) {
                 continue
+            }
+            if (-not $targets.Add($action.DistinguishedName)) {
+                throw 'Different reviewed objects share a preview target name.'
             }
             $reviewedEnabled = Get-ADAnalyzerOperationValue $action.Preconditions @('Enabled')
             if ($reviewedEnabled -isnot [bool]) {

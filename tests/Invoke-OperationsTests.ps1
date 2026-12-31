@@ -4135,6 +4135,7 @@ Read-ADAnalyzerOperationDocument -InputObject $JournalPath -Kind Journal
         }
         $expected = @(
             'PASS inert preview explanations'
+            'PASS inert preview separated disjoint targets and refused overlaps and withdrawn approvals'
             'PASS passive plan controls 24'
             "PASS passive plan numeric controls $numericCount"
             'PASS passive plan uncaught Continue at capture'
