@@ -1474,7 +1474,7 @@ The module function returns or throws without exiting the caller.
 
 Review a plan, its exact targets, and its proposed effects before any Apply. Apply requires an approved plan and journal destination. Undo uses guarded journal evidence. Both retain their own approval, scope, and postcondition checks. Preserve the reservation and journal after an uncertain operation. Reconcile the outcome before retrying or starting Undo. Report generation, evidence preparation, and Preview do not authorize effects. Protected artifact Save and durable recovery retain separate qualification.
 
-For an in-memory plan, `ExplainPreview` refuses the entire preview if different object IDs share a target distinguished name on the reviewed server, including names that differ only by case. Resolve the conflicting targets before requesting another preview. A successful explanation does not establish current directory identity or grant permission to apply changes.
+For an in-memory plan, `ExplainPreview` checks the whole batch before showing proposals. It refuses targets excluded by object ID or organizational unit, missing or inconsistent account SIDs, and different objects sharing a SID or distinguished name on the reviewed server. Name and SID comparisons ignore case. Resolve conflicting targets and rebuild the reviewed plan before requesting another preview. A successful explanation does not establish current directory identity or grant permission to apply changes.
 
 ## Playbook coverage
 

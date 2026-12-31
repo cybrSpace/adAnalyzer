@@ -597,7 +597,8 @@ try {
                 $previewExit = $LASTEXITCODE
                 $previewOutput | Write-Host
                 if ($previewExit -ne 0 -or @($previewOutput | Where-Object { $_ -ceq 'PASS inert preview explanations' }).Count -ne 1 -or
-                    @($previewOutput -ceq 'PASS inert preview separated disjoint targets and refused overlaps and withdrawn approvals').Count -ne 1) {
+                    @($previewOutput -ceq 'PASS inert preview separated disjoint targets and refused overlaps and withdrawn approvals').Count -ne 1 -or
+                    @($previewOutput -ceq 'PASS inert preview rechecked exclusions and conflicting SIDs without partial proposals or effects').Count -ne 1) {
                     throw 'The unpacked inert preview explanation did not execute successfully.'
                 }
                 Write-Host 'PASS unpacked package inert preview explanations via Class'

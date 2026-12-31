@@ -259,6 +259,26 @@ function Assert-FixtureExplainPreview {
     $overlap = New-FixtureReviewedPlan
     $overlap.Actions[1].DistinguishedName = $overlap.Actions[0].DistinguishedName.ToUpperInvariant()
     $overlap.Actions[1].Preconditions.DistinguishedName = $overlap.Actions[1].DistinguishedName
+    # The reviewed scope may narrow while the approved ID list remains unchanged.
+    $withdrawn = New-FixtureReviewedPlan
+    $withdrawn.Remediation.ExcludedObjectGuids = @(([guid]$withdrawn.Actions[1].ObjectGuid).ToString('B'))
+    $moved = New-FixtureReviewedPlan
+    $moved.Actions[1].DistinguishedName = 'CN=Fixture2,OU=Child,OU=Restricted,DC=fixture,DC=invalid'
+    $moved.Actions[1].Preconditions.DistinguishedName = $moved.Actions[1].DistinguishedName
+    $moved.Remediation.ExcludedOUs = @('ou=restricted,dc=fixture,dc=invalid')
+    $unrelated = New-FixtureReviewedPlan
+    $unrelated.Remediation.ExcludedOUs = @('OU=Other,DC=fixture,DC=invalid')
+    $unrelated.Remediation.ExcludedObjectGuids = @('20000000-0000-4000-8000-000000000003')
+    if (@($executor.ExplainPreview($unrelated, $script:server, $journal)).Count -ne 2) {
+        throw 'An unrelated exclusion changed the reviewed preview.'
+    }
+    $sidOverlap = New-FixtureReviewedPlan
+    $sidOverlap.Actions[1].SID = $sidOverlap.Actions[0].SID.ToLowerInvariant()
+    $sidOverlap.Actions[1].Preconditions.SID = $sidOverlap.Actions[1].SID
+    $changedSid = New-FixtureReviewedPlan
+    $changedSid.Actions[1].Preconditions.SID = 'S-1-5-21-10-20-30-2199'
+    $missingSid = New-FixtureReviewedPlan
+    $missingSid.Actions[1].SID = $null
     $alias = New-FixtureReviewedPlan
     $alias.Actions[1].ObjectGuid = ([guid]$alias.Actions[0].ObjectGuid).ToString('B')
     $alias.Actions[1].Preconditions.ObjectGuid = $alias.Actions[0].ObjectGuid
@@ -276,6 +296,11 @@ function Assert-FixtureExplainPreview {
     $script:getterReads = 0
     $cases = @(
         @{ Plan = $overlap; Server = $script:server; Message = 'Different reviewed objects share a preview target name.' }
+        @{ Plan = $withdrawn; Server = $script:server; Message = 'The reviewed plan excludes a preview target.' }
+        @{ Plan = $moved; Server = $script:server; Message = 'The reviewed plan excludes a preview target.' }
+        @{ Plan = $sidOverlap; Server = $script:server; Message = 'The reviewed preview target SID is missing, inconsistent or shared.' }
+        @{ Plan = $changedSid; Server = $script:server; Message = 'The reviewed preview target SID is missing, inconsistent or shared.' }
+        @{ Plan = $missingSid; Server = $script:server; Message = 'The reviewed preview target SID is missing, inconsistent or shared.' }
         @{ Plan = $alias; Server = $script:server; Message = 'Plan contains duplicate object actions' }
         @{ Plan = $one; Server = $script:server; Message = 'Plan includes an unsupported, unapproved, or unbound action' }
         @{ Plan = $external; Server = $script:server; Message = 'Plan includes an unsupported, unapproved, or unbound action' }
@@ -320,6 +345,7 @@ function Assert-FixtureExplainPreview {
     }
     Write-Output 'PASS inert preview explanations'
     Write-Output 'PASS inert preview separated disjoint targets and refused overlaps and withdrawn approvals'
+    Write-Output 'PASS inert preview rechecked exclusions and conflicting SIDs without partial proposals or effects'
 }
 
 if ($ExplainOnly) {
