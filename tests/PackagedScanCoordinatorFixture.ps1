@@ -6847,7 +6847,7 @@ function Test-ProfileEdits {
     }).Count -eq 0) 'Unexpected profile edition store contents.'
 
     # Local registration and independent current selection must both agree.
-    function Assert-ProfilePin([guid]$Pin, $Approval, [switch]$Refuse, [switch]$RefuseHost) {
+    function Assert-ProfilePin([guid]$Pin, $Approval, [switch]$Refuse, [switch]$RefuseHost, [switch]$ConfirmHost) {
         $registration = New-ProfileEdition $Pin
         $authority = New-OperatorRoster $job $job
         $authority.ReaderSid = $reader
@@ -6885,6 +6885,11 @@ function Test-ProfileEdits {
                         'Cannot confirm the current approved profile. Reconcile the selection before starting.'
                     )
                     Assert-CoordinatorFixture ($selection.Witness.Reads -eq $before + 1) 'Missing independent startup check.'
+                }
+                if ($ConfirmHost) {
+                    $before = $selection.Witness.Reads
+                    $pinned.StartListening()
+                    Assert-CoordinatorFixture ($selection.Witness.Reads -eq $before + 1) 'Restart reused a cached approval.'
                 }
             }
         }
@@ -6940,31 +6945,46 @@ function Test-ProfileEdits {
         'Profile history recovery changed the selected revision or caused a provider read.'
     )
     foreach ($file in $entries) { [IO.File]::Delete($file.FullName) }
-    # A lost acknowledgement after host commit leaves this listener suspended without a retry.
-    $selection = New-ProfileAuthority $approved
-    $selection.Witness.Mode = 'LostReply'
-    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeProfileEdits($store, $editions[0])
-    $roster = New-OperatorRoster $job $job
-    $roster.Revision = $r7
-    $roster.ReaderSid = $reader
-    $roster.EditApprovals = $editions
-    $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($r7, $roster.Callback)
-    try {
-        $null = $broker.RegisterSharedCatalog($job.Id, $operators, $reader, $sample.Definition,
-            $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
-        $broker.EnableProfileEdits($store, $editions, $selection.Authority)
-        $broker.StartListening()
-        $edit = $broker.GetType().GetMethod('SelectRevision', [Reflection.BindingFlags]'NonPublic,Instance')
-        $reply = $edit.Invoke($broker, [object[]]@($a.Sid.Value, $job.Id, $r7, $r8))
-        Assert-CoordinatorFixture ($reply -eq 2 -and $broker.SelectedProfileRevision -eq [guid]::Empty -and
-            $selection.Witness.Index -eq 1 -and $selection.Witness.Advances -eq 1 -and
-            $job.Order.Count -eq $reads) 'A lost authority reply was retried or declared settled.'
+    # The local edit survives all three interruptions. Only the host can confirm which one it accepted.
+    foreach ($fault in 'Refused', 'LostReply', 'MissingReadback') {
+        $selection = New-ProfileAuthority $approved
+        $selection.Witness.Mode = $fault
+        [ADAnalyzer.Assessment.ScanCoordinator]::InitializeProfileEdits($store, $editions[0])
+        $roster = New-OperatorRoster $job $job
+        $roster.Revision = $r7
+        $roster.ReaderSid = $reader
+        $roster.EditApprovals = $editions
+        $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($r7, $roster.Callback)
+        try {
+            $null = $broker.RegisterSharedCatalog($job.Id, $operators, $reader, $sample.Definition,
+                $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+            $broker.EnableProfileEdits($store, $editions, $selection.Authority)
+            $broker.StartListening()
+            $edit = $broker.GetType().GetMethod('SelectRevision', [Reflection.BindingFlags]'NonPublic,Instance')
+            $reply = $edit.Invoke($broker, [object[]]@($a.Sid.Value, $job.Id, $r7, $r8))
+            $retry = $edit.Invoke($broker, [object[]]@($a.Sid.Value, $job.Id, $r7, $r8))
+            $expectedIndex = if ($fault -ceq 'Refused') { 0 } else { 1 }
+            $expectedReads = if ($fault -ceq 'MissingReadback') { 3 } else { 2 }
+            Assert-CoordinatorFixture ($reply -eq 2 -and $retry -eq 0 -and $broker.SelectedProfileRevision -eq [guid]::Empty -and
+                $selection.Witness.Index -eq $expectedIndex -and $selection.Witness.Advances -eq 1 -and
+                $selection.Witness.Reads -eq $expectedReads -and $job.Order.Count -eq $reads) (
+                "The broker settled or retried an unconfirmed edit under $fault."
+            )
+        }
+        finally { $broker.Dispose() }
+        Assert-CoordinatorFixture ([ADAnalyzer.Assessment.ScanCoordinator]::ReadSelectedProfileRevision(
+            $store, $editions) -eq $r8) 'Lost the committed local transition.'
+        if ($fault -cne 'LostReply') { Assert-ProfilePin $r8 $editions[1] -RefuseHost }
+        if ($fault -cne 'Refused') {
+            $selection.Witness.Mode = 'Allow'
+            Assert-ProfilePin $r8 $editions[1] -ConfirmHost
+        }
+        Assert-CoordinatorFixture ($job.Order.Count -eq $reads -and $selection.Witness.Advances -eq 1) (
+            'Recovery performed a provider read or replayed the edit.'
+        )
+        [IO.File]::Delete((Join-Path $profileRoot $next7))
+        [IO.File]::Delete((Join-Path $profileRoot 'profile.origin'))
     }
-    finally { $broker.Dispose() }
-    Assert-CoordinatorFixture ([ADAnalyzer.Assessment.ScanCoordinator]::ReadSelectedProfileRevision(
-        $store, $editions) -eq $r8) 'Lost acknowledgement discarded the persisted edit.'
-    [IO.File]::Delete((Join-Path $profileRoot $next7))
-    [IO.File]::Delete((Join-Path $profileRoot 'profile.origin'))
     [IO.Directory]::Delete($profileRoot)
     foreach ($file in $receipts.Files) { [IO.File]::Delete($file.FullName) }
     [IO.Directory]::Delete($storagePath)
@@ -9743,6 +9763,7 @@ function Invoke-CoordinatorUserReply {
     $foregroundStorage = $false
     'PASS packaged shared profile edits serialized two operators, refused a stale waiter and reopened the restored revision'
     'PASS packaged editable profile required independent confirmation after rollback and before dispatch and suspended an uncertain edit'
+    'PASS packaged profile restart blocked a split selection and required fresh confirmation after an interrupted edit'
     'PASS packaged profile history refused an orphan transition with stale, skipped and complete approvals'
     'PASS packaged profile registration refused r9 with the final transition missing and stale r8 after restoration without dispatch'
     'PASS packaged shared status required both current and original approval for an earlier terminal receipt'

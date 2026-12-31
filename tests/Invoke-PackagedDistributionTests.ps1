@@ -1314,6 +1314,7 @@ try {
                         'PASS packaged shared foreground kept peer status and cancellation live through held client output'
                         'PASS packaged shared profile edits serialized two operators, refused a stale waiter and reopened the restored revision'
                         'PASS packaged editable profile required independent confirmation after rollback and before dispatch and suspended an uncertain edit'
+                        'PASS packaged profile restart blocked a split selection and required fresh confirmation after an interrupted edit'
                         'PASS packaged profile history refused an orphan transition with stale, skipped and complete approvals'
                         'PASS packaged profile registration refused r9 with the final transition missing and stale r8 after restoration without dispatch'
                         'PASS packaged shared status required both current and original approval for an earlier terminal receipt'

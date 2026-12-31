@@ -465,6 +465,7 @@ public sealed class SyntheticProfileAuthority<T> where T : class
         lock (Approved)
         {
             Advances++;
+            if (Mode == "Refused") return false;
             var match = typeof(T).GetMethod("MatchesSelection");
             if (Index + 1 >= Approved.Length ||
                 !(bool)match.Invoke(Approved[Index], new object[] { expected }) ||
@@ -472,6 +473,7 @@ public sealed class SyntheticProfileAuthority<T> where T : class
                 return false;
             Index++;
             if (Mode == "LostReply") throw new InvalidOperationException("Host reply lost.");
+            if (Mode == "MissingReadback") Mode = "Missing";
             return true;
         }
     }
