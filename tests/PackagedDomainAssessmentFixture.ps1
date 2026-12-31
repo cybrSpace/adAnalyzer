@@ -1013,7 +1013,7 @@ function Invoke-MixedCheckpointChild([string]$Case, [guid]$RequestId) {
     $receipt
 }
 
-function Save-MixedComputerPrefix($Owner, $Plan, [guid]$Id, $Store, [string]$Root) {
+function Save-MixedComputerPrefix($Owner, $Plan, [guid]$Id, $Store, [string]$Root, [string]$ExpectedUsers) {
     [DomainAssessmentFixture]::Reset('MixedCheckpointSplit', 2)
     $step = $Owner.ResumeDomainCheckpoint($Plan, $Id, $Store, $credential,
         [ADAnalyzer.Assessment.DomainCheckpointRead]::FirstComputerPage)
@@ -1025,7 +1025,12 @@ function Save-MixedComputerPrefix($Owner, $Plan, [guid]$Id, $Store, [string]$Roo
         $issued = $scan.GetDomainEvaluation()
         $progress = $Owner.Status($step)
         $first = $issued.Checks[2].Results
+        if ($ExpectedUsers) {
+            $decisions = (Get-MixedCheckpointDecisions $scan).Split(';')
+            Assert-DomainFixture (($decisions[0..3] -join ';') -ceq $ExpectedUsers) 'Pausing changed committed User decisions.'
+        }
         Assert-DomainFixture ($issued.Collection.Reason -ceq 'CheckpointRestartPending' -and
+            $issued.Collection.GetBudgetUsage().ProviderAttempts -eq 4 -and
             $first.Count -eq 1 -and $first[0].ObjectGuid -eq [guid]'20000000-0000-4000-8000-000000000001' -and
             $first[0].Enabled -eq $false -and $first[0].Reason -ceq 'PageIncomplete' -and
             $progress.Settled -and $progress.CleanupState -ceq 'Complete' -and $progress.DirectoryReadAttempts -eq 4) (
@@ -1059,20 +1064,38 @@ function Restore-MixedFixtureClaim($Store, [byte[]]$Claim) {
     finally { ([IDisposable]$directory).Dispose() }
 }
 
-function Test-MixedReplacement($Owner, $Plan, [string[]]$Requests, [string[]]$Records) {
+function Test-MixedReplacement($Owner, $Plan, [string[]]$Requests, [string[]]$Records, [string]$ExpectedUsers) {
     $cases = @('Changed','Omitted','Split')
     Assert-DomainFixture ($Records.Count -eq $cases.Count -and $Requests.Count -eq $cases.Count) 'Missing a paused Computer page.'
     for ($i = 0; $i -lt $cases.Count; $i++) {
         $case = $cases[$i]
         $id = [guid]$requests[$i]
         $prior = $records[$i].Split('~')
-        Assert-DomainFixture ($prior.Count -eq 5 -and $prior[1] -ceq $id.ToString('D')) 'Wrong paused request.'
+        Assert-DomainFixture ($prior.Count -eq 7 -and $prior[1] -ceq $id.ToString('D') -and
+            $prior[6] -ceq $ExpectedUsers) 'Wrong paused request or committed User decisions.'
         $root = Join-Path $temporary ('mc-' + $id.ToString('N'))
         $store = [ADAnalyzer.Assessment.CheckpointProfile]::new($root)
         $hashes = Get-MixedCheckpointDigest $root $id 4
         $claim = [IO.File]::ReadAllBytes((Join-Path $root 'active.scan'))
         $restart = [ADAnalyzer.Assessment.DomainCheckpointRead]::RestartComputers
         [DomainAssessmentFixture]::Reset('MixedCheckpointStale', 2)
+        if ($case -ceq 'Changed') {
+            # Per-worker counters cannot authorize renewal of a whole-scan budget.
+            foreach ($limit in @(@{ MaximumProviderAttempts = 1 }, @{ MaximumProviderAttempts = 32 },
+                    @{ DeadlineMilliseconds = 60000 })) {
+                $profile = New-MixedWorkerProfile 'MixedFull'
+                $profile.Limits += $limit
+                $bounded = (New-ADAnalyzer -UseScanWorker -WorkerProfile $profile).Assessment
+                $boundedPlan = $bounded.Plan()
+                Assert-MixedCheckpointRefusal $bounded {
+                    $bounded.ResumeDomainCheckpoint($boundedPlan, $id, $store, $credential, $restart)
+                } 'cannot renew a whole-scan attempt or time limit'
+                Assert-MixedCheckpointFiles $root $id $true 4
+                Assert-DomainFixture ((Get-MixedCheckpointDigest $root $id 4) -ceq $hashes) (
+                    'Refusing an unsupported limit changed the pending restart.'
+                )
+            }
+        }
         Assert-MixedCheckpointRefusal $Owner {
             $Owner.ResumeDomainCheckpoint($Plan, $id, $store, $credential)
         } 'explicit RestartComputers'
@@ -1089,12 +1112,15 @@ function Test-MixedReplacement($Owner, $Plan, [string[]]$Requests, [string[]]$Re
             $issued = $result.GetDomainEvaluation()
             $batch = $issued.Collection
             $fresh = $issued.Checks[2].Results
+            $decisions = (Get-MixedCheckpointDecisions $result).Split(';')
             $proof = $batch.GetFamilyEvidence()[1].GetPopulation()
             $progress = $Owner.Status($operation)
             Assert-DomainAttempts 'Identity|Proof/User|Proof/Computer|Computers/'
             Assert-CatalogWorkerReads 4
             Assert-DomainFixture ($progress.Settled -and $progress.CleanupState -ceq 'Complete' -and
                 $progress.DirectoryReadAttempts -eq 4 -and $batch.RunId -eq [guid]$prior[2] -and
+                $batch.GetBudgetUsage().ProviderAttempts -eq 4 -and $issued.EvaluationId -ne [guid]$prior[5] -and
+                ($decisions[0..3] -join ';') -ceq $prior[6] -and
                 $batch.CollectionId -ne [guid]$prior[3] -and $batch.CollectionId -eq [DomainAssessmentFixture]::MixedCollectionId -and
                 $batch.Batches[0].ObservedAt.ToString('o') -ceq $prior[4] -and $batch.GetFamilyEvidence()[0].Coverage -ceq 'Complete' -and
                 $issued.Checks[0].Results.Count -eq 2 -and $issued.Checks[1].Results.Count -eq 2 -and
@@ -1104,7 +1130,9 @@ function Test-MixedReplacement($Owner, $Plan, [string[]]$Requests, [string[]]$Re
                 Assert-DomainFixture ($proof.Matched -eq 2 -and $fresh.Count -eq 2 -and
                     $fresh[0].ObjectGuid -eq [guid]'20000000-0000-4000-8000-000000000001' -and
                     $fresh[0].Enabled -eq $true -and $fresh[0].Outcome -ceq 'NotObserved' -and
-                    $fresh[1].ObjectGuid -eq [guid]'20000000-0000-4000-8000-000000000002') (
+                    $fresh[1].ObjectGuid -eq [guid]'20000000-0000-4000-8000-000000000002' -and
+                    $fresh[1].Enabled -eq $true -and $fresh[1].Outcome -ceq 'NotObserved' -and
+                    ($fresh.Reason -join '|') -ceq 'ConditionNotMet|ConditionNotMet') (
                     'A regrouped Computer read kept the old flag or duplicated an identity.'
                 )
             }
@@ -1356,7 +1384,8 @@ function Test-MixedCheckpoint([string]$Ordinary) {
     'PASS packaged Domain worker pinned interrupted Computers and refused replay'
     Test-MixedCheckpointCut 'CutTail'
     'PASS packaged Domain worker retained an unresolved Computer continuation with zero replay'
-    Test-MixedReplacement $owner $plan $pauseIds $paused
+    Test-MixedReplacement $owner $plan $pauseIds $paused $users
+    'PASS packaged Domain worker preserved four User decisions across Computer restarts and refused whole-scan limits before reads'
     Test-MixedCheckpointCut 'CutRestart'
     'PASS packaged Domain worker replaced only paused Computers, rejected stale cursors and refused an interrupted restart'
 }
@@ -3903,7 +3932,11 @@ function Read-ADAnalyzerGpoPage {
                 Assert-DomainAttempts ''
                 $first = $owner.StartDomainCheckpoint($plan, $id, $store, $credential)
                 try {
-                    $original = $owner.GetResult($first).GetDomainEvaluation().Collection
+                    $originalScan = $owner.GetResult($first)
+                    $originalEvaluation = $originalScan.GetDomainEvaluation()
+                    $original = $originalEvaluation.Collection
+                    $originalUsers = Get-MixedCheckpointDecisions $originalScan
+                    Assert-DomainFixture ($original.GetBudgetUsage().ProviderAttempts -eq 4) 'Wrong initial checkpoint usage.'
                     Assert-DomainAttempts 'Identity|Proof/User|Proof/Computer|Users/'
                     Assert-CatalogWorkerReads 4
                 }
@@ -3911,11 +3944,12 @@ function Read-ADAnalyzerGpoPage {
                     $null = $owner.Shutdown($first, [timespan]::FromSeconds(25))
                     if ($owner.Status($first).Settled) { $first.Dispose() }
                 }
-                $partial = Save-MixedComputerPrefix $owner $plan $id $store $root
+                $partial = Save-MixedComputerPrefix $owner $plan $id $store $root $originalUsers
                 Assert-DomainFixture ($partial.CollectionId -eq $original.CollectionId -and
                     $partial.RunId -eq $original.RunId -and
                     $partial.Batches[0].ObservedAt.EqualsExact($original.Batches[0].ObservedAt)) 'Wrong paused generation.'
-                @('PAUSED', $id, $original.RunId, $original.CollectionId, $original.Batches[0].ObservedAt.ToString('o')) -join '~'
+                @('PAUSED', $id, $original.RunId, $original.CollectionId, $original.Batches[0].ObservedAt.ToString('o'),
+                    $originalEvaluation.EvaluationId, $originalUsers) -join '~'
             }
         }
         return

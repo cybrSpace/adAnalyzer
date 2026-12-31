@@ -1061,6 +1061,7 @@ try {
                     $domainMarkers += 'PASS packaged Domain worker pinned interrupted Users and refused replay'
                     $domainMarkers += 'PASS packaged Domain worker pinned interrupted Computers and refused replay'
                     $domainMarkers += 'PASS packaged Domain worker retained an unresolved Computer continuation with zero replay'
+                    $domainMarkers += 'PASS packaged Domain worker preserved four User decisions across Computer restarts and refused whole-scan limits before reads'
                     $domainMarkers += 'PASS packaged Domain worker replaced only paused Computers, rejected stale cursors and refused an interrupted restart'
                 }
                 $domainMarkers += 'PASS packaged Domain worker incremental object streams'
