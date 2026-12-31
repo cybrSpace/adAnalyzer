@@ -3035,7 +3035,7 @@ function Send-ReportSignal($Root, $Name, [string]$Value, [Threading.Tasks.Task]$
     [IO.File]::Move($path + '.pending', $path)
 }
 
-function Receive-ReportSignal($Root, $Name, $Limit, $Child = $null) {
+function Receive-ReportSignal($Root, $Name, $Limit, $Child = $null, [scriptblock]$OnContention = $null) {
     $path = [IO.Path]::Combine($Root, $Name)
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while (-not [IO.File]::Exists($path)) {
@@ -3043,10 +3043,50 @@ function Receive-ReportSignal($Root, $Name, $Limit, $Child = $null) {
             ($null -eq $Child -or -not $Child.Process.HasExited)) "Missing recovery signal $Name."
         [Threading.Thread]::Sleep(10)
     }
-    $file = [IO.FileInfo]::new($path)
-    Assert-CoordinatorFixture ($file.Length -gt 0 -and $file.Length -le 4096 -and
-        ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'Unexpected recovery signal file.'
-    [IO.File]::ReadAllText($path, [Text.Encoding]::ASCII)
+    # A published barrier may be visible before Windows allows a reader to open it.
+    # Only retry sharing or lock violations on this fixture file, never the broker request.
+    for ($retry = 0; ; $retry++) {
+        $file = [IO.FileInfo]::new($path)
+        Assert-CoordinatorFixture ($file.Length -gt 0 -and $file.Length -le 4096 -and
+            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'Unexpected recovery signal file.'
+        try { return [IO.File]::ReadAllText($path, [Text.Encoding]::ASCII) }
+        catch {
+            $cause = $_.Exception.GetBaseException()
+            if ($cause -isnot [IO.IOException] -or $cause.HResult -notin 0x80070020,0x80070021 -or
+                $retry -ge 25 -or $watch.ElapsedMilliseconds + 10 -ge $Limit) { throw }
+            if ($OnContention) { & $OnContention }
+            [Threading.Thread]::Sleep(10)
+            if ($watch.ElapsedMilliseconds -ge $Limit) { throw }
+        }
+    }
+}
+
+function Test-RecoverySignalLock {
+    $name = 'recovery-lock-' + [guid]::NewGuid().ToString('N')
+    $path = Join-Path $FixtureRoot $name
+    Send-ReportSignal $FixtureRoot $name 'original'
+    try {
+        $hold = [IO.File]::Open($path, 'Open', 'Read', 'None')
+        try {
+            $refused = $false
+            try { $null = Receive-ReportSignal $FixtureRoot $name 50 }
+            catch {
+                $errorCause = $_.Exception.GetBaseException()
+                if ($errorCause -isnot [IO.IOException] -or $errorCause.HResult -ne 0x80070020) { throw }
+                $refused = $true
+            }
+            $seen = @{ Count = 0 }
+            $value = Receive-ReportSignal $FixtureRoot $name 2000 -OnContention {
+                $seen.Count++
+                $hold.Dispose()
+            }
+            Assert-CoordinatorFixture ($refused -and $seen.Count -ge 1 -and $value -ceq 'original') (
+                'A locked recovery signal was skipped or changed.'
+            )
+        }
+        finally { $hold.Dispose() }
+    }
+    finally { [IO.File]::Delete($path) }
 }
 
 function Assert-RestartedReport($Root, $Custody, $Partition, $Route, $Revision, $Request, $Capture,
@@ -8366,8 +8406,9 @@ if ($JournalFault) {
         [Console]::Out.Flush()
     }
     catch {
-        [Console]::Error.WriteLine(('Journal/{0}/{1}/{2}' -f $stage, $_.InvocationInfo.ScriptLineNumber,
-            $_.Exception.GetBaseException().GetType().Name))
+        $cause = $_.Exception.GetBaseException()
+        [Console]::Error.WriteLine(('Journal/{0}/{1}/{2}H{3:X8}' -f $stage, $_.InvocationInfo.ScriptLineNumber,
+            $cause.GetType().Name, $cause.HResult))
         exit 1
     }
     return
@@ -9294,6 +9335,9 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
     'PASS packaged Windows catalog retained only the exact approved receipt after restart'
     'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
+
+    Test-RecoverySignalLock
+    'PASS packaged recovery signal retried a held request within its original deadline and refused a persistent lock'
 
     foreach ($journalMode in 'Missing', 'Receipt') {
         New-CoordinatorDirectory $storagePath @() $null

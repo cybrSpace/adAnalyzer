@@ -1237,6 +1237,7 @@ try {
                         'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
                         'PASS packaged Windows catalog retained only the exact approved receipt after restart'
                         'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
+                        'PASS packaged recovery signal retried a held request within its original deadline and refused a persistent lock'
                         'PASS packaged restricted journal retained a successful result without a terminal receipt and refused replay after owner loss'
                         'PASS packaged restricted journal recovered one committed receipt across failed retirement and two racing claimants'
                         'PASS packaged restricted journal race between sibling processes retained one unresolved reservation without replay'
