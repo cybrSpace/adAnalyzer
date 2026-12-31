@@ -614,6 +614,21 @@ try {
                     { $_ -cin 'validation','revoke','disconnect' } {
                         $elapsed = [Diagnostics.Stopwatch]::StartNew()
                         Assert-ReportRefusal -Busy
+                        if ($stage -ceq 'revoke') {
+                            # A is holding the first report row without an ACK. Read the earlier
+                            # settled request through the real broker under the same control budget.
+                            $prior = $client.StatusWithCleanup($Request)
+                            $summary = $client.ReadSummary($Route, $Request)
+                            Assert-ClientFixture ($prior.Phase -ceq 'Completed' -and $prior.Settled -and
+                                $prior.ResultAvailable -and -not $prior.CancellationRequested -and
+                                $summary.RequestId -eq $Request -and $summary.RouteId -eq $Route -and
+                                $summary.EvaluationStatus -ceq 'Limited' -and $summary.PopulationCoverage -ceq 'Limited' -and
+                                $summary.Decisions -eq 10240 -and $summary.Findings -eq 40 -and $summary.Unknown -eq 40 -and
+                                $summary.Diagnostics -eq 0 -and $summary.ActiveExceptions -eq 1 -and
+                                $summary.BlockedChecks -eq 0 -and $summary.DimensionGaps -eq 0) (
+                                'History lost the indexed assessment or returned the concurrent scan.'
+                            )
+                        }
                         $view = $client.StatusWithCleanup($state.Id)
                         $phase = if ($stage -ceq 'validation') { 'Collecting' } else { 'Cancelling' }
                         $cancel = $client.Cancel($state.Id)
@@ -628,7 +643,8 @@ try {
             }
             Wait-IndexedStep $steps $completed settle
             $terminal = Wait-ClientSettlement $state.Id
-            Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and -not $terminal.ResultAvailable) (
+            Assert-ClientFixture ($terminal.Phase -ceq 'Cancelled' -and $terminal.CancellationRequested -and
+                -not $terminal.ResultAvailable -and $null -eq $client.ReadSummary($Route, $state.Id)) (
                 'The cancelled control scan did not settle.'
             )
         }

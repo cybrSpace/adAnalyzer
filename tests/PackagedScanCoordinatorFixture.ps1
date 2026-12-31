@@ -4357,6 +4357,9 @@ function Invoke-IndexedStep($Child, [string]$Stage, [Diagnostics.Stopwatch]$Watc
 }
 
 function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock, [ref]$ControlFile) {
+    $saved = $Broker.GetCatalogResult($Request)
+    $receipt = Get-IssuedReceiptName $Broker $Job.Id $a.Sid.Value $Roster.IntentA $Request
+    $digest = Get-IndexedReceiptDigest $receipt
     $flags = [Reflection.BindingFlags]'NonPublic,Instance'
     $reader = $Broker.GetType().GetField('readingReport', $flags)
     $reply = $Broker.GetType().GetField('answeringReportBusy', $flags)
@@ -4386,7 +4389,8 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock, 
             $calls = @($Roster.Calls.ToArray() | Select-Object -Skip $before)
             $expected = switch ($Stage) {
                 'stillHeld' { '' }
-                { $_ -cin 'validation','revoke','disconnect' } { 'B.ReportLookup|B.Lookup|B.Status|B.Disclose|B.Lookup|B.Cancel|B.Disclose' }
+                'revoke' { 'B.ReportLookup|B.Lookup|B.Status|B.Disclose|B.Summary|B.Disclose|B.Lookup|B.Status|B.Disclose|B.Lookup|B.Cancel|B.Disclose' }
+                { $_ -cin 'validation','disconnect' } { 'B.ReportLookup|B.Lookup|B.Status|B.Disclose|B.Lookup|B.Cancel|B.Disclose' }
                 default { 'B.ReportLookup' }
             }
             Assert-CoordinatorFixture (($calls -join '|') -ceq $expected -and $reader.GetValue($Broker) -eq 1 -and
@@ -4436,9 +4440,17 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock, 
 
         # One separately requested scan permits real control checks during both transfer phases.
         $ControlFile.Value = $other.PhaseFile + '.issued'
+        $mixed = [Diagnostics.Stopwatch]::StartNew()
         Invoke-IndexedStep $other start ([Diagnostics.Stopwatch]::StartNew())
         Assert-CoordinatorFixture ($Job.Pages.Entered.Wait(5000)) 'The control scan did not hold its page.'
+        $pageMs = $mixed.ElapsedMilliseconds
+        $marker = [IO.FileInfo]::new($ControlFile.Value)
+        Assert-CoordinatorFixture ($marker.Exists -and $marker.Length -eq 36 -and
+            -not ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Invalid mixed control ID.'
+        $control = [guid]::ParseExact([IO.File]::ReadAllText($marker.FullName), 'D')
+        $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
         Test-ContentionReply validation
+        $cancelMs = $mixed.ElapsedMilliseconds
         $premature = @($Roster.Calls.ToArray() | Select-Object -Skip $heldAt | Where-Object { $_ -clike 'A.*' })
         Assert-CoordinatorFixture (-not $Clock.TimedOut -and $Clock.Reads -eq $Clock.HoldAt -and
             $premature.Count -eq 0) 'The holder requested disclosure before validation completed.'
@@ -4472,8 +4484,10 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock, 
         # Restore the independent current-report control only after the maintenance pass.
         $Clock.Set([DateTimeOffset]::UtcNow)
         foreach ($stage in 'revoke','disconnect') {
+            $delivery = [Diagnostics.Stopwatch]::StartNew()
             Send-ControlSignal $holder $stage
             Wait-ControlSignal $holder "$stage-held"
+            $headerMs = $delivery.ElapsedMilliseconds
             $before = $Roster.Calls.Count
             Test-ContentionReply $stage
             if ($stage -ceq 'revoke') { $Roster.DirectMembers = [string[]]@($b.Sid.Value) }
@@ -4483,16 +4497,38 @@ function Test-IndexedContention($Broker, $Roster, $Job, [guid]$Request, $Clock, 
             $grants = @($Roster.Calls.ToArray() | Select-Object -Skip $before | Where-Object { $_ -clike 'A.*' })
             Assert-CoordinatorFixture ($grants.Count -eq [int]($stage -ceq 'revoke') -and
                 @($grants -cne 'A.ReportDisclose').Count -eq 0) 'A client disconnect was mistaken for revocation.'
+            Write-Host ('Mixed indexed {0} headerObservedMs={1} readerReleasedMs={2}' -f $stage, $headerMs, $delivery.ElapsedMilliseconds)
             $Roster.DirectMembers = [string[]]@($a.Sid.Value, $b.Sid.Value)
         }
         Assert-CoordinatorClientExit $holder
+        $pending = $Broker.GetCatalogProgress($control)
+        Assert-CoordinatorFixture ($null -ne $saved -and $control -notin [guid]::Empty,$Request -and $pending.Admissions -eq 1 -and
+            $pending.CancellationRequested -and -not $pending.Settled -and -not $pending.ResultAvailable -and
+            $pending.CatalogPopulationAttempts -eq 2 -and $pending.CatalogPageAttempts -eq 1 -and
+            [object]::ReferenceEquals($saved, $Broker.GetCatalogResult($Request)) -and
+            (Get-IndexedReceiptDigest $receipt) -ceq $digest -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+            'The held read lost its charge or the previous result changed across interruption.'
+        )
         Assert-CoordinatorFixture ($Job.Pages.Calls.ToArray()[-1].CancellationToken.IsCancellationRequested -and
             -not $Job.Pages.TimedOut -and -not $Job.Pages.Release.IsSet) 'The held scan did not retain cancellation.'
+        $releaseMs = $mixed.ElapsedMilliseconds
         $Job.Pages.Release.Set()
         $other.Process.StandardInput.WriteLine('settle')
         $other.Process.StandardInput.Close()
         Assert-CoordinatorClientExit $other
         Wait-SharedCatalogDrain $Broker
+        $settled = $Broker.GetCatalogProgress($control)
+        $cancelReceipt = Get-IssuedReceiptName $Broker $Job.Id $b.Sid.Value $Roster.IntentB $control
+        Assert-CoordinatorFixture ($settled.Phase -ceq 'Cancelled' -and $settled.Admissions -eq 1 -and
+            $settled.Settled -and $settled.CancellationRequested -and $settled.CleanupState -ceq 'Complete' -and
+            $settled.CatalogPopulationAttempts -eq 2 -and $settled.CatalogPageAttempts -eq 1 -and
+            $settled.DirectoryReadAttempts -eq 0 -and $null -eq $Broker.GetCatalogResult($control) -and
+            $null -ne $cancelReceipt -and $cancelReceipt -cne $receipt -and
+            (Get-IndexedReceiptDigest $receipt) -ceq $digest -and $reader.GetValue($Broker) -eq 0 -and
+            $reply.GetValue($Broker) -eq 0) 'The control did not settle independently of its indexed peer.'
+        Write-Host ('Mixed scan pageMs={0} cancelObservedMs={1} pageReleaseMs={2} settlementObservedMs={3}' -f
+            $pageMs, $cancelMs, $releaseMs, $mixed.ElapsedMilliseconds)
         Assert-CoordinatorFixture (($Roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|B.Dispatch' -and
             ($Job.Order.ToArray() -join '|') -ceq
             'proof/User|proof/Computer|page/User/|page/Computer/|proof/User|proof/Computer|page/User/') (
@@ -4712,7 +4748,7 @@ function Test-IndexedDomainReports {
     Remove-CoordinatorFixtureStorage
 }
 
-function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$Oversized) {
+function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$Oversized, $Retained) {
     $clock = $null
     $controlFile = $null
     $folder = if ($Background) { 'limitedB' } else { 'limited' }
@@ -4728,6 +4764,11 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
     $approved = New-LimitedReportCase $until -Oversized:$Oversized
     $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data $sample.Inventory
     $job.Id = [guid]::NewGuid()
+    if ($Oversized) {
+        Assert-CoordinatorFixture ($Retained.Route -ne $job.Id -and $Retained.Partition -ne $partition -and
+            $foregroundReceipts.Count -eq 1 -and $foregroundReceipts[0] -ceq $Retained.Name -and
+            (Get-IndexedReceiptDigest $Retained.Name) -ceq $Retained.Digest) 'Missing independent background receipt.'
+    }
     $roster = New-OperatorRoster $job $job
     $roster.ReaderSid = 'S-1-5-21-1-2-3-1190'
     $roster.Approval = [ADAnalyzer.Assessment.CatalogApproval]::Prepare($ownerSid.Value, $job.Id, $roster.Revision,
@@ -4911,7 +4952,7 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
             }
         }
     }
-    $expectedCount = 1 + [int]$Oversized.IsPresent
+    $expectedCount = if ($Oversized) { 3 } else { 1 }
     Assert-CoordinatorFixture ($foregroundReceipts.Count -eq $expectedCount -and
         @($foregroundReceipts | Sort-Object -Unique).Count -eq $expectedCount -and
         ([IO.File]::GetAttributes($config) -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and
@@ -4921,7 +4962,11 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
     $expected = @('scan.lease')
     foreach ($suffix in '.choice','.intent','.owned','.prepared','.catalog','.done','.settled') { $expected += $prefix + $suffix }
     if ($Oversized) {
-        # The issuing listener and all its clients are gone. Keep the original store and both settled receipts.
+        # Keep the original store and both settled receipts alongside the independent background request.
+        $null = Get-IssuedFixturePair $id $control $Retained.Id
+        Assert-CoordinatorFixture ((Get-IndexedReceiptDigest $Retained.Name) -ceq $Retained.Digest) (
+            'Mixed contention changed a receipt from the earlier registration.'
+        )
         $original = Get-PublicationFixtureIdentity $store ($prefix + '.catalog')
         $before = @{}
         foreach ($name in $foregroundReceipts) { $before[$name] = Get-IndexedReceiptDigest $name }
@@ -4943,6 +4988,32 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
         }
     }
     Remove-PublicationFixtureStore $store $custody $root $expected
+    if ($Background -and $null -ne $Retained) {
+        # The listener and report store are gone. Keep only its real terminal receipt in this disposable journal.
+        $Retained.Id = $id
+        $Retained.Route = $job.Id
+        $Retained.Partition = $partition
+        $Retained.Name = $foregroundReceipts[0]
+        $Retained.Digest = Get-IndexedReceiptDigest $Retained.Name
+        return
+    }
+    if ($Oversized) {
+        # This is fixture teardown after all listeners exit. Never infer ownership from a filename alone.
+        $batch = Get-IssuedFixturePair $id $control $Retained.Id
+        $owned = @($foregroundReceipts | Where-Object { $_ -cne $Retained.Name })
+        Assert-CoordinatorFixture ($owned.Count -eq 2 -and $Retained.Name -cin $batch.Names -and
+            @($owned | Where-Object { $_ -cnotin $batch.Names }).Count -eq 0 -and
+            (Get-IndexedReceiptDigest $Retained.Name) -ceq $Retained.Digest) 'Unexpected mixed receipt ownership.'
+        foreach ($file in $batch.Files) {
+            if ($file.Name -cnotin $owned) { continue }
+            Assert-CoordinatorFixture ((Get-IndexedReceiptDigest $file.Name) -ceq $before[$file.Name]) 'Receipt changed before cleanup.'
+            [IO.File]::Delete($file.FullName)
+        }
+        $remaining = [IO.Directory]::GetFiles($storagePath, '*.receipt')
+        Assert-CoordinatorFixture ($remaining.Length -eq 1 -and [IO.Path]::GetFileName($remaining[0]) -ceq $Retained.Name -and
+            (Get-IndexedReceiptDigest $Retained.Name) -ceq $Retained.Digest) 'Mixed cleanup displaced the independent receipt.'
+        $script:foregroundReceipts = @($Retained.Name)
+    }
     Remove-CoordinatorFixtureStorage
     if ($Oversized) {
         Write-Host 'Indexed storage cleanup verified both settled receipts'
@@ -9432,13 +9503,19 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged Save distinguished byte-identical competition, changed custody, lease contention and host quota'
 
     # The exact README background command covers Limited Save and whole-report reopening.
-    foreach ($reportCase in @{}, @{ Readme = $true }, @{ Background = $true; Readme = $true }, @{ Oversized = $true }) {
+    foreach ($reportCase in @{}, @{ Readme = $true }, @{ Background = $true; Readme = $true }) {
         New-CoordinatorDirectory $storagePath @() $null
         $storageOwned = $true
         [ADAnalyzer.Assessment.ScanCoordinator]::InitializeRestrictedStorage()
         $foregroundStorage = $true
         $foregroundReceipts = @()
-        Test-LimitedSavedReport @reportCase
+        if ($reportCase.ContainsKey('Background')) {
+            $retained = @{}
+            Test-LimitedSavedReport @reportCase -Retained $retained
+            Test-LimitedSavedReport -Oversized -Retained $retained
+            'PASS packaged mixed scan retained indexed history during a held row and preserved the independent background receipt through cleanup'
+        }
+        else { Test-LimitedSavedReport @reportCase }
         $storageOwned = $false
         $foregroundStorage = $false
     }
