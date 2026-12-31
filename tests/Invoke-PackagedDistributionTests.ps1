@@ -56,8 +56,8 @@ foreach ($line in (Invoke-PackageGit (@('ls-tree', '-r', '--full-tree', $SourceT
 [string[]]$expectedPaths = @($expectedBlobs.Keys)
 [Array]::Sort($expectedPaths, [StringComparer]::Ordinal)
 $shippedBinFiles = @($expectedPaths.Where({ $_.StartsWith('bin/', [StringComparison]::Ordinal) }))
-if ($shippedBinFiles.Count -ne 36 -or $expectedPaths.Count -ne 52) {
-    throw 'The direct-source package must contain 36 files in bin/ and 52 shipped files in total.'
+if ($shippedBinFiles.Count -ne 35 -or $expectedPaths.Count -ne 51) {
+    throw 'The direct-source package must contain 35 files in bin/ and 51 shipped files in total.'
 }
 
 function Get-VerifiedPackageInventory {

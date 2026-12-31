@@ -16,7 +16,7 @@ $shipment = @(
         'ADAccountControl.ps1', 'ADAdmxResolver.ps1', 'ADAnalyzer.ps1', 'ADAssessment.ps1'
         'ADAssessmentComparison.ps1', 'ADAssessmentReport.ps1', 'ADDirectoryAnalysis.ps1'
         'ADDirectoryPolicyEvaluation.ps1', 'ADEnvironment.psm1', 'ADFile.ps1', 'ADGpo.ps1'
-        'ADHostAnalysis.ps1', 'ADHostCollection.ps1', 'ADHostScanState.ps1', 'ADLocalGroupReader.ps1'
+        'ADHostAnalysis.ps1', 'ADHostCollection.ps1', 'ADLocalGroupReader.ps1'
         'ADOperations.ps1', 'ADPolicyAnalysis.ps1', 'ADPolicyValueSemantics.ps1', 'ADPrerequisites.ps1'
         'ADProfile.ps1', 'ADSecret.ps1', 'AssessmentEngine.cs'
         'AssessmentCatalog.cs', 'AssessmentRules.cs', 'DomainAssessment.cs', 'AssessmentEvidence.cs'
@@ -48,30 +48,41 @@ function Assert-Refused([scriptblock]$Check, [string]$Reason) {
 
 Assert-Paths $shipment $ShippedPaths
 
-# The archive is historical source, never a loader or a package root. Pin the
-# original d1aa03ca bin/ADPrincipalGroupReader.ps1 blob, independent of checkout EOL.
-$archivePath = 'tmp/retired-bin/ADPrincipalGroupReader.ps1'
-$originalBlob = '12bab79f05f675c387b4b4ec0a67876e22bd8b9f'
-function Assert-ReaderArchive([string[]]$Rows) {
-    if ($Rows.Count -ne 1) { throw 'Missing or duplicate retired reader.' }
-    $fields = $Rows[0].Split([char]9)
-    if ($fields.Length -ne 2 -or $fields[1] -cne $archivePath) { throw 'Substituted retired reader path.' }
-    if ($fields[0] -cne "100644 blob $originalBlob") { throw 'Changed retired reader source.' }
+# Original bin/ blobs in Git tree order, independent of checkout EOL.
+# Both active contracts now live in bin/ADLocalGroupReader.ps1.
+$archive = [ordered]@{
+    'tmp/retired-bin/ADHostScanState.ps1' = 'cb1adddd3021aa40c085dfd4e179897b3a45601a' # c997e438
+    'tmp/retired-bin/ADPrincipalGroupReader.ps1' = '12bab79f05f675c387b4b4ec0a67876e22bd8b9f' # d1aa03ca
+}
+function Assert-HelperArchive([string[]]$Rows) {
+    if ($Rows.Count -ne $archive.Count) { throw 'Missing or duplicate retired helper.' }
+    $index = 0
+    foreach ($name in $archive.Keys) {
+        $fields = $Rows[$index].Split([char]9)
+        if ($fields.Length -ne 2 -or $fields[1] -cne $name) { throw 'Substituted retired helper path.' }
+        if ($fields[0] -cne ('100644 blob ' + $archive[$name])) { throw 'Changed retired helper source.' }
+        $index++
+    }
 }
 
-# Enumerate the entire subtree so a second script cannot hide beside the pinned
-# file. Git may quote the path. Existing retired C# sources are independent.
+# Include nested and quoted script paths. Retired C# sources are independent.
 $retired = @(Invoke-PackageGit @('ls-tree', '-r', '--full-tree', $SourceTree, '--', 'tmp/retired-bin/'))
 $scriptSuffix = '\.ps1"?\z'
 $archiveRows = @($retired -imatch $scriptSuffix)
-Assert-ReaderArchive $archiveRows
-Assert-Refused { Assert-ReaderArchive @() } 'Missing or duplicate retired reader.'
-$extraReader = $archiveRows[0].Replace($archivePath, 'tmp/retired-bin/other/Copy.PS1')
-Assert-Refused { Assert-ReaderArchive @(($retired + $extraReader) -imatch $scriptSuffix) } 'Missing or duplicate retired reader.'
-Assert-Refused { Assert-ReaderArchive ($archiveRows[0] + '.other') } 'Substituted retired reader path.'
-Assert-Refused { Assert-ReaderArchive ($archiveRows[0].Replace($originalBlob, ('0' * 40))) } 'Changed retired reader source.'
+Assert-HelperArchive $archiveRows
+$archivePaths = @($archive.Keys)
+$extra = $archiveRows[0].Replace($archivePaths[0], 'tmp/retired-bin/other/Copy.PS1')
+Assert-Refused { Assert-HelperArchive @(($retired + $extra) -imatch $scriptSuffix) } 'Missing or duplicate retired helper.'
+foreach ($i in 0, 1) {
+    Assert-Refused { Assert-HelperArchive @($archiveRows[1 - $i]) } 'Missing or duplicate retired helper.'
+    $bad = $archiveRows.Clone()
+    $bad[$i] = $archiveRows[1 - $i]
+    Assert-Refused { Assert-HelperArchive $bad } 'Substituted retired helper path.'
+    $bad[$i] = $archiveRows[$i].Replace($archive[$archivePaths[$i]], ('0' * 40))
+    Assert-Refused { Assert-HelperArchive $bad } 'Changed retired helper source.'
+}
 $sentinel = 'tmp/ordinary-reader-sentinel.ps1'
-$ignored = @(Invoke-PackageGit @('check-ignore', '--no-index', '--', $archivePath, $sentinel))
+$ignored = @(Invoke-PackageGit (@('check-ignore', '--no-index', '--') + $archivePaths + $sentinel))
 if ($ignored.Count -ne 1 -or $ignored[0] -cne $sentinel) { throw 'Unexpected retirement archive ignore rules.' }
 
 # Removing a source from the loader and package together must still fail.

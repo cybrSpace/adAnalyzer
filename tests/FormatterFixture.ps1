@@ -52,7 +52,7 @@ function Get-FormatterOutcome([scriptblock]$Operation, [Collections.IDictionary]
 }
 
 function Invoke-FormatterDirectCases {
-    $path = Join-Path $RepositoryRoot 'bin/ADHostScanState.ps1'
+    $path = Join-Path $RepositoryRoot 'bin/ADLocalGroupReader.ps1'
     $workerSource = Join-Path $RepositoryRoot 'etc/Test-Runspace.ps1'
     $originalLocation = (Get-Location).Path
     $directory = Join-Path ([IO.Path]::GetTempPath()) ('ad-formatter-direct-' + [guid]::NewGuid().ToString('N'))
@@ -296,7 +296,7 @@ function Invoke-FormatterActualPoolCases {
         Set-Location -LiteralPath $directory
         $startup = @(. (Join-Path $RepositoryRoot 'etc/Test-Runspace.ps1'))
         Assert-Formatter ($startup.Count -eq 0 -and -not ('ADAnalyzerHostScanState' -as [type])) 'Worker script eagerly loaded formatter state'
-        $expectedPath = [IO.Path]::GetFullPath((Join-Path $RepositoryRoot 'bin/ADHostScanState.ps1'))
+        $expectedPath = [IO.Path]::GetFullPath((Join-Path $RepositoryRoot 'bin/ADLocalGroupReader.ps1'))
         Assert-Formatter ($constant['HostExceptionFormatterPath'] -ceq $expectedPath) 'Cloned formatter configuration lost its absolute class path'
         $var['attempt'] = 0
         $constant['property']['limit'] = 3
@@ -351,8 +351,9 @@ for ($index = 0; $index -lt $Calls; $index++) {
         }
         $rejected++
     }
-    if ('ADAnalyzerHostScanState' -as [type]) {
-        throw 'An operation-local formatter type leaked into the cloned worker'
+    if (('ADAnalyzerHostScanState' -as [type]) -or ('ADAnalyzerLocalGroupReader' -as [type]) -or
+        ('ADAnalyzerPrincipalGroupReader' -as [type])) {
+        throw 'An operation-local host class leaked into the cloned worker'
     }
 }
 [pscustomobject]@{

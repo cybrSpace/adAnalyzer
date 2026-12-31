@@ -420,18 +420,21 @@ if ($Mode -eq 'Inert') {
     $ownerPath = Join-Path $RepositoryRoot 'bin/ADLocalGroupReader.ps1'
     $classAst = Read-LocalGroupFixtureAst $ownerPath
     $statements = @($classAst.EndBlock.Statements)
-    Assert-LocalGroup ($statements.Count -eq 2 -and
+    Assert-LocalGroup ($statements.Count -eq 3 -and
         $statements[0] -is [Management.Automation.Language.TypeDefinitionAst] -and $statements[0].IsClass -and
         $statements[0].Name -ceq 'ADAnalyzerLocalGroupReader' -and
         $statements[1] -is [Management.Automation.Language.TypeDefinitionAst] -and $statements[1].IsClass -and
-        $statements[1].Name -ceq 'ADAnalyzerPrincipalGroupReader') (
-        'Shared reader source must contain only the two reader classes'
+        $statements[1].Name -ceq 'ADAnalyzerPrincipalGroupReader' -and
+        $statements[2] -is [Management.Automation.Language.TypeDefinitionAst] -and $statements[2].IsClass -and
+        $statements[2].Name -ceq 'ADAnalyzerHostScanState') (
+        'Shared host source must contain only the two reader classes and the formatter'
     )
     [ADAnalyzer.LocalGroupFixture.Probe]::Reset('')
     $computerName = @('caller-computer')
     $output = @(. $path)
     $owner = [ADAnalyzerLocalGroupReader]::new()
     $principal = [ADAnalyzerPrincipalGroupReader]::new()
+    $formatter = [ADAnalyzerHostScanState]::new()
     $peer = Join-Path $RepositoryRoot 'etc/Get-ServerHPA.ps1'
     Assert-LocalGroupInertSource (Read-LocalGroupFixtureAst $peer)
     $peerOutput = @(. $peer)
@@ -447,6 +450,7 @@ if ($Mode -eq 'Inert') {
     $otherOwner = [ADAnalyzerLocalGroupReader]::new()
     Assert-LocalGroup ($output.Count -eq 0 -and $peerOutput.Count -eq 0 -and $otherOutput.Count -eq 0 -and
         [object]::ReferenceEquals($principal.GetType(), [ADAnalyzerPrincipalGroupReader]::new().GetType()) -and
+        [object]::ReferenceEquals($formatter.GetType(), [ADAnalyzerHostScanState]::new().GetType()) -and
         $script:FrameworkLoads -eq 0 -and
         [ADAnalyzer.LocalGroupFixture.Probe]::Contexts -eq 0 -and
         [ADAnalyzer.LocalGroupFixture.Probe]::Prompts -eq 0 -and

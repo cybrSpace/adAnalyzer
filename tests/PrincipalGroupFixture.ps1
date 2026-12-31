@@ -288,16 +288,25 @@ $ErrorActionPreference = 'Stop'
 $global:ADAnalyzerHpaFrameworkLoads = 0
 $global:ADAnalyzerHpaFrameworkBlocked = $false
 $global:ADAnalyzerHpaPromptBlocked = $true
-if (('ADAnalyzerPrincipalGroupReader' -as [type]) -or ('ADAnalyzerLocalGroupReader' -as [type])) {
-    throw 'Worker inherited a preloaded reader'
+if (('ADAnalyzerPrincipalGroupReader' -as [type]) -or ('ADAnalyzerLocalGroupReader' -as [type]) -or
+    ('ADAnalyzerHostScanState' -as [type])) {
+    throw 'Worker inherited a preloaded host class'
 }
 [ADAnalyzer.PrincipalFixture.Probe]::Reset('')
 $borrowed = [pscustomobject]@{ Disposed = $false }
 $borrowed | Add-Member ScriptMethod Dispose { $this.Disposed = $true }
 $rows = @(Connect-WindowsServer -context fixture-host -principal FixtureGroup -domain $borrowed -Credential $Credential)
 if ($rows.Count -ne 1 -or $borrowed.Disposed -or $global:ADAnalyzerHpaFrameworkLoads -ne 1 -or
-    (Test-Path -LiteralPath 'Function:Get-ServerHPA')) {
+    (Test-Path -LiteralPath 'Function:Get-ServerHPA') -or ('ADAnalyzerHostScanState' -as [type])) {
     throw 'Worker could not load its private named reader without leaking a dependency or disposing borrowed data'
+}
+# Keep the named read as the first operation. Formatting in the same worker must not reopen it.
+$global:ADAnalyzerHpaFrameworkBlocked = $true
+$message = Format-WindowsServerException -value $constant['error']['denied']['value'][0]
+if ($message -cne 'server_exception(access denied)' -or $global:ADAnalyzerHpaFrameworkLoads -ne 1 -or
+    [ADAnalyzer.PrincipalFixture.Probe]::Contexts -ne 1 -or ('ADAnalyzerHostScanState' -as [type]) -or
+    ('ADAnalyzerLocalGroupReader' -as [type]) -or ('ADAnalyzerPrincipalGroupReader' -as [type])) {
+    throw 'Formatting reopened the reader or left a host type in the worker'
 }
 $rows[0]
 '@

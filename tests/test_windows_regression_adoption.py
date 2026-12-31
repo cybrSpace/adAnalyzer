@@ -161,6 +161,7 @@ class EventContextTests(unittest.TestCase):
                     xml + status + ".github/workflows/powershell-tests.yml\0",
                     xml + status + "tests/UnknownCollectorClassFixture.ps1\0",
                     status + "bin/ADPrincipalGroupReader.ps1\0", status + "tmp/retired-bin/ADPrincipalGroupReader.ps1\0",
+                    status + "bin/ADHostScanState.ps1\0", status + "tmp/retired-bin/ADHostScanState.ps1\0",
                     status + "bin/AssessmentHost.ps1\0", status + "tests/RetryFixture.ps1\nother\0"):
             with self.subTest(diff=bad):
                 self.assertIsNone(select(diff=bad))
@@ -404,7 +405,7 @@ class CompletionTests(unittest.TestCase):
             ci.verify_completion(packaged, (unit[0], groups[1]), affected=affected)
 
         smoke = ["PACKAGE_CHECK_SCOPE=FastSmoke", "PACKAGE_SMOKE_LOADERS=Class,Command",
-                 "COLD_CLIENT=StandaloneMixedCaseFile", "PACKAGE_FILES=52", f"PACKAGE_TREE={TREE}",
+                 "COLD_CLIENT=StandaloneMixedCaseFile", "PACKAGE_FILES=51", f"PACKAGE_TREE={TREE}",
                  "PACKAGE_INVENTORY_SHA256=" + "f" * 64,
                  "PASS unpacked package inventory matches tracked Git bytes",
                  "PASS unpacked Windows bundled assembly identity via Manifest and Binary"]
