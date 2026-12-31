@@ -2896,6 +2896,52 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        // Called only for an authenticated refusal under the store lease. The active file
+        // repeats the protected Intent, even if its request-local copy has since been lost.
+        private static bool ReservationAllowsRefusal(CheckpointDirectory directory, string refusedChoice)
+        {
+            try
+            {
+                var active = Read(directory, Outstanding);
+                if (active == null)
+                    return true;
+
+                string bound;
+                using (var reader = new BinaryReader(new MemoryStream(active, false), new UTF8Encoding(false, true)))
+                {
+                    if (reader.ReadString() != "ADAnalyzer.CatalogPublication.1" || reader.ReadString() != "Intent")
+                        return false;
+                    bound = reader.ReadString();
+                }
+                if (bound == refusedChoice)
+                    return false;
+                byte[] digest = Convert.FromBase64String(bound);
+                if (digest.Length != 32 || Convert.ToBase64String(digest) != bound)
+                    return false;
+
+                // Use the existing bounded decoder for both generations. A different
+                // digest on a truncated or malformed reservation proves nothing.
+                var issued = new Content(Fields(active, "Intent", bound, 7)).Issued;
+                for (int i = 1; i <= 3; ++i)
+                {
+                    Guid id;
+                    if (!Guid.TryParseExact(issued[i], "D", out id) || id == Guid.Empty)
+                        return false;
+                }
+                DateTimeOffset completed;
+                return DateTimeOffset.TryParseExact(issued[4], "o", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out completed) && completed.Offset == TimeSpan.Zero &&
+                    completed != default(DateTimeOffset);
+            }
+            catch (Exception error)
+            {
+                if (!(error is InvalidDataException || error is IOException ||
+                    error is FormatException || error is ArgumentException || error is CryptographicException))
+                    throw;
+                return false;
+            }
+        }
+
         // Authenticate the same receipt chain for read-only inspection and explicit recovery.
         // An identity is usable only after the exact stage reached the prepared state.
         private string ReadOutcome(CheckpointDirectory directory, string purpose,
@@ -2908,17 +2954,18 @@ namespace ADAnalyzer.Assessment
             byte[] failed = Read(directory, prefix + ".failed");
             if (intent == null)
             {
-                if (Read(directory, Outstanding) != null || Read(directory, prefix + ".owned") != null ||
-                    Read(directory, prefix + ".prepared") != null || Read(directory, prefix + ".done") != null)
+                if (Read(directory, prefix + ".owned") != null || Read(directory, prefix + ".prepared") != null ||
+                    Read(directory, prefix + ".done") != null || Read(directory, prefix + ".settled") != null ||
+                    Read(directory, prefix + ".retiring") != null)
                     return "Unresolved";
-                if (failed != null)
-                {
-                    string reason = Fields(failed, "NoReport", Digest(choice), 3)[0];
-                    if (reason != "Failed" && reason != "Withheld")
-                        throw new InvalidDataException("Unexpected terminal report reason.");
-                    return reason;
-                }
-                return "NoConfirmedIntent";
+                if (failed == null)
+                    return Read(directory, Outstanding) == null ? "NoConfirmedIntent" : "Unresolved";
+
+                string binding = Digest(choice);
+                string reason = Fields(failed, "NoReport", binding, 3)[0];
+                if (reason != "Failed" && reason != "Withheld")
+                    throw new InvalidDataException("Unexpected terminal report reason.");
+                return ReservationAllowsRefusal(directory, binding) ? reason : "Unresolved";
             }
             if (failed != null)
                 return "Unresolved";

@@ -2373,7 +2373,92 @@ function Remove-PublicationFixtureStore($Store, [string]$Custody, [string]$Root,
     [IO.Directory]::Delete($Root)
 }
 
-function Test-CatalogPublicationFaults($Recording, $Approval, [string]$Parent) {
+function Add-PublicationConflict($Store, $Operation, $Recording, $Selection, $Prefix, $Scenario) {
+    # Only in a new disposable arm after authenticating the original NoReport.
+    # Add one protected contradiction without replacing any prior file.
+    $static = [Reflection.BindingFlags]'NonPublic,Static'
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $type = $Operation.GetType()
+    $choice = $type.GetField('choice', $instance).GetValue($Operation)
+    if ($Scenario -cin 'SameActive','MalformedActive') {
+        $name = 'catalog-publication.active'
+        $digest = $type.GetMethod('Digest', $static)
+        $binding = $digest.Invoke($null, [object[]]@(,$choice))
+        [string[]]$fields = @('Intent', $binding, $Selection, $Recording.OperationId.ToString('D'),
+            $Recording.CollectionId.ToString('D'), $Recording.EvaluationId.ToString('D'),
+            $Recording.CompletedAt.ToString('o', [Globalization.CultureInfo]::InvariantCulture), '30')
+        if ($Scenario -ceq 'MalformedActive') {
+            # Keep a well-formed distinct digest but omit a required member.
+            $other = [Text.Encoding]::UTF8.GetBytes('unrelated')
+            $fields[1] = $digest.Invoke($null, [object[]]@(,$other))
+            Assert-CoordinatorFixture ($fields[1] -cne $binding) 'Expected a distinct binding.'
+            $fields = $fields[0..5]
+        }
+        $payload = $type.GetMethod('Encode', $static).Invoke($null, [object[]]@(,$fields))
+    }
+    elseif ($Scenario -cin 'LateSettled','LateRetiring') {
+        $name = $Prefix + $(if ($Scenario -ceq 'LateSettled') { '.settled' } else { '.retiring' })
+        # A protected record in the wrong role cannot confer retirement authority.
+        $payload = $choice
+    }
+    else { throw 'Unexpected publication conflict.' }
+    $directory = $Store.GetType().GetMethod('Open', $instance).Invoke($Store, $null)
+    try {
+        $lease = $directory.GetType().GetMethod('TryAcquireScanLease', $instance).Invoke($directory, [object[]]@($false))
+        Assert-CoordinatorFixture ($null -ne $lease) 'Missing publication conflict lease.'
+        try {
+            $null = $type.GetMethod('Confirm', $static).Invoke($null, [object[]]@($directory, $name, $payload))
+        }
+        finally { $lease.Dispose() }
+    }
+    finally { $directory.Dispose() }
+    $name
+}
+
+function Assert-PendingRefusal($Recording, $Approval, $Store, $Custody, $Partition, $Request, $Root, $Names,
+    $Case, $Expected, $Witness = 'catalog-publication.active') {
+    # A fresh broker must not dispatch the scan or change the retained evidence.
+    $snapshot = @{ Root = $Root; Partition = $Partition; Remaining = $Names; Original = @{} }
+    foreach ($file in Get-PublicationFixtureFiles $Root $Names) {
+        $snapshot.Original[$file.Name] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file.FullName))
+    }
+    $claim = Get-PublicationFixtureIdentity $Store $Witness
+    $sample = New-SharedDetailCase
+    $job = New-CatalogWorkerCase $sample.Definition $sample.Bindings $sample.Roster $sample.Data
+    $job.Id = $Recording.RouteId
+    $roster = New-OperatorRoster $job $job
+    $roster.Revision = $Recording.Revision
+    $roster.ReaderSid = 'S-1-5-21-1-2-3-1190'
+    $roster.Approval = $Approval
+    $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
+    $script:pilotDrained = $false
+    try {
+        $null = $broker.RegisterSharedCatalog($job.Id, [string[]]@($a.Sid.Value,$b.Sid.Value), $roster.ReaderSid,
+            $sample.Definition, $job.Pages.Callback, $job.Proofs.Callback, $sample.Bindings)
+        $roster.IntentA = $broker.GetApprovedIntent($job.Id)
+        $roster.IntentB = $roster.IntentA
+        $broker.EnableReportStore($Store, $Custody, $Partition, $Approval, 1MB, 1MB)
+        $broker.StartListening()
+        foreach ($read in 1,2) {
+            $answer = $broker.ReconcileReport($Request)
+            Assert-RetainedFiles $snapshot
+            Assert-CoordinatorFixture ((Get-PublicationFixtureIdentity $Store $Witness) -ceq $claim -and
+                $job.Order.Count -eq 0 -and $roster.Dispatches.Count -eq 0 -and $roster.Calls.Count -eq 0) (
+                "Lookup $read replaced evidence or repeated work at $Case."
+            )
+            Assert-CoordinatorFixture ($answer -ceq $Expected) (
+                "Refusal returned $answer at $Case on lookup $read. Expected $Expected."
+            )
+        }
+    }
+    finally { $broker.Dispose(); $script:pilotDrained = $true }
+    Assert-RetainedFiles $snapshot
+    Assert-CoordinatorFixture ((Get-PublicationFixtureIdentity $Store $Witness) -ceq $claim) (
+        "Broker shutdown changed protected evidence at $Case."
+    )
+}
+
+function Test-CatalogPublicationFaults($Recording, $Approval, [string]$Parent, $QuotaCapture) {
     $ErrorActionPreference = 'Stop'
     Set-StrictMode -Version Latest
     $flags = [Reflection.BindingFlags]'NonPublic,Instance'
@@ -2384,6 +2469,7 @@ function Test-CatalogPublicationFaults($Recording, $Approval, [string]$Parent) {
         $constructors[0].GetParameters().Length -eq 10 -and
         $Recording.GetType() -eq $owner.GetNestedType('RecordedReport') -and
         $Recording.Status -ceq 'Captured' -and $Approval -is [ADAnalyzer.Assessment.CatalogApproval] -and
+        $QuotaCapture.Status -ceq 'Captured' -and $QuotaCapture.RequestId -ne $Recording.RequestId -and
         $Recording.GetType().GetField('Audience', $flags).GetValue($Recording) -ceq 'BrokerMediated/DirectOperators/S-1-5-32-544') (
         'Rebind the publication fixture to the exact package and shared recording.'
     )
@@ -2424,8 +2510,10 @@ function Test-CatalogPublicationFaults($Recording, $Approval, [string]$Parent) {
     try {
         $encoded = [Convert]::ToBase64String($bytes)
         # The fresh child roots keep failed arms isolated and the longest staging path short on 5.1.
-        $arm = 0
-        foreach ($case in $cases) {
+        $arm = $refusalChecks = $conflictChecks = 0
+        $conflicts = @('SameActive','MalformedActive','LateSettled','LateRetiring')
+        foreach ($scenario in ($cases + $conflicts)) {
+            $case = if ($scenario -cin $conflicts) { 'Failed' } else { $scenario }
             $arm++
             $root = [IO.Path]::Combine($Parent, ('p' + $arm))
             New-CoordinatorDirectory $root @() $null
@@ -2478,6 +2566,47 @@ function Test-CatalogPublicationFaults($Recording, $Approval, [string]$Parent) {
             if ($case -ceq 'Quota') { $limit = [long]$bytes.Length * 2 - 1 }
             $arguments = [object[]]@($store, $custody, $partition, $Approval, $issuer,
                 $request, $attempt, $limit, $profileLimit, $grant)
+            $checkRefusal = $case -cin 'Stage1','Settle1','Release1'
+            if ($checkRefusal) {
+                # Use the other issued scan with an actual refusal before a different reservation.
+                $withhold = $case -ceq 'Stage1'
+                $priorSelection = $QuotaCapture.GetType().GetField('Selection', $flags).GetValue($QuotaCapture)
+                $priorCalls = [Collections.Generic.List[string]]::new()
+                $priorGrant = {
+                    param($operation, $purpose, $binding)
+                    $priorCalls.Add($purpose)
+                    return (($purpose -cin 'Select','Reconcile' -and [string]::IsNullOrEmpty($binding)) -or
+                        ($withhold -and $purpose -ceq 'NoReport' -and [string]::IsNullOrEmpty($binding)) -or
+                        (-not $withhold -and $purpose -ceq 'Reserve' -and $binding -ceq $priorSelection))
+                }.GetNewClosure()
+                $earlier = $arguments.Clone()
+                $earlier[5] = $QuotaCapture.RequestId
+                $earlier[6] = [guid]::NewGuid()
+                $earlier[7] = [long]1MB
+                $earlier[8] = 1L
+                $earlier[9] = [Func[object,string,string,bool]]$priorGrant
+                $refused = $ctor.Invoke($earlier)
+                $null = $select.Invoke($refused, $null)
+                if ($withhold) {
+                    $priorResult = $noReport.Invoke($refused, [object[]]@($true))
+                    $priorReason = 'Withheld'
+                    $priorTrace = 'Select|Select|NoReport|Reconcile'
+                }
+                else {
+                    $priorResult = $publish.Invoke($refused, [object[]]@($QuotaCapture))
+                    $priorReason = 'Failed'
+                    $priorTrace = 'Select|Select|Reserve|Reconcile'
+                }
+                $priorArgs = [object[]]@($false, $null)
+                $priorOutcome = $reconcile.Invoke($refused, $priorArgs)
+                $priorExpected = $priorReason + '/Unverified'
+                Assert-CoordinatorFixture ($priorResult -ceq $priorReason -and
+                    ($priorOutcome + '/' + $priorArgs[1]) -ceq $priorExpected -and
+                    ($priorCalls -join '|') -ceq $priorTrace) 'Missing prior confirmed refusal.'
+                $priorPrefix = 'report-' + $partition.ToString('N') + '-' + $QuotaCapture.RequestId.ToString('N')
+                $names += ($priorPrefix + '.choice'), ($priorPrefix + '.failed')
+                $null = Get-PublicationFixtureFiles $root $names
+            }
             $operation = $ctor.Invoke($arguments)
             $cut = [array]::IndexOf($sequence, $case)
             if ($case -cin 'Select1','Select2') {
@@ -2586,6 +2715,13 @@ function Test-CatalogPublicationFaults($Recording, $Approval, [string]$Parent) {
                         )
                     }
                     if ($held) {
+                        if ($checkRefusal) {
+                            $pending = $names + @('catalog-publication.active', ($prefix + '.intent'))
+                            if ($case -cne 'Stage1') { $pending += $file, ($prefix + '.owned'), ($prefix + '.prepared') }
+                            if ($case -ceq 'Release1') { $pending += $prefix + '.done' }
+                            Assert-PendingRefusal $Recording $Approval $store $custody $partition $QuotaCapture.RequestId $root $pending $case $priorExpected
+                            $refusalChecks++
+                        }
                         $different = $arguments.Clone()
                         $different[5] = [guid]::NewGuid()
                         $different[6] = [guid]::NewGuid()
@@ -2648,13 +2784,20 @@ function Test-CatalogPublicationFaults($Recording, $Approval, [string]$Parent) {
                     }
                 }
             }
+            if ($scenario -cin $conflicts) {
+                $witness = Add-PublicationConflict $store $operation $Recording $selection $prefix $scenario
+                $names += $witness
+                Assert-PendingRefusal $Recording $Approval $store $custody $partition $request $root $names $scenario 'Unresolved/Unverified' $witness
+                $conflictChecks++
+            }
             Assert-CoordinatorFixture ((Get-PublicationFixtureIdentity $store $otherName) -ceq $otherId -and
                 [Convert]::ToBase64String([IO.File]::ReadAllBytes($otherPath)) -ceq $encoded) (
                 "An unrelated profile's report changed at $case."
             )
             Remove-PublicationFixtureStore $store $custody $root $names
         }
-        Assert-CoordinatorFixture ($arm -eq 20) 'Incomplete publication control set.'
+        Assert-CoordinatorFixture ($cases.Count -eq 20 -and $arm -eq 24 -and $conflictChecks -eq 4 -and
+            $refusalChecks -eq 3) 'Incomplete publication, conflict or independent refusal controls.'
     }
     finally { [Array]::Clear($bytes, 0, $bytes.Length) }
 }
@@ -3693,6 +3836,7 @@ function Test-SharedSave {
             }
             elseif ($detached) {
                 $capture = $broker.GetCatalogCapture($route, $revision, $id)
+                $quotaCapture = $capture
                 $bytes = $copy.Invoke($capture, $null)
                 Assert-CoordinatorFixture ($lines.Count -eq 0 -and $result.Status -ceq 'Complete' -and
                     $result.PopulationCoverage -ceq 'Complete' -and $capture.Status -ceq 'Captured' -and
@@ -3867,8 +4011,21 @@ function Test-SharedSave {
     Assert-CoordinatorFixture ($ids.Count -eq 7 -and $foregroundReceipts.Count -eq 10 -and
         @($foregroundReceipts | Sort-Object -Unique).Count -eq 10 -and
         @($foregroundReceipts | Where-Object { $_ -cnotin $pair.Names }).Count -eq 0) 'Wrong Save scan receipts.'
-    # Reuse the authorized capture. The isolated publication controls cannot dispatch scans.
-    Test-CatalogPublicationFaults $savedCapture $savedApproval $root
+    # Reuse two issued captures. Recovery must leave the original issued receipts intact.
+    $savedReceipts = @{}
+    foreach ($file in $pair.Files) {
+        if ($file.Extension -ceq '.receipt') {
+            $savedReceipts[$file.Name] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file.FullName))
+        }
+    }
+    Assert-CoordinatorFixture ($savedReceipts.Count -eq 10) 'Missing original scan receipt.'
+    Test-CatalogPublicationFaults $savedCapture $savedApproval $root $quotaCapture
+    foreach ($file in Get-PublicationFixtureFiles $storagePath $pair.Names) {
+        if ($file.Extension -ceq '.receipt') {
+            Assert-CoordinatorFixture ($savedReceipts[$file.Name] -ceq
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($file.FullName))) 'A scan receipt changed during recovery.'
+        }
+    }
     Assert-SyntheticTrace ''
     Remove-PublicationFixtureStore $store $custody $root $expected
     foreach ($file in $pair.Files) { [IO.File]::Delete($file.FullName) }
@@ -9210,6 +9367,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged shared Save preserved the issued answer and charge through create-only publication'
     'PASS packaged shared Save recovered the exact original by request on two fresh listeners without dispatch'
     'PASS packaged shared Save retained complete results and the original bytes through one-byte and full-profile quota refusals'
+    'PASS packaged quota refusal survived repeated broker lookup while another Save awaited settlement or release'
     'PASS packaged background preserved a complete scan and earlier reports when its profile quota refused Save'
     'PASS packaged peer read the completed background summary and received no report after a profile quota refusal'
     'PASS packaged shared Save retained one charged result and receipt after client loss between report commit and journal settlement'

@@ -1257,6 +1257,7 @@ try {
                         'PASS packaged shared Save preserved the issued answer and charge through create-only publication'
                         'PASS packaged shared Save recovered the exact original by request on two fresh listeners without dispatch'
                         'PASS packaged shared Save retained complete results and the original bytes through one-byte and full-profile quota refusals'
+                        'PASS packaged quota refusal survived repeated broker lookup while another Save awaited settlement or release'
                         'PASS packaged background preserved a complete scan and earlier reports when its profile quota refused Save'
                         'PASS packaged peer read the completed background summary and received no report after a profile quota refusal'
                         'PASS packaged shared Save retained one charged result and receipt after client loss between report commit and journal settlement'
