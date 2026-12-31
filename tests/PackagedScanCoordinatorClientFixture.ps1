@@ -7,7 +7,7 @@ param(
         'IssuedReject', 'IssuedLost', 'IssuedAccepted', 'IssuedReopen', 'IssuedPeer', 'IssuedFull', 'IssuedFault', 'IssuedRetired',
         'JournalMissing', 'JournalReceipt', 'IndexedStore', 'RevokedReport', 'RevokedObject', 'IndexedOwner', 'IndexedContender',
         'CatalogHeld', 'CatalogSuccess', 'CatalogRetained', 'CatalogSummary', 'CatalogSummaryPeer', 'ConflictPeer',
-        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'QuotaPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
+        'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'BackgroundReceipt', 'QuotaPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember',
         'RestrictedOwner', 'RestrictedPeer', 'RestrictedPrevious', 'RestrictedCurrent',
         'HistoryRead', 'HistoryPeer', 'FramePeer', 'HistoryOwner', 'FrameOwner', 'IdleOwner',
         'CombinedHistory', 'CombinedOwner', 'CombinedStatus', 'CombinedCancel', 'ScheduledHistory', 'ScheduledProbe')]
@@ -270,7 +270,7 @@ function Assert-HeldControl($View, [bool]$Cancelled) {
 
 $steps = $null
 try {
-    if ($Role -cin 'JournalMissing', 'JournalReceipt', 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'QuotaPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
+    if ($Role -cin 'JournalMissing', 'JournalReceipt', 'ConflictPeer', 'RestrictedOwner', 'RestrictedCurrent', 'SharedStarter', 'SharedPeer', 'ForegroundPeer', 'HeldOutput', 'OutputPeer', 'ForegroundRecovery', 'BackgroundStale', 'BackgroundLoss', 'BackgroundSlot', 'BackgroundReceipt', 'QuotaPeer', 'ProfileEditor', 'ProfileContender', 'PriorReceipt', 'RefreshedMember') {
         $rawDenied = $false
         try { $null = [IO.Directory]::GetFileSystemEntries([ADAnalyzer.Assessment.ScanCoordinator]::StoragePath) }
         catch { $rawDenied = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
@@ -647,7 +647,7 @@ try {
             if ($Role -ceq 'RevokedObject') { Assert-ReportRefusal -Subject u1 }
             else { Assert-ReportRefusal }
         }
-        'QuotaPeer' {
+        { $_ -cin 'QuotaPeer','BackgroundReceipt' } {
             $view = $client.StatusWithCleanup($Request)
             $summary = $client.ReadSummary($Route, $Request)
             Assert-ClientFixture ($view.Phase -ceq 'Completed' -and $view.Settled -and $view.ResultAvailable -and
@@ -657,11 +657,22 @@ try {
                 $summary.Decisions -eq 2 -and $summary.Findings -eq 1 -and $summary.Unknown -eq 0 -and
                 $summary.Diagnostics -eq 0 -and $summary.ActiveExceptions -eq 0 -and
                 $summary.BlockedChecks -eq 0 -and $summary.DimensionGaps -eq 0) (
-                'The peer lost the exact completed business result after quota refusal.'
+                'The peer lost the completed business result while the report was unavailable.'
             )
             # Only the broker can reconcile Save. Unavailability alone proves no cause.
             Assert-ReportRefusal
             [IO.File]::WriteAllText($phaseFile + '.checked', '')
+            if ($Role -ceq 'BackgroundReceipt') {
+                # Revocation after the successful status must cover the recovered report and a missing request alike.
+                foreach ($stage in 'revoked','missing') {
+                    Wait-ClientSignal $stage
+                    $probe = if ($stage -ceq 'revoked') { $Request } else { $ForeignRequest }
+                    Assert-EmptyReply ($client.StatusWithCleanup($probe)) Denied
+                    Assert-ClientFixture ($null -eq $client.ReadSummary($Route, $probe)) 'Revocation leaked a summary.'
+                    Assert-ReportRefusal -Id $probe
+                    [IO.File]::WriteAllText($phaseFile + '.done' + $stage, '')
+                }
+            }
         }
         'BackgroundSlot' {
             # Load before either barrier. Use the same ordinary account, listener and approved profile throughout.

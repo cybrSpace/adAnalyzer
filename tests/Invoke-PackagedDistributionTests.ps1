@@ -1288,6 +1288,7 @@ try {
                         'PASS packaged detached scan refused foreground and direct starts through held page and journal while retaining peer control'
                         'PASS packaged background lost its accepted start reply, queried the same ID once and retained peer cancellation'
                         'PASS packaged background withheld dispatch on pipe loss before Detach and reopened the exact accepted report on a fresh broker'
+                        'PASS packaged background recovered a lost launch reply and released only the matching committed Save before authorized restart readback'
                         'PASS packaged shared foreground withheld cancelled prefixes before a missing continuation and a late duplicate'
                         'PASS packaged shared foreground retained the issued conflict through peer cancellation and durable settlement'
                         'PASS packaged shared foreground checked ten independent approval mismatches before admission'

@@ -4754,6 +4754,126 @@ function Test-LimitedSavedReport([switch]$Background, [switch]$Readme, [switch]$
     }
 }
 
+function Get-BackgroundFileProof($Store, $Root, [string]$Name) {
+    $identity = Get-PublicationFixtureIdentity $Store $Name
+    $digest = (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath (Join-Path $Root $Name) -Algorithm SHA256 -ErrorAction Stop).Hash
+    "$identity/$digest"
+}
+
+function Assert-LostBackgroundSave($Broker, $Job, $Roster, $Store, $Root, $Prefix, $Original, $Attempt) {
+    # Keep the previous cancellation control. Lose a separate Started reply, then refuse only
+    # the release after the publication has its durable outcome. The scan can still settle.
+    $before = $Roster.Calls.Count
+    $reads = $Job.Order.Count
+    $dispatches = $Roster.Dispatches.Count
+    $Job.Pages.Entered.Reset()
+    $Job.Pages.Release.Reset()
+    $Job.Pages.HoldAt = $Job.Pages.Calls.Count + 1
+    $now = [DateTimeOffset]::UtcNow
+    foreach ($proof in $Job.Proofs.Inputs.Values) {
+        $proof.Grant.ValidFrom = $now.AddMinutes(-1)
+        $proof.Grant.ValidUntil = $now.AddMinutes(5)
+    }
+    $Roster.Mode = 'RemoveAtSaveRelease'
+    $flags = [Reflection.BindingFlags]'NonPublic,Instance'
+    $send = $Broker.GetType().GetField('sendStarted', $flags)
+    $ordinary = $send.GetValue($Broker)
+    $fault = [InterruptedStartReply]::new()
+    $send.SetValue($Broker, $fault.Callback)
+    try {
+        $Attempt.Client = Start-ForegroundPilotClient $a $pathA '-Profile synthetic -Background -Save' -SharedPhase 'lost published reply'
+        $launch = $Attempt.Client
+        $launch.Output = $launch.Process.StandardOutput.ReadToEndAsync()
+        Assert-ForegroundExit $launch 1 'lost published reply' 15000
+        Wait-ForegroundAttachments $Broker 0 0
+    }
+    finally { $send.SetValue($Broker, $ordinary) }
+    $request = [guid]::ParseExact($launch.First.Result.Substring(11), 'D')
+    Assert-CoordinatorFixture ($request -notin [guid]::Empty,$Original.RequestId -and
+        $launch.First.Result -ceq "RecoveryId=$request" -and $launch.Output.Result.Length -eq 0 -and
+        $launch.Error.Result -cmatch '^Background start unresolved\. Original recovery status: (Preparing|Collecting)\. Do not resubmit\.\r?\n\z' -and
+        $fault.Calls -eq 1 -and $fault.Request -ceq $request.ToString('D') -and $Job.Pages.Entered.Wait(5000) -and
+        -not $Broker.GetCatalogProgress($request).Settled -and $null -eq $Broker.GetCatalogResult($request)) (
+        'The lost reply claimed launch, Save or settlement before the held page returned.'
+    )
+    $Job.Pages.Release.Set()
+    Wait-SharedCatalogDrain $Broker
+    $status = $Broker.GetCatalogProgress($request)
+    $issued = $Broker.GetCatalogResult($request)
+    $evaluation = Assert-CatalogCapture $Broker $issued $request $Job
+    Assert-SharedIssuePair $issued
+    $saved = $Broker.GetCatalogCapture($Job.Id, $Roster.Revision, $request)
+    Assert-CoordinatorFixture ($status.Phase -ceq 'Completed' -and $status.Settled -and $status.Admissions -eq 1 -and
+        $status.CleanupState -ceq 'Complete' -and $status.ResultAvailable -and -not $status.CancellationRequested -and
+        $status.CatalogPopulationAttempts -eq 2 -and $status.CatalogPageAttempts -eq 2 -and $status.DirectoryReadAttempts -eq 0 -and
+        $saved.RequestId -eq $request -and $saved.Status -ceq 'Captured' -and $saved.EvaluationId -eq $evaluation -and
+        $saved.CollectionId -eq $issued.Evidence.CollectionId -and $saved.CollectionId -ne $Original.CollectionId -and
+        $saved.EvaluationId -ne $Original.EvaluationId -and $saved.OperationId -notin [guid]::Empty,$Original.OperationId,$request) (
+        'The detached scan lost its original result, operation or cleanup state.'
+    )
+    $Attempt.Capture = $saved
+    $key = $Prefix + $request.ToString('N')
+    $old = $Prefix + $Original.RequestId.ToString('N')
+    $claim = 'catalog-publication.active'
+    $ticket = $key + '.settled'
+    $pending = Get-BackgroundFileProof $Store $Root $claim
+    $bound = @{}
+    foreach ($part in '.choice','.intent','.owned','.prepared','.catalog','.done') {
+        foreach ($name in ($key + $part),($old + $part)) { $bound[$name] = Get-BackgroundFileProof $Store $Root $name }
+    }
+    $bound[$old + '.settled'] = Get-BackgroundFileProof $Store $Root ($old + '.settled')
+    $receipts = @{}
+    foreach ($id in $Original.RequestId,$request) {
+        $receipt = Get-IssuedReceiptName $Broker $Job.Id $a.Sid.Value $Roster.IntentA $id
+        $receipts[$receipt] = Get-IndexedReceiptDigest $receipt
+    }
+    $slot = $Broker.GetType().GetField('readingReport', $flags)
+    $start = $Roster.Calls.Count
+    $peer = Start-CoordinatorClient $b BackgroundReceipt $pathB $pathA $Job.Id $request ([guid]::NewGuid())
+    Wait-ControlSignal $peer checked 60000
+    Wait-ReportIdle $Broker $slot
+    $calls = @($Roster.Calls.ToArray() | Select-Object -Skip $start)
+    Assert-CoordinatorFixture (($calls -join '|') -ceq
+        'B.Lookup|B.Status|B.Disclose|B.Summary|B.Disclose|B.ReportLookup|B.ReportRead|B.ReportRead') (
+        'The peer did not distinguish a settled scan from its unconfirmed publication.'
+    )
+    $Roster.DirectMembers = [string[]]@($a.Sid.Value)
+    foreach ($pass in 1,2) {
+        Assert-CoordinatorFixture ($Broker.ReconcileReport($Original.RequestId) -ceq 'Published/OriginalBytes' -and
+            (Get-BackgroundFileProof $Store $Root $claim) -ceq $pending -and
+            -not [IO.File]::Exists((Join-Path $Root $ticket))) 'Older recovery released or settled the newer Save.'
+    }
+    Assert-CoordinatorFixture ($Broker.ReconcileReport($request) -ceq 'Published/OriginalBytes' -and
+        -not [IO.File]::Exists((Join-Path $Root $claim))) 'Exact recovery failed to release the matching Save.'
+    $bound[$ticket] = Get-BackgroundFileProof $Store $Root $ticket
+    Assert-CoordinatorFixture ($Broker.ReconcileReport($request) -ceq 'Published/OriginalBytes') 'Repeated recovery lost the publication.'
+    foreach ($stage in 'revoked','missing') {
+        $start = $Roster.Calls.Count
+        Send-ControlSignal $peer $stage
+        Wait-ControlSignal $peer ('done' + $stage)
+        Wait-ReportIdle $Broker $slot
+        $calls = @($Roster.Calls.ToArray() | Select-Object -Skip $start)
+        Assert-CoordinatorFixture (($calls -join '|') -ceq 'B.Lookup|B.Summary|B.ReportLookup') 'Revoked lookup reached disclosure.'
+    }
+    Assert-CoordinatorClientExit $peer
+    foreach ($name in $bound.Keys) {
+        Assert-CoordinatorFixture ((Get-BackgroundFileProof $Store $Root $name) -ceq $bound[$name]) 'Recovery replaced a report or receipt.'
+    }
+    $calls = @($Roster.Calls.ToArray() | Select-Object -Skip $before)
+    foreach ($step in 'Lookup','Status','Admit','SavePublish','SaveCommit','SaveSettle','SaveRelease') {
+        Assert-CoordinatorFixture (@($calls -ceq "A.$step").Count -eq 1) "Unexpected detached $step count."
+    }
+    foreach ($receipt in $receipts.Keys) {
+        Assert-CoordinatorFixture ((Get-IndexedReceiptDigest $receipt) -ceq $receipts[$receipt]) 'Recovery changed a terminal receipt.'
+    }
+    Assert-CoordinatorFixture ($receipts.Count -eq 2 -and @($calls -ceq 'A.Background').Count -eq 2 -and
+        (($Job.Order.ToArray() | Select-Object -Skip $reads) -join '|') -ceq 'proof/User|proof/Computer|page/User/|page/Computer/' -and
+        (($Roster.Dispatches.ToArray() | Select-Object -Skip $dispatches) -join '|') -ceq 'A.Dispatch' -and
+        $calls -cnotcontains 'Unexpected' -and $calls -cnotcontains 'A.Cancel' -and -not $Job.Pages.TimedOut -and
+        -not $Job.Pages.WrongThread -and -not $Job.Proofs.WrongThread -and
+        [object]::ReferenceEquals($issued, $Broker.GetCatalogResult($request))) 'Recovery replayed work or changed the terminal receipt.'
+}
+
 function Test-SharedBackground {
     $root = Join-Path $FixtureRoot 'background'
     New-CoordinatorDirectory $root @() $null
@@ -4784,6 +4904,7 @@ function Test-SharedBackground {
     $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($revision, $roster.Callback)
     $script:pilotDrained = $false
     $scan = $lost = $refused = $failure = $null
+    $attempt = @{ Client = $null; Capture = $null }
     $closedId = $staleId = [guid]::Empty
     try {
         $plan = $broker.RegisterSharedCatalog($route, [string[]]@($a.Sid.Value, $b.Sid.Value), $roster.ReaderSid,
@@ -5000,6 +5121,7 @@ function Test-SharedBackground {
             -not $job.Pages.TimedOut -and -not $job.Pages.WrongThread -and -not $job.Proofs.WrongThread) (
             'An operator lost the exact saved report, replayed the request or made an extra read.'
         )
+        Assert-LostBackgroundSave $broker $job $roster $store $root $prefix $capture $attempt
         Assert-SyntheticTrace ''
     }
     catch { $failure = $_; throw }
@@ -5019,7 +5141,7 @@ function Test-SharedBackground {
                 if ($closedId -ne [guid]::Empty) {
                     $script:foregroundReceipts += @(Get-IssuedReceiptName $broker $route $a.Sid.Value $roster.IntentA $closedId)
                 }
-                $script:foregroundReceipts += @(Get-ForegroundReceiptNames $broker $route $a.Sid.Value $roster.IntentA @($refused,$scan,$lost) -Shared)
+                $script:foregroundReceipts += @(Get-ForegroundReceiptNames $broker $route $a.Sid.Value $roster.IntentA @($refused,$scan,$lost,$attempt.Client) -Shared)
             }
             catch { $problems.Add('receipt binding') }
         }
@@ -5039,16 +5161,22 @@ function Test-SharedBackground {
             [Console]::Error.WriteLine($message)
         }
     }
-    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 5 -and
-        @($foregroundReceipts | Sort-Object -Unique).Count -eq 5 -and
+    Assert-CoordinatorFixture ($foregroundReceipts.Count -eq 6 -and
+        @($foregroundReceipts | Sort-Object -Unique).Count -eq 6 -and
         ([IO.File]::GetAttributes($config) -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) -ceq [Convert]::ToBase64String($binding)) (
         'Unexpected background registration or receipt.'
     )
     [IO.File]::Delete($config)
-    $null = Get-IssuedFixturePair $staleId $closedId $refusedId $id $lostId
+    $recovered = $attempt.Capture.RequestId
+    $null = Get-IssuedFixturePair $staleId $closedId $refusedId $id $lostId $recovered
+    $digests = @{}
+    foreach ($name in $foregroundReceipts) { $digests[$name] = Get-IndexedReceiptDigest $name }
     $files = @('scan.lease')
-    foreach ($suffix in '.choice','.intent','.owned','.prepared','.catalog','.done','.settled') { $files += $key + $suffix }
+    foreach ($suffix in '.choice','.intent','.owned','.prepared','.catalog','.done','.settled') {
+        $files += $key + $suffix
+        $files += $prefix + $recovered.ToString('N') + $suffix
+    }
     foreach ($item in $staleId,$closedId,$refusedId,$lostId) {
         $files += $prefix + $item.ToString('N') + '.choice'
         $files += $prefix + $item.ToString('N') + '.failed'
@@ -5059,11 +5187,15 @@ function Test-SharedBackground {
         $prior[$entry.Name] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($entry.FullName))
     }
     Assert-RestartedReport $root $custody $partition $route $revision $id $capture
+    Assert-RestartedReport $root $custody $partition $route $revision $recovered $attempt.Capture -CheckPositions
     foreach ($entry in Get-PublicationFixtureFiles $root $files) {
         Assert-CoordinatorFixture ([Convert]::ToBase64String([IO.File]::ReadAllBytes($entry.FullName)) -ceq
             $prior[$entry.Name]) 'The fresh broker changed background publication evidence.'
     }
-    $null = Get-IssuedFixturePair $staleId $closedId $refusedId $id $lostId
+    $null = Get-IssuedFixturePair $staleId $closedId $refusedId $id $lostId $recovered
+    foreach ($name in $foregroundReceipts) {
+        Assert-CoordinatorFixture ((Get-IndexedReceiptDigest $name) -ceq $digests[$name]) 'Restart changed a background journal receipt.'
+    }
     Remove-PublicationFixtureStore $store $custody $root $files
     Remove-CoordinatorFixtureStorage
 }
@@ -9137,6 +9269,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged detached scan refused foreground and direct starts through held page and journal while retaining peer control'
     'PASS packaged background lost its accepted start reply, queried the same ID once and retained peer cancellation'
     'PASS packaged background withheld dispatch on pipe loss before Detach and reopened the exact accepted report on a fresh broker'
+    'PASS packaged background recovered a lost launch reply and released only the matching committed Save before authorized restart readback'
 
     New-CoordinatorDirectory $storagePath @() $null
     $storageOwned = $true
