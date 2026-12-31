@@ -965,6 +965,7 @@ try {
                 "PASS 86 normalized ADEnvironment definitions and 268 ordered templates via $case"
                 "PASS one-file catalog README, frozen worker options and admission refusals via $case"
                 "PASS typed predicate admission and isolated Unicode list options via $case"
+                "PASS catalog scalar comparisons, typed UTC ordering and reserved inventory names via $case"
                 "PASS CatalogControls $case 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
             )) {
                 if (@($catalogOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {

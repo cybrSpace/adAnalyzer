@@ -396,6 +396,11 @@ Write-Host "PASS scoped catalog evidence via $Loader, 9 decisions, 3 Unknown, no
             DisabledNumberAsList = $off.Replace('"gte"', '"in"')
             MaskedApplies = $example.Replace('{"field": "enabled", "op": "eq", "value": true}', '{"all":[false,{"field":"enabled","op":"in","value":{"parameter":"Policy.UserInactivityDays"}}]}')
             MaskedPolicy = $example.Replace('"applies":', '"disabledWhen": {"any":[true,{"field":"Policy.UserInactivityDays","op":"in","value":["45"]}]}, "applies":')
+            MaskedEquality = $example.Replace('"applies":', '"disabledWhen": {"any":[true,{"field":"Policy.UserInactivityDays","op":"eq","value":true}]}, "applies":')
+            TextInequality = $example.Replace('"applies":', '"disabledWhen": {"any":[true,{"field":"Policy.UserInactivityDays","op":"ne","value":"45"}]}, "applies":')
+            MaskedInequality = $example.Replace('{"field": "enabled", "op": "eq", "value": true}', '{"all":[false,{"field":"parameters.allowNeverExpires","op":"ne","value":{"parameter":"Policy.UserInactivityDays"}}]}').Replace(': 45}', ': 45, "allowNeverExpires": false}')
+            NumericUtc = $example.Replace('{"field": "enabled", "op": "eq", "value": true}', '{"all":[false,{"field":"observedUtc","op":"lt","value":45}]}')
+            IdentityAlias = $example.Replace('example.account.review', 'adminsdholder.IDENTITY')
             WrongCatalog = $example.Replace('"ADEnvironment"', '"HardeningPlaybook"')
             UnusedAfterDefaults = $ignored
             MissingAfterDefaults = $example.Replace('example.account.review', 'policy.lockout.duration').Replace('"options":', '"parameters":')
@@ -425,7 +430,8 @@ Write-Host "PASS scoped catalog evidence via $Loader, 9 decisions, 3 Unknown, no
                 $null = New-ADAnalyzerDomainProfile -ProfileId 'review' -ScopeId 'example.invalid' -ReaderViewId 'audit' -CatalogPath $catalogPath
             }
             catch { $failure = $_.Exception.GetBaseException() }
-            if ($case -cin 'NumberAsList','ListAsNumber','BooleanAsNumber','DisabledNumberAsList','MaskedApplies','MaskedPolicy' -and
+            if ($case -cin 'NumberAsList','ListAsNumber','BooleanAsNumber','DisabledNumberAsList','MaskedApplies','MaskedPolicy',
+                'MaskedEquality','TextInequality','MaskedInequality','NumericUtc' -and
                 ($failure -isnot [ArgumentException] -or $failure.ParamName -cne 'expression')) {
                 throw "The predicate type mismatch was not rejected at file admission for $case."
             }
@@ -1460,6 +1466,37 @@ foreach ($rule in $templates) {
     }
     $dimensions['GroupPolicySetting']['right'] = 'SeBackupPrivilege'
     if ($source.Count -ne 268 -or $dimensions.Count -ne 52) { throw 'Unexpected template or family set.' }
+
+    # A caller predicate cannot stand in for either independent inventory operation.
+    foreach ($name in 'adminsdholder.IDENTITY','adminsdholder.DACLINHERITANCE') {
+        foreach ($key in 'id','configuredCheckId') {
+            $alias = $source['account.expiry.flag'].Clone()
+            $alias[$key] = $name
+            Assert-CatalogRefusal { [ADAnalyzer.Assessment.CatalogProfile]::new('test', 'approved', 'reader', @('User'), @($alias)) } "$key alias for $name"
+        }
+    }
+    $legal = $source['account.expiry.flag'].Clone()
+    $legal.parameters = $legal.parameters.Clone()
+    $legal.parameters.startUtc = [DateTimeOffset]::FromUnixTimeSeconds(1700000000)
+    $legal.parameters.endUtc = $legal.parameters.startUtc.AddHours(1)
+    $legal['disabledWhen'] = @{any=@(
+        @{field='parameters.allowNeverExpires'; op='eq'; value=$null}
+        @{field='parameters.allowNeverExpires'; op='ne'; value=@{parameter='allowNeverExpires'}}
+        @{field='parameters.endUtc'; op='lt'; value=@{parameter='startUtc'}}
+    )}
+    $valid = [ADAnalyzer.Assessment.CatalogProfile]::new('test', 'approved', 'reader', @('User'), @($legal))
+    $plan = $valid.Plan()
+    if (($plan.ActiveChecks -join '|') -cne $legal.id) { throw 'A valid typed policy disabled the selected check.' }
+    $untyped = @{
+        Family='User'; SubjectId='sample'; EvidenceId='wrong-type'; ScopeId='approved'; ReaderViewId='reader'
+        Qualified=$true; Facts=@{enabled=$true; passwordNeverExpires=1}
+    }
+    $uncertain = $valid.Scan($plan, @($untyped)).Decisions
+    if ($uncertain.Count -ne 1 -or $uncertain[0].Outcome -cne 'Unknown' -or
+        $uncertain[0].Reason -cne 'InsufficientEvidence' -or $null -ne $uncertain[0].EvidenceId) {
+        throw 'An incompatible observed value must remain a row-level uncertainty.'
+    }
+    Write-Host "PASS catalog scalar comparisons, typed UTC ordering and reserved inventory names via $Loader"
 
     foreach ($id in $held) {
         $bad = $source[$id].Clone()

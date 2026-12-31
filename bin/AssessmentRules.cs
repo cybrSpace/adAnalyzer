@@ -1304,7 +1304,9 @@ namespace ADAnalyzer.Assessment
                         (!node.Parameter && node.Key == "adminCount"));
                     break;
                 case "lt": case "lte": case "gt": case "gte":
-                    if (node.Key == null && !Number(value)) throw Invalid();
+                    // Ordered UTC comparisons require a typed timestamp from a parameter or reference.
+                    if (node.Key == null && (!Number(value) || field.EndsWith("Utc", StringComparison.Ordinal)))
+                        throw Invalid();
                     break;
                 case "contains":
                     if (node.Key == null && !Text(value)) throw Invalid();
@@ -1358,6 +1360,10 @@ namespace ADAnalyzer.Assessment
                     foreach (var child in Children) child.RequireParameters(values);
                 if (Policy) RequireOperand(values, Field, true);
                 if (Parameter) RequireOperand(values, Key, false);
+                // Two individually valid scalars can still be incomparable. Leave observed operands for Scan.
+                if (Policy && (Parameter || Key == null) && (Op == "eq" || Op == "ne") &&
+                    !Equal(Field, values[Field], Parameter ? values[Key] : Literal).HasValue)
+                    throw Invalid();
             }
 
             private void RequireOperand(Dictionary<string, object> values, string name, bool left)

@@ -300,7 +300,8 @@ namespace ADAnalyzer.Assessment
             }
             string source = CatalogInput.Name(CatalogInput.Require(rule, "catalog"));
             Labels = new CatalogLabels(rule);
-            if (Id == InventoryPlan.Identity || CheckId == InventoryPlan.Identity ||
+            if (StringComparer.OrdinalIgnoreCase.Equals(Id, InventoryPlan.Identity) ||
+                StringComparer.OrdinalIgnoreCase.Equals(CheckId, InventoryPlan.Identity) ||
                 StringComparer.OrdinalIgnoreCase.Equals(Id, InventoryPlan.Dacl) ||
                 StringComparer.OrdinalIgnoreCase.Equals(CheckId, InventoryPlan.Dacl))
             {
