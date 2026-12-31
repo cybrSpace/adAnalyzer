@@ -3605,11 +3605,64 @@ function Test-DormantCharge($Store, $Custody, $History, $Editions, $Route, $Revi
     [IO.File]::Delete($config)
 }
 
+function Add-RetirementFixtureRecord($Store, $Name, [byte[]]$Payload) {
+    $static = [Reflection.BindingFlags]'NonPublic,Static'
+    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
+    $type = [ADAnalyzer.Assessment.ScanCoordinator].Assembly.GetType('ADAnalyzer.Assessment.CatalogPublication', $true)
+    $directory = $Store.GetType().GetMethod('Open', $instance).Invoke($Store, $null)
+    try {
+        $lease = $directory.GetType().GetMethod('TryAcquireScanLease', $instance).Invoke($directory, [object[]]@($false))
+        Assert-CoordinatorFixture ($null -ne $lease) 'No retirement fixture lease.'
+        try { $null = $type.GetMethod('Confirm', $static).Invoke($null, [object[]]@($directory, $Name, $Payload)) }
+        finally { $lease.Dispose() }
+    }
+    finally { $directory.Dispose() }
+    @{ Name = $Name; Identity = Get-PublicationFixtureIdentity $Store $Name }
+}
+
+function Test-SettlementAttempt($Store, $Custody, $Approval, $Root, [guid]$Partition, [guid]$Request,
+    [byte[]]$Ticket, $Names, $Original) {
+    $static = [Reflection.BindingFlags]'NonPublic,Static'
+    $type = [ADAnalyzer.Assessment.ScanCoordinator].Assembly.GetType('ADAnalyzer.Assessment.CatalogPublication', $true)
+    $key = 'report-' + $Partition.ToString('N') + '-' + $Request.ToString('N')
+    $name = $key + '.settled'
+    $path = Join-Path $Root $name
+    Assert-CoordinatorFixture (-not [IO.File]::Exists($path) -and
+        [ADAnalyzer.Assessment.ScanCoordinator]::InspectReportStore($Store) -ceq $Custody) 'Expected a missing settlement ticket.'
+    $binding = $type.GetMethod('PartitionBinding', $static).Invoke($null, [object[]]@($Custody, $key, $Approval))
+    $fields = $type.GetMethod('Fields', $static).Invoke($null, [object[]]@($Ticket, 'Settled', $binding, 11))
+    # Only the repeated attempt changes. Keep the original choice, all five digests and the due date.
+    $lookup = [object[]]@($Store, $Custody, $Partition, $Request, $null, [guid]::Empty)
+    $null = $type.GetMethod('RecoverChoice', $static).Invoke($null, $lookup)
+    $other = [guid]::NewGuid().ToString('N')
+    Assert-CoordinatorFixture ($fields[3] -ceq $lookup[5].ToString('N') -and $fields[3] -cne $other) (
+        'Expected the original settlement attempt to agree with the saved choice.'
+    )
+    $fields[3] = $other
+    [string[]]$changed = @('Settled', $binding) + $fields
+    $payload = $type.GetMethod('Encode', $static).Invoke($null, [object[]]@(,$changed))
+    $added = Add-RetirementFixtureRecord $Store $name $payload
+    $snapshot = @{ Root = $Root; Partition = $Partition; Remaining = $Names; Original = $Original.Clone() }
+    $snapshot.Original[$name] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
+    $clock = [SyntheticReportClock]::new()
+    $clock.Set([DateTimeOffset]::ParseExact($fields[0], 'o', [Globalization.CultureInfo]::InvariantCulture))
+    $observed = @{ Checks = 0 }
+    $current = [Func[bool]]{ $observed.Checks++; return $true }
+    $repair = [Action[guid]]{ throw 'Unexpected settlement repair.' }
+    $null = $type.GetMethod('Sweep', $static).Invoke($null, [object[]]@(
+        $Store, $Custody, $Partition, $Approval, $clock.Callback, $current, $repair, $false))
+    Assert-RetainedFiles $snapshot
+    Assert-CoordinatorFixture ($observed.Checks -gt 1 -and (Get-PublicationFixtureIdentity $Store $name) -ceq $added.Identity) (
+        'The due settlement attempt conflict was skipped or replaced.'
+    )
+    # Remove only this synthetic contradiction so the original missing-ticket repair runs unchanged.
+    [IO.File]::Delete($path)
+}
+
 # Model a stop immediately before removing the final claim. Use a real retired
 # ticket from this store. No surviving report, stage or receipt is replaced.
 function Add-RetirementFixtureClaim($Store, $Custody, $Approval, $Retention, [guid]$Request, [byte[]]$Ticket, [switch]$WrongDone) {
     $static = [Reflection.BindingFlags]'NonPublic,Static'
-    $instance = [Reflection.BindingFlags]'NonPublic,Instance'
     $type = [ADAnalyzer.Assessment.ScanCoordinator].Assembly.GetType('ADAnalyzer.Assessment.CatalogPublication', $true)
     $key = 'report-' + $Retention.Partition.ToString('N') + '-' + $Request.ToString('N')
     $name = $key + '.retiring'
@@ -3628,15 +3681,7 @@ function Add-RetirementFixtureClaim($Store, $Custody, $Approval, $Retention, [gu
     }
     [string[]]$claim = @('Retiring', $binding, [Convert]::ToBase64String($Ticket))
     $payload = $encode.Invoke($null, [object[]]@(,$claim))
-    $directory = $Store.GetType().GetMethod('Open', $instance).Invoke($Store, $null)
-    try {
-        $lease = $directory.GetType().GetMethod('TryAcquireScanLease', $instance).Invoke($directory, [object[]]@($false))
-        Assert-CoordinatorFixture ($null -ne $lease) 'No retirement fixture lease.'
-        try { $null = $type.GetMethod('Confirm', $static).Invoke($null, [object[]]@($directory, $name, $payload)) }
-        finally { $lease.Dispose() }
-    }
-    finally { $directory.Dispose() }
-    @{ Name = $name; Identity = Get-PublicationFixtureIdentity $Store $name }
+    Add-RetirementFixtureRecord $Store $name $payload
 }
 
 function Test-ReportHistory($store, $custody, $partition, $route, $revision, $approval, $savedCapture, $Retention) {
@@ -4091,6 +4136,7 @@ function Test-SharedSave {
     try { $initialTicket = $readTicket.Invoke($null, [object[]]@($stream, 4096, $true)) }
     finally { $stream.Dispose() }
     [IO.File]::Delete($ticketPath)
+    Test-SettlementAttempt $store $custody $savedApproval $root $partition $lostRequest $initialTicket $expected $beforeRead
     Assert-RestartedReport $root $custody $partition $route $revision $lostRequest $savedCapture -CheckPositions
     $null = Get-PublicationFixtureIdentity $store $ticketName
     $stream = [IO.File]::OpenRead($ticketPath)
@@ -9662,6 +9708,7 @@ function Invoke-CoordinatorUserReply {
     'PASS packaged report retirement preserved a published result while its terminal journal was held'
     'PASS packaged report expiry enforced seven and thirty days across revision changes and refused further disclosure while pinned'
     'PASS packaged broker startup removed only the due settled report in its approved partition and preserved quota refusals'
+    'PASS packaged retirement preserved the due report and all receipts when only the settlement attempt contradicted the saved choice'
     'PASS packaged retirement preserved a contradictory Done digest while clearing a due publication and a valid final claim'
     'PASS packaged same-label report partition retained its exact report and quota refusal through original expiry'
     'PASS packaged dormant report stayed charged through two host quota refusals and the next Save succeeded after authorized retirement'

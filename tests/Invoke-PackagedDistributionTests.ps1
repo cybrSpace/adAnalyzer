@@ -1268,6 +1268,7 @@ try {
                         'PASS packaged report retirement preserved a published result while its terminal journal was held'
                         'PASS packaged report expiry enforced seven and thirty days across revision changes and refused further disclosure while pinned'
                         'PASS packaged broker startup removed only the due settled report in its approved partition and preserved quota refusals'
+                        'PASS packaged retirement preserved the due report and all receipts when only the settlement attempt contradicted the saved choice'
                         'PASS packaged retirement preserved a contradictory Done digest while clearing a due publication and a valid final claim'
                         'PASS packaged same-label report partition retained its exact report and quota refusal through original expiry'
                         'PASS packaged dormant report stayed charged through two host quota refusals and the next Save succeeded after authorized retirement'

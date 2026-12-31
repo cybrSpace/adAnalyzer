@@ -2716,6 +2716,20 @@ namespace ADAnalyzer.Assessment
             return "report-" + partition.ToString("N") + "-" + request.ToString("N");
         }
 
+        private static string[] ReadChoice(byte[] saved, string custody, Guid partition, Guid request,
+            out Guid attempt)
+        {
+            var fields = Fields(saved, "Choice", custody, 16);
+            string key = Key(partition, request);
+            if (fields[0] != partition.ToString("D") || fields[8] != request.ToString("D") ||
+                !Guid.TryParseExact(fields[9], "D", out attempt) || attempt == Guid.Empty ||
+                fields[9] != attempt.ToString("D") || fields[10] != ScanCoordinator.RecordedReport.Role ||
+                fields[11] != Audience || fields[12] != key + "-" + attempt.ToString("N") + ".stage" ||
+                fields[13] != key + ".catalog")
+                throw new InvalidDataException("The report choice has changed.");
+            return fields;
+        }
+
         // Recover only the selectors for this exact choice. Reconcile separately authenticates
         // the entire choice against the reapproved host, profile, role, issuer and revision.
         internal static string RecoverChoice(CheckpointProfile store, string custody, Guid partition,
@@ -2728,22 +2742,9 @@ namespace ADAnalyzer.Assessment
                 var saved = Read(directory, Key(partition, request) + ".choice");
                 if (saved == null)
                     throw new InvalidOperationException("The selected report choice is unavailable.");
-                using (var input = new BinaryReader(new MemoryStream(saved, false), new UTF8Encoding(false, true)))
-                {
-                    if (input.ReadString() != "ADAnalyzer.CatalogPublication.1" || input.ReadString() != "Choice" ||
-                        input.ReadString() != custody || input.ReadString() != partition.ToString("D"))
-                        throw new InvalidDataException("The report choice has changed.");
-                    // Select the independently approved edition. Reconcile checks the full bytes.
-                    for (int i = 0; i < 3; ++i)
-                        input.ReadString();
-                    string intent = input.ReadString();
-                    input.ReadString(); // Broker.
-                    caller = input.ReadString();
-                    input.ReadString(); // Reader.
-                    if (input.ReadString() != request.ToString("D") || !Guid.TryParseExact(input.ReadString(), "D", out attempt))
-                        throw new InvalidDataException("Missing original report attempt.");
-                    return intent;
-                }
+                var fields = ReadChoice(saved, custody, partition, request, out attempt);
+                caller = fields[6];
+                return fields[4];
             }
         }
 
@@ -3109,7 +3110,7 @@ namespace ADAnalyzer.Assessment
                         {
                             if (lease == null || Read(directory, Outstanding) != null)
                                 return;
-                            Retire(directory, key, PartitionBinding(custody, key, approval),
+                            Retire(directory, custody, partition, id, approval,
                                 suffix == ".retiring", now, clock, current);
                         }
                     }
@@ -3123,9 +3124,11 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static void Retire(CheckpointDirectory directory, string key, string binding, bool resume,
-            DateTimeOffset now, Func<DateTimeOffset> clock, Func<bool> current)
+        private static void Retire(CheckpointDirectory directory, string custody, Guid partition, Guid request,
+            CatalogApproval approval, bool resume, DateTimeOffset now, Func<DateTimeOffset> clock, Func<bool> current)
         {
+            string key = Key(partition, request);
+            string binding = PartitionBinding(custody, key, approval);
             var pending = Read(directory, key + ".retiring");
             if (resume != (pending != null) || Read(directory, key + ".failed") != null)
                 return;
@@ -3169,6 +3172,16 @@ namespace ADAnalyzer.Assessment
                 var record = Read(directory, key + children[i]);
                 if (record == null ? !resume : Digest(record) != fields[4 + i])
                     return;
+                if (record != null && children[i] == ".choice")
+                {
+                    // The ticket repeats the attempt independently of the choice digest. A prior
+                    // profile revision is eligible, but its partition and publication must agree.
+                    Guid selected;
+                    var choice = ReadChoice(record, custody, partition, request, out selected);
+                    if (selected != attempt || choice[1] != approval.ProfileId ||
+                        choice[2] != approval.Route.ToString("D") || choice[5] != approval.Broker)
+                        return;
+                }
                 if (record != null && children[i] == ".intent")
                 {
                     var original = new Content(Fields(record, "Intent", fields[4], 7));
