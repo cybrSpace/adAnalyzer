@@ -714,7 +714,7 @@ namespace ADAnalyzer.Assessment
             {
                 CatalogApproval current, next;
                 if (!history.TrySelect(expected, proposed, out current, out next) ||
-                    !approvals.Check(() => ConfirmProfile(current)) ||
+                    !approvals.Check(() => ConfirmProfile(current), profile: true) ||
                     !ApproveEdit(caller, current, "EditCurrent") || !ApproveEdit(caller, next, "EditNext"))
                     return 0;
 
@@ -733,7 +733,7 @@ namespace ADAnalyzer.Assessment
                 {
                     history.Commit(current, next, caller);
                     // A lost reply may leave the host ahead. Only a fresh reconciliation can resume.
-                    if (!approvals.Check(() => ConfirmProfile(current, next)))
+                    if (!approvals.Check(() => ConfirmProfile(current, next), profile: true))
                         return 2;
                     history.Activate(next);
                     return 1;
@@ -961,7 +961,7 @@ namespace ADAnalyzer.Assessment
             if (admission && profileHistory != null)
                 confirm = () => ConfirmProfile(profileHistory.Current);
             bool allowed = route.Shared || cancellationControl
-                ? approvals.Check(() => ReadApproval(request), confirm, busyDeadline)
+                ? approvals.Check(() => ReadApproval(request), confirm, busyDeadline, profile: confirm != null)
                 : ReadApproval(request);
             return allowed && (!admission || CurrentEdition);
         }
@@ -993,10 +993,13 @@ namespace ADAnalyzer.Assessment
         private sealed class SharedApprovals
         {
             private const int Capacity = CoordinatorPipe.Instances + 1;
+            // A stuck profile authority must leave room for Status and Cancel on an admitted scan.
+            private const int ProfileCapacity = Capacity - 2;
             private readonly int budget;
             private readonly BlockingCollection<Action> work = new BlockingCollection<Action>(Capacity);
             private readonly List<Task> readers = new List<Task>();
             private int outstanding;
+            private int profileOutstanding;
             private bool checkingBusy;
 
             internal SharedApprovals(bool shared)
@@ -1006,13 +1009,14 @@ namespace ADAnalyzer.Assessment
             }
 
             internal bool Check(Func<bool> read, Func<bool> second = null,
-                CancellationToken busyDeadline = default(CancellationToken))
+                CancellationToken busyDeadline = default(CancellationToken), bool profile = false)
             {
                 var elapsed = Stopwatch.StartNew();
                 var answer = new TaskCompletionSource<bool>();
                 lock (readers)
                 {
                     if (work.IsAddingCompleted || outstanding == Capacity ||
+                        (profile && profileOutstanding == ProfileCapacity) ||
                         (busyDeadline.CanBeCanceled && (checkingBusy || busyDeadline.IsCancellationRequested)))
                         return false;
                     if (readers.Count == outstanding)
@@ -1021,6 +1025,8 @@ namespace ADAnalyzer.Assessment
                     // A stalled competing lookup keeps its charge after the peer times out.
                     if (busyDeadline.CanBeCanceled)
                         checkingBusy = true;
+                    if (profile)
+                        profileOutstanding++;
                     outstanding++;
                     work.Add(() =>
                     {
@@ -1036,6 +1042,8 @@ namespace ADAnalyzer.Assessment
                             {
                                 if (busyDeadline.CanBeCanceled)
                                     checkingBusy = false;
+                                if (profile)
+                                    profileOutstanding--;
                                 outstanding--;
                             }
                             answer.TrySetResult(allowed);
@@ -1311,7 +1319,7 @@ namespace ADAnalyzer.Assessment
                     throw new InvalidOperationException("The coordinator requires approved routes and a fresh listener.");
                 history = profileHistory;
             }
-            if (history != null && !approvals.Check(() => ConfirmProfile(history.Current)))
+            if (history != null && !approvals.Check(() => ConfirmProfile(history.Current), profile: true))
                 throw new InvalidOperationException("Cannot confirm the current approved profile. Reconcile the selection before starting.");
             lock (gate)
             {

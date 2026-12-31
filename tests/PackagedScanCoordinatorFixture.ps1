@@ -1390,19 +1390,25 @@ function Invoke-HeldCancellation($Child, $Roster) {
     Write-Host "Shared Cancel barrier calls=$calls elapsedMs=$elapsed"
 }
 
-function Wait-ApprovalCharge($Broker, [int]$Expected) {
+function Wait-ApprovalCharge($Broker, [int]$Expected, [int]$ExpectedProfile = -1) {
     # The fixture signals from inside the callback. Check the broker's accounting too.
     $flags = [Reflection.BindingFlags]'NonPublic,Instance'
     $pool = $Broker.GetType().GetField('approvals', $flags).GetValue($Broker)
     $poolGate = $pool.GetType().GetField('readers', $flags).GetValue($pool)
     $charged = $pool.GetType().GetField('outstanding', $flags)
+    $profileCharged = $pool.GetType().GetField('profileOutstanding', $flags)
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         Assert-CoordinatorFixture ([Threading.Monitor]::TryEnter($poolGate, 500)) 'Reader accounting stalled.'
-        try { $remaining = $charged.GetValue($pool) }
+        try {
+            $remaining = $charged.GetValue($pool)
+            $profileMatches = $ExpectedProfile -lt 0 -or $profileCharged.GetValue($pool) -eq $ExpectedProfile
+        }
         finally { [Threading.Monitor]::Exit($poolGate) }
-        if ($remaining -eq $Expected) { break }
-        Assert-CoordinatorFixture ($timer.ElapsedMilliseconds -lt 3500) "Expected $Expected charged authorization readers."
+        if ($remaining -eq $Expected -and $profileMatches) { break }
+        Assert-CoordinatorFixture ($timer.ElapsedMilliseconds -lt 3500) (
+            "Expected $Expected charged authorization readers, observed $remaining. Profile count matched=$profileMatches."
+        )
         [Threading.Thread]::Sleep(10)
     } while ($true)
 }
@@ -1419,6 +1425,18 @@ function Test-SharedCatalog {
     $roster.Held = [Threading.ManualResetEventSlim]::new()
     $roster.Release = [Threading.ManualResetEventSlim]::new()
     $roster.Drained = [Threading.CountdownEvent]::new(5)
+    $profileRoot = Join-Path $FixtureRoot ('pressure-' + [guid]::NewGuid().ToString('N'))
+    New-CoordinatorDirectory $profileRoot @() $null
+    $history = [ADAnalyzer.Assessment.CheckpointProfile]::new($profileRoot)
+    $approved = foreach ($copy in 1,2) {
+        $source = New-OperatorCatalog
+        [ADAnalyzer.Assessment.CatalogApproval]::Prepare($ownerSid.Value, $job.Id, $roster.Revision,
+            $roster.ReaderSid, $source.Definition, $job.Pages.Callback, $job.Proofs.Callback, $source.Bindings)
+    }
+    [ADAnalyzer.Assessment.ScanCoordinator]::InitializeProfileEdits($history, $approved[0])
+    $selection = New-ProfileAuthority @($approved[1])
+    $witness = $selection.Witness
+    $witness.Release = [Threading.ManualResetEventSlim]::new()
     $broker = [ADAnalyzer.Assessment.ScanCoordinator]::CreateRestricted($roster.Revision, $roster.Callback)
     $script:pilotDrained = $false
     $failure = $first = $peer = $null
@@ -1459,6 +1477,7 @@ function Test-SharedCatalog {
         }
         $operators[1] = $roster.ReaderSid
         $sample.Definition.Rules[0].parameters.allowNeverExpires = $true
+        $broker.EnableProfileEdits($history, [ADAnalyzer.Assessment.CatalogApproval[]]@($approved[0]), $selection.Authority)
         $broker.StartListening()
 
         # Load both ordinary Windows clients before starting any timed operation.
@@ -1485,6 +1504,20 @@ function Test-SharedCatalog {
         Assert-RosterReads 'A.Offer|A.DiscloseOffer|A.Confirm|A.Admit|A.Disclose'
         $charge = [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive))
         [IO.File]::WriteAllText($peer.PhaseFile + '.other', $id.ToString('D'))
+        # Independent confirmation stops after admission. The operator roster remains available.
+        $witness.Mode = 'Hold'
+        $initialReads = $witness.Reads
+        Send-ControlSignal $peer pressure
+        Wait-ControlSignal $peer pressured 10000
+        Assert-RosterReads 'B.Offer|B.Offer|B.Offer'
+        Wait-ApprovalCharge $broker 3 3
+        Assert-CoordinatorFixture ($witness.Held -eq 3 -and $witness.Returned -eq 0 -and
+            -not $witness.TimedOut -and -not $job.Pages.TimedOut -and
+            ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch' -and
+            ($job.Order.ToArray() -join '|') -ceq 'proof/User|page/User/' -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+            'Timed-out confirmations changed the admission or exceeded their capacity.'
+        )
         $roster.Mode = 'HoldCancelA'
         Invoke-HeldCancellation $first $roster
         Send-ControlSignal $peer inspect
@@ -1493,16 +1526,35 @@ function Test-SharedCatalog {
         Assert-RosterReads 'A.Lookup|A.Cancel|B.Lookup|B.Status|B.Disclose'
         $roster.Mode = 'RemoveA'
         Send-ControlSignal $first revoked
-        Wait-ControlSignal $first refused
-        Assert-RosterReads 'A.Lookup|A.Lookup|A.Lookup|A.Lookup|A.Offer'
+        Wait-ControlSignal $first refusedControls 4500
+        Assert-RosterReads 'A.Lookup|A.Lookup|A.Lookup|A.Lookup'
         Send-ControlSignal $peer cancel
-        try { Wait-ControlSignal $peer cancelled 4500 }
+        try { Wait-ControlSignal $peer controls 4500 }
         catch {
             [Console]::Error.WriteLine('Shared peer control stages: ' + ($roster.Calls.ToArray() -join '|'))
             throw
         }
         Assert-RosterReads ('B.Lookup|B.Status|B.Disclose|B.Lookup|B.Cancel|B.Disclose|' +
-            'B.Lookup|B.Status|B.Disclose|B.Offer|B.DiscloseOffer')
+            'B.Lookup|B.Status|B.Disclose')
+        Wait-ApprovalCharge $broker 4 3
+        $held = $broker.GetCatalogProgress($id)
+        Assert-CoordinatorFixture ($witness.Held -eq 3 -and $witness.Returned -eq 0 -and
+            -not $witness.TimedOut -and -not $witness.Release.IsSet -and -not $job.Pages.Release.IsSet -and
+            $held.Admissions -eq 1 -and $held.CancellationRequested -and -not $held.Settled -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($issuedActive)) -ceq $charge) (
+            'The cancelled request or its late authorization callbacks lost their charge.'
+        )
+        $witness.Mode = 'Allow'
+        $witness.Release.Set()
+        Wait-ApprovalCharge $broker 1 0
+        Assert-CoordinatorFixture ($witness.Returned -eq 3 -and -not $witness.TimedOut -and
+            $witness.Reads -eq $initialReads + 3 -and $witness.Advances -eq 0) 'Late confirmation did not drain.'
+        Send-ControlSignal $first revokedStart
+        Wait-ControlSignal $first refused
+        Assert-RosterReads 'A.Offer'
+        Send-ControlSignal $peer busy
+        Wait-ControlSignal $peer cancelled 4500
+        Assert-RosterReads 'B.Offer|B.DiscloseOffer'
 
         # Timed-out calls continue to occupy their reader slots until their actual return.
         $roster.Mode = 'HoldStatusA'
@@ -1530,6 +1582,11 @@ function Test-SharedCatalog {
         Assert-CoordinatorClientExit $peer
         $second = [guid]::ParseExact([IO.File]::ReadAllText($peer.PhaseFile + '.issued'), 'D')
         $result = $broker.GetCatalogResult($second)
+        Wait-ApprovalCharge $broker 0 0
+        Assert-CoordinatorFixture ($witness.Reads -eq $initialReads + 3 + 2 + 5 -and
+            $witness.Held -eq 3 -and $witness.Advances -eq 0 -and -not $job.Pages.TimedOut) (
+            'Expected three late returns, two busy confirmations and a fresh five-step start through Dispatch.'
+        )
         Assert-CoordinatorFixture ($second -ne $id -and [object]::ReferenceEquals($plan, $result.Plan) -and
             $result.Decisions.Count -eq 1 -and $result.Decisions[0].Outcome -ceq 'Finding' -and
             ($roster.Dispatches.ToArray() -join '|') -ceq 'A.Dispatch|B.Dispatch') (
@@ -1572,6 +1629,7 @@ function Test-SharedCatalog {
         throw
     }
     finally {
+        $witness.Release.Set()
         $roster.Release.Set()
         $job.Pages.Release.Set()
         if ($null -ne $first) {
@@ -1596,7 +1654,7 @@ function Test-SharedCatalog {
         try {
             $broker.Dispose()
             $script:pilotDrained = $true
-            foreach ($signal in $roster.Held, $roster.Release, $roster.Drained, $job.Pages.Entered, $job.Pages.Release) {
+            foreach ($signal in $witness.Release, $roster.Held, $roster.Release, $roster.Drained, $job.Pages.Entered, $job.Pages.Release) {
                 $signal.Dispose()
             }
         }
@@ -1606,6 +1664,10 @@ function Test-SharedCatalog {
         }
     }
     $pair = Get-IssuedFixturePair $id $second
+    $null = Get-PublicationFixtureFiles $profileRoot @('profile.origin')
+    $null = Get-PublicationFixtureIdentity $history 'profile.origin'
+    [IO.File]::Delete((Join-Path $profileRoot 'profile.origin'))
+    [IO.Directory]::Delete($profileRoot)
     Assert-CoordinatorFixture (@($foregroundReceipts | Sort-Object -Unique).Count -eq 2 -and
         @($foregroundReceipts | Where-Object { $_ -cnotin $pair.Names }).Count -eq 0) 'Wrong shared receipt set.'
     foreach ($file in $pair.Files) { [IO.File]::Delete($file.FullName) }
@@ -9555,6 +9617,7 @@ function Invoke-CoordinatorUserReply {
     $foregroundReceipts = @()
     'PASS packaged shared catalog revoked the connected initiator and allowed the authenticated peer to cancel'
     'PASS packaged shared catalog retained stalled authorization charges and preserved both operation issuers'
+    'PASS packaged profile pressure retained three late confirmations, denied six starts, preserved peer Status and Cancel and admitted fresh work only after settlement'
     'PASS packaged shared catalog rechecked peer summary disclosure without additional reads'
 
     $source = Join-Path $PSScriptRoot 'ForegroundClientFixture.cs'

@@ -378,6 +378,8 @@ try {
                 Assert-EmptyReply ($client.StatusWithCleanup($target)) Denied
                 Assert-EmptyReply ($client.Cancel($target)) Denied
             }
+            [IO.File]::WriteAllText($phaseFile + '.refusedControls', '')
+            Wait-ClientSignal revokedStart
             Assert-EmptyReply ($client.StartNew($Route, $remember)) Denied
             Assert-ClientFixture ($state.Calls -eq 2) 'Revoked operator received an offer.'
             [IO.File]::WriteAllText($phaseFile + '.refused', '')
@@ -777,6 +779,11 @@ try {
                 $state.Calls++
             }.GetNewClosure())
             [IO.File]::WriteAllText($phaseFile + '.ready', '')
+            Wait-ClientSignal pressure
+            # Three real timeouts must retain all profile slots. Continue past the total reader bound.
+            for ($i = 0; $i -lt 6; $i++) { Assert-EmptyReply ($client.StartNew($Route, $remember)) Denied }
+            Assert-ClientFixture ($state.Calls -eq 0) 'Unconfirmed start received an offer.'
+            [IO.File]::WriteAllText($phaseFile + '.pressured', '')
             Wait-ClientSignal inspect
             $id = [guid]::ParseExact([IO.File]::ReadAllText($phaseFile + '.other'), 'D')
             $view = $client.StatusWithCleanup($id)
@@ -791,6 +798,8 @@ try {
             $detail = $client.StatusWithCleanup($id)
             Assert-ClientFixture ($detail.Phase -ceq 'Cancelling' -and $detail.CancellationRequested -and
                 $detail.ReadOutstanding -and -not $detail.Settled) 'The peer lost the outstanding page after cancellation.'
+            [IO.File]::WriteAllText($phaseFile + '.controls', '')
+            Wait-ClientSignal busy
             Assert-EmptyReply ($client.StartNew($Route, $remember)) Busy
             Assert-ClientFixture ($state.Calls -eq 0) 'A held page lost its charge.'
             [IO.File]::WriteAllText($phaseFile + '.cancelled', '')

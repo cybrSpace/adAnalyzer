@@ -444,6 +444,9 @@ public sealed class SyntheticProfileAuthority<T> where T : class
 {
     public T[] Approved;
     public int Index, Reads, Advances;
+    public ManualResetEventSlim Release;
+    public int Held, Returned;
+    public volatile bool TimedOut;
     public volatile string Mode;
     public T Substitute;
     public Func<T> Reader { get { return Read; } }
@@ -451,6 +454,17 @@ public sealed class SyntheticProfileAuthority<T> where T : class
 
     public T Read()
     {
+        // Hold independent calls outside the selection lock. Timed-out callers leave real work behind.
+        if (Mode == "Hold")
+        {
+            Interlocked.Increment(ref Held);
+            if (!Release.Wait(30000))
+            {
+                TimedOut = true;
+                throw new TimeoutException();
+            }
+            Interlocked.Increment(ref Returned);
+        }
         lock (Approved)
         {
             Reads++;

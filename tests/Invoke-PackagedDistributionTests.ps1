@@ -1245,6 +1245,7 @@ try {
                         'PASS packaged restricted journal race between sibling processes recovered the original terminal receipt without replay'
                         'PASS packaged shared catalog revoked the connected initiator and allowed the authenticated peer to cancel'
                         'PASS packaged shared catalog retained stalled authorization charges and preserved both operation issuers'
+                        'PASS packaged profile pressure retained three late confirmations, denied six starts, preserved peer Status and Cancel and admitted fresh work only after settlement'
                         'PASS packaged shared catalog rechecked peer summary disclosure without additional reads'
                         'PASS packaged Windows coordinator kept raw storage and checkpoint Resume private across operator mode and revision changes'
                         'PASS packaged foreground contained real shell descendants and drained all client jobs and streams'
