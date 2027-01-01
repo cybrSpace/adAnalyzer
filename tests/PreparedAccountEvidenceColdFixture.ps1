@@ -116,6 +116,60 @@ try {
         throw 'The recorded password-expiry report did not explain the issued evidence limit without changing the decision.'
     }
 
+    if ($Case -ceq 'Clear') {
+        # Keep the approved content intact. Independently pin a type error and the two size boundaries.
+        $original = $admitted.GetOriginalBytes()
+        $body = [Text.Encoding]::UTF8.GetString($original)
+        $typed = $body.Replace('"schemaVersion":1,', '"schemaVersion":"1",')
+        if ($typed -ceq $body) { throw 'The schema control did not change the declared type.' }
+        $limit = $body + (' ' * (65536 - $original.Length))
+        foreach ($variant in 'Exact','WrongType','Over') {
+            $errorText = $null
+            $content = switch ($variant) {
+                'Exact' { $limit }
+                'WrongType' {
+                    $errorText = 'The selected account evidence has an invalid or unsupported format.'
+                    $typed
+                }
+                'Over' {
+                    $errorText = 'The selected account evidence has an unsupported byte length.'
+                    $limit + ' '
+                }
+            }
+            $bytes = [Text.Encoding]::UTF8.GetBytes($content)
+            $hash = [Security.Cryptography.SHA256]::Create()
+            try { $digest = [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() }
+            finally { $hash.Dispose() }
+            [IO.File]::WriteAllBytes($tamperedPath, $bytes)
+            $stream = [IO.File]::OpenRead($tamperedPath)
+            $output = [Collections.Generic.List[object]]::new()
+            $failure = $null
+            try {
+                try {
+                    & $entry -InputStream $stream -SourcePath $tamperedPath -Sha256 $digest -ArtifactId 'prepared-account' -ArtifactVersion 'v1' *>&1 |
+                        ForEach-Object { $output.Add($_) }
+                }
+                catch { $failure = $_.Exception.GetBaseException() }
+                if (-not $stream.CanRead -or $stream.Position -ne $bytes.Length) { throw 'The borrowed input was closed or not consumed.' }
+            }
+            finally { $stream.Dispose() }
+            if ($errorText) {
+                if ($output.Count -ne 0 -or $failure -isnot [IO.InvalidDataException] -or $failure.Message -cne $errorText) {
+                    throw "Wrong cold refusal or partial output for $variant."
+                }
+            }
+            else {
+                if ($failure -or $output.Count -ne 1 -or $bytes.Length -ne 65536) { throw 'The exact byte limit did not admit one original.' }
+                $saved = [ADAnalyzer.Assessment.Reports]::Generate($output[0], $output[0].Recorded)
+                if ($saved.EvidenceSha256 -cne $digest -or $saved.Execution -cne 'Recorded' -or
+                    $saved.EvaluationId -cne $report.EvaluationId -or $saved.Outcome -cne $report.Outcome) {
+                    throw 'Padding changed the recorded decision or its attribution.'
+                }
+            }
+        }
+        'PASS prepared schema type and 65536 versus 65537 bytes'
+    }
+
     $tampered = $admitted.GetOriginalBytes()
     $tampered[0] = 0
     [IO.File]::WriteAllBytes($tamperedPath, $tampered)

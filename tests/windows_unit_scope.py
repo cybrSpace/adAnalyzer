@@ -74,9 +74,8 @@ PACKAGE = {
 }
 ROUTES = {path: owner for owner, paths in PACKAGE.items() for path in paths}
 
-# These helpers are consumed by the standalone etc scripts in Auxiliary.
-for helper in ("ADHostScanState", "ADPrincipalGroupReader", "ADLocalGroupReader"):
-    OWNERS[f"bin/{helper}.ps1"] = ("Invoke-AuxiliaryTests.ps1",)
+# Both group readers and the worker formatter serve the standalone etc scripts.
+OWNERS["bin/ADLocalGroupReader.ps1"] = ("Invoke-AuxiliaryTests.ps1",)
 
 # The packaged smoke stage runs the unpacked ADMX resolver. Include the registry,
 # XML and assessment consumers as well as the direct policy contract.

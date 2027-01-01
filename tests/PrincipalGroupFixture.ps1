@@ -107,7 +107,7 @@ function ConvertTo-PrincipalFixtureSource([string]$Path) {
 
 function New-PrincipalFixturePackage([string]$Stage) {
     $names = @(
-        'bin/ADPrincipalGroupReader.ps1'
+        'bin/ADLocalGroupReader.ps1'
         'etc/Get-ServerHPA.ps1'
         'etc/Get-ServerHPA copy.ps1'
     )
@@ -226,6 +226,29 @@ function Invoke-PrincipalDirectCases {
     }
     Assert-Principal ($diagnostics.Count -eq 2 -and $diagnostics[0] -match 'fixture group cleanup failure' -and
         $diagnostics[1] -match 'fixture context cleanup failure') 'Secondary cleanup evidence or its order changed'
+
+    # On a successful lookup, the first disposal failure becomes primary.
+    [ADAnalyzer.PrincipalFixture.Probe]::Reset('BothDispose')
+    $emitted.Clear()
+    $failure = $null
+    try {
+        $owner.Read('fixture-host', 'FixtureGroup') | ForEach-Object { $emitted.Add($_) }
+    }
+    catch {
+        $failure = $_
+    }
+    Assert-Principal ($null -ne $failure -and $emitted.Count -eq 0 -and
+        $failure.Exception.Message -match 'fixture group cleanup failure') 'Direct cleanup lost the primary group error or exposed the snapshot'
+    Assert-PrincipalLifecycle 2
+    $exception = $failure.Exception
+    while ($null -ne $exception -and -not $exception.Data.Contains('ADAnalyzerCleanupErrors')) {
+        $exception = $exception.InnerException
+    }
+    Assert-Principal ($null -ne $exception) 'Direct cleanup lost its secondary diagnostic'
+    $diagnostics = @($exception.Data['ADAnalyzerCleanupErrors'])
+    Assert-Principal ($diagnostics.Count -eq 1 -and
+        $diagnostics[0] -match 'fixture context cleanup failure') 'Direct cleanup must retain only the secondary context error'
+
     [ADAnalyzer.PrincipalFixture.Probe]::Reset('')
     Assert-PrincipalSnapshot ($owner.Read('fixture-host', 'FixtureGroup'))
     Assert-PrincipalLifecycle 2
@@ -265,16 +288,25 @@ $ErrorActionPreference = 'Stop'
 $global:ADAnalyzerHpaFrameworkLoads = 0
 $global:ADAnalyzerHpaFrameworkBlocked = $false
 $global:ADAnalyzerHpaPromptBlocked = $true
-if ('ADAnalyzerPrincipalGroupReader' -as [type]) {
-    throw 'Worker inherited a preloaded reader'
+if (('ADAnalyzerPrincipalGroupReader' -as [type]) -or ('ADAnalyzerLocalGroupReader' -as [type]) -or
+    ('ADAnalyzerHostScanState' -as [type])) {
+    throw 'Worker inherited a preloaded host class'
 }
 [ADAnalyzer.PrincipalFixture.Probe]::Reset('')
 $borrowed = [pscustomobject]@{ Disposed = $false }
 $borrowed | Add-Member ScriptMethod Dispose { $this.Disposed = $true }
 $rows = @(Connect-WindowsServer -context fixture-host -principal FixtureGroup -domain $borrowed -Credential $Credential)
 if ($rows.Count -ne 1 -or $borrowed.Disposed -or $global:ADAnalyzerHpaFrameworkLoads -ne 1 -or
-    (Test-Path -LiteralPath 'Function:Get-ServerHPA')) {
+    (Test-Path -LiteralPath 'Function:Get-ServerHPA') -or ('ADAnalyzerHostScanState' -as [type])) {
     throw 'Worker could not load its private named reader without leaking a dependency or disposing borrowed data'
+}
+# Keep the named read as the first operation. Formatting in the same worker must not reopen it.
+$global:ADAnalyzerHpaFrameworkBlocked = $true
+$message = Format-WindowsServerException -value $constant['error']['denied']['value'][0]
+if ($message -cne 'server_exception(access denied)' -or $global:ADAnalyzerHpaFrameworkLoads -ne 1 -or
+    [ADAnalyzer.PrincipalFixture.Probe]::Contexts -ne 1 -or ('ADAnalyzerHostScanState' -as [type]) -or
+    ('ADAnalyzerLocalGroupReader' -as [type]) -or ('ADAnalyzerPrincipalGroupReader' -as [type])) {
+    throw 'Formatting reopened the reader or left a host type in the worker'
 }
 $rows[0]
 '@
@@ -309,6 +341,9 @@ if ($Mode -eq 'Inert') {
     $target = 'caller-target'
     $output = @(. $path)
     $owner = [ADAnalyzerPrincipalGroupReader]::new()
+    $local = [ADAnalyzerLocalGroupReader]::new()
+    $peer = Join-Path $RepositoryRoot 'etc/Get-LocalGroup.ps1'
+    $peerOutput = @(. $peer)
     $otherName = if ($ScriptName -ceq 'Get-ServerHPA.ps1') {
         'Get-ServerHPA copy.ps1'
     }
@@ -318,7 +353,8 @@ if ($Mode -eq 'Inert') {
     $other = Join-Path $RepositoryRoot ('etc/' + $otherName)
     $alternateOutput = @(. $other)
     $alternateOwner = [ADAnalyzerPrincipalGroupReader]::new()
-    Assert-Principal ($output.Count -eq 0 -and
+    Assert-Principal ($output.Count -eq 0 -and $peerOutput.Count -eq 0 -and
+        [object]::ReferenceEquals($local.GetType(), [ADAnalyzerLocalGroupReader]::new().GetType()) -and
         $alternateOutput.Count -eq 0 -and $global:ADAnalyzerHpaFrameworkLoads -eq 0 -and
         [ADAnalyzer.PrincipalFixture.Probe]::Prompts -eq 0 -and
         [ADAnalyzer.PrincipalFixture.Probe]::Contexts -eq 0 -and

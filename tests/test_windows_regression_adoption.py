@@ -1,14 +1,16 @@
 """Event, coverage, and diagnostic checks for the standard Windows test route."""
 
 import copy
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from test_windows_suite_pilot import CONTEXT, transcript
 import windows_regression_ci as ci
 import windows_unit_scope as unit_scope
 
@@ -158,6 +160,8 @@ class EventContextTests(unittest.TestCase):
         for bad in ("", xml[:-1], xml * 2, xml.replace(" M", " A"), xml.replace("100644", "100755"),
                     xml + status + ".github/workflows/powershell-tests.yml\0",
                     xml + status + "tests/UnknownCollectorClassFixture.ps1\0",
+                    status + "bin/ADPrincipalGroupReader.ps1\0", status + "tmp/retired-bin/ADPrincipalGroupReader.ps1\0",
+                    status + "bin/ADHostScanState.ps1\0", status + "tmp/retired-bin/ADHostScanState.ps1\0",
                     status + "bin/AssessmentHost.ps1\0", status + "tests/RetryFixture.ps1\nother\0"):
             with self.subTest(diff=bad):
                 self.assertIsNone(select(diff=bad))
@@ -401,7 +405,7 @@ class CompletionTests(unittest.TestCase):
             ci.verify_completion(packaged, (unit[0], groups[1]), affected=affected)
 
         smoke = ["PACKAGE_CHECK_SCOPE=FastSmoke", "PACKAGE_SMOKE_LOADERS=Class,Command",
-                 "COLD_CLIENT=StandaloneMixedCaseFile", "PACKAGE_FILES=59", f"PACKAGE_TREE={TREE}",
+                 "COLD_CLIENT=StandaloneMixedCaseFile", "PACKAGE_FILES=51", f"PACKAGE_TREE={TREE}",
                  "PACKAGE_INVENTORY_SHA256=" + "f" * 64,
                  "PASS unpacked package inventory matches tracked Git bytes",
                  "PASS unpacked Windows bundled assembly identity via Manifest and Binary"]
@@ -510,6 +514,109 @@ class CompletionTests(unittest.TestCase):
                 row["jobAccounting"][name] = number
             with self.subTest(name=name), self.assertRaises(BAD):
                 ci.verify_completion(value)
+
+        # Exercise the standard wrapper, including failure replay and private teardown.
+        # Both groups always emit all passing suite summaries, even when a child stalls.
+        grace = ci.runner.PROCESS_GRACE * 1_000_000_000
+        for case, delay, refusal in (
+                ("timely", grace - 1, None),
+                ("at grace", grace, "did not settle after its root exited"),
+                ("late", grace + 1, "did not settle after its root exited"),
+                ("skip", 0, "skipped scenario"),
+                ("timeout", ci.runner.PHASE_TIMEOUT * 1_000_000_000 - 1, "exceeded its deadline")):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                self.assert_wrapper_result(Path(folder), case, delay, refusal)
+
+    def assert_wrapper_result(self, root, case, delay, refusal):
+        args = SimpleNamespace(output=root / "output", version="7.6.10", engine=Path(__file__).resolve())
+        groups = ci.evidence.DISTRIBUTION_SPLIT
+        jobs, closed, streams = {}, [], {}
+        now = 0
+
+        def advance(seconds):
+            nonlocal now
+            self.assertEqual(now, 1)  # One pending poll, then a scheduler delay.
+            self.assertGreater(seconds, 0)
+            self.assertGreater(delay, 0)
+            now += delay
+
+        @contextmanager
+        def prepare(command, checkout, env, stdout, stderr):
+            group = command[command.index("-SuiteGroup") + 1]
+            second = group == groups[1]
+            self.assertEqual(env["GITHUB_WORKSPACE"], str(checkout))
+            self.assertEqual((stdout, stderr),
+                             (args.output / group / "stdout.log", args.output / group / "stderr.log"))
+            lines = transcript(args.version, group)
+            lines[0] = "Test executable: " + command[0]
+            if second:
+                lines.insert(lines.index("PILOT_SUITE_BEGIN " + SERIAL[0]) + 1, "PACKAGE_CHECK_SCOPE=Full")
+            streams[stdout] = ("\n".join(lines) + "\n").encode()
+            streams[stderr] = b"SKIP required package child\n" if second and case == "skip" else b""
+            stdout.write_bytes(streams[stdout])
+            stderr.write_bytes(streams[stderr])
+            job = jobs[group] = Mock()
+
+            def poll():
+                nonlocal now
+                # Both roots are alive for the wrapper's initial overlap check.
+                if job.poll.call_count <= (1 if second else 2):
+                    return None
+                now = max(now, 1)
+                return None if second and case == "timeout" else 0
+
+            job.poll.side_effect = poll
+            job.stop.return_value = True
+            job.limit_configuration.return_value = {"limitFlags": 0x2008, "activeProcessLimit": 48}
+            settled = {"activeProcesses": 0, "terminatedForLimits": 0, "totalProcesses": 2}
+            job.accounting.return_value = settled
+            if second and case not in ("skip", "timeout"):
+                job.accounting.side_effect = [dict(settled, activeProcesses=1), settled]
+            if not second and case == "timeout":
+                job.stop.side_effect = OSError("synthetic stop failure")
+            try:
+                yield job
+            finally:
+                closed.append(group)
+
+        out, err = io.StringIO(), io.StringIO()
+        plan = dict(CONTEXT, packageScope="Full", deferred=[]), ()
+        with (redirect_stdout(out), redirect_stderr(err),
+              patch.dict(ci.runner.os.environ, RUNNER_TEMP=str(root)),
+              patch.object(ci, "os", SimpleNamespace(name="nt", environ={})),
+              patch.object(ci, "execution_plan", return_value=plan),
+              patch.object(ci, "time", SimpleNamespace(monotonic_ns=lambda: now)),
+              patch.object(ci.runner, "time", SimpleNamespace(sleep=advance)),
+              patch.object(ci.runner, "prepare_directory", side_effect=lambda _, path, *rest: path.mkdir()),
+              patch.object(ci.runner, "assert_checkout"),
+              patch.object(ci.evidence, "find_tool_digest", return_value="1" * 64),
+              patch.object(ci.runner, "PreparedJob", prepare)):
+            if refusal:
+                with self.assertRaisesRegex(ci.evidence.EvidenceError, refusal):
+                    ci.run(args)
+            else:
+                receipt = ci.run(args)
+                self.assertCountEqual(receipt["suiteIds"], SERIAL)
+                sample = receipt["result"]["samples"][1]
+                self.assertEqual(sample["finished"] - sample["rootExited"], delay)
+
+        self.assertEqual(closed, list(reversed(groups)))
+        self.assertEqual(len(streams), 4)
+        self.assertEqual(list(root.iterdir()), [args.output])
+        self.assertEqual("STANDARD_WINDOWS_RECEIPT=" in out.getvalue(), not refusal)
+        self.assertEqual("synthetic stop failure" in err.getvalue(), case == "timeout")
+        for group, job in jobs.items():
+            job.resume.assert_called_once_with()
+            if case in ("timely", "skip"):
+                job.stop.assert_not_called()
+            else:
+                job.stop.assert_called_once_with(ci.runner.PROCESS_GRACE)
+            self.assertIn("Suite group " + group, out.getvalue())
+        files = {path for path in args.output.rglob("*") if path.is_file()}
+        self.assertEqual(files, set(streams) if refusal else {*streams, args.output / "receipt.json"})
+        self.assertLess(sum(map(len, streams.values())), 128 * 1024)
+        for path, raw in streams.items():
+            self.assertEqual(path.read_bytes(), raw)
 
 
 class RawReplayTests(unittest.TestCase):

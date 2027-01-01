@@ -319,34 +319,36 @@ namespace ADAnalyzer.Assessment
                     throw CatalogInput.Invalid();
                 rangesLeft -= ranges.Length;
                 int expected = 0;
+                bool follow = true;
                 for (int i = 0; i < ranges.Length; i++)
                 {
                     cancellation.ThrowIfCancellationRequested();
                     var range = CatalogInput.Map(ranges[i], 3);
                     object start, terminal;
                     var ids = range.TryGetValue("Ids", out raw) ? raw as Array : null;
-                    if (!range.TryGetValue("Start", out start) || !expected.Equals(start) ||
-                        !range.TryGetValue("Terminal", out terminal) || !(terminal is bool) ||
-                        (!(ids is object[]) && !(ids is Guid[])) || (ids.Length == 0 && !(bool)terminal))
-                    {
-                        Complete = false;
-                        return;
-                    }
-                    if (ids.Length > edgesLeft)
+                    // All supplied links consume capacity. Only a contiguous prefix proves membership.
+                    int count = ids == null ? 0 : ids.Length;
+                    if (count > edgesLeft)
                         throw CatalogInput.Invalid();
-                    edgesLeft -= ids.Length;
-                    // Offsets count returned links. The traversal counts unique groups.
+                    edgesLeft -= count;
+                    if (!follow || !range.TryGetValue("Start", out start) || !expected.Equals(start) ||
+                        !range.TryGetValue("Terminal", out terminal) || !(terminal is bool) ||
+                        (!(ids is object[]) && !(ids is Guid[])) || (count == 0 && !(bool)terminal))
+                    {
+                        follow = false;
+                        continue;
+                    }
                     foreach (object id in ids)
                     {
                         cancellation.ThrowIfCancellationRequested();
                         Add(from, id);
                     }
-                    expected += ids.Length;
+                    expected += count;
                     if ((bool)terminal)
                     {
-                        if (i != ranges.Length - 1)
-                            Complete = false;
-                        return;
+                        if (i == ranges.Length - 1)
+                            return;
+                        follow = false;
                     }
                 }
                 Complete = false;
@@ -1026,7 +1028,14 @@ namespace ADAnalyzer.Assessment
 
         internal IEnumerable<string> ConflictingFields(PolicyReference policy)
         {
-            foreach (var pair in versions[Tuple.Create(policy.PolicyId, policy.Version)])
+            var fields = versions[Tuple.Create(policy.PolicyId, policy.Version)];
+            // An administrator-only observation may omit minutes. A positive
+            // duration on the same revision contradicts that omission too.
+            object mode, minutes;
+            if (fields.TryGetValue("resultant.unlockMode", out mode) && "AdministratorOnly".Equals(mode) &&
+                fields.TryGetValue("resultant.durationMinutes", out minutes) && minutes is int && (int)minutes > 0)
+                yield return "resultant.durationMinutes";
+            foreach (var pair in fields)
                 if (pair.Key != Rank && Object.ReferenceEquals(pair.Value, Disputed))
                     yield return pair.Key;
         }
@@ -1169,20 +1178,35 @@ namespace ADAnalyzer.Assessment
         internal IEnumerable<string> Fields { get { foreach (string key in fields) yield return key; } }
         internal IEnumerable<string> Parameters { get { foreach (string key in parameters) yield return key; } }
 
-        private RulePredicate(object expression)
+        internal bool TestsDifferentReference(string field, string reference)
         {
+            return root.Op == "ne" && !root.Policy && root.Field == field && !root.Parameter && root.Key == reference;
+        }
+
+        private readonly bool user;
+
+        private RulePredicate(object expression, string family)
+        {
+            user = family == "User";
             int remaining = 128;
             root = Parse(expression, 0, ref remaining);
         }
 
-        internal static RulePredicate Compile(object expression)
+        internal static RulePredicate Compile(object expression, string family = null)
         {
-            return new RulePredicate(expression);
+            return new RulePredicate(expression, family);
         }
 
         internal bool? Test(IDictionary<string, object> facts, IDictionary<string, object> parameters)
         {
             return root.Evaluate(facts, parameters);
+        }
+
+        // Validate normalized profile operands even in branches that evaluation could skip.
+        // Observations and ref operands remain unknown until a row is evaluated.
+        internal void RequireParameters(Dictionary<string, object> values)
+        {
+            root.RequireParameters(values);
         }
 
         private static ArgumentException Invalid()
@@ -1276,9 +1300,13 @@ namespace ADAnalyzer.Assessment
             {
                 case "eq": case "ne":
                     if (node.Key == null && value != null && !Scalar(value)) throw Invalid();
+                    node.AdminCount = user && ((!policy && field == "adminCount") ||
+                        (!node.Parameter && node.Key == "adminCount"));
                     break;
                 case "lt": case "lte": case "gt": case "gte":
-                    if (node.Key == null && !Number(value)) throw Invalid();
+                    // Ordered UTC comparisons require a typed timestamp from a parameter or reference.
+                    if (node.Key == null && (!Number(value) || field.EndsWith("Utc", StringComparison.Ordinal)))
+                        throw Invalid();
                     break;
                 case "contains":
                     if (node.Key == null && !Text(value)) throw Invalid();
@@ -1322,9 +1350,48 @@ namespace ADAnalyzer.Assessment
         {
             internal bool? Constant;
             internal string Op, Field, Key;
-            internal bool Policy, Parameter, EmptySetting;
+            internal bool Policy, Parameter, EmptySetting, AdminCount;
             internal object Literal;
             internal Node[] Children;
+
+            internal void RequireParameters(Dictionary<string, object> values)
+            {
+                if (Children != null)
+                    foreach (var child in Children) child.RequireParameters(values);
+                if (Policy) RequireOperand(values, Field, true);
+                if (Parameter) RequireOperand(values, Key, false);
+                // Two individually valid scalars can still be incomparable. Leave observed operands for Scan.
+                if (Policy && (Parameter || Key == null) && (Op == "eq" || Op == "ne") &&
+                    !Equal(Field, values[Field], Parameter ? values[Key] : Literal).HasValue)
+                    throw Invalid();
+            }
+
+            private void RequireOperand(Dictionary<string, object> values, string name, bool left)
+            {
+                object value;
+                if (!values.TryGetValue(name, out value)) throw Invalid();
+                bool valid;
+                switch (Op)
+                {
+                    case "eq": case "ne":
+                        valid = Scalar(value);
+                        break;
+                    case "lt": case "lte": case "gt": case "gte":
+                        valid = Field.EndsWith("Utc", StringComparison.Ordinal) ? value is DateTimeOffset : Number(value);
+                        break;
+                    case "contains":
+                        valid = left ? value is string[] : Text(value);
+                        break;
+                    case "in": case "notIn":
+                        valid = left ? Text(value) : value is string[];
+                        break;
+                    case "setEq": case "subsetOf": case "intersects":
+                        valid = value is string[];
+                        break;
+                    default: throw Invalid();
+                }
+                if (!valid) throw Invalid();
+            }
 
             internal bool? Evaluate(IDictionary<string, object> facts, IDictionary<string, object> parameters)
             {
@@ -1356,6 +1423,12 @@ namespace ADAnalyzer.Assessment
                 switch (Op)
                 {
                     case "eq": case "ne":
+                        // The row stores in-range adminCount as Int32. Respect an equivalent Int64 rule operand.
+                        if (AdminCount)
+                        {
+                            left = CatalogInput.NormalizeCount(left);
+                            right = CatalogInput.NormalizeCount(right);
+                        }
                         bool? equal = Equal(Field, left, right);
                         return Op == "eq" ? equal : !equal;
                     case "contains":
@@ -1611,7 +1684,7 @@ namespace ADAnalyzer.Assessment
 
             internal static RecordedReport CreateIndexed(IssuedCatalog issued, long budget)
             {
-                using (var output = new Measure(budget))
+                using (var output = new MeasuringStream(budget))
                 {
                     var authority = Encode(issued, output, new DirectoryIndex(output));
                     string selection = "Catalog2:" + Text(output.Length) + ":" + output.Finish() +
@@ -1620,12 +1693,12 @@ namespace ADAnalyzer.Assessment
                 }
             }
 
-            private sealed class Measure : Stream
+            private sealed class MeasuringStream : Stream
             {
                 private readonly SHA256 hash = SHA256.Create();
                 private readonly long budget;
                 private long written;
-                internal Measure(long budget) { this.budget = budget; }
+                internal MeasuringStream(long budget) { this.budget = budget; }
                 public override bool CanRead { get { return false; } }
                 public override bool CanSeek { get { return false; } }
                 public override bool CanWrite { get { return true; } }
@@ -1858,9 +1931,9 @@ namespace ADAnalyzer.Assessment
             internal sealed class LimitExceeded : IOException { }
 
             // Allocate once on explicit selection. Keep the owned array and exact length, not a second full copy.
-            private sealed class Buffer : MemoryStream
+            private sealed class CaptureBuffer : MemoryStream
             {
-                internal Buffer(int budget) : base(new byte[budget], 0, budget, true, true)
+                internal CaptureBuffer(int budget) : base(new byte[budget], 0, budget, true, true)
                 {
                     SetLength(0);
                 }
@@ -1934,7 +2007,7 @@ namespace ADAnalyzer.Assessment
 
             internal static RecordedReport Create(IssuedCatalog issued, int budget)
             {
-                using (var buffer = new Buffer(budget))
+                using (var buffer = new CaptureBuffer(budget))
                 {
                     string authority = Encode(issued, buffer, null);
                     int length = checked((int)buffer.Length);
@@ -2108,13 +2181,13 @@ namespace ADAnalyzer.Assessment
                 return Reader(bytes, length);
             }
 
-            private sealed class Order : IDisposable
+            private sealed class PositionDigest : IDisposable
             {
                 private readonly SHA256 hash = SHA256.Create();
                 private readonly CryptoStream stream;
                 private readonly BinaryWriter writer;
 
-                internal Order()
+                internal PositionDigest()
                 {
                     stream = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write);
                     writer = new BinaryWriter(stream, Utf8);
@@ -2149,7 +2222,7 @@ namespace ADAnalyzer.Assessment
             // Compute the independent position commitment from the final evaluation, never from XML.
             private static string IssuedPositions(IssuedCatalog issued, string authority)
             {
-                using (var keys = new Order())
+                using (var keys = new PositionDigest())
                 {
                     var answer = issued.Result;
                     var plan = answer.Plan;
@@ -2203,7 +2276,7 @@ namespace ADAnalyzer.Assessment
             private static string DecodedPositions(XmlReader xml)
             {
                 using (xml)
-                using (var keys = new Order())
+                using (var keys = new PositionDigest())
                 {
                     if (!xml.Read() || xml.Name != "Catalog" || xml["Version"] != "1")
                         throw Invalid();
@@ -2649,6 +2722,20 @@ namespace ADAnalyzer.Assessment
             return "report-" + partition.ToString("N") + "-" + request.ToString("N");
         }
 
+        private static string[] ReadChoice(byte[] saved, string custody, Guid partition, Guid request,
+            out Guid attempt)
+        {
+            var fields = Fields(saved, "Choice", custody, 16);
+            string key = Key(partition, request);
+            if (fields[0] != partition.ToString("D") || fields[8] != request.ToString("D") ||
+                !Guid.TryParseExact(fields[9], "D", out attempt) || attempt == Guid.Empty ||
+                fields[9] != attempt.ToString("D") || fields[10] != ScanCoordinator.RecordedReport.Role ||
+                fields[11] != Audience || fields[12] != key + "-" + attempt.ToString("N") + ".stage" ||
+                fields[13] != key + ".catalog")
+                throw new InvalidDataException("The report choice has changed.");
+            return fields;
+        }
+
         // Recover only the selectors for this exact choice. Reconcile separately authenticates
         // the entire choice against the reapproved host, profile, role, issuer and revision.
         internal static string RecoverChoice(CheckpointProfile store, string custody, Guid partition,
@@ -2661,22 +2748,9 @@ namespace ADAnalyzer.Assessment
                 var saved = Read(directory, Key(partition, request) + ".choice");
                 if (saved == null)
                     throw new InvalidOperationException("The selected report choice is unavailable.");
-                using (var input = new BinaryReader(new MemoryStream(saved, false), new UTF8Encoding(false, true)))
-                {
-                    if (input.ReadString() != "ADAnalyzer.CatalogPublication.1" || input.ReadString() != "Choice" ||
-                        input.ReadString() != custody || input.ReadString() != partition.ToString("D"))
-                        throw new InvalidDataException("The report choice has changed.");
-                    // Select the independently approved edition. Reconcile checks the full bytes.
-                    for (int i = 0; i < 3; ++i)
-                        input.ReadString();
-                    string intent = input.ReadString();
-                    input.ReadString(); // Broker.
-                    caller = input.ReadString();
-                    input.ReadString(); // Reader.
-                    if (input.ReadString() != request.ToString("D") || !Guid.TryParseExact(input.ReadString(), "D", out attempt))
-                        throw new InvalidDataException("Missing original report attempt.");
-                    return intent;
-                }
+                var fields = ReadChoice(saved, custody, partition, request, out attempt);
+                caller = fields[6];
+                return fields[4];
             }
         }
 
@@ -2829,6 +2903,52 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        // Called only for an authenticated refusal under the store lease. The active file
+        // repeats the protected Intent, even if its request-local copy has since been lost.
+        private static bool ReservationAllowsRefusal(CheckpointDirectory directory, string refusedChoice)
+        {
+            try
+            {
+                var active = Read(directory, Outstanding);
+                if (active == null)
+                    return true;
+
+                string bound;
+                using (var reader = new BinaryReader(new MemoryStream(active, false), new UTF8Encoding(false, true)))
+                {
+                    if (reader.ReadString() != "ADAnalyzer.CatalogPublication.1" || reader.ReadString() != "Intent")
+                        return false;
+                    bound = reader.ReadString();
+                }
+                if (bound == refusedChoice)
+                    return false;
+                byte[] digest = Convert.FromBase64String(bound);
+                if (digest.Length != 32 || Convert.ToBase64String(digest) != bound)
+                    return false;
+
+                // Use the existing bounded decoder for both generations. A different
+                // digest on a truncated or malformed reservation proves nothing.
+                var issued = new Content(Fields(active, "Intent", bound, 7)).Issued;
+                for (int i = 1; i <= 3; ++i)
+                {
+                    Guid id;
+                    if (!Guid.TryParseExact(issued[i], "D", out id) || id == Guid.Empty)
+                        return false;
+                }
+                DateTimeOffset completed;
+                return DateTimeOffset.TryParseExact(issued[4], "o", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out completed) && completed.Offset == TimeSpan.Zero &&
+                    completed != default(DateTimeOffset);
+            }
+            catch (Exception error)
+            {
+                if (!(error is InvalidDataException || error is IOException ||
+                    error is FormatException || error is ArgumentException || error is CryptographicException))
+                    throw;
+                return false;
+            }
+        }
+
         // Authenticate the same receipt chain for read-only inspection and explicit recovery.
         // An identity is usable only after the exact stage reached the prepared state.
         private string ReadOutcome(CheckpointDirectory directory, string purpose,
@@ -2841,17 +2961,18 @@ namespace ADAnalyzer.Assessment
             byte[] failed = Read(directory, prefix + ".failed");
             if (intent == null)
             {
-                if (Read(directory, Outstanding) != null || Read(directory, prefix + ".owned") != null ||
-                    Read(directory, prefix + ".prepared") != null || Read(directory, prefix + ".done") != null)
+                if (Read(directory, prefix + ".owned") != null || Read(directory, prefix + ".prepared") != null ||
+                    Read(directory, prefix + ".done") != null || Read(directory, prefix + ".settled") != null ||
+                    Read(directory, prefix + ".retiring") != null)
                     return "Unresolved";
-                if (failed != null)
-                {
-                    string reason = Fields(failed, "NoReport", Digest(choice), 3)[0];
-                    if (reason != "Failed" && reason != "Withheld")
-                        throw new InvalidDataException("Unexpected terminal report reason.");
-                    return reason;
-                }
-                return "NoConfirmedIntent";
+                if (failed == null)
+                    return Read(directory, Outstanding) == null ? "NoConfirmedIntent" : "Unresolved";
+
+                string binding = Digest(choice);
+                string reason = Fields(failed, "NoReport", binding, 3)[0];
+                if (reason != "Failed" && reason != "Withheld")
+                    throw new InvalidDataException("Unexpected terminal report reason.");
+                return ReservationAllowsRefusal(directory, binding) ? reason : "Unresolved";
             }
             if (failed != null)
                 return "Unresolved";
@@ -2925,6 +3046,18 @@ namespace ADAnalyzer.Assessment
                 approval.ProfileId, approval.Route.ToString("D")));
         }
 
+        // The ticket must still identify the same receipt chain when a restart finds
+        // only the retirement claim. Derive the last three digests on both paths.
+        private static byte[] SettlementTicket(string binding, DateTimeOffset due, string selection,
+            string identity, Guid attempt, string choiceDigest, string intentDigest, string destination)
+        {
+            string owned = Digest(Encode("Owned", intentDigest, identity));
+            string prepared = Digest(Encode("Prepared", owned, destination));
+            return Encode("Settled", binding, due.ToString("o", CultureInfo.InvariantCulture), selection,
+                identity, attempt.ToString("N"), choiceDigest, intentDigest, owned, prepared,
+                Digest(Encode("Done", prepared, "Published")));
+        }
+
         // This ticket survives request-batch turnover. Each digest binds the receipt for this
         // exact publication, including its original edition and attempt, even after partial removal.
         internal void ConfirmSettlement()
@@ -2940,12 +3073,8 @@ namespace ADAnalyzer.Assessment
                 if (ReadOutcome(directory, "Retention", out intent, out content, out identity) != "Published" ||
                     !content.Expires.HasValue || Read(directory, prefix + ".retiring") != null)
                     return;
-                string owned = Digest(Encode("Owned", Digest(intent), identity));
-                string prepared = Digest(Encode("Prepared", owned, destination));
-                var ticket = Encode("Settled", PartitionBinding(Custody, prefix, Original),
-                    content.Expires.Value.ToString("o", CultureInfo.InvariantCulture), content.Selection,
-                    identity, Attempt.ToString("N"), Digest(choice), Digest(intent), owned, prepared,
-                    Digest(Encode("Done", prepared, "Published")));
+                var ticket = SettlementTicket(PartitionBinding(Custody, prefix, Original), content.Expires.Value,
+                    content.Selection, identity, Attempt, Digest(choice), Digest(intent), destination);
                 Require(directory, "Retention", content.Selection);
                 Confirm(directory, prefix + ".settled", ticket);
             }
@@ -2987,7 +3116,7 @@ namespace ADAnalyzer.Assessment
                         {
                             if (lease == null || Read(directory, Outstanding) != null)
                                 return;
-                            Retire(directory, key, PartitionBinding(custody, key, approval),
+                            Retire(directory, custody, partition, id, approval,
                                 suffix == ".retiring", now, clock, current);
                         }
                     }
@@ -3001,9 +3130,11 @@ namespace ADAnalyzer.Assessment
             }
         }
 
-        private static void Retire(CheckpointDirectory directory, string key, string binding, bool resume,
-            DateTimeOffset now, Func<DateTimeOffset> clock, Func<bool> current)
+        private static void Retire(CheckpointDirectory directory, string custody, Guid partition, Guid request,
+            CatalogApproval approval, bool resume, DateTimeOffset now, Func<DateTimeOffset> clock, Func<bool> current)
         {
+            string key = Key(partition, request);
+            string binding = PartitionBinding(custody, key, approval);
             var pending = Read(directory, key + ".retiring");
             if (resume != (pending != null) || Read(directory, key + ".failed") != null)
                 return;
@@ -3019,6 +3150,17 @@ namespace ADAnalyzer.Assessment
                 return;
             var content = new Content(fields[1]);
             var attempt = Guid.ParseExact(fields[3], "N");
+            if (attempt == Guid.Empty)
+                return;
+            for (int i = 4; i <= 5; ++i)
+            {
+                var digest = Convert.FromBase64String(fields[i]);
+                if (digest.Length != 32 || Convert.ToBase64String(digest) != fields[i])
+                    return;
+            }
+            string destination = key + ".catalog";
+            Match(ticket, SettlementTicket(binding, due, content.Selection, fields[2], attempt,
+                fields[4], fields[5], destination));
             using (var stage = CheckpointStore.OpenExisting(directory, key + "-" + attempt.ToString("N") + ".stage"))
                 if (stage != null)
                     return;
@@ -3036,10 +3178,25 @@ namespace ADAnalyzer.Assessment
                 var record = Read(directory, key + children[i]);
                 if (record == null ? !resume : Digest(record) != fields[4 + i])
                     return;
+                if (record != null && children[i] == ".choice")
+                {
+                    // The ticket repeats the attempt independently of the choice digest. A prior
+                    // profile revision is eligible, but its partition and publication must agree.
+                    Guid selected;
+                    var choice = ReadChoice(record, custody, partition, request, out selected);
+                    if (selected != attempt || choice[1] != approval.ProfileId ||
+                        choice[2] != approval.Route.ToString("D") || choice[5] != approval.Broker)
+                        return;
+                }
+                if (record != null && children[i] == ".intent")
+                {
+                    var original = new Content(Fields(record, "Intent", fields[4], 7));
+                    if (original.Expires != due || original.Selection != content.Selection)
+                        return;
+                }
             }
             // An active reader denies this exclusive open. A durable retirement claim is
             // required before deleting the original and for every restart with missing children.
-            string destination = key + ".catalog";
             if (!directory.DiscardAuthenticatedChild(destination, file =>
             {
                 if (directory.GetProtectedChildIdentity(file, destination) != fields[2] || !content.Matches(file))

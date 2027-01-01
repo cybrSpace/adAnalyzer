@@ -56,8 +56,8 @@ foreach ($line in (Invoke-PackageGit (@('ls-tree', '-r', '--full-tree', $SourceT
 [string[]]$expectedPaths = @($expectedBlobs.Keys)
 [Array]::Sort($expectedPaths, [StringComparer]::Ordinal)
 $shippedBinFiles = @($expectedPaths.Where({ $_.StartsWith('bin/', [StringComparison]::Ordinal) }))
-if ($shippedBinFiles.Count -ne 37 -or $expectedPaths.Count -ne 59) {
-    throw 'The direct-source package must contain 37 files in bin/ and 59 shipped files in total.'
+if ($shippedBinFiles.Count -ne 35 -or $expectedPaths.Count -ne 51) {
+    throw 'The direct-source package must contain 35 files in bin/ and 51 shipped files in total.'
 }
 
 function Get-VerifiedPackageInventory {
@@ -360,7 +360,7 @@ try {
 
         if ($case -ceq 'Class') {
             & (Join-Path $PSScriptRoot 'PackageInventoryFixture.ps1') -Inventory ${function:Get-VerifiedPackageInventory} `
-                -OwnedRoot $temporaryRoot -ShippedPaths $expectedPaths -Distribution $package
+                -OwnedRoot $temporaryRoot -ShippedPaths $expectedPaths -Distribution $package -SourceTree $SourceTree
         }
         $inventory = Get-VerifiedPackageInventory -PackageRoot $package -Phase ($case + '-Initial')
         [IO.File]::WriteAllText($inventoryFile, $inventory + [char]10, $encoding)
@@ -596,7 +596,9 @@ try {
                 $previewOutput = @(& $engine -NoLogo -NoProfile -NonInteractive -File $previewFixture -RepositoryRoot $package -ExplainOnly)
                 $previewExit = $LASTEXITCODE
                 $previewOutput | Write-Host
-                if ($previewExit -ne 0 -or @($previewOutput | Where-Object { $_ -ceq 'PASS inert preview explanations' }).Count -ne 1) {
+                if ($previewExit -ne 0 -or @($previewOutput | Where-Object { $_ -ceq 'PASS inert preview explanations' }).Count -ne 1 -or
+                    @($previewOutput -ceq 'PASS inert preview separated disjoint targets and refused overlaps and withdrawn approvals').Count -ne 1 -or
+                    @($previewOutput -ceq 'PASS inert preview rechecked exclusions and conflicting SIDs without partial proposals or effects').Count -ne 1) {
                     throw 'The unpacked inert preview explanation did not execute successfully.'
                 }
                 Write-Host 'PASS unpacked package inert preview explanations via Class'
@@ -691,6 +693,17 @@ try {
                 if ($childExit -ne 0 -or $matched.Count -ne 1) {
                     throw ('The unpacked account assessment {0} test via {1} did not execute successfully.' -f $scopeCase, $case)
                 }
+                if ($scopeCase -ceq 'PreparedEvidencePackaged') {
+                    if (@($childOutput -ceq "PASS prepared schema type and byte boundaries via $case").Count -ne 1) {
+                        throw "Missing prepared reader boundaries via $case"
+                    }
+                    if ($windows -and @($childOutput -ceq "PASS cold comparison, second-input refusal and sealed replay after $case").Count -ne 1) {
+                        throw "Missing cold pair replay via $case"
+                    }
+                    if ($windows -and @($childOutput -ceq "PASS cold exact gap and two late refusals before result allocation after $case").Count -ne 1) {
+                        throw "Missing cold answerability controls via $case"
+                    }
+                }
                 if ($scopeCase -ceq 'PreparedDisabledEvidencePackaged' -and @($childOutput | Where-Object {
                             $_ -ceq 'PASS cold disabled-state explicit Evaluate and Open, six single selections and version refusal'
                         }).Count -ne 1) {
@@ -711,6 +724,10 @@ try {
                         throw ('Missing cold batch positions after ' + $case)
                     }
                     Write-Host "PASS cold positions after $case with separately approved originals"
+                }
+                if ($scopeCase -ceq 'PasswordExpiryPackaged' -and
+                    @($childOutput -ceq "PASS account-only plan and scan exclude AdminSDHolder via $case").Count -ne 1) {
+                    throw ('Missing or duplicate account-only isolation receipt via ' + $case)
                 }
                 if ($scopeCase -ceq 'PasswordExpiryPackaged' -and @($childOutput | Where-Object {
                             $_ -ceq ('PASS unpacked package retained issued account result via ' + $case)
@@ -823,13 +840,15 @@ try {
             if ($case -ceq 'Command') {
                 $linkedMarkers = @(
                     'PASS population exact selection and pre-dispatch refusals'
+                    'PASS population expired original approval refused before fresh I/O'
                     'PASS population wrong source refused before fresh I/O'
+                    'PASS population changed profile refused before fresh I/O'
                     'PASS population invalidation at worker dispatch'
                     'PASS population authority checked at settlement and report'
                     'PASS population issued Limited original with selected gap'
                     foreach ($scenario in 'LinkedClear', 'LinkedSet', 'ClearDenied', 'SetDenied', 'LinkedDenied',
                         'LinkedEmpty', 'LinkedOmitted', 'LinkedHidden', 'LinkedMissing', 'LinkedDisabled',
-                        'LinkedEarlier', 'LinkedOverlap', 'LinkedOtherView', 'LinkedStandalone', 'LinkedReplace') {
+                        'LinkedEarlier', 'LinkedOverlap', 'LinkedOtherView', 'LinkedStandalone', 'LinkedIncompletePeer', 'LinkedReplace') {
                         'PASS packaged population recheck ' + $scenario
                     }
                 )
@@ -850,7 +869,10 @@ try {
             }
             foreach ($marker in @(
                 "PASS managed profile inventory observation and independent peer via $case"
+                "PASS managed AdminSDHolder DACL verdict and independent peer via $case"
                 "PASS current host approval at inventory dispatch via $case"
+                "PASS packaged DACL example and withdrawal via $case"
+                "PASS AdminSDHolder DACL approval and scoped verdicts via $case"
                 "PASS packaged catalog 909 decisions via $case"
                 "PASS catalog dimension and policy isolation via $case"
                 "PASS catalog configured dimension gaps via $case"
@@ -864,6 +886,7 @@ try {
                 "PASS catalog role paths via $case, GUID and SID disputes, 2 page orders, 24 evaluations, exact and rejected page limits"
                 "PASS domain lifecycle and managed identity evidence via $case"
                 "PASS domain service age and expiry alongside managed checks via $case"
+                "PASS CatalogWorkerManagedReaders $case 9 metadata controls, 34 decisions, isolated reader approval and rotation"
                 "PASS current inventory and unambiguous approvals via $case"
                 "PASS domain exception scope and retained findings via $case"
                 "PASS default catalog scan and findings by object via $case"
@@ -878,27 +901,35 @@ try {
                 "PASS CatalogStoredLockout $case 2 families, 40 settings, 80 decisions"
                 "PASS CatalogPolicyDisputes $case 2 page orders, 36 decisions, replay, candidate rank and tier default"
                 "PASS CatalogAuthority $case 20 rules, 66 oracle cases, 2 default controls"
+                "PASS service policy default and scoped applicability via $case"
+                "PASS CatalogWorkerServicePolicy $case approved, missing, invalid and unverified default, 8 decisions"
                 "PASS CatalogGroupIdentity $case 2 page orders, 54 decisions, alias and path isolation"
                 "PASS CatalogWorkerGroups $case 9 users, 2 assessed groups, one range change and 62 decisions"
                 "PASS CatalogWorkerPrimaryBudget $case 4 incomplete primary controls, Group tail denial and 30 decisions"
+                "PASS CatalogWorkerRanges $case 16 users, 2 assessed groups, 52 decisions including 4 malformed range pairs across subjects and parents"
                 "PASS CatalogWorkerJoint $case 74 decisions, independent roster and disputed aliases"
                 "PASS CatalogWorkerFamilies $case 7 arms, 52 independent rosters and 52 pages per arm"
                 "PASS CatalogWorkerPairs $case 52 families, 264 default and 267 configured pairs, two synthetic roster authorities"
                 "PASS CatalogWorkerThresholds $case one observed setting, two configured outcomes, zero target suppressed"
                 "PASS CatalogWorkerDetail $case exact objects, gaps, annotations and severity without new reads"
+                "PASS shared projection and independent late-page controls via $case"
+                "PASS scoped catalog evidence via $case, 9 decisions, 3 Unknown, no supplementary reads"
                 "PASS CatalogWorkerRoster $case 52 families, omission, substitution, denial and matched peer"
                 "PASS CatalogWorkerEndpoints $case 11 checks, 96 unapproved variants, changed grant, selectors, facts and expiry"
                 "PASS CatalogWorkerEndpointPairs $case 3 alternate contexts, 11 omissions, 24 substitutions, missing grant, 4 inventory removals and 9 fact controls"
                 "PASS CatalogWorkerControls $case admission, denial, held proof and continuation, cancellation and recovery"
                 "PASS CatalogWorkerAuthority $case 7 authority combinations and 4 disputed-page controls"
                 "PASS CatalogWorkerPolicyLayers $case stored and effective changes isolated, 3 scans, 18 decisions"
-                "PASS CatalogWorkerLockout $case 16 users, 2 page orders, starter bounds and exact playbook, 384 decisions"
+                "PASS CatalogWorkerLockout $case 20 users, 2 page orders, starter bounds and exact playbook, manual duration disputes, 480 decisions"
                 "PASS CatalogMembership $case 56 users and one computer, 281 decisions, dependency isolation"
+                "PASS CatalogAdminCount $case 14 users, 3 replays, 56 supplied and worker decisions"
+                "PASS configured adminCount width via $case"
                 "PASS CatalogMembershipPolicy $case 10 users, 20 decisions, primary edge limit and policy closure"
                 "PASS CatalogCombined $case direct and default, 8 then 9 then 13 conclusive, Scan and split"
                 "PASS sealed catalog dimensions, totals and provenance via $case"
                 "PASS catalog right and protocol selectors via $case"
                 "PASS profile-derived expiration and unclassified accounts via $case"
+                "PASS elapsed password days via $case, 46 supplied and 46 worker decisions"
                 "PASS catalog membership closure and protected observations via $case"
                 "PASS catalog observed identities, omission and substitution via $case"
                 "PASS catalog independent population closure via $case"
@@ -915,6 +946,7 @@ try {
                 "PASS catalog 52 independent family rosters and inventory gaps via $case"
                 "PASS catalog admitted identity counts and rejected pages via $case"
                 "PASS catalog same-label scopes and crossed pages via $case"
+                "PASS catalog two domain views, same local user, denied peer and late identity via $case"
                 "PASS catalog population boundaries 127-129 and 255-257 via $case"
                 "PASS catalog collection and result reserves via $case"
                 "PASS CatalogWorkerOverlap $case 264 mixed decisions, 110 endpoint positions, expiry, reserve fallback and first refusal"
@@ -922,6 +954,7 @@ try {
                 "PASS catalog discarded page peak via $case"
                 "PASS catalog paged oracle via $case 909 decisions, 909 page reads"
                 "PASS catalog demand-driven paging and explicit limits via $case"
+                "PASS catalog page keys and per-plan field positions via $case"
                 "PASS catalog page budgets and cancellation via $case"
                 "PASS catalog paged profile $case 8 then 9 conclusive, 13 after discovery"
                 "PASS CatalogPages $case 52 families, 264 active checks, split collection and rejected page controls"
@@ -929,6 +962,10 @@ try {
                 "PASS catalog input names, maps and position identity via $case"
                 "PASS missing dimension before qualification on either axis via $case"
                 "PASS CatalogResultantProof $case 11 definitions, 9 example decisions, 13 isolated omissions"
+                "PASS 86 normalized ADEnvironment definitions and 268 ordered templates via $case"
+                "PASS one-file catalog README, frozen worker options and admission refusals via $case"
+                "PASS typed predicate admission and isolated Unicode list options via $case"
+                "PASS catalog scalar comparisons, typed UTC ordering and reserved inventory names via $case"
                 "PASS CatalogControls $case 268 templates, 264 active decisions across 52 supplied families, 4 disabled"
             )) {
                 if (@($catalogOutput | Where-Object { $_ -ceq $marker }).Count -ne 1) {
@@ -961,9 +998,11 @@ try {
                 "PASS packaged Domain catalog definitions via $case"
                 "PASS packaged Domain catalog family coverage via $case"
                 "PASS packaged Domain direct cohort and family window admission via $case"
+                "PASS packaged Domain catalog findings without individual receipts refused as controlled originals via $case direct"
                 "PASS packaged Domain typed sufficiency via $case direct (23 scenarios, 630 scalar positions, 69 proofs)"
                 "PASS packaged Domain supplemental sufficiency via $case direct (13 controls and invalid account control)"
                 "PASS packaged Domain assessed Groups via $case direct (6 matched arms, 18 positions, duplicate trap, replay and denial)"
+                "PASS packaged Domain nested Groups and two owner policies via $case direct (20 expected, 20/20/13/13 issued, 20/13/13/13 matched)"
                 "PASS packaged Domain Group-only via $case direct (6 checks, SID conflicts, independent policy and incomplete facts)"
                 "PASS packaged Domain Group owner, SID and parent reconciliation, approval isolation and page expiry via $case direct"
                 "PASS packaged Domain Group approval expired between collection and evaluation via $case direct"
@@ -971,6 +1010,7 @@ try {
                 "PASS packaged Domain mixed direct collection and owner isolation via $case"
                 "PASS packaged Domain captured page resisted input and synchronization root changes via $case"
                 "PASS packaged Domain detached mixed object report and README via $case"
+                "PASS packaged Domain README ranked and unrated visible Unknown advice with bounded rows via $case direct"
                 "PASS packaged Domain incremental object streams via $case"
                 "PASS packaged Domain four catalog checks and sealed evaluation via $case"
                 "PASS packaged Domain configured settings and dependent facts via $case"
@@ -1001,13 +1041,16 @@ try {
                 $domainMarkers += 'PASS packaged Domain worker cohort and family window admission'
                 $domainMarkers += 'PASS packaged Domain worker exact allocation and one-byte refusal'
                 $domainMarkers += 'PASS packaged Domain worker mixed population and decisions'
+                $domainMarkers += 'PASS packaged Domain catalog findings without individual receipts refused as controlled originals via Command worker'
                 $domainMarkers += 'PASS packaged Domain typed sufficiency via Command worker (23 scenarios, 630 scalar positions, 69 proofs)'
                 $domainMarkers += 'PASS packaged Domain supplemental sufficiency via Command worker (13 controls and invalid account control)'
                 $domainMarkers += 'PASS packaged Domain assessed Groups via Command worker (6 matched arms, 18 positions, duplicate trap, replay and denial)'
+                $domainMarkers += 'PASS packaged Domain nested Groups and two owner policies via Command worker (20 expected, 20/20/13/13 issued, 20/13/13/13 matched)'
                 $domainMarkers += 'PASS packaged Domain Group-only via Command worker (6 checks, SID conflicts, independent policy and incomplete facts)'
                 $domainMarkers += 'PASS packaged Domain Group owner, SID and parent reconciliation, approval isolation and page expiry via Command worker'
                 $domainMarkers += 'PASS packaged Domain worker retained captured row decisions after mutation'
                 $domainMarkers += 'PASS packaged Domain worker detached mixed object report and README'
+                $domainMarkers += 'PASS packaged Domain README ranked and unrated visible Unknown advice with bounded rows via Command worker'
                 if ($windows) {
                     $domainMarkers += 'PASS packaged Domain worker fresh Resume preserved Users and read only pending Computers'
                     $domainMarkers += 'PASS packaged Domain worker checkpoint retained Users after Computer denial'
@@ -1020,6 +1063,7 @@ try {
                     $domainMarkers += 'PASS packaged Domain worker pinned interrupted Users and refused replay'
                     $domainMarkers += 'PASS packaged Domain worker pinned interrupted Computers and refused replay'
                     $domainMarkers += 'PASS packaged Domain worker retained an unresolved Computer continuation with zero replay'
+                    $domainMarkers += 'PASS packaged Domain worker preserved four User decisions across Computer restarts and refused whole-scan limits before reads'
                     $domainMarkers += 'PASS packaged Domain worker replaced only paused Computers, rejected stale cursors and refused an interrupted restart'
                 }
                 $domainMarkers += 'PASS packaged Domain worker incremental object streams'
@@ -1102,6 +1146,7 @@ try {
                     'COPIED-PREFERENCE-OWNED-READ'
                     'COPIED-PREFERENCE-FRESH-APPROVAL'
                     'COPIED-PREFERENCE-RECORDED-MARKER'
+                    'COPIED-PREFERENCE-MISSING-AND-REPLACED'
                     'COPIED-PREFERENCE-BOUND-VERSIONS'
                     'COPIED-PREFERENCE-REFUSALS'
                 )
@@ -1114,6 +1159,7 @@ try {
                     }
                 }
                 Write-Host "PASS copied local input versions and scope via $case"
+                Write-Host "PASS missing and substituted copied policy identity with original restored via $case"
             }
 
             if ($case -ceq 'Command') {
@@ -1185,18 +1231,22 @@ try {
                         if ($developmentChecks) { 'COORDINATOR_DEPTH=Development' }
                         'PASS packaged Windows coordinator rejected detached offers and recovered an issued request after reply loss'
                         'PASS packaged Windows coordinator bound two authenticated pipe clients to direct synthetic operator approvals'
+                        'Restricted coordinator streams isolated=4 exited=2'
                         'PASS packaged Windows coordinator refused withdrawn offers, stale authority, and unapproved receipt disclosure'
                         'PASS packaged Windows coordinator rechecked operator approval after admission and denied worker dispatch before any reads'
+                        'PASS packaged private Cancel refused a held grant without losing its charge and accepted a timely fresh grant'
                         'PASS packaged Windows catalog rejected late authorization withdrawal before roster and page reads with one failed receipt'
                         'PASS packaged Windows catalog held one restricted request through cancelled page and failed notification'
                         'PASS packaged Windows catalog retained only the exact approved receipt after restart'
                         'PASS packaged Windows catalog client retrieved exact owner summaries across slot replacement with no reread'
+                        'PASS packaged recovery signal retried a held request within its original deadline and refused a persistent lock'
                         'PASS packaged restricted journal retained a successful result without a terminal receipt and refused replay after owner loss'
                         'PASS packaged restricted journal recovered one committed receipt across failed retirement and two racing claimants'
                         'PASS packaged restricted journal race between sibling processes retained one unresolved reservation without replay'
                         'PASS packaged restricted journal race between sibling processes recovered the original terminal receipt without replay'
                         'PASS packaged shared catalog revoked the connected initiator and allowed the authenticated peer to cancel'
                         'PASS packaged shared catalog retained stalled authorization charges and preserved both operation issuers'
+                        'PASS packaged profile pressure retained three late confirmations, denied six starts, preserved peer Status and Cancel and admitted fresh work only after settlement'
                         'PASS packaged shared catalog rechecked peer summary disclosure without additional reads'
                         'PASS packaged Windows coordinator kept raw storage and checkpoint Resume private across operator mode and revision changes'
                         'PASS packaged foreground contained real shell descendants and drained all client jobs and streams'
@@ -1212,12 +1262,15 @@ try {
                         'PASS packaged shared Save preserved the issued answer and charge through create-only publication'
                         'PASS packaged shared Save recovered the exact original by request on two fresh listeners without dispatch'
                         'PASS packaged shared Save retained complete results and the original bytes through one-byte and full-profile quota refusals'
+                        'PASS packaged quota refusal survived repeated broker lookup while another Save awaited settlement or release'
                         'PASS packaged background preserved a complete scan and earlier reports when its profile quota refused Save'
                         'PASS packaged peer read the completed background summary and received no report after a profile quota refusal'
                         'PASS packaged shared Save retained one charged result and receipt after client loss between report commit and journal settlement'
                         'PASS packaged report retirement preserved a published result while its terminal journal was held'
                         'PASS packaged report expiry enforced seven and thirty days across revision changes and refused further disclosure while pinned'
                         'PASS packaged broker startup removed only the due settled report in its approved partition and preserved quota refusals'
+                        'PASS packaged retirement preserved the due report and all receipts when only the settlement attempt contradicted the saved choice'
+                        'PASS packaged retirement preserved a contradictory Done digest while clearing a due publication and a valid final claim'
                         'PASS packaged same-label report partition retained its exact report and quota refusal through original expiry'
                         'PASS packaged dormant report stayed charged through two host quota refusals and the next Save succeeded after authorized retirement'
                         'PASS fresh packaged broker reconciled the lost reply twice by exact request without restarting work'
@@ -1233,13 +1286,17 @@ try {
                         'PASS packaged CLI selected exact object rows and links from small and oversized indexed reports'
                         'PASS packaged indexed report refused raw access for both operators and refused both reads after peer revocation'
                         'PASS packaged indexed report bounded the second reader during validation and row ACK while controls stayed responsive'
+                        'PASS packaged mixed scan retained indexed history during a held row and preserved the independent background receipt through cleanup'
+                        'PASS packaged cold indexed peer reopened 40 exact decisions after a held lookup with no dispatch'
                         'PASS packaged background published a Limited report with exact peer readback of the exception and coverage gap'
                         'PASS packaged README shared CLI without Verbose saved Limited detail, detached and reopened by confirmed ID'
+                        'PASS packaged indexed reports isolated the same local user across two domain registrations without dispatch on reopen'
                         'PASS packaged background refused missing Save, stale consent and unavailable grants without replay'
                         'PASS packaged detached Save exited during the first page, kept its charge through the journal and reopened the exact report'
                         'PASS packaged detached scan refused foreground and direct starts through held page and journal while retaining peer control'
                         'PASS packaged background lost its accepted start reply, queried the same ID once and retained peer cancellation'
                         'PASS packaged background withheld dispatch on pipe loss before Detach and reopened the exact accepted report on a fresh broker'
+                        'PASS packaged background recovered a lost launch reply and released only the matching committed Save before authorized restart readback'
                         'PASS packaged shared foreground withheld cancelled prefixes before a missing continuation and a late duplicate'
                         'PASS packaged shared foreground retained the issued conflict through peer cancellation and durable settlement'
                         'PASS packaged shared foreground checked ten independent approval mismatches before admission'
@@ -1260,7 +1317,12 @@ try {
                         'PASS packaged shared detail preserved the authorized prefix and issuer on a closed pipe sink'
                         'PASS packaged shared foreground kept peer status and cancellation live through held client output'
                         'PASS packaged shared profile edits serialized two operators, refused a stale waiter and reopened the restored revision'
+                        'PASS packaged editable profile required independent confirmation after rollback and before dispatch and suspended an uncertain edit'
+                        'PASS packaged profile restart blocked a split selection and required fresh confirmation after an interrupted edit'
+                        'PASS packaged profile history refused an orphan transition with stale, skipped and complete approvals'
+                        'PASS packaged profile registration refused r9 with the final transition missing and stale r8 after restoration without dispatch'
                         'PASS packaged shared status required both current and original approval for an earlier terminal receipt'
+                        'PASS packaged restored r9 refused late, substituted and replayed r7 disclosure before a fresh authorized status'
                         'PASS packaged shared foreground checked the 1800 default and exact session expiry boundaries'
                         'PASS packaged shared foreground lost the confirming cmd tree and checked its recovery ID without a reservation'
                         'PASS packaged shared foreground refused a stale confirmation on a connected client before reservation'

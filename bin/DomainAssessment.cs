@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
+using System.Globalization;
 using System.IO;
 using System.Management.Automation;
 using System.Security.Cryptography;
@@ -3181,6 +3182,93 @@ namespace ADAnalyzer.Assessment
         public IEnumerable<DomainReportObject> GetFindingsByObject()
         {
             return ReadObjects(true);
+        }
+
+        // Use the same issued positions as object detail. Equal reasons do not establish
+        // a shared prerequisite, and this report has no comparable observation costs.
+        public string GetObservationAdvice()
+        {
+            const int limit = 3;
+            var ranked = new List<Observation>(limit);
+            var unrated = new List<Observation>(limit);
+            long rankedCount = 0, unratedCount = 0;
+            foreach (var subject in Subjects())
+            {
+                if (!subject.Visible)
+                    continue;
+                foreach (var check in subject.Columns)
+                {
+                    var answer = subject.Read(check);
+                    if (answer.Outcome != "Unknown")
+                        continue;
+                    byte priority = PilotReport.ThresholdCode(check.Definition.Severity);
+                    if (priority == 0) unratedCount++;
+                    else rankedCount++;
+                    var section = priority == 0 ? unrated : ranked;
+                    var item = new Observation {
+                        Priority = priority, Family = subject.Family, Id = subject.Id,
+                        Check = check.Definition, Reason = answer.Reason
+                    };
+                    // Keep only the best few while counting the entire visible view.
+                    int slot = section.BinarySearch(item);
+                    if (slot >= 0)
+                        throw new InvalidOperationException("The report repeated a visible decision.");
+                    slot = ~slot;
+                    if (slot >= limit)
+                        continue;
+                    if (section.Count == limit)
+                        section.RemoveAt(limit - 1);
+                    section.Insert(slot, item);
+                }
+            }
+            string text = String.Format(CultureInfo.InvariantCulture,
+                "Visible Unknown={0} Evaluation={1:D} Collection={2:D}\r\n" +
+                "Cost unknown. Obtain separate approval before a new Plan and Scan.\r\n",
+                rankedCount + unratedCount, Evaluation.EvaluationId, Evaluation.Collection.CollectionId) +
+                Observation.Section("Ranked", rankedCount, ranked) +
+                Observation.Section("Unrated", unratedCount, unrated);
+            if (Encoding.UTF8.GetByteCount(text) > 4096)
+                throw new InvalidOperationException("The observation advice exceeds its display limit.");
+            return text;
+        }
+
+        private struct Observation : IComparable<Observation>
+        {
+            internal byte Priority;
+            internal string Family, Reason;
+            internal Guid Id;
+            internal RuleDefinition Check;
+
+            public int CompareTo(Observation other)
+            {
+                int order = other.Priority.CompareTo(Priority);
+                if (order == 0) order = String.CompareOrdinal(Family, other.Family);
+                if (order == 0) order = Id.CompareTo(other.Id);
+                if (order == 0) order = String.CompareOrdinal(Check.CheckId, other.Check.CheckId);
+                return order != 0 ? order : Check.DefinitionVersion.CompareTo(other.Check.DefinitionVersion);
+            }
+
+            internal static string Section(string title, long count, List<Observation> candidates)
+            {
+                // Reserve space for both sections. Never split an escaped label or sentence.
+                var rows = new StringBuilder();
+                int shown = 0, bytes = 0;
+                foreach (var item in candidates)
+                {
+                    var gap = new DomainGuidance(item.Reason);
+                    string row = String.Format(CultureInfo.InvariantCulture,
+                        "  {0} {1}/{2:D} Check={3} Version={4} Reason={5}\r\n    {6}\r\n",
+                        PilotReport.Token(item.Check.Severity), item.Family, item.Id,
+                        PilotReport.Token(item.Check.CheckId), item.Check.DefinitionVersion,
+                        gap.Reason, gap.NextSafeObservation);
+                    bytes += Encoding.UTF8.GetByteCount(row);
+                    if (bytes > 1800)
+                        break;
+                    rows.Append(row);
+                    shown++;
+                }
+                return String.Format(CultureInfo.InvariantCulture, "{0} {1} of {2}\r\n{3}", title, shown, count, rows);
+            }
         }
 
         private IEnumerable<DomainReportObject> ReadObjects(bool findingsOnly)

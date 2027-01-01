@@ -421,6 +421,10 @@ namespace ADAnalyzer.Assessment
                 return facts.TryGetValue("managedRotationDays", out raw) && raw is int && (int)raw > 0
                     ? null : "ManagedRotationUnverified";
 
+            // A worker page outside the approved view cannot bind a local
+            // subject ID to this domain's reader approval.
+            if (row.UnboundPage)
+                return "ReaderCoverageUnverified";
             HashSet<string> approved;
             if (!readers.TryGetValue(row.Subject, out approved) || approved == null)
                 return "ReaderApprovalUnverified";

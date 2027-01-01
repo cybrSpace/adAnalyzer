@@ -1,0 +1,1819 @@
+{
+  "catalog": "ADEnvironment",
+  "version": 1,
+  "families": [
+    {
+      "family": "StoredAccountPolicySetting",
+      "guidance": "Verify the exact reported setting and its source before assessing effective behavior.",
+      "each": ["policyIdentity", "settingPosition"],
+      "checks": [
+        {
+          "id": "policy.setting.invalid",
+          "kind": "validationDiagnostic",
+          "severity": "Validate",
+          "applies": true,
+          "when": {"field": "property.setting.valid", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid"
+          ]
+        },
+        {
+          "id": "policy.setting.secret",
+          "guidance": "Refer the presence indicator to the authorized policy owner. Keep sensitive content out of findings.",
+          "applies": {"field": "property.setting.valid", "op": "ne", "value": false},
+          "when": {"field": "property.setting.secretPresent", "op": "eq", "value": true},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent"
+          ]
+        },
+        {
+          "id": "policy.lockout.threshold",
+          "parameters": {"Policy.LockoutThreshold": 6},
+          "unit": "failed attempts",
+          "disabledWhen": {"field": "Policy.LockoutThreshold", "op": "eq", "value": 0},
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "LockoutBadCount"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "Policy.LockoutThreshold", "op": "gt", "value": 0},
+              {
+                "any": [
+                  {"field": "property.setting.value", "op": "eq", "value": 0},
+                  {
+                    "field": "property.setting.value",
+                    "op": "gt",
+                    "value": {"parameter": "Policy.LockoutThreshold"}
+                  }
+                ]
+              }
+            ]
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (attempt count)"
+          ]
+        },
+        {
+          "id": "policy.lockout.duration",
+          "parameters": {"Policy.LockoutDurationMinutes": 30},
+          "unit": "minutes with named sentinel where applicable",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "LockoutDuration"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "property.setting.value", "op": "ne", "value": -1},
+              {
+                "field": "property.setting.value",
+                "op": "lt",
+                "value": {"parameter": "Policy.LockoutDurationMinutes"}
+              }
+            ]
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (duration in minutes)"
+          ]
+        },
+        {
+          "id": "policy.lockout.reset",
+          "parameters": {"Policy.ResetLockoutMinutes": 30},
+          "unit": "minutes with named sentinel where applicable",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "ResetLockoutCount"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "field": "property.setting.value",
+            "op": "lt",
+            "value": {"parameter": "Policy.ResetLockoutMinutes"}
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (reset interval in minutes)"
+          ]
+        },
+        {
+          "id": "policy.password.reversible",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "ClearTextPassword"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": true},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "policy.password.maximum.age",
+          "parameters": {"Policy.MaximumPasswordAgeDays": 90, "Policy.AllowPasswordNeverExpires": false},
+          "unit": "days",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "MaximumPasswordAge"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "any": [
+              {
+                "all": [
+                  {"field": "property.setting.value", "op": "eq", "value": -1},
+                  {"field": "Policy.AllowPasswordNeverExpires", "op": "eq", "value": false}
+                ]
+              },
+              {
+                "field": "property.setting.value",
+                "op": "gt",
+                "value": {"parameter": "Policy.MaximumPasswordAgeDays"}
+              }
+            ]
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (age in days)"
+          ]
+        },
+        {
+          "id": "policy.password.minimum.age",
+          "parameters": {"Policy.MinimumPasswordAgeDays": 1},
+          "unit": "days",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "MinimumPasswordAge"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "field": "property.setting.value",
+            "op": "lt",
+            "value": {"parameter": "Policy.MinimumPasswordAgeDays"}
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (age in days)"
+          ]
+        },
+        {
+          "id": "policy.password.minimum.length",
+          "parameters": {"Policy.MinimumPasswordLength": 12},
+          "unit": "characters",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "MinimumPasswordLength"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "field": "property.setting.value",
+            "op": "lt",
+            "value": {"parameter": "Policy.MinimumPasswordLength"}
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (length in characters)"
+          ]
+        },
+        {
+          "id": "policy.password.history",
+          "parameters": {"Policy.PasswordHistorySize": 10},
+          "unit": "previous passwords",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "PasswordHistorySize"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "field": "property.setting.value",
+            "op": "lt",
+            "value": {"parameter": "Policy.PasswordHistorySize"}
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (history count)"
+          ]
+        },
+        {
+          "id": "policy.password.complexity",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "PasswordComplexity"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        }
+      ]
+    },
+    {
+      "family": "User",
+      "guidance": "Review source identity and the relevant account facts with the identity owner.",
+      "checks": [
+        {
+          "id": "user.disabled.stale",
+          "guidance": "Verify lifecycle dates, use and dependencies independently. No deletion or disablement follows from this observation.",
+          "unit": "days",
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": false},
+              {"field": "wellKnownSid", "op": "eq", "value": false}
+            ]
+          },
+          "when": {"field": "days.whenChanged", "op": "gte", "value": 30},
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime"
+          ]
+        },
+        {
+          "id": "user.personal.expiration.remaining.1",
+          "severity": "Warning",
+          "parameters": {"Policy.UserPasswordAgeDays": 90},
+          "unit": "days",
+          "disabledWhen": {"field": "Policy.UserPasswordAgeDays", "op": "eq", "value": 0},
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "personal"},
+              {"field": "Policy.UserPasswordAgeDays", "op": "gt", "value": 0}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "days.pwdLastSet", "op": "gte", "value": 0},
+              {"field": "personalRemainingDays", "op": "eq", "value": 1}
+            ]
+          },
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "passwordLastSet", "assessmentTime"
+          ]
+        },
+        {
+          "id": "user.personal.expiration.remaining.2",
+          "severity": "Warning",
+          "parameters": {"Policy.UserPasswordAgeDays": 90},
+          "unit": "days",
+          "disabledWhen": {"field": "Policy.UserPasswordAgeDays", "op": "eq", "value": 0},
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "personal"},
+              {"field": "Policy.UserPasswordAgeDays", "op": "gt", "value": 0}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "days.pwdLastSet", "op": "gte", "value": 0},
+              {"field": "personalRemainingDays", "op": "eq", "value": 2}
+            ]
+          },
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "passwordLastSet", "assessmentTime"
+          ]
+        },
+        {
+          "id": "user.personal.expiration.remaining.7",
+          "severity": "Warning",
+          "parameters": {"Policy.UserPasswordAgeDays": 90},
+          "unit": "days",
+          "disabledWhen": {"field": "Policy.UserPasswordAgeDays", "op": "eq", "value": 0},
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "personal"},
+              {"field": "Policy.UserPasswordAgeDays", "op": "gt", "value": 0}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "days.pwdLastSet", "op": "gte", "value": 0},
+              {"field": "personalRemainingDays", "op": "eq", "value": 7}
+            ]
+          },
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "passwordLastSet", "assessmentTime"
+          ]
+        },
+        {
+          "id": "user.personal.expiration.remaining.21",
+          "severity": "Warning",
+          "parameters": {"Policy.UserPasswordAgeDays": 90},
+          "unit": "days",
+          "disabledWhen": {"field": "Policy.UserPasswordAgeDays", "op": "eq", "value": 0},
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "personal"},
+              {"field": "Policy.UserPasswordAgeDays", "op": "gt", "value": 0}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "days.pwdLastSet", "op": "gte", "value": 0},
+              {"field": "personalRemainingDays", "op": "eq", "value": 21}
+            ]
+          },
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "passwordLastSet", "assessmentTime"
+          ]
+        },
+        {
+          "id": "user.service.expiration.remaining.1.30",
+          "severity": "Warning",
+          "parameters": {"Policy.ServicePasswordAgeDays": 365},
+          "unit": "days",
+          "disabledWhen": {"field": "Policy.ServicePasswordAgeDays", "op": "eq", "value": 0},
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "non-personal"},
+              {"field": "Policy.ServicePasswordAgeDays", "op": "gt", "value": 0}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "days.pwdLastSet", "op": "gte", "value": 0},
+              {"field": "serviceRemainingDays", "op": "gt", "value": 0},
+              {"field": "serviceRemainingDays", "op": "lte", "value": 30}
+            ]
+          },
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "passwordLastSet", "assessmentTime"
+          ]
+        },
+        {
+          "id": "user.service.expiration.remaining.31.60",
+          "severity": "Warning",
+          "parameters": {"Policy.ServicePasswordAgeDays": 365},
+          "unit": "days",
+          "disabledWhen": {"field": "Policy.ServicePasswordAgeDays", "op": "eq", "value": 0},
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "non-personal"},
+              {"field": "Policy.ServicePasswordAgeDays", "op": "gt", "value": 0}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "days.pwdLastSet", "op": "gte", "value": 0},
+              {"field": "serviceRemainingDays", "op": "gt", "value": 30},
+              {"field": "serviceRemainingDays", "op": "lte", "value": 60}
+            ]
+          },
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "passwordLastSet", "assessmentTime"
+          ]
+        },
+        {
+          "id": "user.service.expiration.remaining.61.90",
+          "severity": "Warning",
+          "parameters": {"Policy.ServicePasswordAgeDays": 365},
+          "unit": "days",
+          "disabledWhen": {"field": "Policy.ServicePasswordAgeDays", "op": "eq", "value": 0},
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "non-personal"},
+              {"field": "Policy.ServicePasswordAgeDays", "op": "gt", "value": 0}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "days.pwdLastSet", "op": "gte", "value": 0},
+              {"field": "serviceRemainingDays", "op": "gt", "value": 60},
+              {"field": "serviceRemainingDays", "op": "lte", "value": 90}
+            ]
+          },
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "passwordLastSet", "assessmentTime"
+          ]
+        },
+        {
+          "id": "user.personal.password.age",
+          "parameters": {"Policy.UserPasswordAgeDays": 90},
+          "unit": "days",
+          "disabledWhen": {"field": "Policy.UserPasswordAgeDays", "op": "eq", "value": 0},
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "personal"},
+              {"field": "Policy.UserPasswordAgeDays", "op": "gt", "value": 0}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "days.whenCreated", "op": "gt", "value": 30},
+              {
+                "any": [
+                  {
+                    "field": "days.pwdLastSet",
+                    "op": "gte",
+                    "value": {"parameter": "Policy.UserPasswordAgeDays"}
+                  },
+                  {"field": "range.pwdLastSet", "op": "eq", "value": "never"}
+                ]
+              }
+            ]
+          },
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "passwordLastSet", "assessmentTime", "whenCreated"
+          ]
+        },
+        {
+          "id": "user.service.password.age",
+          "parameters": {"Policy.ServicePasswordAgeDays": 365},
+          "unit": "days",
+          "disabledWhen": {"field": "Policy.ServicePasswordAgeDays", "op": "eq", "value": 0},
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "non-personal"},
+              {"field": "Policy.ServicePasswordAgeDays", "op": "gt", "value": 0}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "days.whenCreated", "op": "gt", "value": 30},
+              {
+                "any": [
+                  {
+                    "field": "days.pwdLastSet",
+                    "op": "gte",
+                    "value": {"parameter": "Policy.ServicePasswordAgeDays"}
+                  },
+                  {"field": "range.pwdLastSet", "op": "eq", "value": "never"}
+                ]
+              }
+            ]
+          },
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "passwordLastSet", "assessmentTime", "whenCreated"
+          ]
+        },
+        {
+          "id": "user.inactivity.logon",
+          "guidance": "Verify lifecycle dates, use and dependencies independently. No deletion or disablement follows from this observation.",
+          "parameters": {"Policy.UserInactivityDays": 60},
+          "unit": "days",
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "wellKnownSid", "op": "eq", "value": false}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "days.whenCreated", "op": "gte", "value": {"parameter": "Policy.UserInactivityDays"}},
+              {
+                "any": [
+                  {"field": "days.lastlogon", "op": "gte", "value": {"parameter": "Policy.UserInactivityDays"}},
+                  {"field": "range.lastlogon", "op": "eq", "value": "never"}
+                ]
+              }
+            ]
+          },
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenCreated",
+            "lastLogonDate", "assessmentTime"
+          ]
+        },
+        {
+          "id": "user.personal.password.expiration.flag",
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "personal"}
+            ]
+          },
+          "when": {"field": "passwordNeverExpires", "op": "eq", "value": true},
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "passwordNeverExpires"
+          ]
+        },
+        {
+          "id": "user.service.password.expiration.flag",
+          "guidance": "Review the service credential lifecycle with its owner. The historical expectation does not recommend nonexpiring credentials.",
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "non-personal"}
+            ]
+          },
+          "when": {"field": "passwordNeverExpires", "op": "eq", "value": false},
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "passwordNeverExpires"
+          ]
+        },
+        {
+          "id": "user.password.reversible",
+          "applies": {
+            "not": {
+              "all": [
+                {"field": "enabled", "op": "eq", "value": false},
+                {"field": "wellKnownSid", "op": "eq", "value": false},
+                {"field": "days.whenChanged", "op": "gte", "value": 30}
+              ]
+            }
+          },
+          "when": {"field": "allowedReversiblePasswordEncryption", "op": "eq", "value": true},
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime", "AllowedReversiblePasswordEncryption"
+          ]
+        },
+        {
+          "id": "user.encryption.des",
+          "applies": {
+            "not": {
+              "all": [
+                {"field": "enabled", "op": "eq", "value": false},
+                {"field": "wellKnownSid", "op": "eq", "value": false},
+                {"field": "days.whenChanged", "op": "gte", "value": 30}
+              ]
+            }
+          },
+          "when": {"field": "userAccountControl.flags", "op": "contains", "value": "USE_DES_KEY_ONLY"},
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime", "userAccountControl"
+          ]
+        },
+        {
+          "id": "user.password.optional",
+          "applies": {
+            "not": {
+              "all": [
+                {"field": "enabled", "op": "eq", "value": false},
+                {"field": "wellKnownSid", "op": "eq", "value": false},
+                {"field": "days.whenChanged", "op": "gte", "value": 30}
+              ]
+            }
+          },
+          "when": {"field": "userAccountControl.flags", "op": "contains", "value": "PASSWD_NOTREQD"},
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime", "userAccountControl"
+          ]
+        },
+        {
+          "id": "user.kerberos.preauth.optional",
+          "applies": {
+            "not": {
+              "all": [
+                {"field": "enabled", "op": "eq", "value": false},
+                {"field": "wellKnownSid", "op": "eq", "value": false},
+                {"field": "days.whenChanged", "op": "gte", "value": 30}
+              ]
+            }
+          },
+          "when": {
+            "any": [
+              {"field": "userAccountControl.flags", "op": "contains", "value": "DONT_REQ_PREAUTH"},
+              {"field": "userAccountControl.flags", "op": "contains", "value": "DONT_REQUIRE_PREAUTH"}
+            ]
+          },
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime", "userAccountControl"
+          ]
+        },
+        {
+          "id": "user.delegation.protocol.transition",
+          "applies": {
+            "not": {
+              "all": [
+                {"field": "enabled", "op": "eq", "value": false},
+                {"field": "wellKnownSid", "op": "eq", "value": false},
+                {"field": "days.whenChanged", "op": "gte", "value": 30}
+              ]
+            }
+          },
+          "when": {
+            "field": "userAccountControl.flags",
+            "op": "contains",
+            "value": "TRUSTED_TO_AUTH_FOR_DELEGATION"
+          },
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime", "userAccountControl"
+          ]
+        },
+        {
+          "id": "user.delegation.unconstrained",
+          "applies": {
+            "not": {
+              "all": [
+                {"field": "enabled", "op": "eq", "value": false},
+                {"field": "wellKnownSid", "op": "eq", "value": false},
+                {"field": "days.whenChanged", "op": "gte", "value": 30}
+              ]
+            }
+          },
+          "when": {"field": "userAccountControl.flags", "op": "contains", "value": "TRUSTED_FOR_DELEGATION"},
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime", "userAccountControl"
+          ]
+        },
+        {
+          "id": "user.personal.privileged.membership",
+          "parameters": {"Policy.PrivilegedSids": []},
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "personal"}
+            ]
+          },
+          "when": {"field": "privilegedGroup.count", "op": "gt", "value": 0},
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "SID", "primaryGroupID",
+            "group distinguishedName, objectSid and memberOf", "membership resolution status", "domainSid",
+            "rootDomainSid", "Get-ADAnalyzerPrivilegedSids", "Policy.PrivilegedSids"
+          ],
+          "extraFacts": ["privilegeResolution"]
+        },
+        {
+          "id": "user.service.privileged.membership",
+          "kind": "review",
+          "severity": "Validate",
+          "parameters": {"Policy.PrivilegedSids": []},
+          "applies": {
+            "all": [
+              {"field": "enabled", "op": "eq", "value": true},
+              {"field": "acctType", "op": "eq", "value": "non-personal"}
+            ]
+          },
+          "when": {"field": "privilegedGroup.count", "op": "gt", "value": 0},
+          "requires": [
+            "enabled", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "SID", "primaryGroupID",
+            "group distinguishedName, objectSid and memberOf", "membership resolution status", "domainSid",
+            "rootDomainSid", "Get-ADAnalyzerPrivilegedSids", "Policy.PrivilegedSids"
+          ],
+          "extraFacts": ["privilegeResolution"]
+        },
+        {
+          "id": "user.admincount.without.privileged.membership",
+          "parameters": {"Policy.PrivilegedSids": []},
+          "applies": {
+            "all": [
+              {
+                "not": {
+                  "all": [
+                    {"field": "enabled", "op": "eq", "value": false},
+                    {"field": "wellKnownSid", "op": "eq", "value": false},
+                    {"field": "days.whenChanged", "op": "gte", "value": 30}
+                  ]
+                }
+              },
+              {"field": "wellKnownSid", "op": "eq", "value": false},
+              {"field": "adminCount", "op": "eq", "value": 1}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "privilegeResolution", "op": "eq", "value": "Complete"},
+              {"field": "privilegedGroup.count", "op": "eq", "value": 0}
+            ]
+          },
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime", "adminCount", "memberOf", "primaryGroupID",
+            "group distinguishedName, objectSid and memberOf", "membership resolution status",
+            "Get-ADAnalyzerPrivilegedSids", "Policy.PrivilegedSids"
+          ],
+          "evidenceGate": "If membership is unresolved and no positive privileged membership was established, return Unknown. Do not issue a negative from the incomplete graph."
+        },
+        {
+          "id": "user.password.change.denied",
+          "severity": "Warning",
+          "applies": {
+            "not": {
+              "all": [
+                {"field": "enabled", "op": "eq", "value": false},
+                {"field": "wellKnownSid", "op": "eq", "value": false},
+                {"field": "days.whenChanged", "op": "gte", "value": 30}
+              ]
+            }
+          },
+          "when": {"field": "cannotChangePassword", "op": "eq", "value": true},
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime", "CannotChangePassword"
+          ]
+        },
+        {
+          "id": "user.personal.spn.present",
+          "applies": {
+            "all": [
+              {
+                "not": {
+                  "all": [
+                    {"field": "enabled", "op": "eq", "value": false},
+                    {"field": "wellKnownSid", "op": "eq", "value": false},
+                    {"field": "days.whenChanged", "op": "gte", "value": 30}
+                  ]
+                }
+              },
+              {"field": "acctType", "op": "eq", "value": "personal"}
+            ]
+          },
+          "when": {"field": "servicePrincipalNames.count", "op": "gt", "value": 0},
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "servicePrincipalNames"
+          ]
+        },
+        {
+          "id": "user.service.spn.present",
+          "kind": "review",
+          "severity": "Validate",
+          "applies": {
+            "all": [
+              {
+                "not": {
+                  "all": [
+                    {"field": "enabled", "op": "eq", "value": false},
+                    {"field": "wellKnownSid", "op": "eq", "value": false},
+                    {"field": "days.whenChanged", "op": "gte", "value": 30}
+                  ]
+                }
+              },
+              {"field": "acctType", "op": "eq", "value": "non-personal"}
+            ]
+          },
+          "when": {"field": "servicePrincipalNames.count", "op": "gt", "value": 0},
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime", "AccountClassification", "DirectoryObjectClass", "distinguishedName", "memberOf",
+            "approved classification attributes", "servicePrincipalNames"
+          ]
+        },
+        {
+          "id": "user.password.change.next.logon",
+          "severity": "Warning",
+          "unit": "days",
+          "applies": {"field": "enabled", "op": "eq", "value": true},
+          "when": {
+            "all": [
+              {"field": "range.pwdLastSet", "op": "eq", "value": "never"},
+              {"field": "days.whenCreated", "op": "gt", "value": 30}
+            ]
+          },
+          "requires": ["enabled", "whenCreated", "passwordLastSet", "assessmentTime"]
+        },
+        {
+          "id": "user.sid.history",
+          "severity": "Warning",
+          "applies": {"field": "enabled", "op": "eq", "value": true},
+          "when": {"field": "sidHistory.count", "op": "gt", "value": 0},
+          "requires": ["enabled", "sIDHistory"]
+        },
+        {
+          "id": "user.deletion.protected",
+          "kind": "review",
+          "severity": "Validate",
+          "applies": {
+            "not": {
+              "all": [
+                {"field": "enabled", "op": "eq", "value": false},
+                {"field": "wellKnownSid", "op": "eq", "value": false},
+                {"field": "days.whenChanged", "op": "gte", "value": 30}
+              ]
+            }
+          },
+          "when": {"field": "protectedFromAccidentalDeletion", "op": "eq", "value": true},
+          "requires": [
+            "enabled", "SID", "domainSid", "rootDomainSid", "DomainData.GetWellKnownSID", "whenChanged",
+            "assessmentTime", "ProtectedFromAccidentalDeletion"
+          ]
+        }
+      ]
+    },
+    {
+      "family": "Group",
+      "guidance": "Review independent ownership and the membership path with the group owner.",
+      "checks": [
+        {
+          "id": "group.owner.missing",
+          "applies": true,
+          "when": {"field": "managedBy.empty", "op": "eq", "value": true},
+          "requires": ["managedBy"]
+        },
+        {
+          "id": "group.privileged.foreign.member",
+          "parameters": {"Policy.PrivilegedSids": []},
+          "applies": {"field": "privilegedGroup", "op": "eq", "value": true},
+          "when": {"field": "foreignSecurityPrincipalMembers.count", "op": "gt", "value": 0},
+          "requires": [
+            "SID", "domainSid", "rootDomainSid", "Get-ADAnalyzerPrivilegedSids", "Policy.PrivilegedSids",
+            "members"
+          ]
+        },
+        {
+          "id": "group.builtin.operators.members",
+          "applies": {
+            "field": "sid",
+            "op": "in",
+            "value": ["S-1-5-32-548", "S-1-5-32-549", "S-1-5-32-550", "S-1-5-32-551"]
+          },
+          "when": {"field": "members.count", "op": "gt", "value": 0},
+          "requires": ["SID", "members"]
+        },
+        {
+          "id": "group.nested",
+          "applies": {"field": "orgUnit.L0", "op": "ne", "value": "Builtin"},
+          "when": {"field": "memberOf.count", "op": "gt", "value": 0},
+          "requires": ["distinguishedName", "memberOf"]
+        },
+        {
+          "id": "group.empty",
+          "severity": "Warning",
+          "applies": {"field": "orgUnit.L0", "op": "ne", "value": "Builtin"},
+          "when": {"field": "members.count", "op": "eq", "value": 0},
+          "requires": ["distinguishedName", "members"]
+        }
+      ]
+    },
+    {
+      "family": "Computer",
+      "guidance": "Verify lifecycle dates, use and dependencies independently. No deletion or disablement follows from this observation.",
+      "checks": [
+        {
+          "id": "computer.disabled.stale",
+          "unit": "days",
+          "applies": {"field": "enabled", "op": "eq", "value": false},
+          "when": {"field": "days.whenChanged", "op": "gte", "value": 30},
+          "requires": ["enabled", "whenChanged", "assessmentTime"]
+        },
+        {
+          "id": "computer.inactivity.logon",
+          "parameters": {"Policy.ComputerInactivityDays": 60},
+          "unit": "days",
+          "applies": {"field": "enabled", "op": "eq", "value": true},
+          "when": {
+            "all": [
+              {
+                "field": "days.whenCreated",
+                "op": "gte",
+                "value": {"parameter": "Policy.ComputerInactivityDays"}
+              },
+              {
+                "any": [
+                  {
+                    "field": "days.lastlogon",
+                    "op": "gte",
+                    "value": {"parameter": "Policy.ComputerInactivityDays"}
+                  },
+                  {"field": "range.lastlogon", "op": "eq", "value": "never"}
+                ]
+              }
+            ]
+          },
+          "requires": ["enabled", "whenCreated", "lastLogonDate", "assessmentTime"]
+        },
+        {
+          "id": "computer.inactivity.password",
+          "parameters": {"Policy.ComputerInactivityDays": 60},
+          "unit": "days",
+          "applies": {"field": "enabled", "op": "eq", "value": true},
+          "when": {
+            "all": [
+              {
+                "field": "days.whenCreated",
+                "op": "gte",
+                "value": {"parameter": "Policy.ComputerInactivityDays"}
+              },
+              {
+                "any": [
+                  {
+                    "field": "days.pwdLastSet",
+                    "op": "gte",
+                    "value": {"parameter": "Policy.ComputerInactivityDays"}
+                  },
+                  {"field": "range.pwdLastSet", "op": "eq", "value": "never"}
+                ]
+              }
+            ]
+          },
+          "requires": ["enabled", "whenCreated", "passwordLastSet", "assessmentTime"]
+        },
+        {
+          "id": "computer.os.lifecycle",
+          "kind": "evidenceGap",
+          "severity": "Unknown",
+          "guidance": "Obtain a versioned product and build lifecycle reference. Keep the verdict Unknown.",
+          "applies": {"field": "enabled", "op": "eq", "value": true},
+          "when": {"field": "operatingSystem.empty", "op": "eq", "value": false},
+          "requires": ["enabled", "operatingSystem"]
+        }
+      ]
+    },
+    {
+      "family": "GroupPolicy",
+      "guidance": "Check the admitted policy source and reader coverage before requesting a new authorized observation.",
+      "checks": [
+        {
+          "id": "gpo.report.unreadable",
+          "kind": "collectionDiagnostic",
+          "severity": "Error",
+          "applies": true,
+          "when": {"field": "readErrorPresent", "op": "eq", "value": true},
+          "requires": ["GPO identity", "qualified read disposition", "sanitized diagnostic code"]
+        }
+      ]
+    },
+    {
+      "family": "GroupPolicySetting",
+      "guidance": "Verify the exact reported setting and its source before assessing effective behavior.",
+      "each": ["policyIdentity", "configuration", "settingPosition"],
+      "checks": [
+        {
+          "id": "gpo.setting.invalid",
+          "kind": "validationDiagnostic",
+          "severity": "Validate",
+          "applies": true,
+          "when": {"field": "property.setting.valid", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid"
+          ]
+        },
+        {
+          "id": "gpo.setting.secret",
+          "guidance": "Refer the presence indicator to the authorized policy owner. Keep sensitive content out of findings.",
+          "applies": {"field": "property.setting.valid", "op": "ne", "value": false},
+          "when": {"field": "property.setting.secretPresent", "op": "eq", "value": true},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent"
+          ]
+        },
+        {
+          "id": "gpo.account.password.maximum.age",
+          "parameters": {"Policy.MaximumPasswordAgeDays": 90, "Policy.AllowPasswordNeverExpires": false},
+          "unit": "days",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "MaximumPasswordAge"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "any": [
+              {
+                "all": [
+                  {"field": "property.setting.value", "op": "eq", "value": -1},
+                  {"field": "Policy.AllowPasswordNeverExpires", "op": "eq", "value": false}
+                ]
+              },
+              {
+                "field": "property.setting.value",
+                "op": "gt",
+                "value": {"parameter": "Policy.MaximumPasswordAgeDays"}
+              }
+            ]
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (age in days)"
+          ]
+        },
+        {
+          "id": "gpo.account.password.minimum.age",
+          "parameters": {"Policy.MinimumPasswordAgeDays": 1},
+          "unit": "days",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "MinimumPasswordAge"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "field": "property.setting.value",
+            "op": "lt",
+            "value": {"parameter": "Policy.MinimumPasswordAgeDays"}
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (age in days)"
+          ]
+        },
+        {
+          "id": "gpo.account.password.minimum.length",
+          "parameters": {"Policy.MinimumPasswordLength": 12},
+          "unit": "characters",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "MinimumPasswordLength"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "field": "property.setting.value",
+            "op": "lt",
+            "value": {"parameter": "Policy.MinimumPasswordLength"}
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (length in characters)"
+          ]
+        },
+        {
+          "id": "gpo.account.password.complexity",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "PasswordComplexity"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.account.password.history",
+          "parameters": {"Policy.PasswordHistorySize": 10},
+          "unit": "previous passwords",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "PasswordHistorySize"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "field": "property.setting.value",
+            "op": "lt",
+            "value": {"parameter": "Policy.PasswordHistorySize"}
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (history count)"
+          ]
+        },
+        {
+          "id": "gpo.account.password.reversible",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "ClearTextPassword"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": true},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.account.lockout.threshold",
+          "parameters": {"Policy.LockoutThreshold": 6},
+          "unit": "failed attempts",
+          "disabledWhen": {"field": "Policy.LockoutThreshold", "op": "eq", "value": 0},
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "LockoutBadCount"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "Policy.LockoutThreshold", "op": "gt", "value": 0},
+              {
+                "any": [
+                  {"field": "property.setting.value", "op": "eq", "value": 0},
+                  {
+                    "field": "property.setting.value",
+                    "op": "gt",
+                    "value": {"parameter": "Policy.LockoutThreshold"}
+                  }
+                ]
+              }
+            ]
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (attempt count)"
+          ]
+        },
+        {
+          "id": "gpo.account.lockout.duration",
+          "parameters": {"Policy.LockoutDurationMinutes": 30},
+          "unit": "minutes with named sentinel where applicable",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "LockoutDuration"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "property.setting.value", "op": "ne", "value": -1},
+              {
+                "field": "property.setting.value",
+                "op": "lt",
+                "value": {"parameter": "Policy.LockoutDurationMinutes"}
+              }
+            ]
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (duration in minutes)"
+          ]
+        },
+        {
+          "id": "gpo.account.lockout.reset",
+          "parameters": {"Policy.ResetLockoutMinutes": 30},
+          "unit": "minutes with named sentinel where applicable",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "Account"},
+              {"field": "property.setting.name", "op": "eq", "value": "ResetLockoutCount"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "field": "property.setting.value",
+            "op": "lt",
+            "value": {"parameter": "Policy.ResetLockoutMinutes"}
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (reset interval in minutes)"
+          ]
+        },
+        {
+          "id": "gpo.lm.compatibility",
+          "parameters": {"Policy.MinimumLmCompatibilityLevel": 5},
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Network security: LAN Manager authentication level"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "field": "lmLevel",
+            "op": "lt",
+            "value": {"parameter": "Policy.MinimumLmCompatibilityLevel"}
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (LM display text)", "lmLevel derived from property.setting.value"
+          ]
+        },
+        {
+          "id": "gpo.smb.server.sign.negotiated",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Microsoft network server: Digitally sign communications (if client agrees)"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.smb.server.sign.always",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Microsoft network server: Digitally sign communications (always)"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.smb.client.unencrypted",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Microsoft network client: Send unencrypted password to third-party SMB servers"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "any": [
+              {"field": "property.setting.value", "op": "eq", "value": true},
+              {"field": "property.setting.value", "op": "in", "value": [null, ""]}
+            ]
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (Boolean or explicit empty)"
+          ]
+        },
+        {
+          "id": "gpo.anonymous.sid.translation",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Network access: Allow anonymous SID/Name translation"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "any": [
+              {"field": "property.setting.value", "op": "eq", "value": true},
+              {"field": "property.setting.value", "op": "in", "value": [null, ""]}
+            ]
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (Boolean or explicit empty)"
+          ]
+        },
+        {
+          "id": "gpo.anonymous.everyone",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Network access: Let Everyone permissions apply to anonymous users"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": true},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.anonymous.pipe",
+          "parameters": {"Policy.AllowedAnonymousPipes": ["LSARPC", "NETLOGON", "SAMR"]},
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Network access: Named Pipes that can be accessed anonymously"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "all": [
+              {"field": "property.setting.value", "op": "notIn", "value": [null, ""]},
+              {
+                "field": "property.setting.value",
+                "op": "notIn",
+                "value": {"parameter": "Policy.AllowedAnonymousPipes"}
+              }
+            ]
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (pipe entry or explicit empty)"
+          ]
+        },
+        {
+          "id": "gpo.anonymous.share",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Network access: Shares that can be access anonymously"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "notIn", "value": [null, ""]},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (share entry or explicit empty)"
+          ]
+        },
+        {
+          "id": "gpo.anonymous.restriction",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Network access: Restrict anonymous access to Named Pipes and Shares"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.anonymous.sam",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Network access: Do not allow anonymous enumeration of SAM accounts"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "any": [
+              {"field": "property.setting.value", "op": "eq", "value": false},
+              {"field": "property.setting.value", "op": "in", "value": [null, ""]}
+            ]
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (Boolean or explicit empty)"
+          ]
+        },
+        {
+          "id": "gpo.anonymous.sam.shares",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Network access: Do not allow anonymous enumeration of SAM accounts and shares"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {
+            "any": [
+              {"field": "property.setting.value", "op": "eq", "value": false},
+              {"field": "property.setting.value", "op": "in", "value": [null, ""]}
+            ]
+          },
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (Boolean or explicit empty)"
+          ]
+        },
+        {
+          "id": "gpo.smb.client.sign.negotiated",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Microsoft network client: Digitally sign communications (if server agrees)"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.smb.client.sign.always",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Microsoft network client: Digitally sign communications (always)"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.channel.sign.or.encrypt",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Domain member: Digitally encrypt or sign secure channel data (always)"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.channel.encrypt.possible",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Domain member: Digitally encrypt secure channel data (when possible)"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.ldap.server.sign",
+          "parameters": {"Policy.RequireLdapServerSigning": true},
+          "disabledWhen": {"field": "Policy.RequireLdapServerSigning", "op": "eq", "value": false},
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Domain controller: LDAP server signing requirements"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null},
+              {"field": "Policy.RequireLdapServerSigning", "op": "eq", "value": true}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "notIn", "value": ["Require signature"]},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (LDAP server mode)"
+          ]
+        },
+        {
+          "id": "gpo.ldap.client.sign",
+          "parameters": {"Policy.RequireLdapClientSigning": true},
+          "disabledWhen": {"field": "Policy.RequireLdapClientSigning", "op": "eq", "value": false},
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "Network security: LDAP client signing requirements"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null},
+              {"field": "Policy.RequireLdapClientSigning", "op": "eq", "value": true}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "ne", "value": "Require signing"},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (LDAP client mode)"
+          ]
+        },
+        {
+          "id": "gpo.uac.builtin.approval",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "User Account Control: Admin Approval Mode for the Built-in Administrator account"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.uac.uiaccess",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "User Account Control: Allow UIAccess applications to prompt for elevation without using the secure desktop"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": true},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.uac.elevation.prompt",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "User Account Control: Behavior of the elevation prompt for administrators in Admin Approval Mode"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "in", "value": ["Elevate without prompting"]},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent",
+            "property.setting.value (elevation mode)"
+          ]
+        },
+        {
+          "id": "gpo.uac.installer.detection",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "User Account Control: Detect application installations and prompt for elevation"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.uac.administrators.approval",
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "SecurityOptions"},
+              {
+                "field": "property.setting.name",
+                "op": "eq",
+                "value": "User Account Control: Run all administrators in Admin Approval Mode"
+              },
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null}
+            ]
+          },
+          "when": {"field": "property.setting.value", "op": "eq", "value": false},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "property.setting.value (Boolean)"
+          ]
+        },
+        {
+          "id": "gpo.right.unconfigured",
+          "kind": "validationDiagnostic",
+          "severity": "Validate",
+          "each": ["policyIdentity", "configuration", "settingPosition", "right", "assignmentPosition"],
+          "parameters": {"Policy.AllowedUserRightSids": {}},
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "UserRightsAssignment"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null},
+              {"field": "gpo.linked.ou", "op": "contains", "value": "Domain Controllers"}
+            ]
+          },
+          "when": {"not": {"field": "rightAllowlist.configured", "op": "eq", "value": true}},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "gpo.linked.ou",
+            "property.setting.right",
+            "rightAllowlist.configured from Policy.AllowedUserRightSids and property.setting.right"
+          ]
+        },
+        {
+          "id": "gpo.right.invalid",
+          "kind": "validationDiagnostic",
+          "severity": "Validate",
+          "each": ["policyIdentity", "configuration", "settingPosition", "right", "assignmentPosition"],
+          "parameters": {"Policy.AllowedUserRightSids": {}},
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "UserRightsAssignment"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null},
+              {"field": "gpo.linked.ou", "op": "contains", "value": "Domain Controllers"},
+              {"field": "rightAllowlist.configured", "op": "eq", "value": true}
+            ]
+          },
+          "when": {"not": {"field": "rightAllowlist.valid", "op": "eq", "value": true}},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "gpo.linked.ou",
+            "property.setting.right",
+            "rightAllowlist.configured from Policy.AllowedUserRightSids and property.setting.right",
+            "rightAllowlist.valid for the selected key using IsUserRightSid"
+          ]
+        },
+        {
+          "id": "gpo.right.sid.required",
+          "kind": "validationDiagnostic",
+          "severity": "Validate",
+          "each": ["policyIdentity", "configuration", "settingPosition", "right", "assignmentPosition"],
+          "parameters": {"Policy.AllowedUserRightSids": {}},
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "UserRightsAssignment"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null},
+              {"field": "gpo.linked.ou", "op": "contains", "value": "Domain Controllers"},
+              {"field": "rightAllowlist.configured", "op": "eq", "value": true},
+              {"field": "rightAllowlist.valid", "op": "eq", "value": true},
+              {"field": "property.setting.empty", "op": "ne", "value": true}
+            ]
+          },
+          "when": {"not": {"field": "memberSid.valid", "op": "eq", "value": true}},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "gpo.linked.ou",
+            "property.setting.right",
+            "rightAllowlist.configured from Policy.AllowedUserRightSids and property.setting.right",
+            "rightAllowlist.valid for the selected key using IsUserRightSid", "property.setting.empty",
+            "property.setting.sid", "memberSid.valid from the trimmed SID using IsUserRightSid"
+          ]
+        },
+        {
+          "id": "gpo.right.member.unapproved",
+          "each": ["policyIdentity", "configuration", "settingPosition", "right", "assignmentPosition"],
+          "parameters": {"Policy.AllowedUserRightSids": {}},
+          "applies": {
+            "all": [
+              {"field": "ext.property.name", "op": "eq", "value": "UserRightsAssignment"},
+              {"field": "property.setting.valid", "op": "ne", "value": false},
+              {"field": "property.setting.secretPresent", "op": "eq", "value": null},
+              {"field": "gpo.linked.ou", "op": "contains", "value": "Domain Controllers"},
+              {"field": "rightAllowlist.configured", "op": "eq", "value": true},
+              {"field": "rightAllowlist.valid", "op": "eq", "value": true},
+              {"field": "property.setting.empty", "op": "ne", "value": true},
+              {"field": "memberSid.valid", "op": "eq", "value": true}
+            ]
+          },
+          "when": {"field": "property.setting.sid", "op": "notIn", "value": {"ref": "rightAllowlist.sids"}},
+          "requires": [
+            "gpo.id", "cfg.class", "cfg.extension", "ext.property.name", "property.setting.name",
+            "property.setting.valid", "property.setting.secretPresent", "gpo.linked.ou",
+            "property.setting.right",
+            "rightAllowlist.configured from Policy.AllowedUserRightSids and property.setting.right",
+            "rightAllowlist.valid for the selected key using IsUserRightSid", "property.setting.empty",
+            "property.setting.sid", "memberSid.valid from the trimmed SID using IsUserRightSid",
+            "rightAllowlist.sids for this right with scalar entries wrapped as lists"
+          ]
+        }
+      ]
+    }
+  ]
+}

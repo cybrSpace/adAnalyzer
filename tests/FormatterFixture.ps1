@@ -52,7 +52,7 @@ function Get-FormatterOutcome([scriptblock]$Operation, [Collections.IDictionary]
 }
 
 function Invoke-FormatterDirectCases {
-    $path = Join-Path $RepositoryRoot 'bin/ADHostScanState.ps1'
+    $path = Join-Path $RepositoryRoot 'bin/ADLocalGroupReader.ps1'
     $workerSource = Join-Path $RepositoryRoot 'etc/Test-Runspace.ps1'
     $originalLocation = (Get-Location).Path
     $directory = Join-Path ([IO.Path]::GetTempPath()) ('ad-formatter-direct-' + [guid]::NewGuid().ToString('N'))
@@ -296,7 +296,7 @@ function Invoke-FormatterActualPoolCases {
         Set-Location -LiteralPath $directory
         $startup = @(. (Join-Path $RepositoryRoot 'etc/Test-Runspace.ps1'))
         Assert-Formatter ($startup.Count -eq 0 -and -not ('ADAnalyzerHostScanState' -as [type])) 'Worker script eagerly loaded formatter state'
-        $expectedPath = [IO.Path]::GetFullPath((Join-Path $RepositoryRoot 'bin/ADHostScanState.ps1'))
+        $expectedPath = [IO.Path]::GetFullPath((Join-Path $RepositoryRoot 'bin/ADLocalGroupReader.ps1'))
         Assert-Formatter ($constant['HostExceptionFormatterPath'] -ceq $expectedPath) 'Cloned formatter configuration lost its absolute class path'
         $var['attempt'] = 0
         $constant['property']['limit'] = 3
@@ -351,8 +351,9 @@ for ($index = 0; $index -lt $Calls; $index++) {
         }
         $rejected++
     }
-    if ('ADAnalyzerHostScanState' -as [type]) {
-        throw 'An operation-local formatter type leaked into the cloned worker'
+    if (('ADAnalyzerHostScanState' -as [type]) -or ('ADAnalyzerLocalGroupReader' -as [type]) -or
+        ('ADAnalyzerPrincipalGroupReader' -as [type])) {
+        throw 'An operation-local host class leaked into the cloned worker'
     }
 }
 [pscustomobject]@{
@@ -499,7 +500,9 @@ elseif ($Mode -in @('Concurrent', 'ConcurrentLimit')) {
             $var,
             $barrier,
             [int]$callsPerWorker,
-            [int]$referenceId
+            [int]$referenceId,
+            [Threading.CancellationToken]$token,
+            $progress
 
         )
         $ErrorActionPreference = 'Stop'
@@ -507,12 +510,15 @@ elseif ($Mode -in @('Concurrent', 'ConcurrentLimit')) {
             throw 'Shared table was copied'
         }
         . ([scriptblock]::Create($definition))
-        if (-not $barrier.SignalAndWait(30000)) {
+        $progress['Phase'] = 'Ready'
+        if (-not $barrier.SignalAndWait(30000, $token)) {
             throw 'Worker start barrier timed out'
         }
+        $progress['Phase'] = 'Formatting'
         $allowed = 0
         $rejected = 0
         for ($i = 0; $i -lt $callsPerWorker; $i++) {
+            $token.ThrowIfCancellationRequested()
             $key = if ($i % 2) {
                 'bad.user'
             }
@@ -533,6 +539,7 @@ elseif ($Mode -in @('Concurrent', 'ConcurrentLimit')) {
                 $rejected++
             }
         }
+        $progress['Phase'] = 'Completed'
         [pscustomobject]@{
             Completed = ($allowed + $rejected)
             Allowed = $allowed
@@ -540,31 +547,35 @@ elseif ($Mode -in @('Concurrent', 'ConcurrentLimit')) {
             SharedReference = $true
         }
     }
-    $pool = $null
     $barrier = $null
     $jobs = [Collections.Generic.List[object]]::new()
     $cleanupErrors = [Collections.Generic.List[string]]::new()
+    $stop = [Threading.CancellationTokenSource]::new()
     try {
         $barrier = [Threading.Barrier]::new($workers)
-        $pool = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool($workers, $workers)
-        $pool.ThreadOptions = [Management.Automation.Runspaces.PSThreadOptions]::UseNewThread
-        $pool.Open()
+        # Give every barrier participant its own ready runspace. ActualPool tests
+        # the shipped pool separately, including first use in the cloned session.
         for ($i = 0; $i -lt $workers; $i++) {
-            $shell = [powershell]::Create()
-            try {
-                $shell.RunspacePool = $pool
-                $null = $shell.AddScript($worker.ToString()).AddArgument($definition).AddArgument($constant).AddArgument($var).AddArgument($barrier).AddArgument($callsPerWorker).AddArgument($referenceId)
-                $handle = $shell.BeginInvoke()
-                $jobs.Add([pscustomobject]@{
-                        Shell = $shell
-                        Handle = $handle
-                        Wait = $handle.AsyncWaitHandle
-                    })
+            $job = [pscustomobject]@{
+                Session = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+                Shell = $null
+                Handle = $null
+                Wait = $null
+                Ended = $false
+                Progress = [hashtable]::Synchronized(@{ Phase = 'Starting' })
             }
-            catch {
-                $shell.Dispose()
-                throw
-            }
+            $jobs.Add($job)
+            $job.Session.ThreadOptions = [Management.Automation.Runspaces.PSThreadOptions]::UseNewThread
+            $job.Session.Open()
+            $job.Shell = [powershell]::Create()
+            $job.Shell.Runspace = $job.Session
+            $null = $job.Shell.AddScript($worker.ToString()).AddArgument($definition).AddArgument($constant).AddArgument($var)
+            $null = $job.Shell.AddArgument($barrier).AddArgument($callsPerWorker).AddArgument($referenceId)
+            $null = $job.Shell.AddArgument($stop.Token).AddArgument($job.Progress)
+        }
+        foreach ($job in $jobs) {
+            $job.Handle = $job.Shell.BeginInvoke()
+            $job.Wait = $job.Handle.AsyncWaitHandle
         }
         $completed = 0
         $errors = 0
@@ -572,9 +583,12 @@ elseif ($Mode -in @('Concurrent', 'ConcurrentLimit')) {
         $rejected = 0
         foreach ($job in $jobs) {
             if (-not $job.Wait.WaitOne(30000)) {
-                $job.Shell.Stop()
-                throw 'Bounded worker wait timed out'
+                $states = foreach ($running in $jobs) {
+                    '{0}/{1}' -f $running.Progress['Phase'], $running.Shell.InvocationStateInfo.State
+                }
+                throw ('Bounded worker wait timed out: ' + ($states -join ', '))
             }
+            $job.Ended = $true
             $rows = @($job.Shell.EndInvoke($job.Handle))
             $errors += $job.Shell.Streams.Error.Count
             Assert-Formatter ($rows.Count -eq 1 -and $rows[0].SharedReference) 'Worker result was incomplete'
@@ -599,42 +613,23 @@ elseif ($Mode -in @('Concurrent', 'ConcurrentLimit')) {
                 })) 'Concurrent budget decisions changed'
     }
     finally {
+        # A failed launch can leave another worker at the barrier. Wake all
+        # waiters before settling the started invocations and releasing owners.
+        try { $stop.Cancel() } catch { $cleanupErrors.Add('Cancel') }
         foreach ($job in $jobs) {
-            try {
-                if (-not $job.Handle.IsCompleted) {
-                    $job.Shell.Stop()
+            if ($null -ne $job.Handle -and -not $job.Handle.IsCompleted) {
+                try { $job.Shell.Stop() } catch { $cleanupErrors.Add('Stop') }
+            }
+            if ($null -ne $job.Handle -and -not $job.Ended) {
+                try { $null = $job.Shell.EndInvoke($job.Handle) } catch { $cleanupErrors.Add('EndInvoke') }
+            }
+            foreach ($name in 'Wait', 'Shell', 'Session') {
+                if ($null -ne $job.$name) {
+                    try { $job.$name.Dispose() } catch { $cleanupErrors.Add($name) }
                 }
             }
-            catch {
-                $cleanupErrors.Add('Stop')
-            }
-            try {
-                $job.Wait.Dispose()
-            }
-            catch {
-                $cleanupErrors.Add('Wait')
-            }
-            try {
-                $job.Shell.Dispose()
-            }
-            catch {
-                $cleanupErrors.Add('PowerShell')
-            }
         }
-        if ($null -ne $pool) {
-            try {
-                $pool.Close()
-            }
-            catch {
-                $cleanupErrors.Add('PoolClose')
-            }
-            try {
-                $pool.Dispose()
-            }
-            catch {
-                $cleanupErrors.Add('PoolDispose')
-            }
-        }
+        try { $stop.Dispose() } catch { $cleanupErrors.Add('Cancellation') }
         if ($null -ne $barrier) {
             try {
                 $barrier.Dispose()

@@ -28,7 +28,7 @@ if ($output.Equals($package, $comparison) -or $output.StartsWith($prefix, $compa
 if ($Stage -cne 'CompareLinked' -and [IO.Directory]::GetFileSystemEntries($output).Length) {
     throw 'The output directory must be empty before writing reports.'
 }
-foreach ($directory in '.git', '.github', 'tests', 'tools') {
+foreach ($directory in '.git', '.github', 'tests', 'tools', 'tmp') {
     if (Test-Path -LiteralPath (Join-Path $package $directory)) {
         throw ('Development files escaped into the package: ' + $directory)
     }
@@ -398,6 +398,33 @@ else {
     & $loadCheckpointTypes
 }
 & (Join-Path $PSScriptRoot 'CheckpointFinishClockFixture.ps1') -Assembly $checkpointAssembly
+
+# Verify standalone first use against the unpacked owner without touching a host.
+if (('ADAnalyzerLocalGroupReader' -as [type]) -or ('ADAnalyzerPrincipalGroupReader' -as [type]) -or
+    ('ADAnalyzerHostScanState' -as [type])) {
+    throw 'The package loader eagerly installed an auxiliary host class.'
+}
+if ($null -ne $commandScope) {
+    & $commandScope {
+        if (('ADAnalyzerLocalGroupReader' -as [type]) -or ('ADAnalyzerPrincipalGroupReader' -as [type]) -or
+            ('ADAnalyzerHostScanState' -as [type])) {
+            throw 'The manifest eagerly loaded an auxiliary host class into its private module scope.'
+        }
+    }
+}
+$startup = @(. (Join-Path $package 'bin/ADLocalGroupReader.ps1'))
+$localReader = [ADAnalyzerLocalGroupReader]::new()
+$principalReader = [ADAnalyzerPrincipalGroupReader]::new()
+$formatter = [ADAnalyzerHostScanState]::new()
+$attempts = [hashtable]::Synchronized(@{ attempt = 0 })
+$rules = @{ locked = @{ value = @('fixture-error'); msg = 'fixture result' } }
+if ($startup.Count -ne 0 -or -not $localReader.IsBlankComputer(' ') -or
+    -not $principalReader.MissingTarget('fixture-host', '') -or
+    $formatter.Format('fixture-error', $rules, 2, $attempts) -cne 'server_exception(fixture result)' -or
+    $attempts['attempt'] -ne 1) {
+    throw 'Standalone host loading lost a reader or formatter contract.'
+}
+
 if ($null -ne $commandScope) {
     $effects = & $commandScope { $script:PackageEffectAttempts.Count }
 }

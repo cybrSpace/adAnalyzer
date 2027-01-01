@@ -173,21 +173,32 @@ function Read-ADAnalyzerAssessmentProfileFile {
 }
 
 function New-ADAnalyzerDomainProfile {
-    [CmdletBinding(PositionalBinding = $false)]
+    [CmdletBinding(PositionalBinding = $false, DefaultParameterSetName = 'Templates')]
     param(
         [Parameter(Mandatory)][string]$ProfileId,
         [Parameter(Mandatory)][string]$ScopeId,
         [Parameter(Mandatory)][string]$ReaderViewId,
+        [Parameter(ParameterSetName = 'Templates')]
         [ValidateNotNullOrEmpty()][object[]]$Templates,
-        [object]$ManagedRotationDays
+        [Parameter(ParameterSetName = 'Templates')]
+        [object]$ManagedRotationDays,
+        [Parameter(Mandatory, ParameterSetName = 'Catalog')]
+        [ValidateNotNullOrEmpty()][string]$CatalogPath
     )
 
     Initialize-ADAnalyzerAssessmentTypes
+    if ($PSBoundParameters.ContainsKey('CatalogPath')) {
+        return [ADAnalyzer.Assessment.DomainProfile]::FromCatalog($ProfileId, $ScopeId, $ReaderViewId, $CatalogPath)
+    }
     if (-not $PSBoundParameters.ContainsKey('Templates')) {
         # Use only the packaged parts. A missing part must not silently narrow the scan.
         $root = [IO.Path]::Combine([IO.Path]::GetDirectoryName($PSScriptRoot), 'profiles')
-        $catalogs = [ordered]@{ ADEnvironment = 7; HardeningPlaybook = 9; ResultantPolicy = 1 }
+        $catalogs = [ordered]@{ HardeningPlaybook = 9; ResultantPolicy = 1 }
         $Templates = @(
+            $legacy = [ADAnalyzer.Assessment.DomainProfile]::ReadTemplates(
+                [IO.Path]::Combine($root, 'Catalog-ADEnvironment.json'))
+            if ($legacy.Count -ne 86) { throw 'Incomplete packaged ADEnvironment catalog.' }
+            $legacy
             foreach ($name in $catalogs.Keys) {
                 for ($index = 1; $index -le $catalogs[$name]; $index++) {
                     $file = 'Catalog-{0}-{1:00}.psd1' -f $name, $index

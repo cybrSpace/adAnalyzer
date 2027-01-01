@@ -6,7 +6,7 @@ param(
     [Alias('Credential')][pscredential]$CliCredential = [pscredential]::Empty
 )
 
-. (Join-Path (Split-Path -Parent $PSScriptRoot) 'bin/ADPrincipalGroupReader.ps1')
+. (Join-Path -Path $PSScriptRoot -ChildPath '../bin/ADLocalGroupReader.ps1')
 
 function Get-ServerHPA {
     <# .SYNOPSIS Returns detached metadata for a selected host group without retaining principal resources. #>

@@ -53,7 +53,10 @@ $report.InspectObject('User', 'demo-two').Decisions
 | `demo-two` | `ScopedNonfinding` | The flag is explicitly clear. The last command shows the check and evidence reference even though the object has no finding. |
 | `demo-three` | `Unknown` | The observation omits the flag. No decisive reference can be issued for this check. |
 
-Here `Status` and `PopulationCoverage` are both `Limited` for different reasons. The missing flag prevents a decision for one account. The three supplied observations also lack an independent roster proving that every expected account was seen. Keep the other two decisions and their scope.
+Both `Status` and `PopulationCoverage` show `Limited`. The decisions for `demo-one` and `demo-two` still stand. Investigate the two gaps separately.
+
+* **Unknown check.** The missing flag gives `demo-three` the reason `InsufficientEvidence`. For a real assessment, check whether the approved reader can see that field. A missing flag cannot prove that it was clear.
+* **Limited population coverage.** The three observations have no independent roster. To tell whether an account was missed, [compare observed identities with an approved reference](#check-population-coverage) for the same scope, reader view and collection period.
 
 ### Choose your next task
 
@@ -63,7 +66,7 @@ Here `Status` and `PopulationCoverage` are both `Limited` for different reasons.
 | Review an assessment on the synthetic Windows host | [Start a foreground scan](#run-a-shared-foreground-scan-on-the-synthetic-host), [save it](#save-a-shared-report) or [launch in the background](#start-a-shared-scan-in-the-background) |
 | Understand a gap | [Check the population](#check-population-coverage), [check missing rule contexts](#check-for-missing-rule-contexts) and [review the playbook limits](#playbook-coverage) |
 | Work with existing evidence | [Read, compare or explicitly reevaluate](#prepare-open-and-compare-cold-evidence) |
-| Recover interrupted work | [Check the broker record](#coordinate-scans-on-a-shared-windows-host) or [resume a private checkpoint](#resume-a-bounded-checkpoint-scan) |
+| Recover interrupted work | If a shared launch is uncertain, keep the `RecoveryId` and [ask the broker operator to check its status](#confirm-the-start-and-handle-interruptions). Do not resubmit. For a private scan, [check the checkpoint](#resume-a-bounded-checkpoint-scan). |
 | Check package requirements | [Choose the loader](#choose-a-route) and [review installation requirements](#install-a-pinned-windows-package) |
 
 The examples below describe separate workflows. Read the prerequisites for your selected route before running a block. Keep reports, identifiers and evidence private.
@@ -72,7 +75,9 @@ The examples below describe separate workflows. Read the prerequisites for your 
 
 Use one approved profile per domain. Its selected families, enabled checks and settings apply automatically to every applicable object the reader returns. The host supplies the reader and its authority separately. The profile contains no list of expected subjects.
 
-**Before running this example**, load the package and supply your approved normalized page reader as `$readPage`. The scan invokes that reader. It has no implicit directory connection. For a self-contained alternative, use [supplied observations](#evaluate-a-catalog-of-supplied-observations) and the [synthetic page example](#read-the-selected-families-in-pages).
+**Before running this example**, load the package in a fresh shell. Replace the sample profile ID `baseline`, scope `example.invalid` and reader view `unit` with the approved selection. Confirm authorization for all enabled families. Supply the approved normalized page reader as `$readPage`. Calling `ScanReport()` invokes that reader. The package makes no implicit directory connection.
+
+This example supplies no independent roster, so population coverage stays `Limited`. For an offline exercise, use the [supplied observations](#evaluate-a-catalog-of-supplied-observations) and [synthetic page reader](#read-the-selected-families-in-pages) together. That reader handles only User and Computer requests.
 
 ```powershell
 $catalogProfile = New-ADAnalyzerDomainProfile -ProfileId 'baseline' -ScopeId 'example.invalid' -ReaderViewId 'unit'
@@ -111,7 +116,7 @@ The reader must provide observed member and parent counts, including explicit ze
 
 ## Tactical Hardening Playbook
 
-Use the [17-topic guide](#playbook-coverage) to interpret the limits of a result. The [five evidence stages](#a82-evidence-stages) distinguish a documented rule, an exercised implementation, saved evidence, separate action approval and release qualification.
+The [coverage guide](#playbook-coverage) traces 18 source topics and 155 entries. Excluding Change Control and its six entries leaves 17 topics and 149 entries for assessment. The package ships 171 playbook templates. A check can address several entries. Inspect the Plan to see what was selected and the report to see which checks ran. The [five A82 stages](#a82-evidence-stages) distinguish source traceability, implementation, saved evidence, action approval and release qualification.
 
 1. **Confirm scope.** Use an [approved recorded report](#view-an-approved-recorded-report) or inspect an [inert Plan](#plan-a-bounded-account-assessment). Keep the source, reader view, subject, rule, time and coverage together. A wider assessment, host collection or ACL collection needs its own reviewed scope and permissions.
 2. **Read the underlying decisions.** A scoped result applies only to the subject and evidence shown. General assessments have separate check statuses. Review collection errors and individual results even when the aggregate says `Complete`.
@@ -463,7 +468,7 @@ $summary
 $report.GetFindingsByObject()
 ```
 
-Use only the summary and object views when presenting these results. The original scan, report wrapper, evaluation and raw guidance can contain identifiers withheld from these views. Keep them private. Protect the visible findings and identifiers too.
+Use only the summary, object views and observation advice when presenting these results to authorized readers. The original scan, report wrapper, evaluation and raw guidance can contain identifiers withheld from these views. Keep them private. Protect the visible findings and identifiers too.
 
 Read evaluation status and population coverage separately.
 
@@ -474,6 +479,17 @@ Read evaluation status and population coverage separately.
 | `WithheldObjects` | Counts positions by family. One disputed identity across two families counts twice. A visible object can still appear when missing from the approved roster. |
 | `FindingsBySeverity` | Counts findings only. |
 | `Affected` | Previews up to five visible objects with findings or uncertainty. |
+
+**Choose what to check next.** Reuse the same report for the mixed account scan or a population-bound assessment of Groups. Check that the reader may still see these objects and checks before displaying the advice.
+
+<!-- mixed-account-advice -->
+```powershell
+$report.GetObservationAdvice()
+```
+
+Read the evaluation and collection IDs with the advice. Each visible Unknown decision counts once. Two configured checks on the same object can need similar evidence. Their reasons alone cannot establish that one observation would resolve both. Check coverage separately even when the visible count is zero.
+
+Ranked lists Critical, High, Medium, Low and Review in that order. Unrated keeps other labels such as Warning and Defect. The report has no follow-up cost estimates. Ties use family, object GUID, check ID and version. Each section shows up to three whole suggestions and its exact visible count. The display is limited to 4 KiB in UTF-8. In labels and IDs, `~` followed by four hexadecimal digits encodes one escaped UTF-16 unit. Use the object view below for the original text and the full list. The advice starts no work. Obtain separate approval before a new Plan and Scan.
 
 For bulk inspection, stream `$report.GetObjects()` once. It includes visible objects with no findings. Repeated single-object lookups each search from the start of the report. To inspect a single object, set `$objectGuid` to its directory GUID and reuse the report.
 
@@ -575,7 +591,48 @@ Inspect the exact family and subject ID to see all issued decisions for the pair
 
 For explicit phases, use `$evidence = $assessment.Collect($plan, @($observation))` and pass the captured evidence to `$assessment.Evaluate($plan, $evidence)` on the same owner. This in-memory path performs no discovery, publication, remediation or automatic recheck.
 
-**Custom selections.** The files under `profiles/Catalog-*.psd1` contain 86 legacy, 171 playbook and 11 worked policy templates. Some overlap. Use a unique configured check ID for each declaration. Supply approved parameters and bindings before planning. Unresolved rule bindings stop planning. Keep the three held templates disabled. The separate backup role requires explicit selection. Sample values illustrate the format.
+**Custom selections.** `profiles/Catalog-ADEnvironment.json` groups 86 checks by object family. The 171 playbook and 11 worked policy templates remain in their own `Catalog-*.psd1` files. Some overlap. Use a unique configured check ID for each declaration. Supply approved parameters and bindings before planning. Unresolved rule bindings stop planning. Keep the three held templates disabled. The separate backup role requires explicit selection.
+
+#### Run one local catalog
+
+For a standalone assessment, save this example as one UTF-8 JSON file. In a fresh shell load the packaged Class or Command route above and set `$catalogPath` to the file's absolute local path. This synthetic rule flags an enabled user after 45 days of inactivity. It assumes qualified activity evidence. This example uses its own check ID. The packaged inactivity rule has additional scope and account-age checks.
+
+```json
+{
+  "catalog": "ADEnvironment",
+  "version": 1,
+  "families": [{
+    "family": "User",
+    "guidance": "Confirm the observation with the account owner.",
+    "checks": [{
+      "id": "example.account.review",
+      "requires": ["enabled", "lastLogonDate", "assessmentTime"],
+      "applies": {"field": "enabled", "op": "eq", "value": true},
+      "when": {"field": "days.lastlogon", "op": "gte", "value": {"parameter": "Policy.UserInactivityDays"}},
+      "options": {"Policy.UserInactivityDays": 45}
+    }]
+  }]
+}
+```
+
+```powershell
+$definition = New-ADAnalyzerDomainProfile -ProfileId 'review' -ScopeId 'example.invalid' -ReaderViewId 'audit' -CatalogPath $catalogPath
+$review = (New-ADAnalyzer -CatalogProfile $definition).Assessment
+$plan = $review.Plan()
+$row = @{
+    Family = 'User'
+    SubjectId = 'sample'
+    EvidenceId = 'observed'
+    ScopeId = 'example.invalid'
+    ReaderViewId = 'audit'
+    Qualified = $true
+    Facts = @{ enabled = $true; 'days.lastlogon' = 45 }
+}
+$report = [ADAnalyzer.Assessment.Reports]::ForCatalogScan($review.Scan($plan, @($row)))
+$report.InspectObject('User', 'sample').Decisions | Select-Object CheckId, Outcome
+```
+
+Expect one `example.account.review` finding. The file selects its families and checks directly. No other catalog is searched. Use `options` for explicit policy targets in place of a template's `parameters`, which use the domain starter defaults. If a starter rule would ignore an explicit option or needs an input the file omits, loading fails. Keep credentials, grants and inventory approvals separate. Omitted `enabled`, `kind` and `severity` mean `true`, `decision` and `Defect`. Keep explicit applicability and outcome predicates. A check inherits its family's guidance and position fields unless it supplies its own. The reader accepts one local file up to 1 MiB and 4,096 checks. Missing evidence cannot prove compliance.
 
 **Evidence.** Before marking an observation qualified, its importer must establish source, subject, field visibility, observation interval and applicable policy. Use stable setting or assignment positions in `Dimensions` for rules that declare `each`. Missing evidence stays unknown. Never include credentials or secret values.
 
@@ -705,7 +762,9 @@ For each eligible row, the reader returns a `Policy` map with those identifiers,
 
 Supply one qualified `Constructed` result or a complete set of candidates. Direct assignments take priority over group assignments. Group resolution and domain default require closed membership. Ties require a matching independent `TieWinner` GUID. A default requires explicit proof. For an exact tier property, bind `parameters.exactTierProperty` and the row dimension to the same normalized property name. Bind a required fine-grained policy ID as a GUID in hyphenated form.
 
-Inspect each decision’s `Policy` reference alongside its outcome. A missing, stale or incompatible association leaves dependent results unknown. Conflicting values from the same policy version invalidate the affected fields across admitted pages, even on repeated rows and losing candidates. A disputed rank makes a selection that depends on that ranking uncertain. A proven domain default with a distinct identity cannot satisfy a required fine-grained assignment. Its settings cannot stand in for the missing fine-grained policy’s properties. Raw account flags remain separate. The reader supplies this evidence as part of the authorized pages. No extra policy lookup occurs. These are normalized observations supplied by a trusted host. Native assignment, visibility and time qualification remain separate.
+Inspect each decision’s `Policy` reference alongside its outcome. A missing, stale or incompatible association leaves dependent results unknown. Conflicting values from the same policy version invalidate the affected fields across admitted pages, even on repeated rows and losing candidates. A disputed rank makes a selection that depends on that ranking uncertain. Raw account flags remain separate. The trusted reader supplies normalized observations on the authorized pages. No extra policy lookup occurs. Native assignment, visibility and time qualification remain separate.
+
+A proven domain default with a distinct identity cannot satisfy a required fine-grained assignment or supply that policy’s properties. On the direct paged route, the service assignment check flags this gap only for a confirmed manual service account that requires the assignment. Missing classification or insufficient policy evidence leaves the result unknown. The managed worker can use a qualified direct assignment or constructed result for `ServiceIdentity`. It currently verifies membership graphs only for `User`, so a service account’s default or group assignment stays unverified there.
 
 #### Assess membership from authorized dependencies
 
@@ -715,7 +774,7 @@ The `Membership` map uses the same request, subject, reader, time and visibility
 
 Count only reachable, unambiguous groups. Across admitted pages, conflicting identifiers invalidate dependent paths. An independent path can still establish a role. A role depending entirely on a disputed group stays unknown. A negative result requires closure. Dependency groups remain outside assessed subjects unless independently selected. Missing proof triggers no extra lookup.
 
-A non-null primary link counts toward the edge limit even if it also appears in a range. When a request asks for both membership and policy, a group assignment or domain default requires both a complete membership graph and the policy reader’s `MembershipComplete` attestation. A qualified direct assignment or constructed result remains usable independently.
+A non-null primary link counts toward the edge limit even if it also appears in a range. Count all supplied links for each visited group and the subject, including malformed or trailing segments. Only a contiguous range can establish additional membership. If the total exceeds the allowance, treat the membership evidence as unverified and keep independent checks available. When a request asks for both membership and policy, a group assignment or domain default requires both a complete membership graph and the policy reader’s `MembershipComplete` attestation. A qualified direct assignment or constructed result remains usable independently.
 
 #### Create an independent domain profile
 
@@ -752,6 +811,8 @@ New profiles start with a 15-character minimum, 24-password history, complexity,
 
 Supply verified classification in `acctType` (`personal` for humans), `manualServiceIdentity` or `managedServiceIdentity`. Use Boolean service flags. Missing, malformed or contradictory classification evidence leaves dependent checks unknown. Supply elapsed password age in whole days. Equivalent 32-bit and 64-bit day counts give the same expiry warning. Bind `PolicyAuthority` and use the page contract above for effective settings. Inspect each decision's `SubjectId`, `Policy` and `EvidenceId`. A stored setting can fail while a user receives a stronger policy. The domain profile cannot establish effective policy from an unbound scalar.
 
+Supply a user's `adminCount` as a nonnegative Int32 or an equivalent in-range Int64. Both widths identify the same value on replay. The privileged-membership check and stale-marker check still need their own evidence. The marker alone cannot establish current protection.
+
 For the Domain quota check, supply `machineAccountQuota` as a nonnegative Int32 or an equivalent in-range Int64. The check compares it with the profile's exact `expectedQuota`. Missing or invalid values leave the answer unknown. Verify delegated join rights separately.
 
 Keep approvals outside the profile. The trusted caller verifies the inventory independently before use. Set `DomainPolicy.DomainId` (initially the scope), `DomainPolicy.InventorySourceId` and positive integer `DomainPolicy.InventoryVersion`. Pass the separate map with `-ApprovedInventory`, or use `DomainProfile.WithInventory` as input to the C# catalog analyzer. The inventory must match `SourceId`, `Version`, `DomainId` and `ScopeId`, carry `Approved = $true`, an `ApprovalId` and a future `ExpiresUtc` as a DateTimeOffset. Its `Checks` map uses configured check IDs. Each entry supplies only the required external `Parameters` and `Bindings`, including approved identity and destination lists. A declaration or observed object cannot approve its own list. Missing, expired or mismatched approvals leave affected checks unknown. Inspect `Evaluation.BlockedChecks` on the report even when no subject was returned. If a required role mapping expires before evaluation or replay, the affected check also stays unknown. Independent checks continue.
@@ -759,9 +820,9 @@ Keep approvals outside the profile. The trusted caller verifies the inventory in
 Set `DomainPolicy.Roles` before creating the analyzer. Each role names a family, one selector and the configured checks it changes. Reusing the observation above, this explicit naming convention replaces its 90-day threshold with 45 days for matching accounts.
 
 ```powershell
-$templates = Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment-02.psd1')
+$templates = [ADAnalyzer.Assessment.DomainProfile]::ReadTemplates((Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment.json'))
 $definition = New-ADAnalyzerDomainProfile -ProfileId 'roles' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -Templates @(
-    $templates.Rules | Where-Object id -CEQ 'user.inactivity.logon'
+    $templates | Where-Object id -CEQ 'user.inactivity.logon'
 )
 $definition.DomainPolicy.Roles = @(
     @{
@@ -797,12 +858,12 @@ Overrides apply to editable comparison targets, with a numeric bound or Boolean 
 
 When selected in a new domain profile, the three service expiry warnings, service password age and both never-expire checks also apply to enabled managed service accounts. The warnings use the service password age setting. A verified rotation interval and approved readers do not suppress an explicit never-expire finding. Each configured check keeps its own result.
 
-The domain chooses the managed rotation interval. To add both managed checks, supply the required number of days to the domain profile constructor. This synthetic example uses 30 days. In C#, append the declarations from `DomainProfile.ManagedAccountChecks(30)` before calling `Create`.
+Run the independent domain profile example first to load the packaged types. The domain chooses the managed rotation interval. To add both managed checks, supply the required number of days to the domain profile constructor. This synthetic example uses 30 days. In C#, append the declarations from `DomainProfile.ManagedAccountChecks(30)` before calling `Create`.
 
 ```powershell
-$computerCatalog = Import-PowerShellDataFile -LiteralPath (Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment-04.psd1')
+$computerCatalog = [ADAnalyzer.Assessment.DomainProfile]::ReadTemplates((Join-Path $PackageRoot 'profiles/Catalog-ADEnvironment.json'))
 $managed = New-ADAnalyzerDomainProfile -ProfileId 'services' -ScopeId 'contoso.invalid' -ReaderViewId 'audit' -ManagedRotationDays 30 -Templates @(
-    $computerCatalog.Rules | Where-Object id -CEQ 'computer.os.lifecycle'
+    $computerCatalog | Where-Object id -CEQ 'computer.os.lifecycle'
 )
 $managed.DomainPolicy.InventorySourceId = 'domain-approvals'
 $managed.DomainPolicy.InventoryVersion = 1
@@ -905,7 +966,9 @@ With that journal, call `StartNew(routeId, recordId)` on the client. The callbac
 
 The journal keeps the current batch and the preceding completed batch of 8,192 receipts. A new request at a full boundary returns `Busy` without an ID while the broker makes room. The broker keeps its lease and accepts no scan during cleanup. Receipt queries may return `Unavailable`. After cleanup, explicitly submit new work. If cleanup fails, preserve the journal, resolve the storage problem and reopen with the same identity. Recovery finishes the recorded transition without repeating a scan. This process does not remove saved reports.
 
-**Restricted manual scans.** A trusted host can use `ScanCoordinator.InitializeRestrictedStorage()` for a fresh journal and `ScanCoordinator.CreateRestricted` for the approved profile revision. Register each route for its original operator. The host must supply a responsive managed reader that independently checks the approved scope and revision and returns the current, complete direct membership of local Administrators. The package does not provide that service. A late response is refused and can occupy a listener until it returns.
+**Restricted manual scans.** A trusted host can use `ScanCoordinator.InitializeRestrictedStorage()` for a fresh journal and `ScanCoordinator.CreateRestricted` for the approved profile revision. Register each route for its original operator. The host must supply a responsive managed reader that independently checks the approved scope and revision and returns the current, complete direct membership of local Administrators. The package does not provide that service.
+
+For a private `Cancel`, the broker waits up to five seconds for each authorization check, including the separate check before disclosing the reply. A stalled check counts toward the broker's limit of five concurrent cancellation checks until the reader returns. Other private operations can still occupy a listener until their reader returns. If `Cancel` times out or disclosure is denied, use `Status` with the original request ID to see whether cancellation took effect. If shutdown times out, keep the coordinator and retry disposal after the reader returns.
 
 Use `StartNew` and retain the offered ID as above. The broker rechecks permission before worker reads begin, on controls and before disclosing a reply. A denied reply can follow a successful start. After access is restored, use `Status` with the original ID. Never submit a replacement to recover a missing reply. Keep the restricted journal with its matching broker. It cannot convert prior journals, share another operator's records, resume private checkpoints or run scheduled work.
 
@@ -917,11 +980,15 @@ For an approved catalog route, the restricted broker can call `RegisterCatalog` 
 
 Before registration, build `CatalogApproval` from the trusted host's separately approved broker SID, route ID, revision, reader SID, profile definition and source bindings. In the `CreateRestricted` callback, select the current approval and call its `Bind` method with the issued request and a fresh direct roster. Return no grant when approval is unavailable. Use `GetApprovedIntent` only to inspect the registration. Copying that value into the approval would let a registration confirm itself.
 
-For controlled profile changes, the broker host can prepare a sequence of approved revisions with `CatalogApproval.Prepare`. Use a new revision ID even when restoring earlier content. Keep the definitions and their order available across restarts. Initialize a separate empty broker-private directory once with `InitializeProfileEdits`. Before listening, register the selected revision and call `EnableProfileEdits`. Authorize `EditCurrent` and `EditNext` independently against the corresponding approved definitions and current operator membership.
+For editable profiles, prepare the ordered revisions with `CatalogApproval.Prepare`. Give restored content a new revision ID. Keep the approved definitions across restarts and initialize an empty broker-private history once with `InitializeProfileEdits`. The trusted host must also keep the current selection independently of that directory. Losing the last edit can otherwise leave an older copy that still looks valid.
 
-An authorized client calls `SelectProfileRevision` with the route ID, expected revision and proposed next revision. A stale request is refused. After selection, let existing work settle, restart the broker on the selected revision and launch a fresh command. If the reply is lost or uncertain, read the protected history with `ReadSelectedProfileRevision` before registering the broker again. Stop if that history cannot be verified. Never retry an edit automatically.
+Before listening, register the selected revision and call `EnableProfileEdits(store, editions, authority)` on every startup. The two-argument call cannot authorize an editable profile. Supply a `ProfileAuthority` with two methods on the same managed host. The read method returns the independently approved current selection. The advance method must atomically verify the expected predecessor and the approved next selection using `MatchesSelection`, durably record the change and confirm only the winning edit. Never derive either answer from local history or the client's request. The synthetic host demonstrates this contract. A production authority with independent storage still needs qualification.
 
-A currently approved peer can use `StatusWithCleanup`, `Cancel` and `ReadSummary` for this shared route. The original operator remains on the receipt. An expired authorization wait denies that request. Each shared lookup has a one-second limit and continues to count against the five concurrent lookups until it returns. If shutdown times out, retain the coordinator and retry disposal after the reader recovers. This controlled route uses synthetic membership evidence. It grants no access to raw storage or private Resume and does not qualify native group lookup, elevation behavior or a managed installation. The owner-only foreground pilot stays separate.
+Confirmation is automatic at startup, admission and dispatch. If the host cannot confirm the exact profile, revision, broker, route, reader and settings, the broker blocks new work. An authorized client calls `SelectProfileRevision` with the route ID, expected revision and proposed next revision. Authorize `EditCurrent` and `EditNext` independently against the approved definitions and current membership. After an edit, let existing work settle, restart on the confirmed revision and launch a fresh command.
+
+If confirmation fails or a reply is lost, preserve both records. Use `ReadSelectedProfileRevision` only to inspect local history. Compare it with the independent approval and resolve any disagreement with the approving administrator before restarting. Never retry an edit automatically or switch to a fixed profile to bypass a refusal.
+
+A currently approved peer can use `StatusWithCleanup`, `Cancel` and `ReadSummary` for this shared route. The original operator remains on the receipt. An expired authorization wait denies that request. Each shared lookup has a one-second limit and continues to count against the five concurrent lookups until it returns. At most three lookups can require independent profile confirmation at once. This leaves two slots available for other requests, including status and cancellation, if the profile authority stalls. Controls still require a responsive operator roster. If shutdown times out, retain the coordinator and retry disposal after the reader recovers. This controlled route uses synthetic membership evidence. It grants no access to raw storage or private Resume and does not qualify native group lookup, elevation behavior or a managed installation. The owner-only foreground pilot stays separate.
 
 The listener admits one shared registration and up to 64 distinct operator SIDs. Recheck direct membership on each request. To add an operator or switch profiles, drain active work, finish disposing the listener, then register the authorized profile and complete roster on the same host store. A 65th entry prevents registration.
 
@@ -1407,6 +1474,8 @@ The module function returns or throws without exiting the caller.
 
 Review a plan, its exact targets, and its proposed effects before any Apply. Apply requires an approved plan and journal destination. Undo uses guarded journal evidence. Both retain their own approval, scope, and postcondition checks. Preserve the reservation and journal after an uncertain operation. Reconcile the outcome before retrying or starting Undo. Report generation, evidence preparation, and Preview do not authorize effects. Protected artifact Save and durable recovery retain separate qualification.
 
+For an in-memory plan, `ExplainPreview` checks the whole batch before showing proposals. It refuses targets excluded by object ID or organizational unit, missing or inconsistent account SIDs, and different objects sharing a SID or distinguished name on the reviewed server. Name and SID comparisons ignore case. Resolve conflicting targets and rebuild the reviewed plan before requesting another preview. A successful explanation does not establish current directory identity or grant permission to apply changes.
+
 ## Playbook coverage
 
 The [pinned historical hardening playbook](https://github.com/cybrSpace/adAnalyzer/blob/cc123114d76ca36566a47ba8b993871cb92a61ed/README.md#L8-L182) defines the A82 source inventory. Its 18 topics and 155 subordinate entries include six Change Control exclusions, leaving 17 topics in scope. Topic counts describe the source. Repeated entries can share one actual check. Inspect the selected profile and issued results to determine which checks ran.
@@ -1480,7 +1549,59 @@ For an automatic identity observation, add `DomainProfile.IdentityObservation(tr
 
 A current match appears as `Observed` with the record request reference. A missing approval, a replacement or insufficient evidence leaves the result `Unknown`. Check the enrollment, reader and roster before retrying. A disabled rule makes no approval or record request. This option does not change the default templates or enable native collection. The ordinary PowerShell catalog factory and the broker do not supply these trusted callbacks.
 
-AdminSDHolder DACL inheritance remains a separate post-D38 candidate outside the A82 count. It needs independently qualified selected-domain object identity and a readable DACL protection fact.
+### Check AdminSDHolder inheritance in one approved domain
+
+After loading the package, try this standalone example. It simulates one authorized session, one base-object read and a later withdrawal. It never connects to a directory. An identity-only approval cannot authorize this operation.
+
+```powershell
+$scope = @{
+    Operation='AdminSDHolder.DaclInheritance'; DomainId='north.example.invalid'
+    DomainGuid=[Guid]'22506306-9e4b-4056-9994-632984197831'; DirectoryHost='dc1.north.example.invalid'
+    ScopeId='north'; SourceId='directory'; Version=1; AuthorityId='records'
+    ReaderId='reviewer'; ReaderViewId='read-only'
+}
+$approved = $scope + @{
+    Approved=$true; ApprovalId='dacl-1'; ExpiresUtc=[DateTimeOffset]::UtcNow.AddMinutes(5)
+    MaximumDuration=[TimeSpan]::FromSeconds(10); ObjectId=[Guid]'6fad4e1d-5e16-4d6e-8801-b7fa768aeccc'
+}
+$currentRecord = $approved.Clone()
+$transport = {
+    param($request)
+    $binding = @{
+        Authenticated=$true; RequestId=$request.RequestId; DirectoryHost='dc1.north.example.invalid'
+        DomainGuid=[Guid]'22506306-9e4b-4056-9994-632984197831'; NamingContext='DC=north,DC=example,DC=invalid'
+        SourceId='directory'; ReaderId='reviewer'; ReaderViewId='read-only'
+    }
+    [ADAnalyzer.Assessment.DaclSession]::new($binding, {
+        param($query)
+        @{
+            RequestId=$query.RequestId; ObservedAt=[DateTimeOffset]::UtcNow; Visible=$true; Complete=$true
+            DistinguishedName='CN=AdminSDHolder,CN=System,DC=north,DC=example,DC=invalid'
+            ObjectGuid=([Guid]'6fad4e1d-5e16-4d6e-8801-b7fa768aeccc').ToByteArray()
+            SecurityDescriptor=[byte[]](1,0,4,128,0,0,0,0,0,0,0,0,0,0,0,0,20,0,0,0,2,0,8,0,0,0,0,0)
+        }
+    }, {})
+}
+$review = New-ADAnalyzer -InventorySelection $scope -ApprovedInventory $approved -CurrentApproval {
+    param($request)
+    $currentRecord + @{RequestId=$request.RequestId; ObservedAt=[DateTimeOffset]::UtcNow}
+} -RecordSource $transport
+$intent = $review.Plan()
+$first = $review.Scan($intent)
+$currentRecord.Approved = $false
+$second = $review.Scan($intent)
+$first, $second | Select-Object Status, Reason, ReadAttempts, EvidenceId
+```
+
+Expect `ConditionPresent / InheritanceEnabled` with one read and an evidence ID, then `Unknown / ApprovalNotCurrent` with zero reads. Confirm a new administrator decision before retrying. A readable protected DACL yields `ConditionAbsent` for inheritance on this object only. An empty ACL can be readable. If the result is `DaclUnreadable`, verify that the approved reader can supply the complete DACL before drawing a conclusion.
+
+The trusted transport must attest the bound host, selected domain and reader, honor the remaining budget and cancellation, and release its session. The reader requests only the GUID, distinguished name and DACL. It accepts a self-relative DACL-only descriptor with standard or object-specific allow and deny entries. Unsupported layouts remain Unknown. This synthetic check sits outside A82. Native directory access and evaluation of individual permissions remain separate.
+
+#### Include the check in a managed profile
+
+The managed host can add `DomainProfile.DaclInheritance(true)` to a profile that assesses the selected domain. Use the five-argument `CatalogAnalyzer.CreateManagedWorker` with the matching DACL review and independent page and population sources. Choose one enabled inventory operation per profile. The worker rejects an identity-only review for the DACL rule. Keep session delegates on the managed worker free of PowerShell callbacks.
+
+Use the ordinary Plan and Start workflow and inspect the issued Domain decision. Standalone Collect cannot perform the managed read. A qualified result reports `Finding / InheritanceEnabled` or `ScopedNonfinding / DaclProtected` with the read reference. An unverified roster, missing approval or insufficient evidence leaves that decision Unknown. Other qualified decisions remain available. Disabling this rule skips its approval and record reads.
 
 ### A82 evidence stages
 
@@ -1495,6 +1616,8 @@ AdminSDHolder DACL inheritance remains a separate post-D38 candidate outside the
 ## Verification and reference
 
 The standard Windows workflow verifies the selected runtime and package without RSAT. Its synthetic fixtures exercise the Class and manifest routes, directory and policy projections, offline artifacts, and the recorded launcher in a fresh process. Verify a proposed package's exact revision in its own run. Native reader visibility, live SYSVOL provenance, and effectful operations require independently qualified evidence.
+
+Report suspected vulnerabilities through your organization's established private security channel. Include the affected package revision, PowerShell version and a synthetic reproduction when possible. Keep credentials, directory identifiers and report contents out of public issues.
 
 Edit the C# files directly in `bin/`. The package runs those same files. Start a fresh process after changing them. The loader rejects a different assessment version in an existing process.
 

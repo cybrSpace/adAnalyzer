@@ -52,7 +52,7 @@ function Resolve-ADAnalyzerOperationFilePath {
 }
 
 function New-FixtureReviewedPlan {
-    param([object]$Identity = [guid]'10000000-0000-4000-8000-000000000001')
+    param([object]$Identity = [guid]'10000000-0000-4000-8000-000000000001', [switch]$ExcludeSecond)
 
     $accounts = @(foreach ($index in 1..2) {
             [pscustomobject][ordered]@{
@@ -88,6 +88,7 @@ function New-FixtureReviewedPlan {
     $profile.Remediation.AllowDisable = $true
     $profile.Remediation.MaximumActions = 2
     $profile.Remediation.ApprovedObjectGuids = @($accounts | ForEach-Object ObjectGuid)
+    if ($ExcludeSecond) { $profile.Remediation.ExcludedObjectGuids = @($accounts[1].ObjectGuid) }
     $assessment = @{
         SchemaVersion = 1
         RunId = $Identity
@@ -97,8 +98,8 @@ function New-FixtureReviewedPlan {
         Findings = $findings
     }
     $plan = New-ADAnalyzerRemediationPlan -Assessment $assessment -Profile $profile
-    if ($plan.Actions.Count -ne 2) {
-        throw 'The fixture planner did not produce two reviewed actions.'
+    if ($plan.Actions.Count -ne (2 - [int]$ExcludeSecond.IsPresent)) {
+        throw 'The fixture planner produced an unexpected number of reviewed actions.'
     }
     for ($index = 0; $index -lt $plan.Actions.Count; $index++) {
         $plan.Actions[$index].ActionId = '30000000-0000-4000-8000-00000000000' + ($index + 1)
@@ -211,7 +212,11 @@ function Assert-FixtureExplainPreview {
         $row = $rows[$index]
         $action = $expected[$index]
         $enabled = $action.Preconditions.Enabled
+        $number = $index + 1
         if ($row.GetType().FullName -cne 'ADAnalyzer.Remediation.PreviewAction' -or
+            $row.ActionId -ne [guid]("30000000-0000-4000-8000-00000000000$number") -or
+            $row.ObjectGuid -ne [guid]("20000000-0000-4000-8000-00000000000$number") -or
+            $row.DistinguishedName -cne "CN=Fixture$number,OU=People,DC=fixture,DC=invalid" -or
             $row.ActionId -isnot [guid] -or $row.ActionId -ne [guid]$action.ActionId -or
             $row.ObjectGuid -isnot [guid] -or $row.ObjectGuid -ne [guid]$action.ObjectGuid -or
             $row.DistinguishedName -cne $action.DistinguishedName -or $row.Server -cne $script:server -or
@@ -232,6 +237,53 @@ function Assert-FixtureExplainPreview {
         throw 'The returned explanation aliases the plan.'
     }
 
+    # Exercise the planner's explicit block with both GUIDs still on the approval list.
+    $one = New-FixtureReviewedPlan -ExcludeSecond
+    $single = @($executor.ExplainPreview($one, $script:server, $journal))
+    if ($one.Excluded.Count -ne 1 -or $one.Excluded[0].Reason -cne 'ExplicitObjectExclusion' -or
+        $one.Excluded[0].ObjectGuid -cne '20000000-0000-4000-8000-000000000002' -or
+        $single.Count -ne 1 -or $single[0].ActionId -ne [guid]'30000000-0000-4000-8000-000000000001' -or
+        $single[0].ObjectGuid -ne [guid]'20000000-0000-4000-8000-000000000001' -or
+        $single[0].DistinguishedName -cne 'CN=Fixture1,OU=People,DC=fixture,DC=invalid' -or
+        $single[0].Server -cne $script:server -or $single[0].Action -cne 'DisableAccount' -or
+        $single[0].ReviewedEnabled -ne $true -or $single[0].ProposedEnabled -ne $false -or
+        $single[0].CurrentStateVerified -ne $false -or $single[0].PostconditionVerified -ne $false) {
+        throw 'The individual proposal changed or included an explicitly blocked account.'
+    }
+    $one.Actions[0].Preconditions.Enabled = $false
+    if ($single[0].ReviewedEnabled -ne $true) { throw 'The individual proposal retained mutable facts.' }
+    $one.Actions[0].Preconditions.Enabled = $true
+    $one.Remediation.ApprovedObjectGuids = @('20000000-0000-4000-8000-000000000002')
+
+    # Each action still matches its own recorded name. Only the cross-object collision is new.
+    $overlap = New-FixtureReviewedPlan
+    $overlap.Actions[1].DistinguishedName = $overlap.Actions[0].DistinguishedName.ToUpperInvariant()
+    $overlap.Actions[1].Preconditions.DistinguishedName = $overlap.Actions[1].DistinguishedName
+    # The reviewed scope may narrow while the approved ID list remains unchanged.
+    $withdrawn = New-FixtureReviewedPlan
+    $withdrawn.Remediation.ExcludedObjectGuids = @(([guid]$withdrawn.Actions[1].ObjectGuid).ToString('B'))
+    $moved = New-FixtureReviewedPlan
+    $moved.Actions[1].DistinguishedName = 'CN=Fixture2,OU=Child,OU=Restricted,DC=fixture,DC=invalid'
+    $moved.Actions[1].Preconditions.DistinguishedName = $moved.Actions[1].DistinguishedName
+    $moved.Remediation.ExcludedOUs = @('ou=restricted,dc=fixture,dc=invalid')
+    $unrelated = New-FixtureReviewedPlan
+    $unrelated.Remediation.ExcludedOUs = @('OU=Other,DC=fixture,DC=invalid')
+    $unrelated.Remediation.ExcludedObjectGuids = @('20000000-0000-4000-8000-000000000003')
+    if (@($executor.ExplainPreview($unrelated, $script:server, $journal)).Count -ne 2) {
+        throw 'An unrelated exclusion changed the reviewed preview.'
+    }
+    $sidOverlap = New-FixtureReviewedPlan
+    $sidOverlap.Actions[1].SID = $sidOverlap.Actions[0].SID.ToLowerInvariant()
+    $sidOverlap.Actions[1].Preconditions.SID = $sidOverlap.Actions[1].SID
+    $changedSid = New-FixtureReviewedPlan
+    $changedSid.Actions[1].Preconditions.SID = 'S-1-5-21-10-20-30-2199'
+    $missingSid = New-FixtureReviewedPlan
+    $missingSid.Actions[1].SID = $null
+    $alias = New-FixtureReviewedPlan
+    $alias.Actions[1].ObjectGuid = ([guid]$alias.Actions[0].ObjectGuid).ToString('B')
+    $alias.Actions[1].Preconditions.ObjectGuid = $alias.Actions[0].ObjectGuid
+    $external = New-FixtureReviewedPlan
+    $external.Actions[1].Action = 'ExternalReview'
     $empty = New-FixtureReviewedPlan
     $empty.Actions = @()
     if (@($executor.ExplainPreview($empty, $script:server, $journal)).Count -ne 0) {
@@ -243,6 +295,15 @@ function Assert-FixtureExplainPreview {
     Set-FixtureComputedMember $computed.Actions[1].Preconditions 'DistinguishedName'
     $script:getterReads = 0
     $cases = @(
+        @{ Plan = $overlap; Server = $script:server; Message = 'Different reviewed objects share a preview target name.' }
+        @{ Plan = $withdrawn; Server = $script:server; Message = 'The reviewed plan excludes a preview target.' }
+        @{ Plan = $moved; Server = $script:server; Message = 'The reviewed plan excludes a preview target.' }
+        @{ Plan = $sidOverlap; Server = $script:server; Message = 'The reviewed preview target SID is missing, inconsistent or shared.' }
+        @{ Plan = $changedSid; Server = $script:server; Message = 'The reviewed preview target SID is missing, inconsistent or shared.' }
+        @{ Plan = $missingSid; Server = $script:server; Message = 'The reviewed preview target SID is missing, inconsistent or shared.' }
+        @{ Plan = $alias; Server = $script:server; Message = 'Plan contains duplicate object actions' }
+        @{ Plan = $one; Server = $script:server; Message = 'Plan includes an unsupported, unapproved, or unbound action' }
+        @{ Plan = $external; Server = $script:server; Message = 'Plan includes an unsupported, unapproved, or unbound action' }
         @{ Plan = $plan; Server = $script:server; Message = $consentError }
         @{ Plan = $withoutServer; Server = $script:server; Message = 'An exact server recorded in the reviewed assessment is required to explain the preview.' }
         @{ Plan = $computed; Server = $script:server; Message = $consentError }
@@ -251,14 +312,15 @@ function Assert-FixtureExplainPreview {
     )
     foreach ($case in $cases) {
         $observed = $null
+        $emitted = [Collections.Generic.List[object]]::new()
         try {
-            $null = $executor.ExplainPreview($case.Plan, $case.Server, $journal)
+            $executor.ExplainPreview($case.Plan, $case.Server, $journal) | ForEach-Object { $emitted.Add($_) }
         }
         catch {
             $observed = $_.Exception.GetBaseException().Message
         }
-        if ($observed -cne $case.Message) {
-            throw "Expected '$($case.Message)'. Observed '$observed'."
+        if ($emitted.Count -ne 0 -or $observed -cne $case.Message) {
+            throw "Expected '$($case.Message)' with no proposals. Observed '$observed' and $($emitted.Count) proposals."
         }
     }
     if ($script:getterReads -ne 0 -or $script:effectCalls.Count -ne 0 -or
@@ -282,6 +344,8 @@ function Assert-FixtureExplainPreview {
         [IO.File]::Delete($journal)
     }
     Write-Output 'PASS inert preview explanations'
+    Write-Output 'PASS inert preview separated disjoint targets and refused overlaps and withdrawn approvals'
+    Write-Output 'PASS inert preview rechecked exclusions and conflicting SIDs without partial proposals or effects'
 }
 
 if ($ExplainOnly) {

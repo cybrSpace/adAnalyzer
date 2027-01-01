@@ -101,6 +101,7 @@ function Test-LinkedPopulation {
             'IncompatibleKey'
             'Revoked'
             'UnauthorizedStandalone'
+            'Expired'
         )
         foreach ($caseName in $cases) {
             $evaluationId = $finding.EvaluationId
@@ -108,6 +109,7 @@ function Test-LinkedPopulation {
             $findingId = $finding.FindingId
             $observationId = $finding.ObservationId
             $digest = $finding.Sha256
+            $through = $finding.ValidThrough
             $proof = $originText
             $originDigest = $selection.OriginSha256
             $bindingKey = $key
@@ -122,6 +124,11 @@ function Test-LinkedPopulation {
                     WrongSubject { $subjectId = [guid]$otherId }
                     WrongFinding { $findingId = $otherId }
                     WrongObservation { $observationId = $otherId }
+                    Expired {
+                        # Keep the exact issued pair and observation. Vary only approval validity.
+                        $through = $finding.OriginalWindow.Latest.AddTicks(1)
+                        Assert-Linked ([DateTimeOffset]::UtcNow -gt $through) 'The original approval has not expired.'
+                    }
                     WrongDigest {
                         $digest = '0' * 64
                         Assert-Linked ($digest -cne $finding.Sha256) 'The wrong digest control matched the original.'
@@ -162,7 +169,7 @@ function Test-LinkedPopulation {
                 $selected = [ADAnalyzer.Assessment.AccountRecheckSelection]::new(
                     $finding.ArtifactId, $finding.ArtifactVersion, $digest, $evaluationId,
                     $findingId, $observationId, $finding.RuleVersion, $subjectId,
-                    $finding.ObservedAt, $finding.OriginalWindow, $finding.ValidThrough
+                    $finding.ObservedAt, $finding.OriginalWindow, $through
                 )
                 $pair = [ADAnalyzer.Assessment.AccountOriginSelection]::new(
                     $selected, $artifactPath, $originPath, $originDigest
@@ -187,6 +194,11 @@ function Test-LinkedPopulation {
                         $failure = $_.Exception.GetBaseException()
                     }
                     if ($null -eq $expectedReason) {
+                        if ($caseName -ceq 'Expired') {
+                            Assert-Linked ($failure -is [ArgumentException] -and $failure.ParamName -ceq 'currentApproval') (
+                                'An expired original was not refused at the approval boundary.'
+                            )
+                        }
                         Assert-Linked (
                             $null -eq $result -and
                             ($failure -is [ArgumentException] -or $failure -is [IO.InvalidDataException]) -and
@@ -232,25 +244,31 @@ function Test-LinkedPopulation {
             ) "The $caseName refusal did not leave the exact artifact and origin available."
         }
         'PASS population exact selection and pre-dispatch refusals'
+        'PASS population expired original approval refused before fresh I/O'
     }
 
-
-    $wrongProfile = $population.Clone()
-    $wrongProfile.SourceId = 'different-directory'
-    [ADAnalyzer.Assessment.DomainPagingCases]::PreparePopulation('LinkedClear')
-    $wrongReader = (New-ADAnalyzer -WorkerProfile $wrongProfile -UseScanWorker).Assessment
-    $wrongPlan = $wrongReader.PlanPopulationRecheck($approval)
-    [ADAnalyzer.Assessment.DomainPagingCases]::AssertPopulationIdle()
-    $failure = $null
-    try {
-        $null = $wrongReader.ScanPopulationRecheck($wrongPlan, $approval, $key, $credential, $age, $false)
+    foreach ($field in 'SourceId', 'ProfileId') {
+        $wrongProfile = $population.Clone()
+        $wrongProfile[$field] = if ($field -ceq 'SourceId') { 'different-directory' } else { 'different-profile' }
+        [ADAnalyzer.Assessment.DomainPagingCases]::PreparePopulation('LinkedClear')
+        $wrongReader = (New-ADAnalyzer -WorkerProfile $wrongProfile -UseScanWorker).Assessment
+        $wrongPlan = $wrongReader.PlanPopulationRecheck($approval)
+        [ADAnalyzer.Assessment.DomainPagingCases]::AssertPopulationIdle()
+        $failure = $null
+        try {
+            $null = $wrongReader.ScanPopulationRecheck($wrongPlan, $approval, $key, $credential, $age, $false)
+        }
+        catch {
+            $failure = $_.Exception.GetBaseException()
+        }
+        [ADAnalyzer.Assessment.DomainPagingCases]::VerifyNoPopulationReads()
+        Assert-Linked ($failure -is [IO.InvalidDataException] -and
+            $failure.Message -ceq 'The approved selection does not identify the admitted original.') (
+            "The changed $field did not fail at original admission."
+        )
     }
-    catch {
-        $failure = $_.Exception.GetBaseException()
-    }
-    [ADAnalyzer.Assessment.DomainPagingCases]::VerifyNoPopulationReads()
-    Assert-Linked ($failure -is [IO.InvalidDataException]) 'The independently wrong directory source was accepted.'
     'PASS population wrong source refused before fresh I/O'
+    'PASS population changed profile refused before fresh I/O'
 
     $revocable = [ADAnalyzer.Assessment.PopulationApproval]::new($selection, 'expiry', $false)
     [ADAnalyzer.Assessment.DomainPagingCases]::PreparePopulation('LinkedClear')
@@ -335,7 +353,7 @@ function Test-LinkedPopulation {
 
     foreach ($scenario in 'LinkedClear', 'LinkedSet', 'ClearDenied', 'SetDenied', 'LinkedDenied',
         'LinkedEmpty', 'LinkedOmitted', 'LinkedHidden', 'LinkedMissing', 'LinkedDisabled',
-        'LinkedEarlier', 'LinkedOverlap', 'LinkedOtherView', 'LinkedStandalone', 'LinkedReplace') {
+        'LinkedEarlier', 'LinkedOverlap', 'LinkedOtherView', 'LinkedStandalone', 'LinkedIncompletePeer', 'LinkedReplace') {
         [ADAnalyzer.Assessment.DomainPagingCases]::PreparePopulation($scenario)
         [ADAnalyzer.Assessment.DomainPagingCases]::ConfigureOriginal($selection)
         $plan = $reader.PlanPopulationRecheck($approval)
@@ -375,7 +393,20 @@ function Test-LinkedPopulation {
             Assert-Linked ($fresh.Status -ceq 'Limited' -and
                 $fresh.Collection.Reason -ceq 'DirectoryReadDenied') "Lost page failure in $scenario."
         }
-        if ($scenario -notin 'SetDenied', 'ClearDenied') {
+        if ($scenario -ceq 'LinkedIncompletePeer') {
+            # Both identities arrived and the roster closed. Only the second decision lacks a fact.
+            $family = $fresh.Collection.GetFamilyEvidence()[0]
+            Assert-Linked ($fresh.Status -ceq 'Limited' -and $fresh.Collection.Coverage -ceq 'Complete' -and
+                $family.TerminalPage -and $family.Coverage -ceq 'Complete' -and $family.AcceptedBatchCount -eq 2 -and
+                $family.ObservedRowCount -eq 2 -and $rows.Count -eq 2 -and $rows[0].Outcome -ceq 'Finding' -and
+                $rows[0].Reason -ceq 'PasswordNeverExpiresSet' -and $null -ne $rows[0].GetFindingId() -and
+                $rows[1].ObjectGuid -eq $peer -and $rows[1].Outcome -ceq 'Unknown' -and
+                $rows[1].Reason -ceq 'UserAccountControlMissing' -and $null -eq $rows[1].GetObservationId() -and
+                $null -eq $fresh.Collection.Batches[1].GetObservationId($peer)) (
+                'The linked report lost the independent peer gap or confused it with population closure.'
+            )
+        }
+        elseif ($scenario -notin 'SetDenied', 'ClearDenied') {
             $expectedPeer = if ($scenario -ceq 'LinkedClear') { 'Finding' } else { 'ScopedNonfinding' }
             Assert-Linked ($rows[0].ObjectGuid -eq $peer -and $rows[0].Outcome -ceq $expectedPeer -and
                 $null -ne $rows[0].GetObservationId()) "Lost qualified peer in $scenario."
@@ -387,14 +418,16 @@ function Test-LinkedPopulation {
                 $null -eq $report.GetStandaloneObservation()) "A peer substituted for an omitted user in $scenario."
         }
         else {
-            $index = if ($denied) { 0 } else { 1 }
+            $index = if ($denied -or $scenario -ceq 'LinkedIncompletePeer') { 0 } else { 1 }
+            $expectedRows = if ($denied) { 1 } else { 2 }
             $row = $rows[$index]
-            Assert-Linked ($row.ObjectGuid -eq $subject -and $rows.Count -eq ($index + 1) -and
+            Assert-Linked ($row.ObjectGuid -eq $subject -and $rows.Count -eq $expectedRows -and
                 $report.FreshObservationId -eq $row.GetObservationId()) "Selected observation lost in $scenario."
             $expected = switch ($scenario) {
                 'LinkedClear' { 'VerifiedAbsentWithinCheckedScope' }
                 'LinkedReplace' { 'VerifiedAbsentWithinCheckedScope' }
                 'LinkedSet' { 'Persists' }
+                'LinkedIncompletePeer' { 'Persists' }
                 'ClearDenied' { 'VerifiedAbsentWithinCheckedScope' }
                 'SetDenied' { 'Persists' }
                 default { 'Incomplete' }

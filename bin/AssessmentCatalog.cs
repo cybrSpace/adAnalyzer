@@ -5,12 +5,16 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Management.Automation;
 using System.Runtime.InteropServices;
+using System.Runtime.Serialization.Json;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 
 namespace ADAnalyzer.Assessment
 {
@@ -36,7 +40,8 @@ namespace ADAnalyzer.Assessment
             return text;
         }
 
-        internal static Dictionary<string, object> Map(object value, int limit, int keyLength = 128)
+        internal static Dictionary<string, object> Map(object value, int limit, int keyLength = 128,
+            HashSet<string> scratch = null)
         {
             if (value != null && value.GetType() == typeof(System.Management.Automation.PSObject))
                 value = ((System.Management.Automation.PSObject)value).ImmediateBaseObject;
@@ -47,7 +52,9 @@ namespace ADAnalyzer.Assessment
             if (count > limit)
                 throw Invalid();
             var result = new Dictionary<string, object>(count, StringComparer.Ordinal);
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seen = scratch ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (scratch != null)
+                seen.Clear();
             foreach (DictionaryEntry item in data)
             {
                 var key = Name(item.Key, keyLength);
@@ -80,6 +87,13 @@ namespace ADAnalyzer.Assessment
                 ordered.Add((string)item);
             }
             return ordered.ToArray();
+        }
+
+        internal static object NormalizeCount(object value)
+        {
+            if (value is long && (long)value >= 0 && (long)value <= Int32.MaxValue)
+                return (int)(long)value;
+            return value;
         }
 
         internal static object CopyValue(object value)
@@ -189,7 +203,7 @@ namespace ADAnalyzer.Assessment
         internal string Kind { get { return Labels.Kind; } }
         internal string Severity { get { return Labels.Severity; } }
         internal string Guidance { get { return Labels.Guidance; } }
-        internal readonly bool ObservesIdentity;
+        internal readonly bool UsesInventoryReview;
         internal readonly bool Active;
         internal bool UsesPolicy { get; private set; }
         internal readonly HashSet<string> Fields;
@@ -201,6 +215,7 @@ namespace ADAnalyzer.Assessment
         private readonly RulePredicate applies, when;
         private readonly UserRightPolicy rights;
         private string policyProperty;
+        private Guid? requiredServicePolicy;
         private readonly string countdown;
         private readonly int passwordAge;
         private readonly Dictionary<string, string[]> prohibitedRoles =
@@ -285,16 +300,20 @@ namespace ADAnalyzer.Assessment
             }
             string source = CatalogInput.Name(CatalogInput.Require(rule, "catalog"));
             Labels = new CatalogLabels(rule);
-            if (Id == InventoryPlan.Identity || CheckId == InventoryPlan.Identity)
+            if (StringComparer.OrdinalIgnoreCase.Equals(Id, InventoryPlan.Identity) ||
+                StringComparer.OrdinalIgnoreCase.Equals(CheckId, InventoryPlan.Identity) ||
+                StringComparer.OrdinalIgnoreCase.Equals(Id, InventoryPlan.Dacl) ||
+                StringComparer.OrdinalIgnoreCase.Equals(CheckId, InventoryPlan.Dacl))
             {
-                // This fixed observation accepts no caller predicate, scalar fact or alternative identity.
-                if (!domainProfile || source != "Domain" || Id != InventoryPlan.Identity || CheckId != Id ||
-                    Family != "Domain" || Kind != "stateObservation" || rule.Count != 10 ||
+                // Only the approved reader can supply these facts. A page or caller predicate cannot.
+                if (!domainProfile || source != "Domain" || Family != "Domain" || CheckId != Id ||
+                    !(Id == InventoryPlan.Identity && Kind == "stateObservation" ||
+                      Id == InventoryPlan.Dacl && Kind == "decision") || rule.Count != 10 ||
                     !CatalogLabels.Version.Equals(CatalogInput.Require(rule, "definitionVersion")) ||
                     !(CatalogInput.Require(rule, "enabled") is bool) ||
                     CatalogInput.Map(CatalogInput.Require(rule, "parameters"), 1).Count != 0)
                     throw CatalogInput.Invalid();
-                ObservesIdentity = true;
+                UsesInventoryReview = true;
                 Active = (bool)rule["enabled"];
                 Fields = new HashSet<string>(StringComparer.Ordinal);
                 Dimensions = new string[0];
@@ -322,8 +341,8 @@ namespace ADAnalyzer.Assessment
                     break;
                 default: throw CatalogInput.Invalid();
             }
-            applies = RulePredicate.Compile(CatalogInput.Require(rule, "applies"));
-            when = RulePredicate.Compile(CatalogInput.Require(rule, "when"));
+            applies = RulePredicate.Compile(CatalogInput.Require(rule, "applies"), Family);
+            when = RulePredicate.Compile(CatalogInput.Require(rule, "when"), Family);
             if (!(bool)rule["enabled"])
                 return;
             if (rule.ContainsKey("held") || StringComparer.OrdinalIgnoreCase.Equals(Id, "playbook.forest.recycle.bin") ||
@@ -399,6 +418,7 @@ namespace ADAnalyzer.Assessment
                 if (predicate.Parameters.Any(key => !parameters.ContainsKey(key)) ||
                     predicate.Fields.Any(key => !Fields.Contains(key) && !bindings.ContainsKey(key)))
                     throw CatalogInput.Invalid();
+                predicate.RequireParameters(parameters);
             }
             if (domainProfile)
             {
@@ -465,6 +485,7 @@ namespace ADAnalyzer.Assessment
                 var disabled = RulePredicate.Compile(rule["disabledWhen"]);
                 if (disabled.Fields.Any())
                     throw CatalogInput.Invalid();
+                disabled.RequireParameters(parameters);
                 bool? skip = disabled.Test(null, parameters);
                 if (!skip.HasValue)
                     throw CatalogInput.Invalid();
@@ -827,6 +848,10 @@ namespace ADAnalyzer.Assessment
                 if (!Guid.TryParseExact(value as string, "D", out id) || id == Guid.Empty)
                     throw CatalogInput.Invalid();
                 bindings[name] = id.ToString("D");
+                if (name == "approvedServicePolicyId" && Family == "ServiceIdentity" && Kind == "decision" &&
+                    Id == "playbook.service.fine.grained.password.policy" &&
+                    when.TestsDifferentReference("resultant.policyId", name))
+                    requiredServicePolicy = id;
             }
             // The dimension identifies the exact property. A generic propertyValue
             // in a reply cannot stand in for that field.
@@ -838,6 +863,27 @@ namespace ADAnalyzer.Assessment
                     throw CatalogInput.Invalid();
                 Fields.Add(policyProperty);
             }
+        }
+
+        private Dictionary<string, int> layout;
+        private KeyValuePair<string, int>[] slots;
+
+        // Bind only the rule's authorized fields once the family projection is final.
+        internal void BindColumns(Dictionary<string, int> columns)
+        {
+            if (Fields.Count == 0)
+                return;
+            var selected = new KeyValuePair<string, int>[Fields.Count];
+            int next = 0;
+            foreach (string name in Fields)
+            {
+                int position;
+                if (!columns.TryGetValue(name, out position))
+                    return;
+                selected[next++] = new KeyValuePair<string, int>(name, position);
+            }
+            layout = columns;
+            slots = selected;
         }
 
         internal CatalogDecision Decide(CatalogRow row, Dictionary<string, object> scratch = null,
@@ -858,11 +904,14 @@ namespace ADAnalyzer.Assessment
             facts.Clear();
             foreach (var binding in bindings)
                 facts.Add(binding.Key, binding.Value);
-            foreach (string key in Fields)
+            if (!row.CopyColumns(layout, slots, facts))
             {
-                object value;
-                if (row.TryRead(key, out value))
-                    facts.Add(key, value);
+                foreach (string key in Fields)
+                {
+                    object value;
+                    if (row.TryRead(key, out value))
+                        facts.Add(key, value);
+                }
             }
             if (privilegedSids != null)
             {
@@ -954,6 +1003,13 @@ namespace ADAnalyzer.Assessment
                 if (issue != null)
                     return new CatalogDecision(this, row, "Unknown", issue);
             }
+            // A proven default excludes a distinct required assignment. It supplies no fine-grained policy ID.
+            object manual, required;
+            if (requiredServicePolicy.HasValue && row.Policy != null && row.Policy.Basis == "Default" &&
+                row.Policy.PolicyId != requiredServicePolicy.Value &&
+                facts.TryGetValue("manualServiceIdentity", out manual) && true.Equals(manual) &&
+                facts.TryGetValue("manualFineGrainedRequirement", out required) && true.Equals(required))
+                return new CatalogDecision(this, row, "Finding", "RequiredPolicyAbsent");
             if (Id == "policy.lockout.threshold" || Id == "gpo.account.lockout.threshold")
             {
                 // Match the stored LockoutBadCount range in ADAnalyzerGpoPolicyEvaluator.EvaluateAccount.
@@ -1139,7 +1195,7 @@ namespace ADAnalyzer.Assessment
         internal const int MaximumDeclarations = 4096;
 
         internal readonly DomainPolicy Domain;
-        internal readonly bool CheckIdentity;
+        internal readonly string InventoryOperation;
         internal readonly bool ManagedWorker;
         internal readonly Dictionary<string, CatalogLabels> CheckOwners =
             new Dictionary<string, CatalogLabels>(StringComparer.OrdinalIgnoreCase);
@@ -1220,11 +1276,12 @@ namespace ADAnalyzer.Assessment
                     disabled.Add(rule.CheckId);
                     continue;
                 }
-                if (rule.ObservesIdentity)
+                if (rule.UsesInventoryReview)
                 {
-                    if (!managedWorker)
+                    // One independent review authorizes exactly one enabled operation.
+                    if (!managedWorker || InventoryOperation != null)
                         throw CatalogInput.Invalid();
-                    CheckIdentity = true;
+                    InventoryOperation = rule.Id;
                 }
                 if (!Rules.ContainsKey(rule.Family))
                     throw CatalogInput.Invalid();
@@ -1276,6 +1333,8 @@ namespace ADAnalyzer.Assessment
                 foreach (string field in fields)
                     positions.Add(field, positions.Count);
                 columns.Add(family.Key, positions);
+                foreach (var rule in family.Value)
+                    rule.BindColumns(positions);
             }
         }
 
@@ -1406,37 +1465,67 @@ namespace ADAnalyzer.Assessment
             if (domainFacts != null)
                 return domainFacts.TryGetValue(name, out value);
             int position;
-            if (columns.TryGetValue(name, out position) && cells[position] != null)
-            {
-                value = Object.ReferenceEquals(cells[position], ExplicitNull) ? null : cells[position];
-                return true;
-            }
+            if (columns.TryGetValue(name, out position))
+                return ReadCell(position, out value);
             value = null;
             return false;
         }
 
-        internal CatalogRow(Dictionary<string, object> input, CatalogPlan plan, CatalogPageRequest request,
-            PolicyVersions versions)
+        private bool ReadCell(int position, out object value)
         {
-            Family = CatalogInput.Name(CatalogInput.Require(input, "Family"));
-            Subject = CatalogInput.Name(CatalogInput.Require(input, "SubjectId"), 256);
-            EvidenceId = CatalogInput.Name(CatalogInput.Require(input, "EvidenceId"));
-            if (!plan.Rules.ContainsKey(Family) || !(CatalogInput.Require(input, "Qualified") is bool) ||
-                CatalogInput.Name(CatalogInput.Require(input, "ScopeId")) != plan.ScopeId ||
+            object cell = cells[position];
+            value = Object.ReferenceEquals(cell, ExplicitNull) ? null : cell;
+            return cell != null;
+        }
+
+        internal bool CopyColumns(Dictionary<string, int> layout, KeyValuePair<string, int>[] slots,
+            Dictionary<string, object> facts)
+        {
+            // Standalone Domain rows and role variants can lack a bound layout.
+            if (slots == null || !Object.ReferenceEquals(columns, layout))
+                return false;
+            foreach (var slot in slots)
+            {
+                object value;
+                if (ReadCell(slot.Value, out value))
+                    facts.Add(slot.Key, value);
+            }
+            return true;
+        }
+
+        internal static void RequireView(Dictionary<string, object> input, CatalogPlan plan)
+        {
+            if (CatalogInput.Name(CatalogInput.Require(input, "ScopeId")) != plan.ScopeId ||
                 CatalogInput.Name(CatalogInput.Require(input, "ReaderViewId")) != plan.ReaderViewId)
                 throw CatalogInput.Invalid();
-            var dimensions = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        }
+
+        internal CatalogRow(Dictionary<string, object> input, string family, CatalogPlan plan, CatalogPageRequest request,
+            PolicyVersions versions, HashSet<string> keys)
+        {
+            RequireView(input, plan);
+            Family = CatalogInput.Name(CatalogInput.Require(input, "Family"));
+            if (family != null && Family != family)
+                throw CatalogInput.Invalid();
+            Subject = CatalogInput.Name(CatalogInput.Require(input, "SubjectId"), 256);
+            EvidenceId = CatalogInput.Name(CatalogInput.Require(input, "EvidenceId"));
+            if (!plan.Rules.ContainsKey(Family) || !(CatalogInput.Require(input, "Qualified") is bool))
+                throw CatalogInput.Invalid();
+            Dimensions = NoDimensions;
             if (input.ContainsKey("Dimensions"))
             {
+                var dimensions = new SortedDictionary<string, string>(StringComparer.Ordinal);
                 foreach (var pair in CatalogInput.Map(input["Dimensions"], 64))
                     dimensions.Add(pair.Key, CatalogInput.Name(pair.Value));
+                if (dimensions.Count != 0)
+                    Dimensions = new ReadOnlyDictionary<string, string>(dimensions);
             }
-            Dimensions = dimensions.Count == 0 ? NoDimensions : new ReadOnlyDictionary<string, string>(dimensions);
             // Names cannot contain NUL. The tuple retains assignment and setting positions.
-            InstanceKey = Family + "\0" + Subject + "\0" +
-                String.Join("\0", dimensions.Select(pair => pair.Key + "\0" + pair.Value));
+            InstanceKey = Family + "\0" + Subject + "\0";
+            if (Dimensions.Count != 0)
+                InstanceKey += String.Join("\0", Dimensions.Select(pair => pair.Key + "\0" + pair.Value));
             Qualified = (bool)input["Qualified"];
-            var observed = CatalogInput.Map(CatalogInput.Require(input, "Facts"), CatalogInput.MaximumFacts);
+            var observed = CatalogInput.Map(CatalogInput.Require(input, "Facts"), CatalogInput.MaximumFacts, scratch: keys);
             columns = plan.Columns(Family);
             cells = new object[columns.Count];
             if (!Qualified)
@@ -1494,12 +1583,19 @@ namespace ADAnalyzer.Assessment
                     key == "distinctUsesWithinApplication" || key == "machineAccountQuota") &&
                     !(value is int && (int)value >= 0) && !(value is long && (long)value >= 0))
                     continue;
+                // A fractional password age proves neither side of a whole-day threshold.
+                // Keep independent facts such as a verified never-set marker available.
+                if (value is decimal &&
+                    ((Family == "User" && (key == "days.pwdLastSet" || key == "passwordAgeDays")) ||
+                     (Family == "Computer" && key == "days.pwdLastSet")) &&
+                    Decimal.Truncate((decimal)value) != (decimal)value)
+                    continue;
                 // These integer facts drive exact comparisons and duplicate detection.
-                if (value is long && (long)value >= 0 && (long)value <= Int32.MaxValue &&
+                if (value is long &&
                     ((Family == "Group" && key.EndsWith(".count", StringComparison.Ordinal)) ||
                     (Family == "Domain" && key == "machineAccountQuota") ||
-                    (Family == "User" && key == "days.pwdLastSet")))
-                    value = (int)(long)value;
+                    (Family == "User" && (key == "days.pwdLastSet" || key == "adminCount"))))
+                    value = CatalogInput.NormalizeCount(value);
                 if ((key.StartsWith("resultant.", StringComparison.Ordinal) ||
                     key == "distinctQualifyingGroupLowerBound") &&
                     (value is long || value is decimal || (value is int && (int)value < 0)))
@@ -2469,9 +2565,9 @@ namespace ADAnalyzer.Assessment
         public long EstimatedCollectionPeakBytes { get; private set; }
         public long EstimatedResultBytes { get; private set; }
         private readonly CatalogMembership.Bindings pageGroups;
-        internal readonly InventoryResult Identity;
+        internal readonly InventoryResult Inventory;
 
-        private InventoryResult ObserveIdentity(InventoryReview review, ScanOperation operation,
+        private InventoryResult ObserveInventory(InventoryReview review, ScanOperation operation,
             CatalogCoverage domain, CatalogRow selected, CatalogDeadline deadline, CancellationToken cancellation)
         {
             if (review == null)
@@ -2593,7 +2689,7 @@ namespace ADAnalyzer.Assessment
                     string gap;
                     if (!gaps.TryGetValue(family, out gap))
                         gap = "PopulationCoverageUnverified";
-                    if (plan.CheckIdentity && family == "Domain" && Rows.Count == offset + 1)
+                    if (plan.InventoryOperation != null && family == "Domain" && Rows.Count == offset + 1)
                         domainRow = Rows[offset];
                     coverage.Add(family, new CatalogCoverage(reference, end, gap, Rows, offset,
                         DuplicateObservations - priorRepeats, cancellation));
@@ -2612,8 +2708,8 @@ namespace ADAnalyzer.Assessment
                         row.ReleaseInstanceKey();
                 }
             }
-            if (plan.CheckIdentity)
-                Identity = ObserveIdentity(review, operation, coverage["Domain"], domainRow, deadline, cancellation);
+            if (plan.InventoryOperation != null)
+                Inventory = ObserveInventory(review, operation, coverage["Domain"], domainRow, deadline, cancellation);
             // The reference index dies with Collect, before any decision is
             // constructed. Preserve the greater of the two simultaneous charges.
             EstimatedResultBytes = EstimatedBytes;
@@ -2800,10 +2896,12 @@ namespace ADAnalyzer.Assessment
             if (observations == null)
                 throw CatalogInput.Invalid();
             var seen = new Dictionary<string, CatalogRow>(StringComparer.Ordinal);
+            // Reuse only the key collision check within this page. Each admitted map owns its data.
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (object observation in observations)
             {
                 cancellation.ThrowIfCancellationRequested();
-                var fields = CatalogInput.Map(observation, 11);
+                var fields = CatalogInput.Map(observation, 11, scratch: keys);
                 foreach (string name in fields.Keys)
                 {
                     if (name != "Family" && name != "SubjectId" && name != "EvidenceId" &&
@@ -2813,13 +2911,11 @@ namespace ADAnalyzer.Assessment
                         !(name == "Membership" && request != null && request.MembershipAuthority != null))
                         throw CatalogInput.Invalid();
                 }
-                if (CatalogInput.Name(CatalogInput.Require(fields, "ScopeId")) != plan.ScopeId ||
-                    CatalogInput.Name(CatalogInput.Require(fields, "ReaderViewId")) != plan.ReaderViewId)
-                    throw CatalogInput.Invalid();
-                if (family != null && CatalogInput.Name(CatalogInput.Require(fields, "Family")) != family)
-                    throw CatalogInput.Invalid();
                 if (fields.ContainsKey("Role"))
                 {
+                    CatalogRow.RequireView(fields, plan);
+                    if (family != null && CatalogInput.Name(CatalogInput.Require(fields, "Family")) != family)
+                        throw CatalogInput.Invalid();
                     string role = CatalogInput.Name(fields["Role"]);
                     if (role == "Excluded")
                         Excluded++;
@@ -2829,7 +2925,7 @@ namespace ADAnalyzer.Assessment
                         throw CatalogInput.Invalid();
                     continue;
                 }
-                var row = new CatalogRow(fields, plan, request, pagePolicies);
+                var row = new CatalogRow(fields, family, plan, request, pagePolicies, keys);
                 if (pageGroups != null)
                     pageGroups.Observe(row.Links);
                 bool temporary = request != null && plan.PopulationBindings.Count != 0;
@@ -3166,14 +3262,16 @@ namespace ADAnalyzer.Assessment
             }
         }
 
+        private readonly string inventoryOutcome;
+
         private CatalogDecision Decide(CatalogRule rule, CatalogRow row, Dictionary<string, object> facts,
             DateTimeOffset at)
         {
             string block = null;
             if (BlockedChecks.Count != 0)
                 BlockedChecks.TryGetValue(rule.CheckId, out block);
-            if (rule.ObservesIdentity && block == null)
-                return new CatalogDecision(rule, row, "Observed", Evidence.Identity.Reason, Evidence.Identity.ReferenceId);
+            if (rule.UsesInventoryReview && block == null)
+                return new CatalogDecision(rule, row, inventoryOutcome, Evidence.Inventory.Reason, Evidence.Inventory.ReferenceId);
             return rule.Decide(row, facts, false, at, block);
         }
 
@@ -3199,14 +3297,25 @@ namespace ADAnalyzer.Assessment
                 foreach (CatalogRule rule in Plan.Rules.Values.SelectMany(list => list))
                 {
                     string reason = rule.ApprovalFailure(!inventoryActive);
-                    if (rule.ObservesIdentity)
+                    if (rule.UsesInventoryReview)
                     {
-                        if (evidence.Identity == null)
+                        var receipt = evidence.Inventory;
+                        if (receipt == null)
                             reason = "ApprovalRequired";
-                        else if (evidence.Identity.Status != "IdentityMatched")
-                            reason = evidence.Identity.Reason;
+                        else if (receipt.Status == "Unknown")
+                            reason = receipt.Reason;
                         else if (evidence.Population["Domain"].Reason != "Complete")
                             reason = "DomainUnverified";
+                        else if (String.IsNullOrEmpty(receipt.ReferenceId))
+                            reason = "UnqualifiedObservation";
+                        else if (rule.Id == InventoryPlan.Identity && receipt.Status == "IdentityMatched")
+                            inventoryOutcome = "Observed";
+                        else if (rule.Id == InventoryPlan.Dacl && receipt.Status == "ConditionPresent")
+                            inventoryOutcome = "Finding";
+                        else if (rule.Id == InventoryPlan.Dacl && receipt.Status == "ConditionAbsent")
+                            inventoryOutcome = "ScopedNonfinding";
+                        else
+                            reason = "UnqualifiedObservation";
                     }
                     if (reason != null)
                         blocked.Add(rule.CheckId, reason);
@@ -3644,7 +3753,7 @@ namespace ADAnalyzer.Assessment
             plan = new CatalogPlan(profileId, scopeId, readerViewId, families, definitions,
                 maximumPageAttempts, maximumRetainedBytes, authority, membership, domain, bindings, managedWorker);
             this.source = source;
-            if (plan.CheckIdentity && review != null)
+            if (plan.InventoryOperation != null && review != null)
             {
                 review.RequireManaged(plan, source.Target, populationSource.Target);
                 this.review = review;
@@ -3783,9 +3892,280 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // A catalog is passive data. Read once, refuse ambiguous keys before building
+    // dictionaries and leave role, approval and evidence admission to the Plan.
+    internal static class CatalogFile
+    {
+        private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+
+        private static InvalidDataException Invalid(string reason)
+        {
+            return new InvalidDataException("Invalid ADEnvironment catalog: " + reason + ".");
+        }
+
+        private static FileStream Open(string path)
+        {
+            bool windows = Environment.OSVersion.Platform == PlatformID.Win32NT;
+            if (String.IsNullOrEmpty(path) || !path.EndsWith(".json", StringComparison.Ordinal) ||
+                !(windows ? Regex.IsMatch(path, @"\A[A-Za-z]:[\\/][^:]+\z") :
+                    path.StartsWith("/", StringComparison.Ordinal) && !path.StartsWith("//", StringComparison.Ordinal)))
+                throw Invalid("expected an absolute local .json path");
+            path = Path.GetFullPath(path);
+            if (windows)
+                return ApprovedLocalFile.Open(path);
+            string component = "/";
+            foreach (string part in path.Substring(1).Split('/'))
+            {
+                component = Path.Combine(component, part);
+                if (LocalFileAdmission.IsReparsePoint(File.GetAttributes(component)))
+                    throw Invalid("symbolic link");
+            }
+            if (!LocalFileAdmission.IsOrdinaryFile(File.GetAttributes(path)))
+                throw Invalid("expected an ordinary file");
+            return File.OpenRead(path);
+        }
+
+        private static Hashtable Read(string path)
+        {
+            byte[] bytes;
+            using (var stream = Open(path))
+            using (var input = new BinaryReader(stream))
+            {
+                long size = stream.Length;
+                if (size == 0 || size > 1024 * 1024)
+                    throw Invalid("expected 1 to 1048576 bytes");
+                int length = (int)size;
+                bytes = input.ReadBytes(length);
+                if (bytes.Length != length || stream.ReadByte() != -1)
+                    throw Invalid("length changed during read");
+            }
+            var quotas = new XmlDictionaryReaderQuotas {
+                MaxDepth = 32, MaxStringContentLength = 4096, MaxNameTableCharCount = 65536
+            };
+            try
+            {
+                int start = bytes.Length >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 ? 3 : 0;
+                int length = bytes.Length - start;
+                Utf8.GetCharCount(bytes, start, length);
+                // The framework reader can stop at the first object or accept a trailing comma.
+                int depth = 0;
+                bool quoted = false;
+                byte previous = 0;
+                for (int i = start; i < bytes.Length; i++)
+                {
+                    byte b = bytes[i];
+                    if (quoted && b == '\\') { i++; continue; }
+                    if (quoted && b < 32) throw Invalid("control character");
+                    if (b == '"') quoted = !quoted;
+                    if (quoted || b == ' ' || b == 9 || b == 10 || b == 13) continue;
+                    if (depth == 0 && (previous != 0 || b != '{')) throw Invalid("expected one object");
+                    if (b == '{' || b == '[') depth++;
+                    if (b == '}' || b == ']')
+                    {
+                        if (previous == ',') throw Invalid("trailing comma");
+                        depth--;
+                    }
+                    previous = b;
+                }
+                if (depth != 0 || quoted || previous != '}') throw Invalid("incomplete object");
+                using (var reader = JsonReaderWriterFactory.CreateJsonReader(bytes, start, length, Utf8, quotas, null))
+                {
+                    reader.MoveToContent();
+                    int remaining = 524288;
+                    var root = Value(reader, ref remaining) as Hashtable;
+                    if (root == null || reader.MoveToContent() != XmlNodeType.None) throw Invalid("expected one object");
+                    return root;
+                }
+            }
+            catch (XmlException) { throw Invalid("malformed or over-limit JSON"); }
+            catch (EncoderFallbackException) { throw Invalid("unpaired Unicode surrogate"); }
+            catch (DecoderFallbackException) { throw Invalid("invalid UTF-8"); }
+        }
+
+        private static object Value(XmlDictionaryReader reader, ref int remaining)
+        {
+            if (--remaining < 0 || reader.NamespaceURI.Length != 0 || reader.AttributeCount != 1)
+                throw Invalid("unexpected property or excessive input");
+            string type = reader.GetAttribute("type");
+            if (type == "object")
+            {
+                var map = new Hashtable(StringComparer.Ordinal);
+                var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                reader.ReadStartElement();
+                while (reader.MoveToContent() == XmlNodeType.Element)
+                {
+                    string key = CatalogInput.Name(reader.LocalName);
+                    if (!keys.Add(key) || keys.Count > 256) throw Invalid("duplicate or excessive properties");
+                    map.Add(key, Value(reader, ref remaining));
+                }
+                reader.ReadEndElement();
+                return map;
+            }
+            if (type == "array")
+            {
+                var items = new List<object>();
+                reader.ReadStartElement();
+                while (reader.MoveToContent() == XmlNodeType.Element)
+                {
+                    if (items.Count == 4096) throw Invalid("excessive list");
+                    items.Add(Value(reader, ref remaining));
+                }
+                reader.ReadEndElement();
+                return items.ToArray();
+            }
+            string value = reader.ReadElementContentAsString();
+            if (type == "string" && value.Length <= 4096)
+            {
+                Utf8.GetByteCount(value);
+                return value;
+            }
+            if (type == "boolean" && (value == "true" || value == "false")) return value == "true";
+            if (type == "null") return null;
+            int number;
+            if (type == "number" && Int32.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out number)
+                && number.ToString(CultureInfo.InvariantCulture) == value) return number;
+            throw Invalid("expected a string, Boolean, null or 32-bit integer");
+        }
+
+        private static object[] List(object input)
+        {
+            var items = input as object[];
+            if (items == null || items.Length == 0) throw Invalid("expected a nonempty list");
+            return items;
+        }
+
+        internal static HashSet<string> PolicyInputs(Hashtable rule, RulePredicate applies, RulePredicate when)
+        {
+            var inputs = new HashSet<string>(applies.Parameters, StringComparer.Ordinal);
+            inputs.UnionWith(when.Parameters);
+            if (rule.ContainsKey("disabledWhen"))
+                inputs.UnionWith(RulePredicate.Compile(rule["disabledWhen"]).Parameters);
+            return inputs;
+        }
+
+        internal static object[] Load(string path, Dictionary<string, Hashtable> overrides)
+        {
+            var root = Read(path);
+            if (root.Count != 3 || !"ADEnvironment".Equals(root["catalog"]) || !CatalogLabels.Version.Equals(root["version"]))
+                throw Invalid("expected ADEnvironment version 1 and families");
+            var result = new List<object>();
+            var families = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (object block in List(root["families"]))
+            {
+                var group = CatalogInput.Map(block, 4);
+                string family = CatalogInput.Name(CatalogInput.Require(group, "family"));
+                string guidance = CatalogInput.Name(CatalogInput.Require(group, "guidance"), 1024);
+                if (!families.Add(family) || families.Count > 128 ||
+                    group.Keys.Any(k => k != "family" && k != "guidance" && k != "each" && k != "checks"))
+                    throw Invalid("unknown field or duplicate family");
+                if (group.ContainsKey("each")) CatalogInput.Names(group["each"]);
+                foreach (object item in List(CatalogInput.Require(group, "checks")))
+                {
+                    var rule = item as Hashtable;
+                    if (rule == null || rule.Keys.Cast<string>().Any(k => !Allowed.Contains(k)))
+                        throw Invalid("unknown check field");
+                    string id = CatalogInput.Name(rule["id"]);
+                    if (!ids.Add(id) || ids.Count > 4096) throw Invalid("duplicate or excessive checks");
+                    rule.Add("catalog", "ADEnvironment");
+                    rule.Add("definitionVersion", CatalogLabels.Version);
+                    rule.Add("family", family);
+                    rule.Add("configuredCheckId", id);
+                    rule.Add("needsBinding", new object[0]);
+                    if (!rule.ContainsKey("enabled")) rule.Add("enabled", true);
+                    if (!rule.ContainsKey("kind")) rule.Add("kind", "decision");
+                    if (!rule.ContainsKey("severity")) rule.Add("severity", "Defect");
+                    if (!rule.ContainsKey("guidance")) rule.Add("guidance", guidance);
+                    if (!rule.ContainsKey("each") && group.ContainsKey("each")) rule.Add("each", ((object[])group["each"]).Clone());
+                    if (rule.ContainsKey("unit")) CatalogInput.Name(rule["unit"]);
+                    if (rule.ContainsKey("evidenceGate")) CatalogInput.Name(rule["evidenceGate"], 1024);
+                    CatalogInput.Names(rule["requires"]);
+                    var applies = RulePredicate.Compile(rule["applies"]);
+                    var when = RulePredicate.Compile(rule["when"]);
+                    var fields = new SortedSet<string>(applies.Fields, StringComparer.Ordinal);
+                    fields.UnionWith(when.Fields);
+                    if (rule.ContainsKey("extraFacts"))
+                    {
+                        fields.UnionWith(CatalogInput.Names(rule["extraFacts"]));
+                        rule.Remove("extraFacts");
+                    }
+                    rule.Add("facts", fields.ToArray());
+                    var operands = PolicyInputs(rule, applies, when);
+                    if (rule.ContainsKey("options"))
+                    {
+                        var selected = CatalogInput.Map(rule["options"], 64);
+                        if (overrides == null || rule.ContainsKey("parameters") || selected.Count == 0 ||
+                            !operands.IsSupersetOf(selected.Keys))
+                            throw Invalid("expected only referenced options in a selected profile");
+                        rule.Add("parameters", rule["options"]);
+                        overrides.Add(id, (Hashtable)rule["options"]);
+                        rule.Remove("options");
+                    }
+                    if (!rule.ContainsKey("parameters")) rule.Add("parameters", new Hashtable(StringComparer.Ordinal));
+                    // Some policy inputs feed evidence projection before the predicate runs.
+                    if (fields.Contains("privilegedGroup.count") || fields.Contains("privilegeResolution") ||
+                        id == "group.privileged.foreign.member") operands.Add("Policy.PrivilegedSids");
+                    if (id.StartsWith("gpo.right.", StringComparison.Ordinal)) operands.Add("Policy.AllowedUserRightSids");
+                    if (!operands.SetEquals(CatalogInput.Map(rule["parameters"], 64).Keys))
+                        throw Invalid("missing or unrecognized policy parameter");
+
+                    // Validate before starter defaults can mask malformed input, even when disabled.
+                    if (!(rule["enabled"] is bool)) throw Invalid("enabled must be Boolean");
+                    bool enabled = (bool)rule["enabled"];
+                    rule["enabled"] = true;
+                    new CatalogRule(rule);
+                    rule["enabled"] = enabled;
+                    result.Add(rule);
+                }
+            }
+            return result.ToArray();
+        }
+
+        private static readonly HashSet<string> Allowed = new HashSet<string>(StringComparer.Ordinal) {
+            "id", "when", "applies", "requires", "disabledWhen", "unit", "parameters", "options", "extraFacts",
+            "each", "severity", "kind", "guidance", "enabled", "evidenceGate"
+        };
+    }
+
     // Starter expansion is explicit. Opening an existing profile never reapplies defaults.
     public static class DomainProfile
     {
+        public static object[] ReadTemplates(string catalogPath)
+        {
+            return CatalogFile.Load(catalogPath, null);
+        }
+
+        public static Hashtable FromCatalog(string profileId, string scopeId, string readerViewId, string catalogPath)
+        {
+            var options = new Dictionary<string, Hashtable>(StringComparer.Ordinal);
+            var profile = Create(profileId, scopeId, readerViewId, CatalogFile.Load(catalogPath, options));
+            foreach (Hashtable rule in (object[])profile["Rules"])
+            {
+                string id = (string)rule["id"];
+                // Domain defaults can replace a predicate while leaving its old parameter in the map.
+                var applies = RulePredicate.Compile(rule["applies"]);
+                var when = RulePredicate.Compile(rule["when"]);
+                var used = CatalogFile.PolicyInputs(rule, applies, when);
+                var targets = (Hashtable)rule["parameters"];
+                var fields = CatalogInput.Names(rule["facts"]);
+                if (used.Any(key => !targets.ContainsKey(key)) ||
+                    applies.Fields.Concat(when.Fields).Except(fields, StringComparer.Ordinal).Any())
+                    throw new ArgumentException("Missing catalog input after domain defaults.");
+                Hashtable changes;
+                if (!options.TryGetValue(id, out changes)) continue;
+                foreach (DictionaryEntry change in changes)
+                {
+                    string name = (string)change.Key;
+                    if (!used.Contains(name))
+                        throw new ArgumentException("Catalog option is unused after domain defaults.");
+                    if (!targets.ContainsKey(name) || DomainInventory.IsExternal(id, name))
+                        throw new ArgumentException("Unknown or externally approved catalog option.");
+                    targets[name] = CatalogRule.PolicyValue(id, name, change.Value);
+                }
+            }
+            return profile;
+        }
+
         public static Hashtable Create(string profileId, string scopeId, string readerViewId, object[] templates)
         {
             var rules = CopyRules(templates);
@@ -3820,13 +4200,25 @@ namespace ADAnalyzer.Assessment
 
         public static Hashtable IdentityObservation(bool enabled)
         {
+            return InventoryRule(InventoryPlan.Identity, "stateObservation", enabled,
+                "Confirm the current approved identity and reader for this domain. Review a replacement separately.");
+        }
+
+        public static Hashtable DaclInheritance(bool enabled)
+        {
+            return InventoryRule(InventoryPlan.Dacl, "decision", enabled,
+                "Review inheritance on the approved AdminSDHolder object with the domain owner.");
+        }
+
+        private static Hashtable InventoryRule(string operation, string kind, bool enabled, string guidance)
+        {
             return new Hashtable(StringComparer.Ordinal)
             {
-                { "catalog", "Domain" }, { "family", "Domain" }, { "kind", "stateObservation" },
-                { "id", InventoryPlan.Identity }, { "configuredCheckId", InventoryPlan.Identity },
+                { "catalog", "Domain" }, { "family", "Domain" }, { "kind", kind },
+                { "id", operation }, { "configuredCheckId", operation },
                 { "definitionVersion", CatalogLabels.Version }, { "enabled", enabled },
                 { "severity", "Review" }, { "parameters", new Hashtable() },
-                { "guidance", "Confirm the current approved identity and reader for this domain. Review a replacement separately." }
+                { "guidance", guidance }
             };
         }
 
@@ -4149,10 +4541,183 @@ namespace ADAnalyzer.Assessment
         }
     }
 
+    // This target can describe only the selected domain's canonical object.
+    public sealed class DaclTarget
+    {
+        public Guid DomainGuid { get; private set; }
+        public string DirectoryHost { get; private set; }
+        public string NamingContext { get; private set; }
+        public string DistinguishedName { get; private set; }
+        public string SearchScope { get { return "Base"; } }
+        public string DescriptorSections { get { return "Dacl"; } }
+        public bool FollowReferrals { get { return false; } }
+        public bool RequiresVisibility { get { return true; } }
+        public bool RequiresCompleteResponse { get { return true; } }
+        public ReadOnlyCollection<string> Fields { get; private set; }
+
+        internal DaclTarget(InventoryPlan plan)
+        {
+            var id = CatalogInput.Require(plan.Selection, "DomainGuid");
+            DirectoryHost = CatalogInput.Name(CatalogInput.Require(plan.Selection, "DirectoryHost"), 253);
+            if (!(id is Guid) || (Guid)id == Guid.Empty || !IsDnsName(plan.DomainId) ||
+                !IsDnsName(DirectoryHost) || !DirectoryHost.EndsWith("." + plan.DomainId, StringComparison.OrdinalIgnoreCase))
+                throw CatalogInput.Invalid();
+            DomainGuid = (Guid)id;
+            NamingContext = "DC=" + plan.DomainId.Replace(".", ",DC=");
+            DistinguishedName = "CN=AdminSDHolder,CN=System," + NamingContext;
+            Fields = Plan.Freeze(new[] { "objectGUID", "distinguishedName", "nTSecurityDescriptor" });
+        }
+
+        private static bool IsDnsName(string name)
+        {
+            return name.Split('.').All(label => label.Length > 0 && label.Length <= 63 &&
+                label[0] != '-' && label[label.Length - 1] != '-' &&
+                label.All(c => c == '-' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'));
+        }
+
+        internal bool Matches(InventoryRequest request, object binding)
+        {
+            var fields = CatalogInput.Map(binding, 8);
+            return fields.Count == 8 && true.Equals(CatalogInput.Require(fields, "Authenticated")) &&
+                DirectoryHost.Equals(CatalogInput.Require(fields, "DirectoryHost")) &&
+                DomainGuid.Equals(CatalogInput.Require(fields, "DomainGuid")) &&
+                NamingContext.Equals(CatalogInput.Require(fields, "NamingContext")) &&
+                request.SourceId.Equals(CatalogInput.Require(fields, "SourceId")) &&
+                request.ReaderId.Equals(CatalogInput.Require(fields, "ReaderId")) &&
+                request.ReaderViewId.Equals(CatalogInput.Require(fields, "ReaderViewId")) &&
+                request.RequestId.Equals(CatalogInput.Require(fields, "RequestId"));
+        }
+    }
+
+    // One trusted host transport per dispatch. The engine owns the query and
+    // closes the transport even when its binding fails before the first read.
+    public sealed class DaclSession
+    {
+        private readonly object binding;
+        private readonly Func<InventoryRequest, object> search;
+        private readonly Action close;
+        private int claimed;
+
+        public DaclSession(object binding, Func<InventoryRequest, object> search, Action close)
+        {
+            if (search == null || close == null || search.GetInvocationList().Length != 1 ||
+                close.GetInvocationList().Length != 1)
+                throw CatalogInput.Invalid();
+            this.binding = binding;
+            this.search = search;
+            this.close = close;
+        }
+
+        internal InventoryResult Read(InventoryRequest request, Guid expected)
+        {
+            if (Interlocked.Exchange(ref claimed, 1) != 0)
+                return new InventoryResult("SourceUnverified", 1);
+            InventoryResult result = null;
+            try
+            {
+                if (!request.Target.Matches(request, binding))
+                    return new InventoryResult("SourceUnverified", 1);
+                request.Cancellation.ThrowIfCancellationRequested();
+                if (request.Remaining <= TimeSpan.Zero)
+                    return new InventoryResult("ObservationExpired", 1);
+                var start = DateTimeOffset.UtcNow;
+                var reply = CatalogInput.Map(search(request), 7);
+                request.Cancellation.ThrowIfCancellationRequested();
+                result = Decide(request, expected, start, reply);
+            }
+            finally
+            {
+                try { close(); }
+                catch (PipelineStoppedException) { throw; }
+                catch (OperationCanceledException) { throw; }
+                catch (OutOfMemoryException) { throw; }
+                catch (AccessViolationException) { throw; }
+                catch (Exception)
+                {
+                    // A transport failure must not hide cancellation or the primary error.
+                    if (result != null) result = new InventoryResult("CleanupFailed", 1);
+                }
+            }
+            return result;
+        }
+
+        private static InventoryResult Decide(InventoryRequest request, Guid expected, DateTimeOffset start,
+            Dictionary<string, object> reply)
+        {
+            if (!request.Fresh(reply, DateTimeOffset.UtcNow) || (DateTimeOffset)reply["ObservedAt"] < start ||
+                !true.Equals(CatalogInput.Require(reply, "Visible")) || !true.Equals(CatalogInput.Require(reply, "Complete")))
+                return new InventoryResult("UnqualifiedObservation", 1);
+            var bytes = CatalogInput.Require(reply, "ObjectGuid") as byte[];
+            if (bytes == null || bytes.Length != 16 ||
+                new Guid(bytes) != expected || !request.Target.DistinguishedName.Equals(CatalogInput.Require(reply, "DistinguishedName")))
+                return new InventoryResult("IdentityChanged", 1);
+
+            object raw;
+            bool protect;
+            if (!reply.TryGetValue("SecurityDescriptor", out raw) || !TryProtection(raw as byte[], out protect))
+                return new InventoryResult("DaclUnreadable", 1);
+            return new InventoryResult(protect ? "DaclProtected" : "InheritanceEnabled", 1,
+                (DateTimeOffset)reply["ObservedAt"], request.RequestId.ToString("D"),
+                protect ? "ConditionAbsent" : "ConditionPresent");
+        }
+
+        private static int Word(byte[] data, int offset)
+        {
+            return data[offset] | data[offset + 1] << 8;
+        }
+
+        // Strict self-relative, DACL-only projection. Unknown layouts are not
+        // evidence of protection. A present empty ACL is different from a null DACL.
+        private static bool TryProtection(byte[] source, out bool protect)
+        {
+            protect = false;
+            if (source == null || source.Length < 28 || source.Length > 20 + UInt16.MaxValue)
+                return false;
+            var sd = (byte[])source.Clone();
+            const int selfRelative = 0x8000, daclPresent = 4, saclPresent = 16, daclProtected = 0x1000;
+            if (sd[0] != 1 || sd[1] != 0 ||
+                (Word(sd, 2) & (selfRelative | saclPresent | daclPresent)) != (selfRelative | daclPresent) ||
+                sd[16] != 20 || sd[17] != 0 || sd[18] != 0 || sd[19] != 0)
+                return false;
+            for (int i = 4; i < 16; i++)
+                if (sd[i] != 0) return false;
+            if ((sd[20] != 2 && sd[20] != 4) || sd[21] != 0 || Word(sd, 22) != sd.Length - 20 || Word(sd, 26) != 0)
+                return false;
+
+            int offset = 28;
+            int count = Word(sd, 24);
+            for (int i = 0; i < count; i++)
+            {
+                if (sd.Length - offset < 16) return false;
+                int size = Word(sd, offset + 2);
+                if (size < 16 || size > sd.Length - offset || (sd[offset + 1] & 0xe0) != 0) return false;
+                int sid = offset + 8;
+                int type = sd[offset];
+                if (type == 5 || type == 6)
+                {
+                    // Object ACEs add a flags word and up to two optional GUIDs.
+                    if (sd[20] != 4 || sd[sid] > 3 || sd[sid + 1] != 0 || Word(sd, sid + 2) != 0)
+                        return false;
+                    sid += 4 + ((sd[sid] & 1) != 0 ? 16 : 0) + ((sd[sid] & 2) != 0 ? 16 : 0);
+                }
+                else if (type != 0 && type != 1) return false;
+                offset += size;
+                if (sid + 8 > offset || sd[sid] != 1 || sd[sid + 1] > 15 || sid + 8 + 4 * sd[sid + 1] != offset)
+                    return false;
+            }
+            if (offset != sd.Length) return false;
+            protect = (Word(sd, 2) & daclProtected) != 0;
+            return true;
+        }
+    }
+
     // A plan pins the independent onboarding record. It never grants permission to read.
     public sealed class InventoryPlan
     {
         internal const string Identity = "AdminSDHolder.Identity";
+        internal const string Dacl = "AdminSDHolder.DaclInheritance";
+        public DaclTarget Target { get; private set; }
+        public Guid? ObjectId { get { return Target == null || Enrollment == null ? (Guid?)null : (Guid)Enrollment["ObjectId"]; } }
         internal readonly Dictionary<string, object> Selection;
         internal readonly Dictionary<string, object> Enrollment;
         internal readonly DateTimeOffset Expires;
@@ -4160,20 +4725,27 @@ namespace ADAnalyzer.Assessment
         public string DomainId { get { return (string)Selection["DomainId"]; } }
         public string ScopeId { get { return (string)Selection["ScopeId"]; } }
         public string Operation { get { return (string)Selection["Operation"]; } }
+        public string SourceId { get { return (string)Selection["SourceId"]; } }
+        public string ReaderId { get { return (string)Selection["ReaderId"]; } }
+        public string ReaderViewId { get { return (string)Selection["ReaderViewId"]; } }
 
         internal InventoryPlan(object selection, object inventory)
         {
-            Selection = CatalogInput.Map(selection, 8);
+            Selection = CatalogInput.Map(selection, 10);
             foreach (string key in new[] { "DomainId", "ScopeId", "SourceId", "AuthorityId", "ReaderId", "ReaderViewId" })
                 CatalogInput.Name(CatalogInput.Require(Selection, key));
-            if (!Identity.Equals(CatalogInput.Require(Selection, "Operation")) ||
-                !(CatalogInput.Require(Selection, "Version") is int) || (int)Selection["Version"] < 1)
+            if (Dacl.Equals(CatalogInput.Require(Selection, "Operation")))
+                Target = new DaclTarget(this);
+            else if (!Identity.Equals(Selection["Operation"]) || Selection.Count != 8)
+                throw CatalogInput.Invalid();
+            if (!(CatalogInput.Require(Selection, "Version") is int) || (int)Selection["Version"] < 1)
                 throw CatalogInput.Invalid();
 
             if (inventory == null)
                 return;
-            var record = CatalogInput.Map(inventory, 13);
-            if (record.Count != 13 || !Matches(Selection, record) ||
+            int length = Selection.Count + 5;
+            var record = CatalogInput.Map(inventory, length);
+            if (record.Count != length || !Matches(Selection, record) ||
                 !(CatalogInput.Require(record, "Approved") is bool) ||
                 !(CatalogInput.Require(record, "ObjectId") is Guid) || (Guid)record["ObjectId"] == Guid.Empty ||
                 !(CatalogInput.Require(record, "ExpiresUtc") is DateTimeOffset) ||
@@ -4213,7 +4785,19 @@ namespace ADAnalyzer.Assessment
         public string ReaderId { get; private set; }
         public string ReaderViewId { get; private set; }
         public DateTimeOffset StartedAt { get; private set; }
-        public TimeSpan Remaining { get; private set; }
+        private readonly Stopwatch timer;
+        private readonly TimeSpan budget;
+        public DaclTarget Target { get; private set; }
+        public TimeSpan Remaining
+        {
+            get
+            {
+                if (timer == null) return budget;
+                var left = budget - timer.Elapsed;
+                var wall = budget - (DateTimeOffset.UtcNow - StartedAt);
+                return wall < left ? wall : left;
+            }
+        }
         public CancellationToken Cancellation { get; private set; }
 
         internal InventoryRequest(InventoryPlan plan, Stopwatch watch, CancellationToken cancellation,
@@ -4223,20 +4807,22 @@ namespace ADAnalyzer.Assessment
             Operation = plan.Operation;
             DomainId = plan.DomainId;
             ScopeId = plan.ScopeId;
-            SourceId = (string)plan.Selection["SourceId"];
+            SourceId = plan.SourceId;
             AuthorityId = (string)plan.Selection["AuthorityId"];
-            ReaderId = (string)plan.Selection["ReaderId"];
-            ReaderViewId = (string)plan.Selection["ReaderViewId"];
+            ReaderId = plan.ReaderId;
+            ReaderViewId = plan.ReaderViewId;
             Cancellation = cancellation;
+            Target = plan.Target;
+            if (Target != null) timer = Stopwatch.StartNew();
             StartedAt = DateTimeOffset.UtcNow;
-            Remaining = plan.Duration - watch.Elapsed;
+            budget = plan.Duration - watch.Elapsed;
             int? left = deadline == null ? null : deadline.Remaining;
-            if (left.HasValue && Remaining > TimeSpan.FromMilliseconds(left.Value))
-                Remaining = TimeSpan.FromMilliseconds(left.Value);
-            if (window != null && Remaining > window.Until - StartedAt)
-                Remaining = window.Until - StartedAt;
-            if (Remaining > plan.Expires - StartedAt)
-                Remaining = plan.Expires - StartedAt;
+            if (left.HasValue && budget > TimeSpan.FromMilliseconds(left.Value))
+                budget = TimeSpan.FromMilliseconds(left.Value);
+            if (window != null && budget > window.Until - StartedAt)
+                budget = window.Until - StartedAt;
+            if (budget > plan.Expires - StartedAt)
+                budget = plan.Expires - StartedAt;
         }
 
         internal bool Fresh(Dictionary<string, object> fields, DateTimeOffset finished)
@@ -4257,10 +4843,13 @@ namespace ADAnalyzer.Assessment
 
         internal readonly string ReferenceId;
 
-        internal InventoryResult(string reason, int attempts, DateTimeOffset? observed = null, string reference = null)
+        public string EvidenceId { get { return ReferenceId; } }
+
+        internal InventoryResult(string reason, int attempts, DateTimeOffset? observed = null, string reference = null,
+            string status = "IdentityMatched")
         {
             ReferenceId = reference;
-            Status = observed.HasValue ? "IdentityMatched" : "Unknown";
+            Status = observed.HasValue ? status : "Unknown";
             Reason = reason;
             ReadAttempts = attempts;
             ObservedAt = observed;
@@ -4278,6 +4867,10 @@ namespace ADAnalyzer.Assessment
             if (currentApproval == null || recordSource == null || currentApproval.Equals(recordSource))
                 throw CatalogInput.Invalid();
             plan = new InventoryPlan(selection, inventory);
+            // A multicast delegate executes every target but returns only the last reply.
+            if (plan.Target != null && (currentApproval.GetInvocationList().Length != 1 ||
+                recordSource.GetInvocationList().Length != 1))
+                throw CatalogInput.Invalid();
             current = currentApproval;
             read = recordSource;
         }
@@ -4286,12 +4879,22 @@ namespace ADAnalyzer.Assessment
         {
             CatalogAnalyzer.RequireAdapter(current);
             CatalogAnalyzer.RequireAdapter(read);
-            if (plan.DomainId != owner.Domain.DomainId || plan.ScopeId != owner.ScopeId ||
+            if (plan.Operation != owner.InventoryOperation || plan.DomainId != owner.Domain.DomainId || plan.ScopeId != owner.ScopeId ||
                 !plan.Selection["ReaderViewId"].Equals(owner.ReaderViewId) ||
                 Object.ReferenceEquals(current.Target, read.Target) ||
                 Object.ReferenceEquals(current.Target, pages) || Object.ReferenceEquals(current.Target, populations) ||
                 Object.ReferenceEquals(read.Target, pages) || Object.ReferenceEquals(read.Target, populations))
                 throw CatalogInput.Invalid();
+        }
+
+        private object ReadRecord(InventoryRequest request)
+        {
+            object raw = read(request);
+            if (plan.Target == null) return raw;
+            var wrapped = raw as PSObject;
+            var session = (wrapped == null ? raw : wrapped.ImmediateBaseObject) as DaclSession;
+            if (session == null) return new InventoryResult("SourceUnverified", 1);
+            return session.Read(request, plan.ObjectId.Value);
         }
 
         public InventoryPlan Plan() { return plan; }
@@ -4325,10 +4928,11 @@ namespace ADAnalyzer.Assessment
                     return new InventoryResult("DeadlineExceeded", 0);
                 if (challenge.Remaining <= TimeSpan.Zero)
                     return new InventoryResult("ApprovalExpired", 0);
+                int grantLength = plan.Enrollment.Count + 2;
                 var grant = CatalogInput.Map(worker == null ? current(challenge) :
-                    worker.ReadInventory(current, challenge, true), 15);
+                    worker.ReadInventory(current, challenge, true), grantLength);
                 cancellation.ThrowIfCancellationRequested();
-                if (grant.Count != 15 || !challenge.Fresh(grant, DateTimeOffset.UtcNow) ||
+                if (grant.Count != grantLength || !challenge.Fresh(grant, DateTimeOffset.UtcNow) ||
                     !InventoryPlan.Matches(plan.Enrollment, grant))
                     return new InventoryResult("ApprovalNotCurrent", 0);
 
@@ -4341,14 +4945,17 @@ namespace ADAnalyzer.Assessment
                     return new InventoryResult("ApprovalExpired", 0);
                 cancellation.ThrowIfCancellationRequested();
                 attempts++;
-                var reply = CatalogInput.Map(worker == null ? read(request) :
-                    worker.ReadInventory(read, request, false), 13);
+                object raw = worker == null ? ReadRecord(request) : worker.ReadInventory(ReadRecord, request, false);
                 cancellation.ThrowIfCancellationRequested();
                 var finished = DateTimeOffset.UtcNow;
                 if (deadline != null && deadline.Expired)
                     return new InventoryResult("DeadlineExceeded", attempts);
                 if (finished >= plan.Expires || watch.Elapsed >= plan.Duration)
                     return new InventoryResult("ObservationExpired", attempts);
+                if (plan.Target != null)
+                    return request.Remaining <= TimeSpan.Zero ? new InventoryResult("ObservationExpired", attempts) :
+                        (InventoryResult)raw;
+                var reply = CatalogInput.Map(raw, 13);
                 if (reply.Count != 13 || !request.Fresh(reply, finished) || !InventoryPlan.Matches(plan.Selection, reply) ||
                     !(CatalogInput.Require(reply, "ObjectId") is Guid) || (Guid)reply["ObjectId"] == Guid.Empty ||
                     !true.Equals(CatalogInput.Require(reply, "Visible")) || !true.Equals(CatalogInput.Require(reply, "Complete")))

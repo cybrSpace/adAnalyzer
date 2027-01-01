@@ -23,8 +23,8 @@ public static class ScanCoordinatorFixtureState
     public static Func<DateTimeOffset> ScheduleClock { get { return ReadScheduleClock; } }
 
     // Redirected process streams can block synchronously for the whole contention trial.
-    // Don't consume the broker's worker pool just to watch the two fixture clients.
-    public static Task<string> ReadIndexedClient(System.IO.TextReader reader, bool line)
+    // Keep these reads off the worker pool that must also serve the broker.
+    public static Task<string> ReadClientStream(System.IO.TextReader reader, bool line)
     {
         return Task.Factory.StartNew(() => line ? reader.ReadLine() : reader.ReadToEnd(),
             CancellationToken.None, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
@@ -321,6 +321,91 @@ public sealed class InterruptedStartReply
     }
 }
 
+// One dedicated stdout reader for the cold indexed CLI only. Observe the first raw
+// byte even without a newline. Bound each ASCII frame and the entire selection
+// before retaining it (header, two families, 40 checks, 40 decisions, waiver, trailer).
+public sealed class IndexedReportProbe
+{
+    private const int Rows = 85;
+    private const int Frame = 4093;
+    private readonly TaskCompletionSource<bool> started = new TaskCompletionSource<bool>();
+    private readonly TaskCompletionSource<int> first = new TaskCompletionSource<int>();
+    private readonly TaskCompletionSource<string>[] lines = new TaskCompletionSource<string>[Rows + 1];
+
+    public Task Started { get { return started.Task; } }
+    public Task<int> FirstByte { get { return first.Task; } }
+    public Task<string> Line(int index) { return lines[index].Task; }
+    public Task Completion { get; private set; }
+    public long HeaderAt { get; private set; }
+    public long FirstDecisionAt { get; private set; }
+    public int RowsThroughDecision { get; private set; }
+    public int BytesThroughDecision { get; private set; }
+    public int BytesRead { get; private set; }
+
+    public IndexedReportProbe(System.IO.Stream output)
+    {
+        for (int i = 0; i < lines.Length; i++)
+            lines[i] = new TaskCompletionSource<string>();
+        Completion = Task.Factory.StartNew(() => Read(output), CancellationToken.None,
+            TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+    }
+
+    private void Read(System.IO.Stream output)
+    {
+        int row = 0;
+        try
+        {
+            var line = new System.Text.StringBuilder(Frame);
+            started.SetResult(true);
+            int value = output.ReadByte();
+            first.SetResult(value);
+            while (value != -1)
+            {
+                if (row == Rows)
+                    throw new System.IO.InvalidDataException("Unexpected output after indexed selection.");
+                BytesRead++;
+                if (value == '\r')
+                {
+                    value = output.ReadByte();
+                    if (value != '\n')
+                        throw new System.IO.InvalidDataException("Invalid indexed line ending.");
+                    BytesRead++;
+                }
+                if (value == '\n')
+                {
+                    string text = line.ToString();
+                    if (row == 0) HeaderAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                    if (RowsThroughDecision == 0 && text.StartsWith("Decision ", StringComparison.Ordinal))
+                    {
+                        FirstDecisionAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                        RowsThroughDecision = row + 1;
+                        BytesThroughDecision = BytesRead;
+                    }
+                    lines[row++].SetResult(text);
+                    line.Clear();
+                }
+                else
+                {
+                    if (value < 32 || value > 126 || line.Length == Frame)
+                        throw new System.IO.InvalidDataException("Unbounded or invalid indexed output.");
+                    line.Append((char)value);
+                }
+                value = output.ReadByte();
+            }
+            if (line.Length != 0)
+                throw new System.IO.InvalidDataException("Incomplete indexed line.");
+            lines[row].SetResult(null);
+        }
+        catch (Exception error)
+        {
+            started.TrySetException(error);
+            first.TrySetException(error);
+            lines[row].TrySetException(error);
+            throw;
+        }
+    }
+}
+
 // Report time is private to one broker and independent of the scheduler and approval timestamps.
 public sealed class SyntheticReportClock
 {
@@ -354,6 +439,60 @@ public sealed class SyntheticReportClock
     }
 }
 
+// This witness survives broker restarts and never consults the broker's directory.
+public sealed class SyntheticProfileAuthority<T> where T : class
+{
+    public T[] Approved;
+    public int Index, Reads, Advances;
+    public ManualResetEventSlim Release;
+    public int Held, Returned;
+    public volatile bool TimedOut;
+    public volatile string Mode;
+    public T Substitute;
+    public Func<T> Reader { get { return Read; } }
+    public Func<T, T, bool> Publisher { get { return Advance; } }
+
+    public T Read()
+    {
+        // Hold independent calls outside the selection lock. Timed-out callers leave real work behind.
+        if (Mode == "Hold")
+        {
+            Interlocked.Increment(ref Held);
+            if (!Release.Wait(30000))
+            {
+                TimedOut = true;
+                throw new TimeoutException();
+            }
+            Interlocked.Increment(ref Returned);
+        }
+        lock (Approved)
+        {
+            Reads++;
+            if (Mode == "Error") throw new InvalidOperationException("Private host failure.");
+            if (Mode == "Missing") return null;
+            return Mode == "Substitute" ? Substitute : Approved[Index];
+        }
+    }
+
+    public bool Advance(T expected, T next)
+    {
+        lock (Approved)
+        {
+            Advances++;
+            if (Mode == "Refused") return false;
+            var match = typeof(T).GetMethod("MatchesSelection");
+            if (Index + 1 >= Approved.Length ||
+                !(bool)match.Invoke(Approved[Index], new object[] { expected }) ||
+                !(bool)match.Invoke(Approved[Index + 1], new object[] { next }))
+                return false;
+            Index++;
+            if (Mode == "LostReply") throw new InvalidOperationException("Host reply lost.");
+            if (Mode == "MissingReadback") Mode = "Missing";
+            return true;
+        }
+    }
+}
+
 // The synthetic reader never changes Windows groups. The pipe must authenticate
 // each account and ask about its exact, independently registered route.
 public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApproval : class
@@ -362,7 +501,7 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
     public string[] DirectMembers;
     public TApproval[] EditApprovals;
     public TApproval[] Mismatches;
-    public int Refusals;
+    public int Refusals, ReplayedDisclosures;
     public Guid Revision, RouteA, RouteB;
     public string SidA, SidB, IntentA, IntentB, ReaderSid;
     public ManualResetEventSlim Held, Release;
@@ -505,6 +644,33 @@ public sealed class CoordinatorRoster<TRequest, TGrant, TApproval> where TApprov
             var bind = typeof(TApproval).GetMethod("Bind");
             var args = new object[] { request, group, members, mode != "Partial", observed };
             grant = (TGrant)bind.Invoke(receipt ? ReceiptApproval : Approval, args);
+            if (!primary && purpose == "ReceiptDisclose")
+            {
+                // Hold a real, already bound original grant. Never stall lookup or either status check.
+                if (mode == "LateReceipt" && (object)grant != null)
+                {
+                    previous = grant;
+                    Held.Set();
+                    if (!Release.Wait(30000))
+                    {
+                        TimedOut = true;
+                        throw new TimeoutException();
+                    }
+                    Drained.Signal();
+                }
+                else if (mode == "RestoredReceipt" && (object)grant != null)
+                {
+                    // The same direct roster and request must not bind against restored r9 content.
+                    grant = (TGrant)bind.Invoke(Approval, args);
+                    if ((object)grant == null)
+                        Interlocked.Increment(ref Refusals);
+                }
+                else if (mode == "ReplayReceipt" && (object)grant != null && (object)previous != null)
+                {
+                    Interlocked.Increment(ref ReplayedDisclosures);
+                    return previous;
+                }
+            }
             if (mode == "Independent")
             {
                 // Use one authenticated offer and exactly the same fresh roster for each comparison.

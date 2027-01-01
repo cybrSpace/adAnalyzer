@@ -1429,6 +1429,39 @@ class ADAnalyzerRemediationGuard {
         return $ObjectDn.EndsWith(',' + $ExcludedOu, [StringComparison]::OrdinalIgnoreCase)
     }
 
+    hidden [void] AssertPreviewTargets([object]$Plan) {
+        $excludedIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($id in @($Plan.Remediation.ExcludedObjectGuids)) {
+            if ($null -ne $id) {
+                $null = $excludedIds.Add((ConvertTo-ADAnalyzerOperationGuid $id))
+            }
+        }
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $sids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($action in @($Plan.Actions)) {
+            if ($null -eq $action) { continue }
+            $dn = $action.DistinguishedName
+            if (-not $names.Add($dn)) {
+                throw 'Different reviewed objects share a preview target name.'
+            }
+            $sid = $action.SID
+            if ($sid -isnot [string] -or $sid -notmatch '^S-\d+(?:-\d+)+$' -or
+                $action.Preconditions.SID -isnot [string] -or
+                -not $this.IdentityMatches($sid, $action.Preconditions.SID) -or -not $sids.Add($sid)) {
+                throw 'The reviewed preview target SID is missing, inconsistent or shared.'
+            }
+            if ($excludedIds.Contains((ConvertTo-ADAnalyzerOperationGuid $action.ObjectGuid))) {
+                throw 'The reviewed plan excludes a preview target.'
+            }
+            foreach ($ou in @($Plan.Remediation.ExcludedOUs)) {
+                if ($ou -and ($this.MatchesExcludedOrganizationalUnit($dn, [string]$ou) -or
+                        $this.IsWithinExcludedOrganizationalUnit($dn, [string]$ou))) {
+                    throw 'The reviewed plan excludes a preview target.'
+                }
+            }
+        }
+    }
+
     hidden [string[]] PreconditionNames() {
         return @('ObjectGuid', 'SID', 'DistinguishedName', 'WhenChanged')
     }
@@ -3205,6 +3238,8 @@ class ADAnalyzerRemediationExecutor {
             throw 'An exact server recorded in the reviewed assessment is required to explain the preview.'
         }
 
+        # Validate the detached batch before constructing any proposals.
+        [ADAnalyzerRemediationGuard]::new().AssertPreviewTargets($target.Plan)
         $rowType = 'ADAnalyzer.Remediation.PreviewAction' -as [type]
         if (-not $rowType) {
             Microsoft.PowerShell.Utility\Add-Type -TypeDefinition (

@@ -9,7 +9,7 @@ $constant = @{
 
     'module' = 'WindowsServerHPA'
     'HostGroupHelperPath' = (Join-Path $PSScriptRoot 'Get-ServerHPA.ps1')
-    'HostExceptionFormatterPath' = (Join-Path (Split-Path -Parent $PSScriptRoot) 'bin/ADHostScanState.ps1')
+    'HostExceptionFormatterPath' = (Join-Path (Split-Path -Parent $PSScriptRoot) 'bin/ADLocalGroupReader.ps1')
 
     'property' = @{
         'skip' = 3
